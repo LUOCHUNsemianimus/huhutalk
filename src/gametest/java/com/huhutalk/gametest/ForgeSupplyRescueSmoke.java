@@ -14,6 +14,7 @@ import com.huhutalk.HuhuTalk;
 import com.huhutalk.common.MaidStableIdHelper;
 import com.huhutalk.common.PhoneHelper;
 import com.huhutalk.common.PlayerPhoneHelper;
+import com.huhutalk.core.chat.MaidNarrativeBus;
 import com.huhutalk.core.rescue.PendingRescue;
 import com.huhutalk.core.rescue.PendingRescueManager;
 import com.huhutalk.core.rescue.RescuePotion;
@@ -103,6 +104,9 @@ import java.util.concurrent.TimeUnit;
 public final class ForgeSupplyRescueSmoke {
 
     private static final boolean ENABLED = Boolean.getBoolean("huhutalk.supplyRescueSmoke");
+    /** 仅显式 -PsupplyRescueNarrationOff 时关闭救援叙事偏好；默认保持 true。 */
+    private static final boolean NARRATION_OFF =
+            Boolean.getBoolean("huhutalk.supplyRescueNarrationOff");
     private static final long TIMEOUT_MS = 180_000L;
 
     /** 只为清理上一次中断运行遗留的本驱动测试女仆，不碰玩家自己的女仆。 */
@@ -388,7 +392,7 @@ public final class ForgeSupplyRescueSmoke {
         stableId = MaidStableIdHelper.getOrCreateStableId(maid);
 
         RemoteSupplySettings.setReplyEnabled(playerId, false);
-        RescueSettings.set(playerId, true);
+        RescueSettings.set(playerId, !NARRATION_OFF);
 
         boolean aiSiteConfigured = false;
         boolean aiSiteEnabled = false;
@@ -445,6 +449,10 @@ public final class ForgeSupplyRescueSmoke {
         SETUP.addProperty("remoteSupplyReplyEnabled",
                 RemoteSupplySettings.isReplyEnabled(playerId));
         SETUP.addProperty("rescueEnabled", RescueSettings.isEnabled(playerId));
+        SETUP.addProperty("narrationOffRequested", NARRATION_OFF);
+        SETUP.addProperty("rescueNarrationEnabled", RescueSettings.isEnabled(playerId));
+        SETUP.addProperty("shouldNarrateRescue",
+                RescueSettings.shouldNarrate(playerId, MaidNarrativeBus.Kind.RESCUE));
         SETUP.addProperty("aiSiteConfigured", aiSiteConfigured);
         SETUP.addProperty("aiSiteEnabled", aiSiteEnabled);
         SETUP.addProperty("aiSiteDisabledInMemory", aiSiteDisabledInMemory);
@@ -687,7 +695,7 @@ public final class ForgeSupplyRescueSmoke {
         bedAngle = 0.0F;
         bedForced = true;
         current.setRespawnPosition(bedDimension, bedPosition, bedAngle, bedForced, false);
-        RescueSettings.set(playerId, true);
+        RescueSettings.set(playerId, !NARRATION_OFF);
 
         RESCUE.addProperty("potionCountBefore", healthPotionBefore);
         RESCUE.addProperty("parsedHealBefore", maxHealingValue());
@@ -765,6 +773,17 @@ public final class ForgeSupplyRescueSmoke {
                 && revived.connection.player == revived;
         boolean pendingCleared = PendingRescueManager.get(playerId) == null;
         boolean redirectCleared = PendingRescueManager.peekRespawnRedirect(playerId) == null;
+        // 叙事偏好诊断：显式 off 时只要求三个真实救援 Kind 都不播报，
+        // 实际复活/药水/pending 断言仍由下面原有条件负责。
+        boolean rescueNarrationEnabled = RescueSettings.isEnabled(playerId);
+        boolean shouldNarrateRescue =
+                RescueSettings.shouldNarrate(playerId, MaidNarrativeBus.Kind.RESCUE);
+        boolean shouldNarrateLowPotion =
+                RescueSettings.shouldNarrate(playerId, MaidNarrativeBus.Kind.RESCUE_LOW_POTION);
+        boolean shouldNarrateStreak =
+                RescueSettings.shouldNarrate(playerId, MaidNarrativeBus.Kind.RESCUE_STREAK_SUMMARY);
+        boolean narrationOffOk = !NARRATION_OFF
+                || (!shouldNarrateRescue && !shouldNarrateLowPotion && !shouldNarrateStreak);
 
         RESCUE.addProperty("revivedAlive", alive);
         RESCUE.addProperty("revivedNewInstance", newInstance);
@@ -796,10 +815,17 @@ public final class ForgeSupplyRescueSmoke {
         RESCUE.addProperty("positionOk", positionOk);
         RESCUE.addProperty("rotationOk", rotationOk);
         RESCUE.addProperty("bedUnchanged", bedUnchanged);
+        RESCUE.addProperty("narrationOffRequested", NARRATION_OFF);
+        RESCUE.addProperty("rescueNarrationEnabled", rescueNarrationEnabled);
+        RESCUE.addProperty("shouldNarrateRescue", shouldNarrateRescue);
+        RESCUE.addProperty("shouldNarrateRescueLowPotion", shouldNarrateLowPotion);
+        RESCUE.addProperty("shouldNarrateRescueStreakSummary", shouldNarrateStreak);
+        RESCUE.addProperty("narrationOffOk", narrationOffOk);
 
         boolean ok = alive && newInstance && healthOk && dimensionOk && positionOk && rotationOk
                 && bedUnchanged && connectionRepointed && consumed == 1
-                && pendingCleared && redirectCleared && deathSnapshot != null && pendingRegisteredAtDeath;
+                && pendingCleared && redirectCleared && deathSnapshot != null && pendingRegisteredAtDeath
+                && narrationOffOk;
         RESCUE.addProperty("ok", ok);
         if (!ok) {
             FAILURES.add("阶段3 救援校验未通过（详见 rescue JSON 字段）");

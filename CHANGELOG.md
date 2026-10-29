@@ -1,5 +1,23 @@
 # 更新日志 / Changelog
 
+## 1.1.1-forge1.20.1 — 待人工验收
+本版为 NeoForge 1.1.1（`896a4f0`）向 Forge 1.20.1 的移植增量，基于 Forge 基线 `2a4a039`，尚未提交/推送发布，也尚无新 GitHub Release。
+This is the Forge 1.20.1 backport delta from NeoForge 1.1.1 (`896a4f0`) on Forge baseline `2a4a039`; it is not committed, pushed or released yet.
+
+### 新增与改进 / Added and improved
+
+- 手机历史检索与读取工具，以及可选 `quotedMessageId` 引用气泡；服务端归档、图片与传输存储页在 1.1.0 Forge 中已存在，不属于本版首创。
+  Phone-history search/read tools and optional `quotedMessageId` quote bubbles; server archive, image and transfer storage pages already existed in 1.1.0 for Forge and are not new here.
+- 救援叙事开关：关闭 LLM 播报不停止实际补给、药水复活或死亡点重生；保留既有复活/任务/手机前提。
+  Rescue-narration toggle: disabling LLM narration does not stop actual supply, potion rescue or death-point revival; existing rescue/task/phone prerequisites remain.
+- 文本物品事件的并发/上下文处理，豆包（Doubao）预设与平台图标等 Neo 1.1.1 增量同步。
+  Text item-event concurrency/context handling, Doubao presets and platform icons carried over from Neo 1.1.1.
+
+### 升级与兼容说明 / Upgrade and compatibility
+
+Minecraft 1.20.1、Forge 47.4.16、Java 17、车万女仆 1.5.3 Forge 为必需组件。客户端与服务端必须同更；协议为 `forge1201-phone-quote-v2`，与旧 1.1.0 Forge 不兼容。升级前备份存档与配置。
+Minecraft 1.20.1, Forge 47.4.16, Java 17 and Touhou Little Maid 1.5.3 for Forge are required. Client and server must update together; the protocol is `forge1201-phone-quote-v2` and is incompatible with 1.1.0 for Forge. Back up worlds and configuration before upgrading.
+
 ## 1.1.0 — 2026-10-18
 
 本节汇总从 `v1.0.0-beta` 之后的开发改动；不补造历史正式版本日期。

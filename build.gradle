@@ -40,6 +40,14 @@ sourceSets {
     }
 }
 
+// 原生手机回忆/引用验收与旧 smoke profile 互斥：混用会争用 world/output/property，
+// 这里在配置期给出明确错误，不静默覆盖任一旧现场。
+if (project.hasProperty('phoneMemorySmoke')
+        && (project.hasProperty('portSmoke') || project.hasProperty('supplyRescueSmoke'))) {
+    throw new GradleException(
+            'phoneMemorySmoke cannot be combined with portSmoke or supplyRescueSmoke')
+}
+
 minecraft {
     // 官方 Mojang 映射（official 1.20.1）。
     mappings channel: mapping_channel, version: mapping_version
@@ -81,18 +89,31 @@ minecraft {
             // 仅显式 -PsupplyRescueSmoke：加入「真实补给 + 死亡救援」复现驱动，
             // 复用同一隔离世界 port-smoke，输出到独立目录；不打开旧 portSmoke 开关。
             if (project.hasProperty('supplyRescueSmoke')) {
+                def narrationOff = project.hasProperty('supplyRescueNarrationOff')
+                def rescueOffRunDir = file(
+                        '../.workflow/projects/huhutalk-forge-1201/runtime/forge111-rescue-client')
                 mods {
                     "${mod_id}" {
                         source sourceSets.gametest
                     }
                 }
                 property 'huhutalk.supplyRescueSmoke', 'true'
+                // 显式 -PsupplyRescueNarrationOff 时切换全新隔离目录/世界/输出，
+                // 默认仍使用原工作目录与原输出，保持旧行为。
+                if (narrationOff) {
+                    workingDirectory rescueOffRunDir
+                }
                 property 'huhutalk.supplyRescueSmokeOutput',
-                        file('../.workflow/projects/huhutalk-forge-1201/runtime/supply-rescue-smoke').absolutePath
+                        narrationOff
+                                ? file('../.workflow/projects/huhutalk-forge-1201/runtime/forge111-rescue-narration-off').absolutePath
+                                : file('../.workflow/projects/huhutalk-forge-1201/runtime/supply-rescue-smoke').absolutePath
                 // 驱动在任何世界修改前用 server.getWorldPath(ROOT).toRealPath() 核对这个绝对路径，
                 // 不匹配即 fatal 退出，保证只操作 port-smoke 隔离存档。
                 property 'huhutalk.supplyRescueSmokeWorld',
-                        file('run/saves/port-smoke').absolutePath
+                        narrationOff
+                                ? new File(rescueOffRunDir, 'saves/port-smoke').absolutePath
+                                : file('run/saves/port-smoke').absolutePath
+                property 'huhutalk.supplyRescueNarrationOff', narrationOff.toString()
                 // 显式 -PsupplyRescueDropInventory 时让死亡阶段走原生掉落语义
                 // （keepInventory=false），默认仍保持 true，不改变既有复现语义。
                 property 'huhutalk.supplyRescueDropInventory',
@@ -102,6 +123,32 @@ minecraft {
                 property 'huhutalk.supplyRescueNoMaidPhone',
                         project.hasProperty('supplyRescueNoMaidPhone').toString()
                 args '--quickPlaySingleplayer', 'port-smoke', '--width', '1280', '--height', '720'
+                if (narrationOff) {
+                    // 独立 client 运行限 2G 堆，避免抓帧验收挤占本机内存。
+                    jvmArgs '-Xmx2G'
+                }
+            }
+
+            // 仅显式 -PphoneMemorySmoke：加载手机回忆/引用原生驱动，使用本卡独立的
+            // 隔离运行目录与世界；只在这个 gate 改变 client workingDirectory。
+            if (project.hasProperty('phoneMemorySmoke')) {
+                def phoneMemoryRunDir = file(
+                        '../.workflow/projects/huhutalk-forge-1201/runtime/forge111-client')
+                workingDirectory phoneMemoryRunDir
+                mods {
+                    "${mod_id}" {
+                        source sourceSets.gametest
+                    }
+                }
+                property 'huhutalk.phoneMemorySmoke', 'true'
+                property 'huhutalk.phoneMemorySmokeWorld',
+                        new File(phoneMemoryRunDir, 'saves/forge111-smoke').absolutePath
+                property 'huhutalk.phoneMemorySmokeOutput',
+                        file('../.workflow/projects/huhutalk-forge-1201/runtime/forge111-memory-results').absolutePath
+                args '--quickPlaySingleplayer', 'forge111-smoke',
+                        '--width', '1280', '--height', '720'
+                // 独立 client 运行限 2G 堆，避免抓帧/UI 验收挤占本机内存。
+                jvmArgs '-Xmx2G'
             }
         }
 
@@ -184,6 +231,26 @@ dependencies {
 
     // Mixin 注解处理器：生成 huhutalk.refmap.json。
     annotationProcessor 'org.spongepowered:mixin:0.8.5:processor'
+
+    // 真实 JUnit4 行为测试（CoreBehaviorTest + 预设/请求上下文）；不打包进正式 jar。
+    testImplementation 'junit:junit:4.13.2'
+}
+
+// 复用既有 build.gradle 的测试源集：显式启用 JUnit4，保留测试失败导致构建失败的默认行为与简洁日志。
+tasks.named('test', Test).configure {
+    useJUnit()
+    // 真实 JUnit 的工作目录与 Java user.dir 都隔离到 build/test-runtime，
+    // 避免测试运行改写仓库根已被跟踪的 logs/；路径由 buildDirectory 推导，无本机绝对路径。
+    def isolatedTestDir = layout.buildDirectory.dir('test-runtime').get().asFile
+    workingDir isolatedTestDir
+    systemProperty 'user.dir', isolatedTestDir.absolutePath
+    doFirst {
+        isolatedTestDir.mkdirs()
+    }
+    testLogging {
+        events 'failed'
+        exceptionFormat 'full'
+    }
 }
 
 // 把 gradle.properties 中的 ASCII 参数注入 mods.toml。

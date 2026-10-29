@@ -1,7 +1,17 @@
 # HuhuTalk
 
-> **Forge 1.20.1 branch:** release **1.1.0-forge1.20.1**, requiring Java 17, Forge 47.4.16 and Touhou Little Maid 1.5.3+ for Forge.
-> [Forge release notes](docs/releases/1.1.0-forge1.20.1.md). The original NeoForge 1.21.1 overview follows below.
+> **Forge 1.20.1 branch:** the pending manual-acceptance release is **1.1.1-forge1.20.1**, requiring
+> Minecraft 1.20.1, Java 17, Forge 47.4.16 and Touhou Little Maid 1.5.3+ for Forge. Status:
+> [docs/forge-port-status.md](docs/forge-port-status.md); acceptance checklist:
+> [docs/forge-port-acceptance.md](docs/forge-port-acceptance.md); worklog:
+> [docs/worklogs/2026-10-29-forge-111-backport.md](docs/worklogs/2026-10-29-forge-111-backport.md).
+> Version 1.1.1 has not yet passed the user's normal-gameplay acceptance, has not been committed or
+> pushed as a release, and has no new GitHub Release; the 2026-10-27 acceptance belongs to 1.1.0 only.
+> Forge release notes: [docs/releases/1.1.1-forge1.20.1.md](docs/releases/1.1.1-forge1.20.1.md). The jar is
+> `build/libs/huhutalk-1.1.1-forge1.20.1.jar`.
+>
+> **The text below is the original NeoForge 1.21.1 overview kept as historical reference; it does not
+> describe this Forge branch's platform, dependencies or runtime results.**
 
 [简体中文](README.md) · [Changelog](CHANGELOG.md) · [1.1.0 release notes](docs/releases/1.1.0.md)
 

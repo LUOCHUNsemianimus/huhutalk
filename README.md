@@ -1,12 +1,16 @@
 # HuhuTalk（狐狐 Talk）
 
-> **Forge 1.20.1 移植分支提示**：本分支 `port/forge-1.20.1` 发布版本为 **1.1.0-forge1.20.1**，目标为 Minecraft 1.20.1 /
+> **Forge 1.20.1 移植分支提示**：本分支 `port/forge-1.20.1` 当前待人工验收版本为 **1.1.1-forge1.20.1**，目标为 Minecraft 1.20.1 /
 > Forge 47.4.16 / Java 17 / 车万女仆 1.5.3 Forge（最低 1.5.3）。版本说明见
 > [docs/forge-port-status.md](docs/forge-port-status.md)，人工验收清单见
 > [docs/forge-port-acceptance.md](docs/forge-port-acceptance.md)，本轮工作日志见
-> [docs/worklogs/2026-10-27-forge-1201-port.md](docs/worklogs/2026-10-27-forge-1201-port.md)。
-> 2026-10-27 用户已确认正常使用场景的功能逻辑验收通过。
-> [Forge 1.20.1 发布说明](docs/releases/1.1.0-forge1.20.1.md)。下方正文保留原 NeoForge 1.21.1 发布说明。
+> [docs/worklogs/2026-10-29-forge-111-backport.md](docs/worklogs/2026-10-29-forge-111-backport.md)。
+> 本轮 1.1.1 尚未完成用户正常使用验收，未提交/推送发布，也没有新 GitHub Release；
+> 2026-10-27 的 1.1.0 验收结论只属于历史版本。Forge 发布说明见
+> [docs/releases/1.1.1-forge1.20.1.md](docs/releases/1.1.1-forge1.20.1.md)，成品 jar 为
+> `build/libs/huhutalk-1.1.1-forge1.20.1.jar`。
+>
+> **以下正文是原 NeoForge 1.21.1 发布说明的历史参考，不描述本 Forge 分支的平台、依赖或运行结果。**
 
 [English](README.en.md) · [更新日志 / Changelog](CHANGELOG.md) · [1.1.0 发布说明](docs/releases/1.1.0.md)
 

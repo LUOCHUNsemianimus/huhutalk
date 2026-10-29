@@ -38,7 +38,7 @@ import java.util.function.Supplier;
  */
 public final class PacketTransport {
     public static final ResourceLocation CHANNEL_NAME = new ResourceLocation("huhutalk", "main");
-    public static final String PROTOCOL_VERSION = "forge1201-v1";
+    public static final String PROTOCOL_VERSION = "forge1201-phone-quote-v2";
 
     private static final Logger LOGGER = LoggerFactory.getLogger("huhutalk-network");
     private static final Object CLIENT_KEY = new Object();
