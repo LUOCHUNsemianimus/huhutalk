@@ -1,0 +1,230 @@
+package com.huhutalk.core.chat;
+
+import com.github.tartaricacid.touhoulittlemaid.ai.manager.entity.LLMCallback;
+import com.github.tartaricacid.touhoulittlemaid.ai.manager.entity.MaidAIChatManager;
+import com.github.tartaricacid.touhoulittlemaid.ai.manager.response.ResponseChat;
+import com.github.tartaricacid.touhoulittlemaid.ai.service.llm.LLMClient;
+import com.github.tartaricacid.touhoulittlemaid.ai.service.llm.LLMMessage;
+import com.github.tartaricacid.touhoulittlemaid.ai.service.llm.openai.response.Message;
+import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
+import com.huhutalk.common.voice.VoiceCallProtocol;
+import com.huhutalk.common.voice.VoiceExpression;
+import com.huhutalk.core.archive.ArchiveException;
+import com.huhutalk.core.archive.ArchiveService;
+import com.huhutalk.core.archive.ArchiveTurnContext;
+import com.huhutalk.core.voice.VoiceCallService;
+import com.huhutalk.core.voice.VoiceException;
+import com.huhutalk.core.voice.VoiceSendIntent;
+import net.minecraft.network.chat.Component;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.net.http.HttpRequest;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * 实时语音通话的 LLM 回调。
+ *
+ * <p>继承 {@link HuhuTalkChatCallback} 以保留所有 {@code ITool instanceof} 兼容，但
+ * <b>绝不调用</b>父类 {@code onSuccess/onFailure}：TLM 父类会触发世界 TTS 和聊天气泡，
+ * 普通 HuhuTalk 父类还会走 SignalDelayManager / 手机语音消息。这里只在服务端主线程、
+ * 且 call/turn 仍活跃时手动写一次 assistant 历史与归档，然后把 TTS 文本交给
+ * {@link VoiceCallService} 自动分块发声。</p>
+ */
+public class VoiceCallChatCallback extends HuhuTalkChatCallback {
+
+    private static final Logger LOGGER = LoggerFactory.getLogger("huhutalk.voice_call");
+    private static final String CALL_SYSTEM_PROMPT = """
+            你正在和主人进行实时语音通话，而不是普通文字聊天。
+            你的普通回复会被自动转成语音读出来，主人会直接听到。
+            - 请用简短、自然、适合口语的语句回答，像真的在打电话。
+            - 不要要求主人点击气泡、查看消息或“点开语音”。
+            - 不要调用 send_voice；本轮普通回复已经会自动发声，额外语音消息不会播放。
+            - 不要输出舞台说明、括号旁白或大段书面排版。
+            """.trim() + "\n" + VoiceExpression.TOOL_TAG_GUIDE;
+
+    private final VoiceCallService.CallToken token;
+    private final String replyArchiveMessageId;
+    private final AtomicBoolean finished = new AtomicBoolean(false);
+    private volatile String callInstruction = "";
+    private boolean instructionAttached;
+
+    public VoiceCallChatCallback(MaidAIChatManager chatManager, List<LLMMessage> messages,
+                                 ServerPlayer sender, String stableId,
+                                 ArchiveTurnContext archiveTurn, VoiceCallService.CallToken token) {
+        // subagents=true：不创建世界等待气泡；immersive=true：即使误走父类也不出气泡。
+        super(chatManager, messages, sender, stableId, true, archiveTurn, true);
+        this.token = token;
+        this.replyArchiveMessageId = UUID.randomUUID().toString();
+    }
+
+    /** 通话本轮专用的 SYSTEM 说明。 */
+    public static String callSystemPrompt() {
+        return CALL_SYSTEM_PROMPT;
+    }
+
+    @Override
+    public boolean isVoiceCall() {
+        return true;
+    }
+
+    /**
+     * 通话中 send_voice 只借用其可选的风格 instruction，不生成第二条语音消息；
+     * 普通回复本身仍自动发声。
+     */
+    public synchronized VoiceSendIntent.AttachResult attachCallInstruction(
+            String requestedInstruction) {
+        String normalized;
+        try {
+            normalized = VoiceExpression.normalizeInstruction(requestedInstruction);
+        } catch (VoiceException exception) {
+            return VoiceSendIntent.AttachResult.REJECTED;
+        }
+        if (instructionAttached) {
+            return callInstruction.equals(normalized)
+                    ? VoiceSendIntent.AttachResult.DUPLICATE
+                    : VoiceSendIntent.AttachResult.CONFLICT;
+        }
+        instructionAttached = true;
+        callInstruction = normalized;
+        return VoiceSendIntent.AttachResult.ATTACHED;
+    }
+
+    private synchronized String consumeCallInstruction() {
+        String value = callInstruction;
+        callInstruction = "";
+        instructionAttached = false;
+        return value;
+    }
+
+    @Override
+    public void onSuccess(ResponseChat responseChat) {
+        MinecraftServer server = currentServer();
+        if (server == null) {
+            return;
+        }
+        if (!server.isSameThread()) {
+            server.execute(() -> complete(server, responseChat));
+            return;
+        }
+        complete(server, responseChat);
+    }
+
+    private void complete(MinecraftServer server, ResponseChat response) {
+        if (!server.isSameThread() || !finished.compareAndSet(false, true)) {
+            return;
+        }
+        if (!isCurrent(server) || !VoiceCallService.isActive(token)) {
+            return;
+        }
+        String chatText = response == null ? null : response.getChatText();
+        String ttsText = response == null ? null : response.getTtsText();
+        if (ttsText == null || ttsText.isBlank()) {
+            ttsText = chatText;
+        }
+        if (chatText == null || chatText.isBlank()) {
+            chatText = ttsText;
+        }
+        if (chatText == null || chatText.isBlank()) {
+            VoiceCallService.failReply(token, VoiceCallProtocol.ErrorCode.CHAT_FAILED);
+            return;
+        }
+        getChatManager().addAssistantHistory(response.toString());
+        archive(server, chatText);
+        VoiceCallService.deliverReply(token, ttsText, consumeCallInstruction());
+    }
+
+    private void archive(MinecraftServer server, String replyText) {
+        ArchiveTurnContext turn = getArchiveTurn();
+        EntityMaid maid = getMaid();
+        if (turn == null || maid == null) {
+            return;
+        }
+        try {
+            ArchiveService.recordMaidReply(server, maid, turn,
+                    replyArchiveMessageId, replyText);
+        } catch (ArchiveException exception) {
+            LOGGER.error("[HuhuTalk] 通话女仆回复归档失败 turnId={}", turn.turnId(), exception);
+        }
+    }
+
+    @Override
+    public void onFailure(HttpRequest request, Throwable throwable, int errorCode) {
+        MinecraftServer server = currentServer();
+        if (server == null) {
+            return;
+        }
+        if (!server.isSameThread()) {
+            server.execute(() -> fail(server));
+            return;
+        }
+        fail(server);
+    }
+
+    private void fail(MinecraftServer server) {
+        if (!server.isSameThread() || !finished.compareAndSet(false, true)) {
+            return;
+        }
+        if (!isCurrent(server) || !VoiceCallService.isActive(token)) {
+            return;
+        }
+        closePhoneSource();
+        VoiceCallService.failReply(token, VoiceCallProtocol.ErrorCode.CHAT_FAILED);
+    }
+
+    @Override
+    public void onFunctionCall(Message choice, LLMClient client) {
+        // LLM 回调可能来自异步线程：必须先回到 currentServer 的主线程，再重新核对
+        // player/token 后调用 super，绝不能在异步线程直接读服务状态或执行工具。
+        MinecraftServer server = currentServer();
+        if (server == null) {
+            return;
+        }
+        if (!server.isSameThread()) {
+            server.execute(() -> functionCallOnMain(server, choice, client));
+            return;
+        }
+        functionCallOnMain(server, choice, client);
+    }
+
+    private void functionCallOnMain(MinecraftServer server, Message choice, LLMClient client) {
+        // 挂断/中断/超时后旧回调不得再发起新的工具调用；已提交的异步世界工具不追溯回滚。
+        if (!server.isSameThread() || !isCurrent(server) || !VoiceCallService.isActive(token)) {
+            return;
+        }
+        super.onFunctionCall(choice, client);
+    }
+
+    @Override
+    public void refreshWaitingChatBubble(String summary) {
+        // 通话不创建/刷新世界等待气泡。
+    }
+
+    @Override
+    public void refreshWaitingChatBubble(Component summaryComponent) {
+        // 通话不创建/刷新世界等待气泡。
+    }
+
+    private MinecraftServer currentServer() {
+        ServerPlayer sender = getSender();
+        return sender == null ? null : sender.getServer();
+    }
+
+    private boolean isCurrent(MinecraftServer server) {
+        ServerPlayer sender = getSender();
+        return sender != null && sender.getServer() == server
+                && server.getPlayerList().getPlayer(sender.getUUID()) == sender;
+    }
+
+    private void closePhoneSource() {
+        EntityMaid maid = getMaid();
+        if (maid != null) {
+            PhoneChatSourceController.close(maid);
+        }
+    }
+}

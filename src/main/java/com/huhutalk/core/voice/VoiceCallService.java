@@ -1,0 +1,801 @@
+package com.huhutalk.core.voice;
+
+import com.github.tartaricacid.touhoulittlemaid.ai.service.llm.LLMSite;
+import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
+import com.huhutalk.HuhuTalk;
+import com.huhutalk.common.PhoneHelper;
+import com.huhutalk.common.voice.VoiceCallProtocol;
+import com.huhutalk.common.voice.VoiceCallState;
+import com.huhutalk.common.voice.VoiceCallText;
+import com.huhutalk.common.voice.VoiceExpression;
+import com.huhutalk.common.voice.VoiceMessageRef;
+import com.huhutalk.common.voice.VoiceProtocol;
+import com.huhutalk.core.chat.HuhuTalkChatCallback;
+import com.huhutalk.core.chat.MaidChatHandler;
+import com.huhutalk.core.chat.PhoneChatSourceController;
+import com.huhutalk.network.S2CVoiceCallPacket;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerPlayer;
+import net.neoforged.neoforge.network.PacketDistributor;
+
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+
+/**
+ * 服务端主线程的实时语音通话状态机。
+ *
+ * <p>每玩家 1 通、每女仆 1 通、全服最多 {@value #MAX_CALLS} 通。callId 只由服务器生成；
+ * 客户端 dial nonce 只用于同一次拨号的幂等。首版自动分轮半双工：一个 TRANSCRIPT 进入
+ * THINKING，LLM 回复后按 {@link VoiceCallText} 分块依次 SYNTHESIZING/SPEAKING，
+ * 每块等客户端同 turn/part 的 PLAYED 才推进下一块或回到 LISTENING。</p>
+ *
+ * <p>所有状态只在服务端主线程读写；异步合成完成通过 {@code server.execute} 投递回主线程，
+ * 并在投递后重新核对 call/turn/part/future 活跃性。中断/挂断/停服先清 future 字段再
+ * cancel，避免取消回调同步修改 Map 造成重入。</p>
+ */
+public final class VoiceCallService {
+
+    public static final int MAX_CALLS = 64;
+    public static final int HEARTBEAT_TIMEOUT_TICKS = 20 * 20;
+    public static final int THINKING_TIMEOUT_TICKS = 120 * 20;
+    public static final int SYNTHESIS_TIMEOUT_TICKS = 90 * 20;
+    public static final int MIN_SPEAKING_TIMEOUT_TICKS = 30 * 20;
+    public static final int SPEAKING_GRACE_TICKS = 15 * 20;
+    public static final int VALIDATION_INTERVAL_TICKS = 20;
+
+    private static final Map<MinecraftServer, State> STATES = new HashMap<>();
+
+    private VoiceCallService() {
+    }
+
+    /** 稳定回调令牌：callId + 它所属的对话 turn。旧 turn 的回调必须被忽略。 */
+    public record CallToken(UUID callId, int turn) {
+        public CallToken {
+            Objects.requireNonNull(callId, "callId");
+            if (turn < 1) {
+                throw new IllegalArgumentException("turn must be positive");
+            }
+        }
+    }
+
+    /** 网络层入口。<b>必须在服务端主线程调用。</b> */
+    public static void handle(ServerPlayer player, VoiceCallProtocol.Request request) {
+        Objects.requireNonNull(player, "player");
+        Objects.requireNonNull(request, "request");
+        MinecraftServer server = player.getServer();
+        if (server == null) {
+            return;
+        }
+        if (!server.isSameThread()) {
+            server.execute(() -> handle(player, request));
+            return;
+        }
+        if (!isCurrentPlayer(server, player)) {
+            return;
+        }
+        State state = STATES.computeIfAbsent(server, State::new);
+        try {
+            switch (request.op()) {
+                case DIAL -> dial(state, player, request);
+                case HEARTBEAT -> heartbeat(state, player, request);
+                case TRANSCRIPT -> transcript(state, player, request);
+                case MUTE -> mute(state, player, request);
+                case PLAYED -> played(state, player, request);
+                case INTERRUPT -> interrupt(state, player, request);
+                case HANGUP -> hangup(state, player, request);
+            }
+        } catch (RuntimeException exception) {
+            // 不把异常内容/堆栈/内部状态发给客户端。
+            HuhuTalk.LOGGER.error("[HuhuTalk] unexpected voice call failure for {}",
+                    player.getUUID());
+            sendError(player, request.dialNonce(), request.callId(),
+                    request.maidStableId(), VoiceCallProtocol.ErrorCode.INTERNAL);
+        }
+    }
+
+    /**
+     * 回调/状态机用的活跃判断。只有仍停留在 THINKING 的当前轮才允许 LLM 回调写历史、
+     * 执行工具或交付语音；超时/失败回到 LISTENING 后迟到的回调一律失效。
+     * 非主线程或已释放返回 false。
+     */
+    public static boolean isActive(CallToken token) {
+        Call call = findCall(token);
+        if (call == null) {
+            return false;
+        }
+        State state = currentState(call);
+        return state != null && state.server.isSameThread()
+                && call.turn == token.turn()
+                && call.phase == VoiceCallState.Phase.THINKING;
+    }
+
+    /** 该女仆当前是否已在通话中（普通文本/图片/系统注入的 busy gate）。 */
+    public static boolean hasActiveCallForMaid(String maidStableId) {
+        if (maidStableId == null) {
+            return false;
+        }
+        for (State state : STATES.values()) {
+            if (state.byMaid.containsKey(maidStableId)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 该玩家当前是否有通话。 */
+    public static boolean hasActiveCallForPlayer(UUID playerId) {
+        if (playerId == null) {
+            return false;
+        }
+        for (State state : STATES.values()) {
+            if (state.byPlayer.containsKey(playerId)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * LLM 成功后的转交：把本轮 TTS 文本分块并开始合成第一块。必须是主线程。
+     */
+    public static void deliverReply(CallToken token, String ttsText, String instruction) {
+        Call call = findCall(token);
+        if (call == null || call.turn != token.turn()
+                || call.phase != VoiceCallState.Phase.THINKING) {
+            return;
+        }
+        List<String> pieces;
+        try {
+            pieces = VoiceCallText.split(ttsText);
+        } catch (IllegalArgumentException exception) {
+            failTurn(call, VoiceCallProtocol.ErrorCode.TEXT_TOO_LONG);
+            return;
+        }
+        String normalizedInstruction;
+        try {
+            normalizedInstruction = VoiceExpression.normalizeInstruction(instruction);
+        } catch (VoiceException exception) {
+            normalizedInstruction = "";
+        }
+        call.turnInstruction = normalizedInstruction;
+        call.pieces = pieces;
+        call.part = 0;
+        call.completedTurn = -1;
+        call.completedPart = -1;
+        startPiece(call);
+    }
+
+    /** LLM/工具失败：固定 error route，回到 LISTENING，不输出普通聊天错误。 */
+    public static void failReply(CallToken token, VoiceCallProtocol.ErrorCode code) {
+        Call call = findCall(token);
+        if (call == null || call.turn != token.turn()) {
+            return;
+        }
+        failTurn(call, code == null ? VoiceCallProtocol.ErrorCode.INTERNAL : code);
+    }
+
+    /** 玩家登出：释放其通话与 future，不回包。 */
+    public static void onLogout(UUID playerId) {
+        if (playerId == null) {
+            return;
+        }
+        for (State state : STATES.values()) {
+            Call call = state.byPlayer.get(playerId);
+            if (call != null) {
+                release(state, call);
+            }
+        }
+    }
+
+    /** 停服：释放全部通话与 future。 */
+    public static void onStop(MinecraftServer server) {
+        if (server == null) {
+            return;
+        }
+        State state = STATES.remove(server);
+        if (state == null) {
+            return;
+        }
+        for (Call call : new ArrayList<>(state.byCallId.values())) {
+            cancelSynthesis(call);
+            closePhoneSource(call);
+        }
+        state.byCallId.clear();
+        state.byPlayer.clear();
+        state.byMaid.clear();
+        state.byDial.clear();
+    }
+
+    /** 每 tick 检查心跳、登出、女仆卸载/归属/手机失效与阶段超时。 */
+    public static void tick(MinecraftServer server) {
+        if (server == null) {
+            return;
+        }
+        State state = STATES.get(server);
+        if (state == null || state.byCallId.isEmpty()) {
+            return;
+        }
+        long now = server.getTickCount();
+        for (Call call : new ArrayList<>(state.byCallId.values())) {
+            if (state.byCallId.get(call.callId) != call) {
+                continue;
+            }
+            ServerPlayer player = server.getPlayerList().getPlayer(call.playerId);
+            if (player == null) {
+                release(state, call);
+                continue;
+            }
+            if (now - call.lastHeartbeatTick > HEARTBEAT_TIMEOUT_TICKS) {
+                // 连接仍在时明确通知客户端关闭麦克风；仅玩家已不在线时静默释放。
+                sendCallError(call, VoiceCallProtocol.ErrorCode.TIMEOUT);
+                release(state, call);
+                continue;
+            }
+            if (now >= call.nextValidationTick) {
+                call.nextValidationTick = now + VALIDATION_INTERVAL_TICKS;
+                VoiceCallProtocol.ErrorCode invalidReason =
+                        invalidMaidReason(server, player, call.maidStableId);
+                if (invalidReason != null) {
+                    // 释放前按可知原因通知客户端，避免它继续采集麦克风。
+                    sendCallError(call, invalidReason);
+                    release(state, call);
+                    continue;
+                }
+            }
+            if (call.deadlineTick > 0L && now >= call.deadlineTick) {
+                failTurn(call, VoiceCallProtocol.ErrorCode.TIMEOUT);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 操作
+    // ------------------------------------------------------------------
+
+    private static void dial(State state, ServerPlayer player, VoiceCallProtocol.Request request) {
+        String nonceKey = player.getUUID() + "|" + request.dialNonce();
+        Call existing = state.byDial.get(nonceKey);
+        if (existing != null) {
+            if (existing.maidStableId.equals(request.maidStableId())) {
+                sendState(existing);
+            } else {
+                sendError(player, request.dialNonce(), null, request.maidStableId(),
+                        VoiceCallProtocol.ErrorCode.BUSY);
+            }
+            return;
+        }
+        if (state.byPlayer.containsKey(player.getUUID())
+                || state.byMaid.containsKey(request.maidStableId())
+                || state.byCallId.size() >= MAX_CALLS) {
+            sendError(player, request.dialNonce(), null, request.maidStableId(),
+                    VoiceCallProtocol.ErrorCode.BUSY);
+            return;
+        }
+        MinecraftServer server = state.server;
+        EntityMaid maid = MaidChatHandler.findMaidByStableId(server, request.maidStableId());
+        if (maid == null || !maid.isAlive()) {
+            sendError(player, request.dialNonce(), null, request.maidStableId(),
+                    VoiceCallProtocol.ErrorCode.MAID_OFFLINE);
+            return;
+        }
+        if (!maid.isOwnedBy(player)) {
+            sendError(player, request.dialNonce(), null, request.maidStableId(),
+                    VoiceCallProtocol.ErrorCode.NO_PERMISSION);
+            return;
+        }
+        if (!PhoneHelper.hasPhone(maid)) {
+            sendError(player, request.dialNonce(), null, request.maidStableId(),
+                    VoiceCallProtocol.ErrorCode.NO_PHONE);
+            return;
+        }
+        LLMSite site = maid.getAiChatManager().getLLMSite();
+        if (site == null || !site.enabled()) {
+            sendError(player, request.dialNonce(), null, request.maidStableId(),
+                    VoiceCallProtocol.ErrorCode.LLM_DISABLED);
+            return;
+        }
+        try {
+            if (!VoiceSettingsService.credentials(server).configured()) {
+                sendError(player, request.dialNonce(), null, request.maidStableId(),
+                        VoiceCallProtocol.ErrorCode.NO_CREDENTIALS);
+                return;
+            }
+        } catch (VoiceException exception) {
+            sendError(player, request.dialNonce(), null, request.maidStableId(),
+                    VoiceCallProtocol.ErrorCode.NO_CREDENTIALS);
+            return;
+        } catch (RuntimeException exception) {
+            sendError(player, request.dialNonce(), null, request.maidStableId(),
+                    VoiceCallProtocol.ErrorCode.INTERNAL);
+            return;
+        }
+        if (HuhuTalkChatCallback.isPhoneChatActive(maid)) {
+            sendError(player, request.dialNonce(), null, request.maidStableId(),
+                    VoiceCallProtocol.ErrorCode.BUSY);
+            return;
+        }
+
+        UUID callId = UUID.randomUUID();
+        Call call = new Call(callId, player.getUUID(), request.dialNonce(),
+                request.maidStableId(), server.getTickCount());
+        state.byCallId.put(call.callId, call);
+        state.byPlayer.put(call.playerId, call);
+        state.byMaid.put(call.maidStableId, call);
+        state.byDial.put(nonceKey, call);
+        sendState(call);
+    }
+
+    private static void heartbeat(State state, ServerPlayer player,
+                                  VoiceCallProtocol.Request request) {
+        Call call = requireCall(state, player, request);
+        if (call == null) {
+            return;
+        }
+        call.lastHeartbeatTick = state.server.getTickCount();
+        sendState(call);
+    }
+
+    private static void transcript(State state, ServerPlayer player,
+                                   VoiceCallProtocol.Request request) {
+        Call call = requireCall(state, player, request);
+        if (call == null) {
+            return;
+        }
+        // 过期转写不得触发 LLM、清音频或污染下一轮；附当前 STATE 便于客户端重同步。
+        if (!VoiceCallState.expectedTurnMatches(call.turn, request.turn())) {
+            sendCallError(call, VoiceCallProtocol.ErrorCode.STALE_TURN);
+            sendState(call);
+            return;
+        }
+        if (call.muted) {
+            sendCallError(call, VoiceCallProtocol.ErrorCode.MUTED);
+            return;
+        }
+        if (!VoiceCallState.acceptsTranscript(call.phase)) {
+            sendCallError(call, VoiceCallProtocol.ErrorCode.STALE_STATE);
+            return;
+        }
+        EntityMaid maid = MaidChatHandler.findMaidByStableId(state.server,
+                call.maidStableId);
+        if (maid == null || !maid.isOwnedBy(player) || !PhoneHelper.hasPhone(maid)) {
+            release(state, call);
+            sendError(player, request.dialNonce(), call.callId.toString(),
+                    call.maidStableId, VoiceCallProtocol.ErrorCode.MAID_OFFLINE);
+            return;
+        }
+        cancelSynthesis(call);
+        clearSpeech(call);
+        call.turn++;
+        call.part = 0;
+        call.completedTurn = -1;
+        call.completedPart = -1;
+        call.phase = VoiceCallState.Phase.THINKING;
+        call.deadlineTick = state.server.getTickCount() + THINKING_TIMEOUT_TICKS;
+        CallToken token = new CallToken(call.callId, call.turn);
+        sendState(call);
+        boolean dispatched = MaidChatHandler.handleVoiceCall(player, call.maidStableId,
+                request.text(), token);
+        if (!dispatched) {
+            failReply(token, VoiceCallProtocol.ErrorCode.CHAT_FAILED);
+        }
+    }
+
+    private static void mute(State state, ServerPlayer player,
+                             VoiceCallProtocol.Request request) {
+        Call call = requireCall(state, player, request);
+        if (call == null) {
+            return;
+        }
+        call.muted = Boolean.TRUE.equals(request.muted());
+        sendState(call);
+    }
+
+    private static void played(State state, ServerPlayer player,
+                               VoiceCallProtocol.Request request) {
+        Call call = requireCall(state, player, request);
+        if (call == null) {
+            return;
+        }
+        int turn = request.turn();
+        int part = request.part();
+        if (turn == call.turn && call.phase == VoiceCallState.Phase.SPEAKING
+                && part == call.part) {
+            cancelSynthesis(call);
+            if (call.part + 1 >= call.pieces.size()) {
+                call.completedTurn = call.turn;
+                call.completedPart = part;
+                clearSpeech(call);
+                call.phase = VoiceCallState.Phase.LISTENING;
+                call.deadlineTick = 0L;
+                sendState(call);
+                closePhoneSource(call);
+                return;
+            }
+            call.part++;
+            startPiece(call);
+            return;
+        }
+        // duplicate ACK：同一轮已播放过的更早块，或最后一块完成后重发，幂等忽略。
+        if (turn == call.turn && part < call.part) {
+            return;
+        }
+        if (call.phase == VoiceCallState.Phase.LISTENING
+                && turn == call.completedTurn && part == call.completedPart) {
+            return;
+        }
+        sendCallError(call, turn != call.turn
+                ? VoiceCallProtocol.ErrorCode.STALE_TURN
+                : VoiceCallProtocol.ErrorCode.STALE_STATE);
+    }
+
+    private static void interrupt(State state, ServerPlayer player,
+                                  VoiceCallProtocol.Request request) {
+        Call call = requireCall(state, player, request);
+        if (call == null) {
+            return;
+        }
+        // 旧轮次打断不能清掉下一轮/当前轮的音频或状态。
+        if (!VoiceCallState.expectedTurnMatches(call.turn, request.turn())) {
+            sendCallError(call, VoiceCallProtocol.ErrorCode.STALE_TURN);
+            sendState(call);
+            return;
+        }
+        cancelSynthesis(call);
+        clearSpeech(call);
+        call.turn++;
+        call.part = 0;
+        call.completedTurn = -1;
+        call.completedPart = -1;
+        call.phase = VoiceCallState.Phase.LISTENING;
+        call.deadlineTick = 0L;
+        sendState(call);
+        closePhoneSource(call);
+    }
+
+    private static void hangup(State state, ServerPlayer player,
+                               VoiceCallProtocol.Request request) {
+        Call call = requireCall(state, player, request);
+        if (call != null) {
+            release(state, call);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 合成/播放推进
+    // ------------------------------------------------------------------
+
+    private static void startPiece(Call call) {
+        State state = currentState(call);
+        if (state == null || call.part < 0 || call.part >= call.pieces.size()) {
+            return;
+        }
+        String text = call.pieces.get(call.part);
+        QwenTtsClient tts;
+        String voiceId;
+        String instruction;
+        try {
+            tts = VoiceSettingsService.client(state.server);
+            voiceId = VoiceSettingsService.resolveVoiceId(state.server,
+                    call.playerId, call.maidStableId);
+            String defaultInstruction = VoiceSettingsService.resolveInstruction(
+                    state.server, call.playerId, call.maidStableId);
+            instruction = VoiceExpression.composeInstruction(defaultInstruction,
+                    call.turnInstruction);
+        } catch (VoiceException exception) {
+            failTurn(call, VoiceCallProtocol.ErrorCode.NO_CREDENTIALS);
+            return;
+        } catch (RuntimeException exception) {
+            failTurn(call, VoiceCallProtocol.ErrorCode.SYNTHESIS_FAILED);
+            return;
+        }
+        CompletableFuture<QwenTtsClient.VoiceSynthesis> future;
+        try {
+            future = tts.synthesize(text, voiceId, instruction);
+        } catch (RuntimeException exception) {
+            failTurn(call, VoiceCallProtocol.ErrorCode.SYNTHESIS_FAILED);
+            return;
+        }
+        cancelSynthesis(call);
+        call.phase = VoiceCallState.Phase.SYNTHESIZING;
+        call.deadlineTick = state.server.getTickCount() + SYNTHESIS_TIMEOUT_TICKS;
+        call.synthFuture = future;
+        sendState(call);
+        future.whenComplete((synthesis, failure) -> post(state.server,
+                () -> finishSynthesis(state, call, future, synthesis, failure)));
+    }
+
+    private static void finishSynthesis(State state, Call call,
+                                        CompletableFuture<?> future,
+                                        QwenTtsClient.VoiceSynthesis synthesis,
+                                        Throwable failure) {
+        if (state.byCallId.get(call.callId) != call || call.synthFuture != future) {
+            return;
+        }
+        call.synthFuture = null;
+        if (future.isCancelled()) {
+            return;
+        }
+        if (failure != null || synthesis == null
+                || call.phase != VoiceCallState.Phase.SYNTHESIZING) {
+            failTurn(call, VoiceCallProtocol.ErrorCode.SYNTHESIS_FAILED);
+            return;
+        }
+        ServerPlayer player = state.server.getPlayerList().getPlayer(call.playerId);
+        if (player == null) {
+            release(state, call);
+            return;
+        }
+        try {
+            byte[] mp3 = synthesis.mp3();
+            VoiceAudioInfo info = VoiceAudioInfo.parse(mp3);
+            String messageId = "call-" + call.callId + "-" + call.turn + "-" + call.part;
+            VoiceMessageRef ref = new VoiceMessageRef(messageId, sha256(mp3),
+                    mp3.length, info.durationMillis(), call.callId.toString());
+            call.currentRef = ref;
+            call.currentAudio = mp3;
+            call.phase = VoiceCallState.Phase.SPEAKING;
+            long durationTicks = Math.max(MIN_SPEAKING_TIMEOUT_TICKS,
+                    (info.durationMillis() * 20L + 999L) / 1000L + SPEAKING_GRACE_TICKS);
+            call.deadlineTick = state.server.getTickCount() + durationTicks;
+            sendState(call);
+            sendChunks(call);
+        } catch (RuntimeException exception) {
+            failTurn(call, VoiceCallProtocol.ErrorCode.SYNTHESIS_FAILED);
+        }
+    }
+
+    private static void sendChunks(Call call) {
+        VoiceMessageRef ref = call.currentRef;
+        byte[] audio = call.currentAudio;
+        if (ref == null || audio == null) {
+            failTurn(call, VoiceCallProtocol.ErrorCode.INTERNAL);
+            return;
+        }
+        int count = VoiceProtocol.chunkCount(audio.length);
+        for (int index = 0; index < count; index++) {
+            int offset = index * VoiceProtocol.MAX_CHUNK_BYTES;
+            int length = Math.min(VoiceProtocol.MAX_CHUNK_BYTES, audio.length - offset);
+            byte[] chunk = Arrays.copyOfRange(audio, offset, offset + length);
+            send(call.playerId, VoiceCallProtocol.Response.audioChunk(
+                    call.dialNonce, call.callId.toString(), call.maidStableId, ref,
+                    call.turn, call.part, index, count, chunk));
+        }
+    }
+
+    private static void failTurn(Call call, VoiceCallProtocol.ErrorCode code) {
+        cancelSynthesis(call);
+        clearSpeech(call);
+        // 递增轮次让任何已提交/迟到的 LLM、工具或合成回调的旧 token 立即失效。
+        call.turn++;
+        call.part = 0;
+        call.completedTurn = -1;
+        call.completedPart = -1;
+        call.phase = VoiceCallState.Phase.LISTENING;
+        call.deadlineTick = 0L;
+        sendCallError(call, code);
+        sendState(call);
+        closePhoneSource(call);
+    }
+
+    // ------------------------------------------------------------------
+    // 状态/工具
+    // ------------------------------------------------------------------
+
+    private static Call requireCall(State state, ServerPlayer player,
+                                     VoiceCallProtocol.Request request) {
+        if (request.callId() == null) {
+            sendError(player, request.dialNonce(), null, request.maidStableId(),
+                    VoiceCallProtocol.ErrorCode.INVALID_REQUEST);
+            return null;
+        }
+        UUID id;
+        try {
+            id = UUID.fromString(request.callId());
+        } catch (IllegalArgumentException exception) {
+            sendError(player, request.dialNonce(), request.callId(), request.maidStableId(),
+                    VoiceCallProtocol.ErrorCode.INVALID_REQUEST);
+            return null;
+        }
+        Call call = state.byCallId.get(id);
+        if (call == null || !call.playerId.equals(player.getUUID())
+                || !call.dialNonce.equals(request.dialNonce())
+                || !call.maidStableId.equals(request.maidStableId())) {
+            sendError(player, request.dialNonce(), request.callId(), request.maidStableId(),
+                    VoiceCallProtocol.ErrorCode.STALE_CALL);
+            return null;
+        }
+        return call;
+    }
+
+    private static Call findCall(CallToken token) {
+        if (token == null) {
+            return null;
+        }
+        for (State state : STATES.values()) {
+            Call call = state.byCallId.get(token.callId());
+            if (call != null && call.turn == token.turn()) {
+                return call;
+            }
+        }
+        return null;
+    }
+
+    private static State currentState(Call call) {
+        for (State state : STATES.values()) {
+            if (state.byCallId.get(call.callId) == call) {
+                return state;
+            }
+        }
+        return null;
+    }
+
+    private static void release(State state, Call call) {
+        cancelSynthesis(call);
+        clearSpeech(call);
+        state.byCallId.remove(call.callId);
+        state.byPlayer.remove(call.playerId);
+        state.byMaid.remove(call.maidStableId);
+        state.byDial.entrySet().removeIf(entry -> entry.getValue() == call);
+        closePhoneSource(call);
+    }
+
+    private static void cancelSynthesis(Call call) {
+        CompletableFuture<?> future = call.synthFuture;
+        call.synthFuture = null;
+        if (future != null) {
+            future.cancel(true);
+        }
+    }
+
+    private static void clearSpeech(Call call) {
+        call.pieces = List.of();
+        call.currentRef = null;
+        call.currentAudio = null;
+        call.turnInstruction = "";
+    }
+
+    private static VoiceCallProtocol.ErrorCode invalidMaidReason(MinecraftServer server,
+                                                                 ServerPlayer player,
+                                                                 String stableId) {
+        EntityMaid maid = MaidChatHandler.findMaidByStableId(server, stableId);
+        if (maid == null || !maid.isAlive()) {
+            return VoiceCallProtocol.ErrorCode.MAID_OFFLINE;
+        }
+        if (!maid.isOwnedBy(player)) {
+            return VoiceCallProtocol.ErrorCode.NO_PERMISSION;
+        }
+        if (!PhoneHelper.hasPhone(maid)) {
+            return VoiceCallProtocol.ErrorCode.NO_PHONE;
+        }
+        return null;
+    }
+
+    private static boolean isCurrentPlayer(MinecraftServer server, ServerPlayer player) {
+        return player.getServer() == server
+                && server.getPlayerList().getPlayer(player.getUUID()) == player;
+    }
+
+    private static void sendState(Call call) {
+        send(call.playerId, VoiceCallProtocol.Response.state(call.dialNonce,
+                call.callId.toString(), call.maidStableId, call.phase, call.muted,
+                call.turn, call.part, null,
+                call.phase == VoiceCallState.Phase.SPEAKING ? call.currentRef : null));
+    }
+
+    private static void sendCallError(Call call, VoiceCallProtocol.ErrorCode code) {
+        send(call.playerId, VoiceCallProtocol.Response.error(call.dialNonce,
+                call.callId.toString(), call.maidStableId, code));
+    }
+
+    private static void sendError(ServerPlayer player, String dialNonce, String callId,
+                                  String maidStableId, VoiceCallProtocol.ErrorCode code) {
+        try {
+            PacketDistributor.sendToPlayer(player, new S2CVoiceCallPacket(
+                    VoiceCallProtocol.Response.error(dialNonce, callId, maidStableId, code)
+                            .toJson(), null));
+        } catch (RuntimeException exception) {
+            HuhuTalk.LOGGER.warn("[HuhuTalk] dropped voice call error for {}: {}",
+                    player.getUUID(), exception.getClass().getSimpleName());
+        }
+    }
+
+    private static void send(UUID playerId, VoiceCallProtocol.Response response) {
+        for (State state : STATES.values()) {
+            ServerPlayer player = state.server.getPlayerList().getPlayer(playerId);
+            if (player != null) {
+                try {
+                    PacketDistributor.sendToPlayer(player,
+                            new S2CVoiceCallPacket(response.toJson(), response.data()));
+                } catch (RuntimeException exception) {
+                    HuhuTalk.LOGGER.warn("[HuhuTalk] dropped voice call packet for {}: {}",
+                            playerId, exception.getClass().getSimpleName());
+                }
+                return;
+            }
+        }
+    }
+
+    private static void closePhoneSource(Call call) {
+        for (State state : STATES.values()) {
+            EntityMaid maid = MaidChatHandler.findMaidByStableId(state.server,
+                    call.maidStableId);
+            if (maid != null) {
+                PhoneChatSourceController.close(maid);
+                return;
+            }
+        }
+    }
+
+    private static void post(MinecraftServer server, Runnable task) {
+        try {
+            server.execute(task);
+        } catch (RuntimeException exception) {
+            HuhuTalk.LOGGER.warn("[HuhuTalk] dropped finished voice call task");
+        }
+    }
+
+    private static String sha256(byte[] data) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(data);
+            StringBuilder out = new StringBuilder(digest.length * 2);
+            for (byte value : digest) {
+                out.append(Character.forDigit((value >>> 4) & 0xF, 16));
+                out.append(Character.forDigit(value & 0xF, 16));
+            }
+            return out.toString();
+        } catch (NoSuchAlgorithmException exception) {
+            throw new IllegalStateException("SHA-256 is unavailable", exception);
+        }
+    }
+
+    private static final class State {
+        private final MinecraftServer server;
+        private final Map<UUID, Call> byCallId = new HashMap<>();
+        private final Map<UUID, Call> byPlayer = new HashMap<>();
+        private final Map<String, Call> byMaid = new HashMap<>();
+        private final Map<String, Call> byDial = new HashMap<>();
+
+        private State(MinecraftServer server) {
+            this.server = server;
+        }
+    }
+
+    private static final class Call {
+        private final UUID callId;
+        private final UUID playerId;
+        private final String dialNonce;
+        private final String maidStableId;
+        private VoiceCallState.Phase phase = VoiceCallState.Phase.LISTENING;
+        private int turn;
+        private int part;
+        private boolean muted;
+        private long lastHeartbeatTick;
+        private long deadlineTick;
+        private long nextValidationTick;
+        private int completedTurn = -1;
+        private int completedPart = -1;
+        private CompletableFuture<?> synthFuture;
+        private List<String> pieces = List.of();
+        private String turnInstruction = "";
+        private VoiceMessageRef currentRef;
+        private byte[] currentAudio;
+
+        private Call(UUID callId, UUID playerId, String dialNonce, String maidStableId,
+                     long nowTick) {
+            this.callId = callId;
+            this.playerId = playerId;
+            this.dialNonce = dialNonce;
+            this.maidStableId = maidStableId;
+            this.lastHeartbeatTick = nowTick;
+            this.nextValidationTick = nowTick + VALIDATION_INTERVAL_TICKS;
+        }
+    }
+}

@@ -1,0 +1,170 @@
+package com.huhutalk.client.voice;
+
+import com.huhutalk.client.voice.MaidLipSyncManager;
+import com.huhutalk.common.voice.VoiceChunkAssembler;
+import com.huhutalk.common.voice.VoiceMessageRef;
+import com.huhutalk.common.voice.VoicePlaybackSession;
+import net.minecraft.client.Minecraft;
+
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * 实时通话中单个女仆音频 piece 的组装、播放与 PLAYED 回执。
+ *
+ * <p>只持有一个 ≤2 MiB 的当前 piece；STATE 里的 ref 必须与 chunk 完全一致，
+ * {@link VoiceChunkAssembler} 负责 hash/块长度校验。播放复用
+ * {@link ClipVoiceBackend} 与 {@link VoicePlaybackSession}，自然播放完成才通知
+ * {@link Listener#onPlayed(int, int)}；中断/挂断会 reset，晚到的解码结果由状态机关闭。</p>
+ */
+public final class CallAudioPlayer {
+
+    public static final long CHUNK_TIMEOUT_MILLIS = 15_000L;
+
+    public interface Listener {
+        void onPlayed(int turn, int part);
+
+        void onFailure();
+    }
+
+    private final Listener listener;
+    private final VoicePlaybackSession session;
+    private VoiceChunkAssembler assembler;
+    private VoiceMessageRef ref;
+    private String maidId;
+    private int turn;
+    private int part;
+    private long chunkDeadlineNanos;
+    private boolean activePiece;
+    private boolean wasPlaying;
+
+    public CallAudioPlayer(Listener listener) {
+        this.listener = listener;
+        Executor callbacks = command -> Minecraft.getInstance().execute(command);
+        this.session = new VoicePlaybackSession(callbacks);
+    }
+
+    /** 收到 SPEAKING STATE 的 ref；同一 turn/part/ref 重复 STATE 不会重开组装/播放。 */
+    public boolean beginPiece(String maidId, int turn, int part, VoiceMessageRef ref,
+                              long nowNanos) {
+        if (ref == null || maidId == null || maidId.isBlank() || turn < 1 || part < 0) {
+            return false;
+        }
+        if (activePiece && this.turn == turn && this.part == part
+                && ref.equals(this.ref)) {
+            return false;
+        }
+        reset();
+        this.maidId = maidId;
+        this.turn = turn;
+        this.part = part;
+        this.ref = ref;
+        this.assembler = new VoiceChunkAssembler(ref);
+        this.chunkDeadlineNanos = nowNanos + TimeUnit.MILLISECONDS.toNanos(CHUNK_TIMEOUT_MILLIS);
+        this.activePiece = true;
+        return true;
+    }
+
+    /**
+     * 接收一个音频块。重复块/旧 piece 返回 false；组装完成时开始播放并返回 true。
+     * 任何协议/组装错误只结束当前 piece，由通话层发固定错误并挂断。
+     */
+    public boolean acceptChunk(int turn, int part, VoiceMessageRef ref, int index, int count,
+                               byte[] data, long nowNanos) {
+        if (!activePiece || this.turn != turn || this.part != part
+                || !this.ref.equals(ref) || assembler == null) {
+            return false;
+        }
+        VoiceChunkAssembler.Result result;
+        try {
+            result = assembler.accept(index, count, ref, data);
+        } catch (RuntimeException exception) {
+            failPiece();
+            return false;
+        }
+        if (result == VoiceChunkAssembler.Result.COMPLETE) {
+            byte[] audio = assembler.audio();
+            startPlayback(audio);
+            return true;
+        }
+        return false;
+    }
+
+    /** 每客户端 tick：推进播放、发布口型、检测块超时和自然结束。 */
+    public void tick(long nowNanos) {
+        if (!activePiece) {
+            return;
+        }
+        if (assembler != null && !assembler.isComplete()
+                && nowNanos >= chunkDeadlineNanos) {
+            failPiece();
+            return;
+        }
+        VoicePlaybackSession.State state = session.tick();
+        if (state == VoicePlaybackSession.State.PLAYING) {
+            wasPlaying = true;
+            MaidLipSyncManager.publish(this, maidId, session.levelDbfs(),
+                    session.positionMillis());
+            return;
+        }
+        MaidLipSyncManager.clear(this);
+        if (state == VoicePlaybackSession.State.FAILED) {
+            failPiece();
+            return;
+        }
+        if (state == VoicePlaybackSession.State.IDLE && wasPlaying) {
+            int playedTurn = turn;
+            int playedPart = part;
+            reset();
+            listener.onPlayed(playedTurn, playedPart);
+        }
+    }
+
+    public boolean hasActivePiece() {
+        return activePiece;
+    }
+
+    public int turn() {
+        return turn;
+    }
+
+    public int part() {
+        return part;
+    }
+
+    /** 中断/挂断/新 turn：立即释放音频并撤销口型，不发送 PLAYED。 */
+    public void reset() {
+        MaidLipSyncManager.clear(this);
+        session.reset();
+        assembler = null;
+        ref = null;
+        maidId = null;
+        turn = 0;
+        part = 0;
+        chunkDeadlineNanos = 0L;
+        activePiece = false;
+        wasPlaying = false;
+    }
+
+    private void failPiece() {
+        reset();
+        listener.onFailure();
+    }
+
+    private void startPlayback(byte[] audio) {
+        String key = turn + ":" + part + ":" + ref.contentHash();
+        session.toggle(key, ignored -> openBytes(audio));
+    }
+
+    private CompletableFuture<VoicePlaybackSession.AudioHandle> openBytes(byte[] audio) {
+        CompletableFuture<VoicePlaybackSession.AudioHandle> output = new CompletableFuture<>();
+        float gain = ClipVoiceBackend.currentGain();
+        try {
+            ClipVoiceBackend.openAsync(audio, gain, output);
+        } catch (RuntimeException exception) {
+            output.completeExceptionally(exception);
+        }
+        return output;
+    }
+}
