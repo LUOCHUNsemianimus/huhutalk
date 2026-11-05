@@ -8,6 +8,7 @@ import com.huhutalk.common.MaidStatus;
 import com.huhutalk.common.PhoneHelper;
 import com.huhutalk.common.StableIdProvider;
 import com.huhutalk.common.SystemText;
+import com.huhutalk.common.voice.VoiceCallProtocol;
 import com.huhutalk.common.vision.VisionAppearance;
 import com.huhutalk.core.archive.ArchiveException;
 import com.huhutalk.core.archive.ArchiveService;
@@ -16,6 +17,7 @@ import com.huhutalk.core.contact.MaidContactBook;
 import com.huhutalk.core.contact.MaidContactEntry;
 import com.huhutalk.core.vision.VisionService;
 import com.huhutalk.core.vision.VisionSettings;
+import com.huhutalk.core.voice.VoiceCallService;
 import com.huhutalk.network.C2SMaidImageChatPacket;
 import com.huhutalk.network.S2CMaidChatErrorPacket;
 import com.huhutalk.network.S2CMaidChatInfoPacket;
@@ -79,6 +81,11 @@ public class MaidChatHandler {
                     new S2CMaidChatInfoPacket(stableId, SystemText.of("message.huhutalk.chat.no_phone"), false));
             return;
         }
+        // 同一女仆正在语音通话：普通手机聊天入口明确拒绝，避免与通话抢同一份 history。
+        if (VoiceCallService.hasActiveCallForMaid(stableId)) {
+            rejectWhileInVoiceCall(player, stableId);
+            return;
+        }
 
         // 业务层长度上限：codec 上限是 32767 字符，避免异常长消息烧 LLM 额度/撑大离线存档
         if (message == null || message.isBlank()) {
@@ -117,7 +124,18 @@ public class MaidChatHandler {
         // 手机来源窗口：本条消息来自手机 → 通知客户端播放「使用手机」附加动画
         PhoneChatSourceController.open(maid);
 
+        // 压缩管理器可能把 chatAction 延后执行；在延期前先占一个有时限的 busy 预留，
+        // 防止这段窗口里 DIAL 穿透。回调构造时会先登记真实活动，再释放该预留。
+        HuhuTalkChatCallback.PendingReservation pendingReservation =
+                HuhuTalkChatCallback.reservePhoneChat(maid);
+
         Runnable chatAction = () -> {
+            // 延期期间可能已开始语音通话：再次检查，避免和通话抢同一份 history。
+            if (VoiceCallService.hasActiveCallForMaid(stableId)) {
+                pendingReservation.release();
+                rejectWhileInVoiceCall(player, stableId);
+                return;
+            }
             // 女仆悄悄话：抑制该女仆头顶气泡（全局生效）
             if (bubbleMute) {
                 ImmersiveBubbleController.suppress(maid);
@@ -144,13 +162,97 @@ public class MaidChatHandler {
             }
             HuhuTalkChatCallback callback = new HuhuTalkChatCallback(manager, messages, player, stableIdIn,
                     bubbleMute, archiveTurnIn);
-            site.client().chat(callback);
+            // 构造器已登记 active；现在才能安全释放旧预留。
+            pendingReservation.release();
+            try {
+                site.client().chat(callback);
+            } catch (RuntimeException exception) {
+                // 派生调用失败时撤销 active 计数，避免普通聊天 busy gate 悬挂。
+                callback.abandon();
+                throw exception;
+            }
         };
 
+        try {
+            if (manager.getHistorySummaryManager().tryCompressBeforeChat(chatAction)) {
+                return;
+            }
+            chatAction.run();
+        } catch (RuntimeException exception) {
+            // 压缩管理器异常/取消路径也不能让预留超过 TTL。
+            pendingReservation.release();
+            throw exception;
+        }
+    }
+
+    /**
+     * 实时语音通话的 LLM 入口：复用本类的人设/摘要/历史/来源上下文/归档，只把本轮
+     * 回调换成 {@link VoiceCallChatCallback}，不复制另一套记忆构建器。
+     *
+     * @return 是否已接收并派发（压缩管理器延后执行也算已派发；真正发请求前会再次核对
+     *         call/turn 仍活跃）
+     */
+    public static boolean handleVoiceCall(ServerPlayer player, String stableId, String message,
+                                           VoiceCallService.CallToken token) {
+        MinecraftServer server = player.getServer();
+        if (server == null || !server.isSameThread() || token == null
+                || !VoiceCallService.isActive(token)) {
+            return false;
+        }
+        if (message == null || message.isBlank()
+                || message.length() > VoiceCallProtocol.MAX_TRANSCRIPT_CHARS) {
+            return false;
+        }
+        EntityMaid maid = findMaidByStableId(server, stableId);
+        if (maid == null || !maid.isOwnedBy(player) || !PhoneHelper.hasPhone(maid)) {
+            return false;
+        }
+        MaidAIChatManager manager = maid.getAiChatManager();
+        LLMSite site = manager.getLLMSite();
+        if (site == null || !site.enabled()) {
+            return false;
+        }
+
+        ArchiveTurnContext archiveTurn = null;
+        try {
+            archiveTurn = ArchiveService.recordPlayerText(server, player, maid, stableId, message);
+        } catch (ArchiveException exception) {
+            LOGGER.error("[HuhuTalk] 通话原话归档失败，继续通话但不归档本轮 stableId={}",
+                    stableId, exception);
+        }
+        final ArchiveTurnContext archiveTurnIn = archiveTurn;
+        manager.addUserHistory(message);
+        PhoneChatSourceController.open(maid);
+
+        Runnable chatAction = () -> {
+            // 压缩管理器可能延后执行；执行前必须重新核对 call/turn 仍活跃。
+            if (!VoiceCallService.isActive(token)) {
+                return;
+            }
+            List<LLMMessage> messages = buildMessages(manager, message);
+            prependSourceContext(messages, player, maid);
+            ChatRequestContext.appendSystemBeforeLastUser(messages,
+                    VoiceCallChatCallback.callSystemPrompt(), maid.level().getGameTime());
+            if (maid instanceof StableIdProvider provider) {
+                List<String> pending = PendingSystemMessageBus.drain(stableId);
+                if (!pending.isEmpty()) {
+                    messages.add(0, LLMMessage.systemChat(maid, String.join("\n", pending)));
+                }
+            }
+            HuhuTalkChatCallback callback = new VoiceCallChatCallback(manager, messages,
+                    player, stableId, archiveTurnIn, token);
+            site.client().chat(callback);
+        };
         if (manager.getHistorySummaryManager().tryCompressBeforeChat(chatAction)) {
-            return;
+            return true;
         }
         chatAction.run();
+        return true;
+    }
+
+    private static void rejectWhileInVoiceCall(ServerPlayer player, String stableId) {
+        PacketDistributor.sendToPlayer(player, new S2CMaidChatErrorPacket(stableId,
+                SystemText.of("message.huhutalk.voice_call.busy")));
     }
 
     /**
@@ -189,6 +291,8 @@ public class MaidChatHandler {
                                              @Nullable ArchiveTurnContext archiveTurn) {
         EntityMaid maid = findMaidByStableId(player.getServer(), stableId);
         if (maid == null) return;
+        // 通话期间不做系统注入，避免与通话轮次抢同一份 history。
+        if (VoiceCallService.hasActiveCallForMaid(stableId)) return;
         MaidAIChatManager manager = maid.getAiChatManager();
         LLMSite site = manager.getLLMSite();
         if (site == null || !site.enabled()) return;
@@ -247,6 +351,10 @@ public class MaidChatHandler {
         if (!PhoneHelper.hasPhone(maid)) {
             PacketDistributor.sendToPlayer(player,
                     new S2CMaidChatInfoPacket(stableId, SystemText.of("message.huhutalk.chat.no_phone"), false));
+            return;
+        }
+        if (VoiceCallService.hasActiveCallForMaid(stableId)) {
+            rejectWhileInVoiceCall(player, stableId);
             return;
         }
         MaidAIChatManager manager = maid.getAiChatManager();
@@ -512,7 +620,11 @@ public class MaidChatHandler {
         messages.add(LLMMessage.systemChat(maid, ctx));
     }
 
-    private static EntityMaid findMaidByStableId(MinecraftServer server, String stableId) {
+    /** 所有已加载维度里按稳定 ID 查找活着的女仆；语音通话服务也复用该唯一实现。 */
+    public static EntityMaid findMaidByStableId(MinecraftServer server, String stableId) {
+        if (server == null || stableId == null) {
+            return null;
+        }
         for (ServerLevel level : server.getAllLevels()) {
             for (Entity entity : level.getAllEntities()) {
                 if (entity instanceof EntityMaid maid

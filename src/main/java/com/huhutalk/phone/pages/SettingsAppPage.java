@@ -82,7 +82,10 @@ public class SettingsAppPage extends PhonePage {
             new Section("gui.huhutalk.settings.section.ai", List.of(
                     new Entry("gui.huhutalk.settings.vision_model",
                             SettingsAppPage::visionSummary,
-                            () -> PhoneOverlay.pushPage(new VisionModelSettingsPage())))),
+                            () -> PhoneOverlay.pushPage(new VisionModelSettingsPage())),
+                    new Entry("gui.huhutalk.settings.voice_platform",
+                            () -> PhoneText.tr("gui.huhutalk.settings.voice_platform.summary"),
+                            () -> PhoneOverlay.pushPage(new VoicePlatformSettingsPage())))),
             new Section("gui.huhutalk.settings.section.display_render", List.of(
                     new Entry("gui.huhutalk.settings.display_render",
                             HuhuTalkClientSettings::getPhoneAspect,

@@ -6,10 +6,14 @@ import com.github.tartaricacid.touhoulittlemaid.ai.manager.response.ResponseChat
 import com.github.tartaricacid.touhoulittlemaid.ai.service.llm.LLMMessage;
 import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
 import com.huhutalk.common.SystemText;
+import com.huhutalk.common.voice.VoiceProtocol;
 import com.huhutalk.core.archive.ArchiveException;
 import com.huhutalk.core.archive.ArchiveService;
 import com.huhutalk.core.archive.ArchiveTurnContext;
+import com.huhutalk.core.voice.VoiceMessageService;
+import com.huhutalk.core.voice.VoiceSendIntent;
 import com.huhutalk.network.S2CMaidChatErrorPacket;
+import com.huhutalk.network.S2CPhoneVoiceMessagePacket;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -18,12 +22,28 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.net.http.HttpRequest;
+import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public class HuhuTalkChatCallback extends LLMCallback {
     private static final Logger LOGGER = LoggerFactory.getLogger("huhutalk.archive");
+    /** 普通手机 LLM 回调的活动窗口；用于呼叫前的 busy gate，超时自动视为空闲。 */
+    private static final long PHONE_CHAT_ACTIVITY_TTL_NANOS = TimeUnit.MINUTES.toNanos(3);
+    /**
+     * 普通文本已通过校验、但可能被历史压缩延后执行时的预留窗口。最长
+     * {@value #PHONE_CHAT_PENDING_TTL_SECONDS} 秒，避免摘要管理器不回调时永久占住 busy gate。
+     */
+    private static final long PHONE_CHAT_PENDING_TTL_SECONDS = 120L;
+    private static final long PHONE_CHAT_PENDING_TTL_NANOS =
+            TimeUnit.SECONDS.toNanos(PHONE_CHAT_PENDING_TTL_SECONDS);
+    private static final Map<UUID, PhoneChatActivity> PHONE_CHAT_ACTIVITY = new HashMap<>();
+    private static final Map<UUID, PhoneChatActivity> PHONE_CHAT_PENDING = new HashMap<>();
 
     private final ServerPlayer sender;
     private final String stableId;
@@ -34,12 +54,17 @@ public class HuhuTalkChatCallback extends LLMCallback {
     /** 女仆回复归档 messageId 在构造时生成并复用，避免重复 onSuccess 写多份。 */
     private final String archiveReplyMessageId;
     private final AtomicBoolean archiveReplySubmitted = new AtomicBoolean(false);
+    /** 本回调至多一条语音意图；工具只挂意图，最终成功后才由主线程消费。 */
+    private final VoiceSendIntent voiceIntent = new VoiceSendIntent();
+    private final AtomicBoolean voiceSubmitted = new AtomicBoolean(false);
     /** 本次回复待附带的表情资源路径（空串=无）。由 {@link SendEmoteTool} 调用 {@link #attachEmote} 设置 */
     private String pendingEmote = "";
     /**
      * 本次回复可选附带的只读归档引用。仅本回调持有，不跨回调共享；发送/归档接线在后续步骤。
      */
     private volatile PhoneMessageQuote pendingQuote;
+    /** 构造时登记了普通手机聊天活动，结束时必须只清一次。 */
+    private final boolean phoneChatActivityRegistered;
 
     public HuhuTalkChatCallback(MaidAIChatManager chatManager, List<LLMMessage> messages,
                                 ServerPlayer sender, String stableId) {
@@ -58,13 +83,153 @@ public class HuhuTalkChatCallback extends LLMCallback {
     public HuhuTalkChatCallback(MaidAIChatManager chatManager, List<LLMMessage> messages,
                                 ServerPlayer sender, String stableId, boolean immersive,
                                 ArchiveTurnContext archiveTurn) {
-        super(chatManager, messages);
+        this(chatManager, messages, sender, stableId, immersive, archiveTurn, false);
+    }
+
+    /**
+     * 子类入口：{@code subagents=true} 时不创建 TLM 世界等待气泡，也不登记普通手机
+     * 聊天活动。实时语音通话使用该入口，避免在世界里出现电话 thinking 泡。
+     */
+    protected HuhuTalkChatCallback(MaidAIChatManager chatManager, List<LLMMessage> messages,
+                                   ServerPlayer sender, String stableId, boolean immersive,
+                                   ArchiveTurnContext archiveTurn, boolean subagents) {
+        super(chatManager, messages, subagents);
         this.sender = sender;
         this.stableId = stableId;
         this.immersive = immersive;
         this.archiveTurn = archiveTurn;
         this.archiveReplyMessageId = archiveTurn == null ? "" : UUID.randomUUID().toString();
         this.needAddTools = true;
+        this.phoneChatActivityRegistered = !subagents;
+        if (phoneChatActivityRegistered) {
+            markPhoneChatActive(chatManager.getMaid());
+        }
+    }
+
+    /** 普通手机聊天返回 false；实时语音通话回调覆盖为 true。 */
+    public boolean isVoiceCall() {
+        return false;
+    }
+
+    /**
+     * 该女仆当前是否有普通手机 LLM 回调进行中。只看有超时兜底的本地活动计数，
+     * 不改造全站聊天事件；用于 DIAL 与普通文本的互斥 busy gate。
+     */
+    public static synchronized boolean isPhoneChatActive(EntityMaid maid) {
+        if (maid == null) {
+            return false;
+        }
+        long now = System.nanoTime();
+        purgeExpired(PHONE_CHAT_ACTIVITY, now, PHONE_CHAT_ACTIVITY_TTL_NANOS);
+        purgeExpired(PHONE_CHAT_PENDING, now, PHONE_CHAT_PENDING_TTL_NANOS);
+        UUID maidId = maid.getUUID();
+        PhoneChatActivity activity = PHONE_CHAT_ACTIVITY.get(maidId);
+        PhoneChatActivity pending = PHONE_CHAT_PENDING.get(maidId);
+        return (activity != null && activity.count > 0)
+                || (pending != null && pending.count > 0);
+    }
+
+    private static void purgeExpired(Map<UUID, PhoneChatActivity> map, long now, long ttlNanos) {
+        Iterator<Map.Entry<UUID, PhoneChatActivity>> iterator = map.entrySet().iterator();
+        while (iterator.hasNext()) {
+            Map.Entry<UUID, PhoneChatActivity> entry = iterator.next();
+            if (now - entry.getValue().refreshedNanos > ttlNanos) {
+                iterator.remove();
+            }
+        }
+    }
+
+    /**
+     * 普通文本入口在可能被压缩管理器延期之前占用一个有时限的 busy 预留。
+     * 回调构造时会先登记真实活动，再由调用方释放本预留。
+     */
+    static synchronized PendingReservation reservePhoneChat(EntityMaid maid) {
+        Objects.requireNonNull(maid, "maid");
+        PhoneChatActivity pending = PHONE_CHAT_PENDING.computeIfAbsent(
+                maid.getUUID(), ignored -> new PhoneChatActivity());
+        pending.count++;
+        pending.refreshedNanos = System.nanoTime();
+        return new PendingReservation(maid.getUUID());
+    }
+
+    private static synchronized void releasePhoneChatPending(UUID maidId) {
+        PhoneChatActivity pending = PHONE_CHAT_PENDING.get(maidId);
+        if (pending == null) {
+            return;
+        }
+        pending.count = Math.max(0, pending.count - 1);
+        pending.refreshedNanos = System.nanoTime();
+        if (pending.count == 0) {
+            PHONE_CHAT_PENDING.remove(maidId);
+        }
+    }
+
+    /** 一次性 busy 预留；重复释放安全，超时由 {@link #isPhoneChatActive} 自动清理。 */
+    static final class PendingReservation implements AutoCloseable {
+        private final UUID maidId;
+        private boolean released;
+
+        private PendingReservation(UUID maidId) {
+            this.maidId = maidId;
+        }
+
+        void release() {
+            if (released) {
+                return;
+            }
+            released = true;
+            releasePhoneChatPending(maidId);
+        }
+
+        @Override
+        public void close() {
+            release();
+        }
+    }
+
+    /**
+     * 构造后立刻发现派生调用失败时使用：撤销真实活动计数与语音意图，
+     * 避免普通聊天 busy gate 悬挂。
+     */
+    void abandon() {
+        clearPhoneChatActivity();
+        voiceIntent.cancel();
+    }
+
+    private static synchronized void markPhoneChatActive(EntityMaid maid) {
+        if (maid == null) {
+            return;
+        }
+        PhoneChatActivity activity = PHONE_CHAT_ACTIVITY.computeIfAbsent(
+                maid.getUUID(), ignored -> new PhoneChatActivity());
+        activity.count++;
+        activity.refreshedNanos = System.nanoTime();
+    }
+
+    private void clearPhoneChatActivity() {
+        if (!phoneChatActivityRegistered) {
+            return;
+        }
+        EntityMaid maid = getMaid();
+        if (maid == null) {
+            return;
+        }
+        synchronized (HuhuTalkChatCallback.class) {
+            PhoneChatActivity activity = PHONE_CHAT_ACTIVITY.get(maid.getUUID());
+            if (activity == null) {
+                return;
+            }
+            activity.count = Math.max(0, activity.count - 1);
+            activity.refreshedNanos = System.nanoTime();
+            if (activity.count == 0) {
+                PHONE_CHAT_ACTIVITY.remove(maid.getUUID());
+            }
+        }
+    }
+
+    private static final class PhoneChatActivity {
+        private int count;
+        private long refreshedNanos;
     }
 
     /** 把一张表情挂到本次回复上（表情作为文本回复的附件，客户端同组显示） */
@@ -80,6 +245,22 @@ public class HuhuTalkChatCallback extends LLMCallback {
     /** 当前回调待发送的引用；没有时为 null。 */
     public PhoneMessageQuote getQuote() {
         return pendingQuote;
+    }
+
+    /**
+     * 挂上本轮语音意图。工具调用只做纯内存状态变更，不读盘、不合成、不访问世界；
+     * 真正的语音投递在 {@link #onSuccess} 后由服务端主线程完成。
+     */
+    public VoiceSendIntent.AttachResult attachVoiceIntent(String text) {
+        return voiceIntent.attach(text);
+    }
+
+    /**
+     * 兼容重载：挂上本轮语音意图及可选风格 instruction。旧单 text 调用保持等价于
+     * 空 instruction。
+     */
+    public VoiceSendIntent.AttachResult attachVoiceIntent(String text, String instruction) {
+        return voiceIntent.attach(text, instruction);
     }
 
     /** 清掉本回调的引用，避免失败的 quote 尝试沿用旧结果。 */
@@ -104,6 +285,7 @@ public class HuhuTalkChatCallback extends LLMCallback {
 
     @Override
     public void onSuccess(ResponseChat responseChat) {
+        clearPhoneChatActivity();
         // 气泡抑制已由 ImmersiveBubbleController 在聊天发起时处理（覆盖整个回复周期 + 全局生效），
         // 这里无需再临时关气泡。
         super.onSuccess(responseChat);
@@ -138,10 +320,22 @@ public class HuhuTalkChatCallback extends LLMCallback {
                 });
             }
         }
+
+        // 语音意图只在最终成功后消费一次；失败/取消时 onFailure 已封死，绝不会合成。
+        VoiceSendIntent.Pending pendingVoice = voiceIntent.consume();
+        if (pendingVoice != null && voiceSubmitted.compareAndSet(false, true)
+                && sender != null && sender.server != null) {
+            MinecraftServer server = sender.server;
+            EntityMaid maid = getMaid();
+            server.submit(() -> deliverVoice(server, sender, maid, pendingVoice));
+        }
     }
 
     @Override
     public void onFailure(HttpRequest request, Throwable throwable, int errorCode) {
+        clearPhoneChatActivity();
+        // 失败轮次不允许再发送语音；consume 此后恒为 null。
+        voiceIntent.cancel();
         super.onFailure(request, throwable, errorCode);
         // 失败没有回复可显示，不会再有客户端回执 → 立即关闭窗口，避免动画卡在持机状态
         closePhoneSource();
@@ -154,6 +348,49 @@ public class HuhuTalkChatCallback extends LLMCallback {
                                     SystemText.of("message.huhutalk.chat.chat_failed",
                                             SystemText.errorDetail(throwable))));
                 });
+            }
+        }
+    }
+
+    /**
+     * 服务端主线程：只排队复用 02 的受控合成入口。语音原话归档必须等 READY（真正可播放）
+     * 后再写，ERROR 不得留下“已发送”原话。
+     */
+    private void deliverVoice(MinecraftServer server, ServerPlayer player, EntityMaid maid,
+                              VoiceSendIntent.Pending pending) {
+        VoiceMessageService.synthesizeMessage(player, stableId, pending.messageId(),
+                pending.text(), pending.instruction(),
+                response -> onVoiceResponse(server, player, maid, pending, response));
+    }
+
+    /** 只有持久化 READY 才归档原话并投递独立语音包；ERROR 只发固定可翻译失败提示。 */
+    private void onVoiceResponse(MinecraftServer server, ServerPlayer player, EntityMaid maid,
+                                 VoiceSendIntent.Pending pending,
+                                 VoiceProtocol.Response response) {
+        if (player.getServer() != server
+                || server.getPlayerList().getPlayer(player.getUUID()) != player) {
+            return;
+        }
+        switch (response.status()) {
+            case READY -> {
+                if (archiveTurn != null && maid != null) {
+                    try {
+                        ArchiveService.recordMaidReply(server, maid, archiveTurn,
+                                pending.messageId(), pending.text());
+                    } catch (ArchiveException exception) {
+                        // 归档失败不挡语音投递；只记录固定类别。
+                        LOGGER.error("[HuhuTalk] 语音原话归档失败 turnId={}",
+                                archiveTurn.turnId(), exception);
+                    }
+                }
+                PacketDistributor.sendToPlayer(player,
+                        new S2CPhoneVoiceMessagePacket(response.toJson(), false));
+            }
+            case ERROR -> PacketDistributor.sendToPlayer(player,
+                    new S2CMaidChatErrorPacket(stableId,
+                            SystemText.of("message.huhutalk.chat.voice_synthesis_failed")));
+            default -> {
+                // GENERATING/CHUNK 都不代表已送达；这里既不报成功也不播放。
             }
         }
     }

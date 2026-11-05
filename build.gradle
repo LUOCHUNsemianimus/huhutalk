@@ -23,6 +23,10 @@ sourceSets.main.resources {
 // 普通 client/server 与正式 jar 完全不引用该源集。
 def debugSmokeEnabled = providers.gradleProperty("debugSmoke").map { it.isBlank() || it.toBoolean() }.getOrElse(false)
 def phoneMemorySmokeEnabled = providers.gradleProperty("phoneMemorySmoke").map { it.isBlank() || it.toBoolean() }.getOrElse(false)
+def voiceBubbleSmokeEnabled = providers.gradleProperty("voiceBubbleSmoke").map { it.isBlank() || it.toBoolean() }.getOrElse(false)
+def voiceConversationSmokeEnabled = providers.gradleProperty("voiceConversationSmoke").map { it.isBlank() || it.toBoolean() }.getOrElse(false)
+def voiceSettingsSmokeEnabled = providers.gradleProperty("voiceSettingsSmoke").map { it.isBlank() || it.toBoolean() }.getOrElse(false)
+def voiceExpressionSmokeEnabled = providers.gradleProperty("voiceExpressionSmoke").map { it.isBlank() || it.toBoolean() }.getOrElse(false)
 def debugSmokeRuntime = rootProject.file('../.workflow/projects/huhutalk/runtime')
 sourceSets {
     debugSmoke {
@@ -148,6 +152,95 @@ neoForge {
             }
         }
 
+        // 原生语音气泡两次启动验收（pass1 生成/播放，pass2 不加载 key 的历史回放）。
+        if (voiceBubbleSmokeEnabled) {
+            voiceBubbleSmoke {
+                client()
+                gameDirectory = debugSmokeRuntime.toPath().resolve('voice-bubble-client').toFile()
+                systemProperty 'huhutalk.voiceBubbleSmoke', 'true'
+                systemProperty 'huhutalk.voiceBubbleSmokeWorld',
+                        debugSmokeRuntime.toPath().resolve('voice-bubble-client/saves/voice-bubble-smoke')
+                                .toFile().absolutePath
+                systemProperty 'huhutalk.voiceBubbleSmokeOutput',
+                        debugSmokeRuntime.toPath().resolve('voice-bubble-results').toFile().absolutePath
+                systemProperty 'huhutalk.voiceBubbleSmokePass',
+                        providers.gradleProperty('voiceSmokePass').getOrElse('1')
+                def credentialSource = providers.gradleProperty('voiceSmokeCredentialSource')
+                if (credentialSource.isPresent()) {
+                    systemProperty 'huhutalk.voiceBubbleSmokeCredentialSource',
+                            credentialSource.get()
+                }
+                programArguments.addAll '--quickPlaySingleplayer', 'voice-bubble-smoke',
+                        '--width', '2048', '--height', '1280'
+            }
+        }
+
+        // 独立的语音会话 full/replay 验收：复用同一隔离世界、80 tick 准备与原 fixture。
+        if (voiceConversationSmokeEnabled) {
+            voiceConversationSmoke {
+                client()
+                gameDirectory = debugSmokeRuntime.toPath().resolve('voice-bubble-client').toFile()
+                systemProperty 'huhutalk.voiceBubbleSmoke', 'true'
+                systemProperty 'huhutalk.voiceConversationSmoke', 'true'
+                systemProperty 'huhutalk.voiceConversationMode',
+                        providers.gradleProperty('voiceConversationMode').getOrElse('full')
+                systemProperty 'huhutalk.voiceBubbleSmokeWorld',
+                        debugSmokeRuntime.toPath().resolve('voice-bubble-client/saves/voice-bubble-smoke')
+                                .toFile().absolutePath
+                systemProperty 'huhutalk.voiceBubbleSmokeOutput',
+                        debugSmokeRuntime.toPath().resolve('voice-bubble-results').toFile().absolutePath
+                systemProperty 'huhutalk.voiceBubbleSmokePass',
+                        providers.gradleProperty('voiceSmokePass').getOrElse('1')
+                def credentialSource = providers.gradleProperty('voiceSmokeCredentialSource')
+                if (credentialSource.isPresent()) {
+                    systemProperty 'huhutalk.voiceBubbleSmokeCredentialSource',
+                            credentialSource.get()
+                }
+                programArguments.addAll '--quickPlaySingleplayer', 'voice-bubble-smoke',
+                        '--width', '2048', '--height', '1280'
+            }
+        }
+
+        // 独立的语音设置页验收：复用同一隔离目录/世界/旧 fixture，但旧驱动不运行。
+        if (voiceSettingsSmokeEnabled) {
+            voiceSettingsSmoke {
+                client()
+                gameDirectory = debugSmokeRuntime.toPath().resolve('voice-bubble-client').toFile()
+                systemProperty 'huhutalk.voiceSettingsSmoke', 'true'
+                systemProperty 'huhutalk.voiceSettingsMode',
+                        providers.gradleProperty('voiceSettingsMode').getOrElse('full')
+                // resume 的等价开关：-PvoiceSettingsReuseCreated=true。
+                def reuseCreatedVoices = providers.gradleProperty('voiceSettingsReuseCreated')
+                if (reuseCreatedVoices.isPresent()) {
+                    systemProperty 'huhutalk.voiceSettingsReuseCreated',
+                            reuseCreatedVoices.get()
+                }
+                systemProperty 'huhutalk.voiceSettingsOutput',
+                        debugSmokeRuntime.toPath().resolve('voice-settings-results').toFile().absolutePath
+                if (voiceExpressionSmokeEnabled) {
+                    systemProperty 'huhutalk.voiceExpressionSmoke', 'true'
+                    systemProperty 'huhutalk.voiceExpressionSmokeOutput',
+                            debugSmokeRuntime.toPath().resolve('voice-expression-results')
+                                    .toFile().absolutePath
+                }
+                // 复用旧 backend.prepare：pass2 从旧 fixture 恢复真实 owner/maidstableId，不重建女仆。
+                systemProperty 'huhutalk.voiceBubbleSmoke', 'true'
+                systemProperty 'huhutalk.voiceBubbleSmokeWorld',
+                        debugSmokeRuntime.toPath().resolve('voice-bubble-client/saves/voice-bubble-smoke')
+                                .toFile().absolutePath
+                systemProperty 'huhutalk.voiceBubbleSmokeOutput',
+                        debugSmokeRuntime.toPath().resolve('voice-bubble-results').toFile().absolutePath
+                systemProperty 'huhutalk.voiceBubbleSmokePass', '2'
+                def credentialSource = providers.gradleProperty('voiceSmokeCredentialSource')
+                if (credentialSource.isPresent()) {
+                    systemProperty 'huhutalk.voiceBubbleSmokeCredentialSource',
+                            credentialSource.get()
+                }
+                programArguments.addAll '--quickPlaySingleplayer', 'voice-bubble-smoke',
+                        '--width', '2048', '--height', '1280'
+            }
+        }
+
         // 独立的原生手机回忆/引用气泡验收；与旧 debugSmoke 互不加驱动。
         if (phoneMemorySmokeEnabled) {
             phoneMemorySmoke {
@@ -168,7 +261,9 @@ neoForge {
     mods {
         "${mod_id}" {
             sourceSet(sourceSets.main)
-            if (debugSmokeEnabled || phoneMemorySmokeEnabled) {
+            if (debugSmokeEnabled || phoneMemorySmokeEnabled || voiceBubbleSmokeEnabled
+                    || voiceConversationSmokeEnabled || voiceSettingsSmokeEnabled
+                    || voiceExpressionSmokeEnabled) {
                 sourceSet(sourceSets.debugSmoke)
             }
         }

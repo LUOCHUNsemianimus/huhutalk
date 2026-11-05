@@ -4,6 +4,7 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonParseException;
 import com.huhutalk.api.phone.ui.PhoneText;
+import com.huhutalk.common.voice.VoiceMessageRef;
 import com.huhutalk.core.chat.PhoneMessageQuote;
 import com.mojang.logging.LogUtils;
 import net.minecraft.client.Minecraft;
@@ -79,8 +80,49 @@ public class ChatHistoryStorage {
         currentHistory()
                 .computeIfAbsent(stableId, k -> new ArrayList<>())
                 .add(new ChatMessageEntry(text, isPlayer, isError, false, currentGameTime(), emote, image,
-                        null, quote));
+                        null, quote, null));
         saveToDisk(currentWorldKey); // 写入即落盘
+    }
+
+    /**
+     * 追加一条女仆语音消息（正文 + 只读音频引用）。同一 messageId 只落一次，
+     * 返回 {@code true} 表示真的写入了新记录；引用里没有字节/URL/key/进度。
+     */
+    public static boolean appendVoice(String stableId, String text, VoiceMessageRef voice) {
+        return appendVoice(stableId, text, false, voice);
+    }
+
+    /**
+     * 两个方向共用：{@code isPlayer=true} 是主人自己发送/录制的原声，false 是女仆语音。
+     * 旧签名保持女仆侧（false）行为不变；同一 messageId 仍只落一次。
+     */
+    public static boolean appendVoice(String stableId, String text, boolean isPlayer,
+                                      VoiceMessageRef voice) {
+        if (stableId == null || voice == null) {
+            return false;
+        }
+        List<ChatMessageEntry> list =
+                currentHistory().computeIfAbsent(stableId, k -> new ArrayList<>());
+        if (hasVoiceMessage(list, voice.messageId())) {
+            return false;
+        }
+        list.add(new ChatMessageEntry(text == null ? "" : text, isPlayer, false, false,
+                currentGameTime(), null, null, null, null, voice));
+        saveToDisk(currentWorldKey);
+        return true;
+    }
+
+    /** 纯逻辑查询：列表中是否已有该 messageId 的语音引用（appendVoice 去重用）。 */
+    public static boolean hasVoiceMessage(List<ChatMessageEntry> entries, String messageId) {
+        if (entries == null || messageId == null) {
+            return false;
+        }
+        for (ChatMessageEntry entry : entries) {
+            if (entry.voice() != null && messageId.equals(entry.voice().messageId())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** 新增一条"物品气泡/文件"消息（M→P 女仆发来的物品），玩家侧=false。 */
@@ -120,7 +162,7 @@ public class ChatHistoryStorage {
             com.huhutalk.phone.ItemTransfer.Payload p = e.item();
             if (p != null && transferId.equals(p.transferId)) {
                 list.set(i, new ChatMessageEntry(e.text(), e.isPlayer(), e.isError(), e.pending(),
-                        e.gameTime(), e.emote(), e.image(), p.withPending(newPending), e.quote()));
+                        e.gameTime(), e.emote(), e.image(), p.withPending(newPending), e.quote(), e.voice()));
                 saveToDisk(currentWorldKey);
                 return true;
             }
@@ -178,6 +220,9 @@ public class ChatHistoryStorage {
             return "";
         }
         ChatMessageEntry last = list.get(list.size() - 1);
+        if (last.voice() != null) {
+            return PhoneText.tr("gui.huhutalk.chat.preview.voice");
+        }
         if (last.item() != null) {
             // 玩家发出去的：没有"领取"概念，只有"已发送"
             if (last.isPlayer()) {
@@ -232,7 +277,7 @@ public class ChatHistoryStorage {
             ChatMessageEntry e = list.get(i);
             if (e.isPlayer()) {
                 list.set(i, new ChatMessageEntry(e.text(), true, e.isError(), true, e.gameTime(), e.emote(),
-                        e.image(), null, e.quote()));
+                        e.image(), null, e.quote(), e.voice()));
                 saveToDisk(currentWorldKey);
                 return true;
             }
@@ -251,7 +296,7 @@ public class ChatHistoryStorage {
             ChatMessageEntry e = list.get(i);
             if (e.pending()) {
                 list.set(i, new ChatMessageEntry(e.text(), e.isPlayer(), e.isError(), false, e.gameTime(),
-                        e.emote(), e.image(), null, e.quote()));
+                        e.emote(), e.image(), null, e.quote(), e.voice()));
                 changed = true;
             }
         }
@@ -395,18 +440,27 @@ public class ChatHistoryStorage {
     public record ChatMessageEntry(String text, boolean isPlayer, boolean isError, boolean pending, long gameTime,
                                    String emote, String image,
                                    com.huhutalk.phone.ItemTransfer.Payload item,
-                                   PhoneMessageQuote quote) {
-        /** 兼容旧的无 quote 字段的 8 参构造（quote 默认 null）。 */
+                                   PhoneMessageQuote quote,
+                                   VoiceMessageRef voice) {
+        /** 兼容旧的无 voice 字段的 9 参构造（voice 默认 null；旧 JSON 同样得到 null）。 */
+        public ChatMessageEntry(String text, boolean isPlayer, boolean isError, boolean pending, long gameTime,
+                                String emote, String image,
+                                com.huhutalk.phone.ItemTransfer.Payload item,
+                                PhoneMessageQuote quote) {
+            this(text, isPlayer, isError, pending, gameTime, emote, image, item, quote, null);
+        }
+
+        /** 兼容旧的无 quote / voice 字段的 8 参构造。 */
         public ChatMessageEntry(String text, boolean isPlayer, boolean isError, boolean pending, long gameTime,
                                 String emote, String image,
                                 com.huhutalk.phone.ItemTransfer.Payload item) {
-            this(text, isPlayer, isError, pending, gameTime, emote, image, item, null);
+            this(text, isPlayer, isError, pending, gameTime, emote, image, item, null, null);
         }
 
-        /** 兼容旧的无 item / quote 字段的 7 参构造。 */
+        /** 兼容旧的无 item / quote / voice 字段的 7 参构造。 */
         public ChatMessageEntry(String text, boolean isPlayer, boolean isError, boolean pending, long gameTime,
                                 String emote, String image) {
-            this(text, isPlayer, isError, pending, gameTime, emote, image, null, null);
+            this(text, isPlayer, isError, pending, gameTime, emote, image, null, null, null);
         }
     }
 }

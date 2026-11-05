@@ -5,6 +5,7 @@ import com.huhutalk.client.render.ProPhoneHandRenderer;
 import com.huhutalk.client.render.SelfieCameraTarget;
 import com.huhutalk.client.settings.HuhuTalkClientSettings;
 import com.huhutalk.client.vision.VisionSiteCache;
+import com.huhutalk.client.voice.VoiceCallHud;
 import com.huhutalk.network.C2SPotionRescueSettingPacket;
 import com.huhutalk.network.C2SRemoteSupplyReplySettingPacket;
 import com.huhutalk.network.C2SVisionSelectionPacket;
@@ -259,6 +260,11 @@ public class ClientModEvents {
         event.registerAboveAll(
                 ResourceLocation.fromNamespaceAndPath("huhutalk", "phone_overlay"),
                 (guiGraphics, deltaTracker) -> PhoneOverlay.render(guiGraphics, deltaTracker.getGameTimeDeltaTicks())
+        );
+        // 独立 layer：手机收起时也显示，不放进 PhoneOverlay 的 visible 守卫。
+        event.registerAboveAll(
+                ResourceLocation.fromNamespaceAndPath("huhutalk", "voice_call_hud"),
+                (guiGraphics, deltaTracker) -> VoiceCallHud.render(guiGraphics, deltaTracker.getGameTimeDeltaTicks())
         );
     }
 

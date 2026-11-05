@@ -12,10 +12,17 @@ import com.huhutalk.client.PhoneChatSourceCache;
 import com.huhutalk.client.SosBindCache;
 import com.huhutalk.client.SosTaskCache;
 import com.huhutalk.client.vision.VisionSiteCache;
+import com.huhutalk.client.voice.PlayerVoiceClient;
+import com.huhutalk.client.voice.VoiceCallClient;
+import com.huhutalk.client.voice.VoiceMessageClient;
+import com.huhutalk.client.voice.VoiceSettingsClient;
 import com.huhutalk.common.SystemText;
+import com.huhutalk.common.voice.VoiceCallProtocol;
+import com.huhutalk.common.voice.VoiceProtocol;
 import com.huhutalk.core.chat.PhoneMessageQuote;
 import com.huhutalk.init.HuhuTalkSounds;
 import com.huhutalk.network.S2CVisionSitesPacket;
+import com.huhutalk.network.S2CVoiceCallPacket;
 import com.huhutalk.network.S2CArchiveHistoryPacket;
 import com.huhutalk.network.S2CArchiveAssetPacket;
 import com.huhutalk.network.S2CPhoneChatSourcePacket;
@@ -30,9 +37,13 @@ import com.huhutalk.network.S2CMaidItemsSendResultPacket;
 import com.huhutalk.network.S2CMaidStatusPacket;
 import com.huhutalk.network.S2CSosBindPacket;
 import com.huhutalk.network.S2CSosTaskListPacket;
+import com.huhutalk.network.S2CVoiceMessagePacket;
+import com.huhutalk.network.S2CVoiceSettingsPacket;
+import com.huhutalk.network.S2CPhoneVoiceMessagePacket;
 import com.huhutalk.phone.IPhonePage;
 import com.huhutalk.phone.PhoneOverlay;
 import com.huhutalk.phone.pages.ChatPage;
+import com.huhutalk.phone.voice.VoiceInput;
 import com.huhutalk.util.MessageSplitter;
 import com.huhutalk.core.archive.ArchiveHistoryProtocol;
 import com.huhutalk.core.archive.ArchiveHistoryResponse;
@@ -72,6 +83,91 @@ public class ClientPayloadSetup {
         // 服务端 → 客户端：按需读取的单张档案图片（二进制，非 base64 JSON）
         registrar.playToClient(S2CArchiveAssetPacket.TYPE, S2CArchiveAssetPacket.STREAM_CODEC,
                 ClientPayloadSetup::handleArchiveAsset);
+        // 服务端 → 客户端：语音状态/引用元数据 + 可选音频块
+        registrar.playToClient(S2CVoiceMessagePacket.TYPE, S2CVoiceMessagePacket.STREAM_CODEC,
+                ClientPayloadSetup::handleVoiceMessage);
+        // 服务端 → 客户端：语音设置安全快照/创建 id/预览分块/ACK/固定错误
+        registrar.playToClient(S2CVoiceSettingsPacket.TYPE,
+                S2CVoiceSettingsPacket.STREAM_CODEC,
+                ClientPayloadSetup::handleVoiceSettings);
+        // 服务端 → 客户端：主动投递的已持久化独立语音（READY 元数据，无音频、不自动播放）
+        registrar.playToClient(S2CPhoneVoiceMessagePacket.TYPE,
+                S2CPhoneVoiceMessagePacket.STREAM_CODEC,
+                ClientPayloadSetup::handlePhoneVoiceMessage);
+        // 服务端 → 客户端：实时语音通话 STATE/AUDIO_CHUNK/ERROR
+        registrar.playToClient(S2CVoiceCallPacket.TYPE,
+                S2CVoiceCallPacket.STREAM_CODEC,
+                ClientPayloadSetup::handleVoiceCall);
+    }
+
+    /** 通话包解析失败只记录固定类别，不记录 metadata/text/ref/音频内容。 */
+    private static void handleVoiceCall(S2CVoiceCallPacket packet, IPayloadContext context) {
+        context.enqueueWork(() -> {
+            try {
+                VoiceCallProtocol.Response response = VoiceCallProtocol.Response.decodeJson(
+                        packet.metadataJson(), packet.data());
+                VoiceCallClient.onResponse(response);
+            } catch (RuntimeException exception) {
+                HuhuTalk.LOGGER.warn("[HuhuTalk] ignored malformed voice call response: {}",
+                        exception.getClass().getSimpleName());
+            }
+        });
+    }
+
+    /** 非法投递包只记录固定类别；即使解码成功也再走客户端 READY/ref 校验。 */
+    private static void handlePhoneVoiceMessage(S2CPhoneVoiceMessagePacket packet,
+                                                IPayloadContext context) {
+        context.enqueueWork(() -> {
+            try {
+                VoiceProtocol.Response response =
+                        VoiceProtocol.Response.decodeJson(packet.metadataJson());
+                VoiceMessageClient.onDelivered(response, packet.isPlayer());
+                if (packet.isPlayer()) {
+                    // 上传 READY：历史已落盘/加未读后清理对应 pending，并通知录音会话。
+                    if (PlayerVoiceClient.onDelivered(response)) {
+                        VoiceInput.onUploadDelivered(response);
+                    }
+                }
+            } catch (RuntimeException exception) {
+                HuhuTalk.LOGGER.warn("[HuhuTalk] ignored malformed phone voice delivery: {}",
+                        exception.getClass().getSimpleName());
+            }
+        });
+    }
+
+    /** 非法语音包只记录固定类别，绝不把 raw JSON 或异常正文写进日志。 */
+    private static void handleVoiceMessage(S2CVoiceMessagePacket packet, IPayloadContext context) {
+        context.enqueueWork(() -> {
+            try {
+                VoiceProtocol.Response response =
+                        VoiceProtocol.Response.decodeJson(packet.metadataJson(), packet.data());
+                VoiceMessageClient.onResponse(response);
+                // 手动生成/读取的 ERROR 也可能属于玩家上传；上传状态机按 request/message/maid 匹配。
+                if (response.status() == VoiceProtocol.Status.ERROR
+                        && PlayerVoiceClient.onError(response)) {
+                    VoiceInput.onUploadError(response);
+                }
+            } catch (RuntimeException exception) {
+                HuhuTalk.LOGGER.warn("[HuhuTalk] ignored malformed voice response: {}",
+                        exception.getClass().getSimpleName());
+            }
+        });
+    }
+
+    /** 语音设置响应：先在客户端主线程校验 nonce/连接代次，再交给设置客户端。 */
+    private static void handleVoiceSettings(S2CVoiceSettingsPacket packet,
+                                            IPayloadContext context) {
+        context.enqueueWork(() -> {
+            try {
+                com.huhutalk.common.voice.VoiceSettingsProtocol.Response response =
+                        com.huhutalk.common.voice.VoiceSettingsProtocol.Response.decodeJson(
+                                packet.metadataJson(), packet.data());
+                VoiceSettingsClient.onResponse(response);
+            } catch (RuntimeException exception) {
+                HuhuTalk.LOGGER.warn("[HuhuTalk] ignored malformed voice settings response: {}",
+                        exception.getClass().getSimpleName());
+            }
+        });
     }
 
     /** 图片响应先在客户端主线程过状态机/预算校验，再交给图片控制器解码。 */

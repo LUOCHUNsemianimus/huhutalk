@@ -15,6 +15,11 @@ import com.huhutalk.core.load.TicketManager;
 import com.huhutalk.core.move.MaidMoveData;
 import com.huhutalk.core.rescue.PlayerRescueHook;
 import com.huhutalk.core.supply.RemoteSupplyHook;
+import com.huhutalk.core.voice.PlayerVoiceService;
+import com.huhutalk.core.voice.VoiceCallService;
+import com.huhutalk.core.voice.VoiceMessageService;
+import com.huhutalk.core.voice.VoiceSettingsController;
+import com.huhutalk.core.voice.VoiceSettingsService;
 import com.huhutalk.core.vision.VisionSettings;
 import com.huhutalk.core.vision.VisionSites;
 import com.huhutalk.init.HuhuTalkBlocks;
@@ -41,6 +46,10 @@ import com.huhutalk.network.C2SSyncWaypointsPacket;
 import com.huhutalk.network.C2SToggleSosBindPacket;
 import com.huhutalk.network.C2SRequestVisionSitesPacket;
 import com.huhutalk.network.C2SVisionSelectionPacket;
+import com.huhutalk.network.C2SVoiceMessagePacket;
+import com.huhutalk.network.C2SVoiceCallPacket;
+import com.huhutalk.network.C2SVoiceSettingsPacket;
+import com.huhutalk.network.C2SVoiceUploadPacket;
 import com.huhutalk.network.C2SVisionSiteEditPacket;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.fml.common.Mod;
@@ -61,7 +70,7 @@ public class HuhuTalk {
      * 手机聊天网络协议版本。引用字段改变了回复包布局，旧客户端必须因版本不匹配被拒绝，
      * 而不是按旧布局错解包。服务端与客户端注册必须共用这个常量。
      */
-    public static final String NETWORK_VERSION = "huhutalk-phone-quote-v1";
+    public static final String NETWORK_VERSION = "huhutalk-phone-voice-v2";
     public static final Logger LOGGER = LoggerFactory.getLogger(MOD_ID);
 
     public HuhuTalk(IEventBus modEventBus) {
@@ -109,6 +118,34 @@ public class HuhuTalk {
                 e -> C2SRequestArchiveHistoryPacket.clearRateLimits());
         NeoForge.EVENT_BUS.addListener(ServerStoppingEvent.class,
                 e -> C2SRequestArchiveAssetPacket.clearRateLimits());
+        // 语音：登出取消该玩家的挂起合成；停服取消全部挂起任务并关闭自有 I/O 执行器
+        NeoForge.EVENT_BUS.addListener(PlayerEvent.PlayerLoggedOutEvent.class,
+                e -> VoiceMessageService.onPlayerGone(e.getEntity().getUUID()));
+        NeoForge.EVENT_BUS.addListener(ServerStoppingEvent.class,
+                e -> VoiceMessageService.onServerStopping(e.getServer()));
+        NeoForge.EVENT_BUS.addListener(ServerStoppingEvent.class,
+                e -> VoiceSettingsService.onServerStopping(e.getServer()));
+        // 语音设置：tick 清理 60s 上传/90s 异步任务；登出与停服释放 controller 状态。
+        // 实时语音通话：主线程 tick 检查心跳/归属/手机/阶段超时；登出与停服释放 future。
+        NeoForge.EVENT_BUS.addListener(ServerTickEvent.Post.class,
+                e -> VoiceCallService.tick(e.getServer()));
+        NeoForge.EVENT_BUS.addListener(PlayerEvent.PlayerLoggedOutEvent.class,
+                e -> VoiceCallService.onLogout(e.getEntity().getUUID()));
+        NeoForge.EVENT_BUS.addListener(ServerStoppingEvent.class,
+                e -> VoiceCallService.onStop(e.getServer()));
+        NeoForge.EVENT_BUS.addListener(ServerTickEvent.Post.class,
+                e -> VoiceSettingsController.tick(e.getServer()));
+        NeoForge.EVENT_BUS.addListener(PlayerEvent.PlayerLoggedOutEvent.class,
+                e -> VoiceSettingsController.onPlayerGone(e.getEntity().getUUID()));
+        NeoForge.EVENT_BUS.addListener(ServerStoppingEvent.class,
+                e -> VoiceSettingsController.onServerStopping(e.getServer()));
+        // 玩家原声分块上传：每 tick 清 60 秒过期会话；登出/停服释放 buffer。
+        NeoForge.EVENT_BUS.addListener(ServerTickEvent.Post.class,
+                e -> PlayerVoiceService.tick(e.getServer()));
+        NeoForge.EVENT_BUS.addListener(PlayerEvent.PlayerLoggedOutEvent.class,
+                e -> PlayerVoiceService.onPlayerGone(e.getEntity().getUUID()));
+        NeoForge.EVENT_BUS.addListener(ServerStoppingEvent.class,
+                e -> PlayerVoiceService.onServerStopping(e.getServer()));
         NeoForge.EVENT_BUS.addListener(PlayerEvent.PlayerLoggedOutEvent.class, e -> PhoneChatSourceController.clearAll());
 
         // 识图平台：服务器起来时补齐本模组需要、而主模组没有的 LLM 站点预设（千帆/混元/阶跃/自定义）。
@@ -176,6 +213,17 @@ public class HuhuTalk {
         registrar.playToServer(C2SRequestVisionSitesPacket.TYPE, C2SRequestVisionSitesPacket.STREAM_CODEC, C2SRequestVisionSitesPacket::handle);
         registrar.playToServer(C2SVisionSiteEditPacket.TYPE, C2SVisionSiteEditPacket.STREAM_CODEC, C2SVisionSiteEditPacket::handle);
         registrar.playToServer(C2SVisionSelectionPacket.TYPE, C2SVisionSelectionPacket.STREAM_CODEC, C2SVisionSelectionPacket::handle);
+        // 客户端 → 服务端：语音消息（手动合成 / 只读回放）；S2C 下一张卡注册
+        registrar.playToServer(C2SVoiceMessagePacket.TYPE, C2SVoiceMessagePacket.STREAM_CODEC, C2SVoiceMessagePacket::handle);
+        // 客户端 → 服务端：玩家 WAV 分块上传 BEGIN/CHUNK/COMMIT/CANCEL
+        registrar.playToServer(C2SVoiceUploadPacket.TYPE, C2SVoiceUploadPacket.STREAM_CODEC,
+                C2SVoiceUploadPacket::handle);
+        // 客户端 → 服务端：语音设置快照/编辑/音色创建与克隆/预览/取消
+        registrar.playToServer(C2SVoiceSettingsPacket.TYPE,
+                C2SVoiceSettingsPacket.STREAM_CODEC, C2SVoiceSettingsPacket::handle);
+        // 客户端 → 服务端：实时语音通话请求；S2C 注册留客户端下一张卡。
+        registrar.playToServer(C2SVoiceCallPacket.TYPE,
+                C2SVoiceCallPacket.STREAM_CODEC, C2SVoiceCallPacket::handle);
         // 注意：S2C 包在 ClientPayloadSetup 中注册
     }
 }

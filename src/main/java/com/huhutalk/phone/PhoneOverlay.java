@@ -10,6 +10,7 @@ import com.huhutalk.client.settings.HuhuTalkClientSettings;
 import com.huhutalk.client.theme.ColorScheme;
 import com.huhutalk.client.theme.PhoneCaseRenderer;
 import com.huhutalk.client.theme.ThemeManager;
+import com.huhutalk.client.voice.PhoneVoicePlayer;
 import com.huhutalk.init.HuhuTalkItems;
 import com.huhutalk.phone.anim.AnimEasing;
 import com.huhutalk.phone.anim.AnimTween;
@@ -1179,6 +1180,9 @@ public class PhoneOverlay {
     }
 
     private static void hide() {
+        // 开始收起就立即停语音：隐藏与下一次 toggle 可能落在同一个客户端 tick，
+        // tickActive 来不及观察隐藏窗口；resetAll 幂等，重复调用安全。
+        PhoneVoicePlayer.resetAll();
         // 已在收起退场中：丢弃重复指令（不重复开新动画）
         if (uiAnimEnabled() && containerAnim == ContainerAnim.EXIT) {
             return;
@@ -1196,6 +1200,8 @@ public class PhoneOverlay {
 
     /** 立即隐藏手机（无动画）：清空拖动与容器动画状态，关闭输入屏 */
     private static void doHideNow() {
+        // 直接隐藏路径（模型手机离手等）不走 hide()，同样立即停语音；resetAll 幂等。
+        PhoneVoicePlayer.resetAll();
         phoneOpen = false;
         renderMode = RenderMode.NONE;
         endWindowDrag(false);

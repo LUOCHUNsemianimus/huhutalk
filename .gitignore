@@ -41,3 +41,6 @@ repo/
 !**/src/**/repo/
 **/__pycache__/
 *.pyc
+
+# Minecraft logging initialised by JVM behaviour tests
+/logs/

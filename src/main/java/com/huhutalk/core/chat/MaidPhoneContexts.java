@@ -50,6 +50,7 @@ public final class MaidPhoneContexts {
         register.registerCategory(CATEGORY, CATEGORY_SUMMARY, true);
         register.registerContext(CATEGORY, new RemoteSupportContext());
         register.registerContext(CATEGORY, new PhoneMemoryContext());
+        register.registerContext(CATEGORY, new PhoneVoiceContext());
     }
 
     /**
@@ -62,6 +63,27 @@ public final class MaidPhoneContexts {
         }
         List<String> lines = GameContextRegister.getContext(CATEGORY, maid);
         return lines == null || lines.isEmpty() ? "" : String.join("\n", lines);
+    }
+
+    /**
+     * 「手机语音」条目：她可以自主选择发一条独立语音，但必须等主人点击才播放。
+     */
+    private static final class PhoneVoiceContext extends AbstractMaidContext {
+        private PhoneVoiceContext() {
+            super("phone_voice", "手机语音");
+        }
+
+        @Override
+        public String getValue(EntityMaid maid) {
+            if (maid == null) {
+                return "";
+            }
+            return "在手机聊天里，你可以用 huhutalk_send_voice 工具自己决定发一条独立语音给主人"
+                    + "（适合简短的口语问候、撒娇或主人明确要求时），不必每次回复都用；"
+                    + "工具只是把语音排到本轮回复之后，不代表已经送达，所以不要说已经发过去了。"
+                    + "语音不会自动播放，要主人在聊天里点一下才播放。主人发来的语音如果附带识别文字，"
+                    + "就按那段文字理解；没有提供音色、语气等信息时不要编造或假装听过声音。";
+        }
     }
 
     /**

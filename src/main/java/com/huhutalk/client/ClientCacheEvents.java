@@ -4,9 +4,16 @@ import com.huhutalk.HuhuTalk;
 import com.huhutalk.client.settings.HuhuTalkClientSettings;
 import com.huhutalk.client.animation.PhoneAnimation;
 import com.huhutalk.client.theme.ThemeManager;
+import com.huhutalk.client.voice.MaidLipSyncManager;
+import com.huhutalk.client.voice.PhoneVoicePlayer;
+import com.huhutalk.client.voice.PlayerVoiceClient;
+import com.huhutalk.client.voice.VoiceCallClient;
+import com.huhutalk.client.voice.VoiceMessageClient;
+import com.huhutalk.client.voice.VoiceSettingsClient;
 import com.huhutalk.event.ClientModEvents;
 import com.huhutalk.phone.PhoneOverlay;
 import com.huhutalk.phone.pages.ChatPage;
+import com.huhutalk.phone.voice.VoiceInput;
 import net.minecraft.network.chat.Component;
 import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.SubscribeEvent;
@@ -35,6 +42,13 @@ public class ClientCacheEvents {
         // 档案读取按连接代次隔离：登录即作废旧世界/旧连接的迟到响应。
         ArchiveHistoryClient.onConnectionReset();
         ArchiveAssetClient.onConnectionReset();
+        VoiceMessageClient.onConnectionReset();
+        VoiceSettingsClient.onConnectionReset();
+        VoiceInput.connectionReset();
+        PlayerVoiceClient.onConnectionReset();
+        VoiceCallClient.onConnectionReset();
+        PhoneVoicePlayer.resetAll();
+        MaidLipSyncManager.clearAll();
         SosBindCache.clear();
         SosTaskCache.clear();
         PhoneChatSourceCache.clear();
@@ -84,6 +98,14 @@ public class ClientCacheEvents {
         // 玩家则觉得"回复没出来，退出再进才刷出来"。
         // 现在改为遍历"所有持有未播完断句的聊天页"，与页面栈无关。
         ChatPage.tickAllSplitting();
+        // 语音生成/读取超时与 active 播放器的离页/收机释放。
+        VoiceMessageClient.tick();
+        VoiceSettingsClient.tick();
+        PlayerVoiceClient.tick();
+        VoiceInput.tick();
+        PhoneVoicePlayer.tickActive();
+        // 实时语音通话独立于手机页面：即使 overlay 收起/切页也必须继续心跳/播放/麦克风。
+        VoiceCallClient.tick();
     }
 
     /** ✅ 退出世界/退出游戏前，把当前世界聊天历史落盘 */
@@ -93,6 +115,13 @@ public class ClientCacheEvents {
         // 登出后旧连接的档案响应不得再落到任何页面。
         ArchiveHistoryClient.onConnectionReset();
         ArchiveAssetClient.onConnectionReset();
+        VoiceMessageClient.onConnectionReset();
+        VoiceSettingsClient.onConnectionReset();
+        VoiceInput.connectionReset();
+        PlayerVoiceClient.onConnectionReset();
+        VoiceCallClient.onConnectionReset();
+        PhoneVoicePlayer.resetAll();
+        MaidLipSyncManager.clearAll();
         PhoneChatSourceCache.clear();
         PhoneAnimation.reset();
         PhoneOverlay.resetForNewWorld();

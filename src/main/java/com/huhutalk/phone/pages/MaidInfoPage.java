@@ -43,7 +43,8 @@ import java.util.Map;
  * 全部设置项为圆角卡片（圆角 8）。分三组：
  * <ul>
  *   <li><b>管理</b>：发消息 / 删除记录 / 删除联系人 / 更新头像 / <b>聊天档案</b>（打开独立只读的服务端
- *       长期档案页） / <b>女仆的样貌</b>（最后一项点一下展开一个内联的多行输入框，填写她的外貌描述，供识图认人用）。</li>
+ *       长期档案页） / 音色设置 / <b>语音通话</b>（只打开通话页，页内拨号才开麦） / <b>女仆的样貌</b>
+ *       （最后一项点一下展开一个内联的多行输入框，填写她的外貌描述，供识图认人用）。</li>
  *   <li><b>SOS呼叫</b>：SOS呼叫（绑定开关）/ SOS工作模式（点击展开原下拉）。</li>
  *   <li><b>分组设置</b>：现有分组选项（默认 + 自定义）+ 末行<b>内联的「新建分组」输入框</b>。</li>
  * </ul>
@@ -120,7 +121,7 @@ public class MaidInfoPage extends PhonePage {
     /**
      * 「女仆的样貌」多行输入框是否展开。
      * <p>
-     * 它是管理组第 5 行下方的一块内联编辑区：行本身只有一行高（放不下多行文本），
+     * 它是管理组第 8 行下方的一块内联编辑区：行本身只有一行高（放不下多行文本），
      * 所以点那一行才展开这个框，展开后由管理组的大矩形自动包住（见 {@link #layout()}）。
      */
     private boolean maidAppearanceOpen = false;
@@ -355,8 +356,8 @@ public class MaidInfoPage extends PhonePage {
         int headerY, headerH, avatarX, avatarY, avatarH, avatarSize;
         int nameX, nameTop, statusTop;
         int manageTitleY;
-        /** 管理组各行：发消息 / 删除记录 / 删除联系人 / 更新头像 / 聊天档案 / 女仆的样貌 */
-        int[] cardY = new int[6];
+        /** 管理组各行：发消息 / 删除记录 / 删除联系人 / 更新头像 / 聊天档案 / 音色设置 / 语音通话 / 女仆的样貌 */
+        int[] cardY = new int[8];
         int manageRectY, manageRectH;
         /** 展开的「女仆的样貌」输入框（逻辑坐标；{@code -1} = 未展开，不渲染也不命中） */
         int appearanceBoxY = -1, appearanceBoxH = 0;
@@ -396,8 +397,8 @@ public class MaidInfoPage extends PhonePage {
         L.statusTop = L.nameTop + nameH + PhoneText.px(2);
         y += L.headerH + groupTitleTop();
 
-        // 管理 分组（一个大矩形内 5 行，灰色横线分隔）
-        // 第 5 行是「女仆的样貌」；展开它的多行输入框时，下面 manageBottom 跟着变长，
+        // 管理 分组（一个大矩形内 8 行，灰色横线分隔）
+        // 第 8 行是「女仆的样貌」；展开它的多行输入框时，下面 manageBottom 跟着变长，
         // 大矩形自动把它包进去 —— 所以 rectY/H 的公式本身不需要改。
         L.manageTitleY = y;
         y += groupTitleToCard();
@@ -529,7 +530,7 @@ public class MaidInfoPage extends PhonePage {
         int rectW = width() - PhoneText.px(20);
         PhoneText.draw(g, font, PhoneText.tr("gui.huhutalk.maid_info.manage"), originX + PhoneText.px(12),
                 originY + scrollY(L.manageTitleY) - PhoneText.px(4), c.textMuted(), s);
-        // 大矩形（含 5 行，灰色横线分隔；展开外貌输入框时会自动包住它）
+        // 大矩形（含 8 行，灰色横线分隔；展开外貌输入框时会自动包住它）
         PhoneShapes.fillRoundedRect(g, rectX, originY + scrollY(L.manageRectY), rectW, L.manageRectH, CARD_R, c.cardBg());
         String[] labels = {
                 PhoneText.tr("gui.huhutalk.maid_info.action.message"),
@@ -537,10 +538,12 @@ public class MaidInfoPage extends PhonePage {
                 PhoneText.tr("gui.huhutalk.maid_info.action.delete_contact"),
                 PhoneText.tr("gui.huhutalk.maid_info.action.update_avatar"),
                 PhoneText.tr("gui.huhutalk.maid_info.action.archive"),
+                PhoneText.tr("gui.huhutalk.voice_settings.maid.action"),
+                PhoneText.tr("gui.huhutalk.maid_info.action.voice_call"),
                 PhoneText.tr("gui.huhutalk.maid_info.action.appearance"),
         };
         int[] labelColors = {c.textPrimary(), c.textPrimary(), c.dangerBg(), 0xFF2E7D32,
-                c.textPrimary(), c.textPrimary()};
+                c.textPrimary(), c.textPrimary(), c.textPrimary(), c.textPrimary()};
         for (int i = 0; i < labels.length; i++) {
             int y = originY + scrollY(L.cardY[i]);
             int textY = y + (cardH() - lineH) / 2 + 1;
@@ -974,7 +977,7 @@ public class MaidInfoPage extends PhonePage {
         int cardX = PhoneText.px(10);
         int cardW = width() - PhoneText.px(20);
 
-        // 管理 6 项
+        // 管理 8 项
         if (PhoneLayout.hit(localX, logical, cardX, L.cardY[0], cardW, cardH())) {
             PhoneOverlay.pushPage(new ChatPage(stableId, maidName));
             return true;
@@ -1003,8 +1006,18 @@ public class MaidInfoPage extends PhonePage {
             PhoneOverlay.pushPage(new ArchiveHistoryPage(stableId, maidName));
             return true;
         }
-        // 第 6 行「女仆的样貌」：点一下展开 / 收起下方的多行输入框
+        // 第 6 行「音色设置」：单独页面保存该女仆的 voice ID / 恢复默认 / 试听
         if (PhoneLayout.hit(localX, logical, cardX, L.cardY[5], cardW, cardH())) {
+            PhoneOverlay.pushPage(new MaidVoiceSettingsPage(stableId, maidName));
+            return true;
+        }
+        // 第 7 行「语音通话」：只打开通话页，不在这里开麦；玩家在页内点拨号才真正发起。
+        if (PhoneLayout.hit(localX, logical, cardX, L.cardY[6], cardW, cardH())) {
+            PhoneOverlay.pushPage(new VoiceCallPage(stableId, maidName));
+            return true;
+        }
+        // 第 8 行「女仆的样貌」：点一下展开 / 收起下方的多行输入框
+        if (PhoneLayout.hit(localX, logical, cardX, L.cardY[7], cardW, cardH())) {
             maidAppearanceOpen = !maidAppearanceOpen;
             return true;
         }

@@ -9,6 +9,10 @@ import com.huhutalk.client.NotificationManager;
 import com.huhutalk.client.PhotoLibrary;
 import com.huhutalk.client.render.SelfieCameraTarget;
 import com.huhutalk.client.settings.HuhuTalkClientSettings;
+import com.huhutalk.client.voice.PhoneVoicePlayer;
+import com.huhutalk.client.voice.VoiceMessageClient;
+import com.huhutalk.common.voice.VoiceMessageRef;
+import com.huhutalk.common.voice.VoicePlaybackSession;
 import com.huhutalk.core.chat.PhoneMessageQuote;
 import com.huhutalk.core.archive.ArchiveRole;
 import com.huhutalk.event.ClientModEvents;
@@ -89,6 +93,12 @@ public class ChatPage implements PhoneCameraHost {
      * 真实历史、更不能碰 LLM。默认 false，普通玩家的聊天路径一行都不受影响。
      */
     private final boolean demoIsolated;
+
+    // ==================== 语音消息（生成 / 播放） ====================
+    /** 本页唯一的播放器；reset 由 onOpen/onClose/enterCameraMode 统一驱动。 */
+    private final PhoneVoicePlayer voicePlayer;
+    /** 上次合并历史 voice 时的 VoiceMessageClient.revision；-1 强制下次刷新重新扫描。 */
+    private int lastVoiceRevision = -1;
 
     // ==================== P→M 传文件：随消息发送的物品队列 ====================
     /** 最多可随一条消息发送的物品格数（2行×5） */
@@ -212,6 +222,58 @@ public class ChatPage implements PhoneCameraHost {
     private boolean voiceActive = false;
     /** 当前录音来源 */
     private VoiceSource voiceSource = VoiceSource.KEY;
+    /** 语音面板里的固定本地化状态（不显示 HTTP/凭据/服务端原文）。 */
+    private String voiceFeedbackKey = null;
+    private final VoiceInput.MessageListener voiceListener = new VoiceInput.MessageListener() {
+        @Override
+        public void onRecordingStarted() {
+            voiceFeedbackKey = null;
+        }
+
+        @Override
+        public void onUploading() {
+            voiceFeedbackKey = "gui.huhutalk.chat.voice_processing";
+            PhoneOverlay.requestRedraw();
+        }
+
+        @Override
+        public void onRecognitionFailed(boolean audioKept) {
+            voiceFeedbackKey = audioKept
+                    ? "gui.huhutalk.chat.voice_recognition_failed_audio"
+                    : "gui.huhutalk.chat.voice_recognition_failed";
+            notifyVoice(voiceFeedbackKey);
+        }
+
+        @Override
+        public void onRecordingFailed() {
+            voiceFeedbackKey = "gui.huhutalk.chat.voice_recording_failed";
+            notifyVoice(voiceFeedbackKey);
+        }
+
+        @Override
+        public void onUploadFailed() {
+            voiceFeedbackKey = "gui.huhutalk.chat.voice_upload_failed";
+            notifyVoice(voiceFeedbackKey);
+        }
+
+        @Override
+        public void onDelivered() {
+            voiceFeedbackKey = "gui.huhutalk.chat.voice_delivered";
+            PhoneOverlay.requestRedraw();
+        }
+
+        @Override
+        public void onCancelled() {
+            voiceFeedbackKey = null;
+            PhoneOverlay.requestRedraw();
+        }
+
+        @Override
+        public void onTimedOut() {
+            voiceFeedbackKey = "gui.huhutalk.chat.voice_upload_timeout";
+            notifyVoice(voiceFeedbackKey);
+        }
+    };
 
     public ChatPage(String stableId, String maidName) {
         this(stableId, maidName, false);
@@ -226,9 +288,13 @@ public class ChatPage implements PhoneCameraHost {
         this.stableId = stableId;
         this.maidName = maidName;
         this.demoIsolated = demoIsolated;
+        this.voicePlayer = new PhoneVoicePlayer(this, stableId, demoIsolated);
         if (!demoIsolated) {
             for (ChatHistoryStorage.ChatMessageEntry e : ChatHistoryStorage.getMessages(stableId)) {
-                if (e.item() != null) {
+                if (e.voice() != null) {
+                    // 历史恢复优先 voice：语音消息即使带正文也不按逗号拆句，保持一条可点击气泡。
+                    addVoiceFromHistory(e);
+                } else if (e.item() != null) {
                     // 物品气泡：M→P（女仆发来的文件）与 P→M（我发出去的文件）共用同一张表，
                     // 左右分侧与"能否领取"都由 isPlayer 决定，不能像以前那样写死 false
                     messages.add(new ChatMessage("", e.isPlayer(), false, false, e.gameTime(), null, null,
@@ -266,6 +332,73 @@ public class ChatPage implements PhoneCameraHost {
         }
     }
 
+    /**
+     * 把一条历史 voice 合并进内存消息列表；按 messageId 去重。
+     * 持久化由 VoiceMessageClient 收到 READY 时完成，这里绝不再次 append。
+     */
+    private void addVoiceFromHistory(ChatHistoryStorage.ChatMessageEntry entry) {
+        VoiceMessageRef voice = entry.voice();
+        if (voice == null) {
+            return;
+        }
+        for (ChatMessage existing : messages) {
+            if (existing.voice() != null
+                    && voice.messageId().equals(existing.voice().messageId())) {
+                return;
+            }
+        }
+        messages.add(new ChatMessage(entry.text(), entry.isPlayer(), entry.isError(),
+                entry.pending(), entry.gameTime(), null, null, null, entry.quote(), voice));
+    }
+
+    /**
+     * 按 VoiceMessageClient.revision 合并尚未显示的 voice。生成 READY 即使在页面被覆盖时到达，
+     * 返回本页的 onOpen 也会重新扫描并出现；同 messageId 不会重复添加。
+     */
+    private boolean refreshVoiceMessages() {
+        if (demoIsolated) {
+            return false;
+        }
+        int revision = VoiceMessageClient.revision();
+        if (revision == lastVoiceRevision) {
+            return false;
+        }
+        lastVoiceRevision = revision;
+        boolean added = false;
+        for (ChatHistoryStorage.ChatMessageEntry entry : ChatHistoryStorage.getMessages(stableId)) {
+            if (entry.voice() == null) {
+                continue;
+            }
+            int before = messages.size();
+            addVoiceFromHistory(entry);
+            if (messages.size() > before) {
+                added = true;
+            }
+        }
+        return added;
+    }
+
+    @Override
+    public void onOpen() {
+        // 返回本页时从 0 开始：同一条语音重新打开不保留旧的暂停帧位置。
+        voicePlayer.reset();
+        lastVoiceRevision = -1;
+        if (refreshVoiceMessages()) {
+            scrollOffset = 0;
+        }
+        PhoneOverlay.requestRedraw();
+    }
+
+    @Override
+    public void onClose() {
+        voicePlayer.reset();
+        // 只取消本页仍在按住录音的会话；已松手的识别/上传继续，不依赖本页继续存在。
+        if (voiceActive) {
+            VoiceInput.stop(true);
+            voiceActive = false;
+        }
+    }
+
     /** 是否处于隔离演示模式（附属模组 HuhuTalk-Demo 用）。 */
     public boolean isDemoIsolated() {
         return demoIsolated;
@@ -299,7 +432,7 @@ public class ChatPage implements PhoneCameraHost {
             com.huhutalk.phone.ItemTransfer.Payload p = m.item();
             if (p != null && transferId.equals(p.transferId)) {
                 messages.set(i, new ChatMessage("", false, false, false, m.gameTime(), null, null,
-                        p.withPending(newPending), m.quote()));
+                        p.withPending(newPending), m.quote(), m.voice()));
                 break;
             }
         }
@@ -370,7 +503,7 @@ public class ChatPage implements PhoneCameraHost {
             ChatMessage m = messages.get(i);
             if (m.isPlayer()) {
                 messages.set(i, new ChatMessage(m.text(), true, m.isError(), true, m.gameTime(), m.emote(),
-                        m.image(), null, m.quote()));
+                        m.image(), null, m.quote(), m.voice()));
                 break;
             }
         }
@@ -388,7 +521,7 @@ public class ChatPage implements PhoneCameraHost {
             ChatMessage m = messages.get(i);
             if (m.pending()) {
                 messages.set(i, new ChatMessage(m.text(), m.isPlayer(), m.isError(), false, m.gameTime(), m.emote(),
-                        m.image(), null, m.quote()));
+                        m.image(), null, m.quote(), m.voice()));
             }
         }
         ChatHistoryStorage.clearPending(stableId);
@@ -448,7 +581,10 @@ public class ChatPage implements PhoneCameraHost {
         if (!demoIsolated) {
             ChatHistoryStorage.setDraft(stableId, currentInput);
         }
-        cancelVoice();
+        if (voiceActive) {
+            VoiceInput.stop(true);
+            voiceActive = false;
+        }
     }
 
     // ==================== 隔离演示模式 API（供附属模组 HuhuTalk-Demo 调用） ====================
@@ -534,29 +670,42 @@ public class ChatPage implements PhoneCameraHost {
 
     // ==================== 语音（按住说话 / F 快捷键） ====================
 
-    /** 开始录音（按住说话）。未配置 STT 或已在录音时不会重复开启。 */
+    /** 开始录音（按住说话）。未配置 STT、已有语音会话或已在录音时不会重复开启。 */
     public void startVoice(VoiceSource source) {
         if (demoIsolated) {
             return; // 演示页不录音（转文字会走真实发送）
         }
         if (voiceActive) return;
-        if (VoiceInput.isRecording()) return;
+        if (VoiceInput.isBusy()) {
+            notifyVoice("gui.huhutalk.chat.voice_processing");
+            return;
+        }
+        // 录音前停止本页语音播放，避免把扬声器声音重新录进去。
+        voicePlayer.reset();
         // 按键音：点击说话键 / 按住快捷语音输入键的即时反馈（不受 DND 影响）
         HuhuTalkSounds.playVoiceHold();
-        boolean ok = VoiceInput.start(this::sendText);
-        if (ok) {
+        if (!VoiceInput.isConfigured()) {
+            notifyVoice("gui.huhutalk.chat.voice_not_configured");
+            return;
+        }
+        if (!VoiceInput.supportsOriginalAudio()) {
+            // PLAYER2 远端录音拿不到本地 WAV：明确提示后保留原文字识别功能。
+            notifyVoice("gui.huhutalk.chat.voice_remote_no_audio");
+            if (VoiceInput.start(this::sendText)) {
+                voiceActive = true;
+                voiceSource = source;
+                voiceFeedbackKey = null;
+            }
+            return;
+        }
+        if (VoiceInput.startMessage(stableId, voiceListener)) {
             voiceActive = true;
             voiceSource = source;
-        } else if (!VoiceInput.isConfigured()) {
-            Minecraft mc = Minecraft.getInstance();
-            if (mc.player != null) {
-                mc.player.sendSystemMessage(Component.literal(
-                        PhoneText.tr("gui.huhutalk.chat.voice_not_configured")));
-            }
+            voiceFeedbackKey = null;
         }
     }
 
-    /** 停止录音并发送识别文字。cancel=true 丢弃本次结果（右键取消）。 */
+    /** 停止录音并发送识别文字/原声。cancel=true 丢弃本次结果（右键取消）。 */
     public void stopVoice(boolean cancel) {
         if (!voiceActive && !VoiceInput.isRecording()) return;
         voiceActive = false;
@@ -570,7 +719,16 @@ public class ChatPage implements PhoneCameraHost {
 
     /** 是否正在录音（供 PhoneOverlay 在右键时拦截为取消） */
     public boolean isVoiceRecording() {
-        return voiceActive || VoiceInput.isRecording();
+        return voiceActive && VoiceInput.isRecording();
+    }
+
+    /** 固定本地化提示，不携带请求/凭据/服务端错误原文。 */
+    private void notifyVoice(String key) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.player != null) {
+            mc.player.sendSystemMessage(Component.literal(PhoneText.tr(key)));
+        }
+        PhoneOverlay.requestRedraw();
     }
 
     /** 把一段文字作为"玩家发送"的消息加入聊天并发送给当前女仆（语音转文字结果走这里） */
@@ -1023,6 +1181,16 @@ public class ChatPage implements PhoneCameraHost {
     /** 顶部导航栏高度：随字体倍率缩放 */
     private int navH() { return lh() + PhoneText.px(8); }
 
+    // 顶栏通话入口的同一份几何：render 与 hit 都只用这两个 helper，
+    // 右边留给原有 ⚙（命中区 w-24..w），标题/状态不得超过 callBoxLeft。
+    private int callBoxLeft(int w) { return w - PhoneText.px(24) - PhoneText.px(20); }
+    private int callBoxRight(int w) { return Math.min(w - 24, w - PhoneText.px(24)); }
+    private boolean hitCallEntry(double relX, double relY, int w) {
+        // 右边界用 <：callBoxRight 可能正好等于设置区起点 w-24，避免单点抢 ⚙。
+        return relX >= callBoxLeft(w) && relX < callBoxRight(w)
+                && relY >= 0 && relY <= navH();
+    }
+
     /** 当前客户端世界游戏时间（tick）。无世界时返回 0 */
     private static long currentGameTime() {
         net.minecraft.client.multiplayer.ClientLevel level = Minecraft.getInstance().level;
@@ -1219,6 +1387,18 @@ public class ChatPage implements PhoneCameraHost {
         if (voiceActive && voiceSource == VoiceSource.MOUSE && !isLeftMouseDown()) {
             stopVoice(false);
         }
+        // 19 秒自动结束后录音标志复位；识别/上传会话仍由 VoiceInput 继续。
+        if (voiceActive && !VoiceInput.isRecording()) {
+            voiceActive = false;
+        }
+        // 合并本帧新到/新恢复的语音消息；仅 revision 变化时扫描，不重复 append 历史。
+        if (refreshVoiceMessages()) {
+            scrollOffset = 0;
+        }
+        // 生成/解码/播放状态在模型屏上也要及时刷新（静止时模型屏有 100ms 省电重绘）。
+        if (hasActiveVoiceAnimation()) {
+            PhoneOverlay.requestRedraw();
+        }
         Font font = Minecraft.getInstance().font;
         int w = phoneW();
 
@@ -1240,16 +1420,26 @@ public class ChatPage implements PhoneCameraHost {
         String titleText = waitingResponse ? PhoneText.tr("gui.huhutalk.chat.typing") : maidName;
         int nameX = baseX + PhoneText.px(22);
         int gearX = baseX + w - PhoneText.px(16);
-        int titleMaxW = gearX - nameX - PhoneText.px(8);
+        int callLeftAbs = baseX + callBoxLeft(w);
+        int titleMaxW = Math.max(0, callLeftAbs - nameX - PhoneText.px(4));
         String displayTitle = PhoneText.truncate(font, titleText, titleMaxW, PhoneText.scale(1.0f));
         PhoneText.draw(g, font, displayTitle, nameX, navCenterY - lh() / 2, 0xFFFFFFFF, PhoneText.scale(1.0f));
         // 状态小字（半字号，紧跟名称之后，保留原比例；等待回复时不显示）
         String status = MaidStatusCache.get(stableId);
         if (!waitingResponse && !status.isEmpty()) {
-            PhoneText.draw(g, font, status,
-                    nameX + font.width(displayTitle) * PhoneText.scale(1.0f) + PhoneText.px(8),
-                    navCenterY - 3, 0xFF8A5B5B, PhoneText.scale(STATUS_SCALE));
+            int statusX = nameX + PhoneText.width(font, displayTitle, PhoneText.scale(1.0f)) + PhoneText.px(8);
+            int statusMaxW = Math.max(0, callLeftAbs - PhoneText.px(4) - statusX);
+            String shownStatus = PhoneText.truncate(font, status, statusMaxW, PhoneText.scale(STATUS_SCALE));
+            PhoneText.draw(g, font, shownStatus, statusX, navCenterY - 3,
+                    0xFF8A5B5B, PhoneText.scale(STATUS_SCALE));
         }
+        // 通话入口：简洁电话图形，位于设置钮左侧；render 与 hit 共用 callBoxLeft/Right。
+        String callIcon = "☎";
+        float callScale = PhoneText.scale(1.0f);
+        int callIconW = PhoneText.width(font, callIcon, callScale);
+        PhoneText.draw(g, font, callIcon,
+                baseX + callBoxLeft(w) + (callBoxRight(w) - callBoxLeft(w) - callIconW) / 2f,
+                navCenterY - lh() / 2, 0xFFFFFFFF, callScale);
         // 右上角设置按钮（保留原有功能）
         PhoneText.draw(g, font, "⚙", gearX, navCenterY - lh() / 2, 0xFFFFFFFF, PhoneText.scale(1.0f));
 
@@ -1416,6 +1606,10 @@ public class ChatPage implements PhoneCameraHost {
      * groupTop = 该条是「同一时刻分组」的顶部时，需多预留 timeH 放居中时间标签。
      */
     private int bubbleHeight(Font font, ChatMessage m, int phoneW, boolean groupTop) {
+        // 语音消息：与绘制/命中共享同一份几何
+        if (m.voice() != null) {
+            return voiceBubbleMetrics(font, 0, 0, phoneW, m).height() + (groupTop ? timeH() : 0);
+        }
         // 物品气泡（M→P 传文件）：固定高度
         if (m.item() != null) {
             return itemBubbleSize() + (groupTop ? timeH() : 0);
@@ -1482,6 +1676,10 @@ public class ChatPage implements PhoneCameraHost {
      */
     private int drawBubble(GuiGraphics g, Font font, int baseX, int yBottom, int phoneW, ChatMessage m,
                            boolean showAvatar, boolean groupTop) {
+        // 语音消息：走专用语音条（纯 GuiGraphics 几何，不用贴图/Unicode 播放图标）
+        if (m.voice() != null) {
+            return drawVoiceBubble(g, font, baseX, yBottom, phoneW, m, showAvatar, groupTop);
+        }
         // 物品气泡（M→P 传文件）：走专用物品气泡
         if (m.item() != null) {
             return drawItemBubble(g, font, baseX, yBottom, phoneW, m, showAvatar, groupTop);
@@ -1605,6 +1803,189 @@ public class ChatPage implements PhoneCameraHost {
         }
         return QUOTE_TIME_FORMAT.format(
                 Instant.ofEpochMilli(recordedAtEpochMillis).atZone(ZoneId.systemDefault()));
+    }
+
+    // ==================== 语音气泡（生成状态 / 播放） ====================
+
+    /** 语音条的共享几何：绘制、滚动高度、点击命中都读这一份，避免三套坐标偏移。 */
+    private record VoiceBubbleMetrics(int left, int top, int width, int height) {
+    }
+
+    /**
+     * 语音条宽度随真实时长增长：最短保证可点，最长钳制到消息区可用宽度。
+     * 高度跟随字体行高，保证任意字体倍率下状态文字都放得下。
+     */
+    private VoiceBubbleMetrics voiceBubbleMetrics(Font font, int baseX, int yBottom, int phoneW,
+                                                  ChatMessage m) {
+        long seconds = voiceSeconds(m.voice());
+        int maxW = Math.max(1, phoneW - AVATAR * 2 - MARGIN * 2);
+        int minW = Math.min(maxW, Math.max(1, PhoneText.px(72)));
+        int growSteps = (int) Math.min(12L, Math.max(0L, seconds - 1L));
+        int bubbleW = Math.max(minW, Math.min(maxW, minW + growSteps * PhoneText.px(6)));
+        int bubbleH = Math.max(PhoneText.px(24), lh() + PhoneText.px(12));
+        int left = m.isPlayer()
+                ? baseX + phoneW - AVATAR - MARGIN - bubbleW
+                : baseX + AVATAR + MARGIN;
+        return new VoiceBubbleMetrics(left, yBottom - bubbleH, bubbleW, bubbleH);
+    }
+
+    private static long voiceSeconds(VoiceMessageRef ref) {
+        if (ref == null) {
+            return 1L;
+        }
+        return Math.max(1L, (ref.durationMillis() + 999L) / 1000L);
+    }
+
+    private String voiceStatusText(VoicePlaybackSession.State state, VoiceMessageRef ref) {
+        return switch (state) {
+            case LOADING -> PhoneText.tr("gui.huhutalk.chat.voice_loading");
+            case FAILED -> PhoneText.tr("gui.huhutalk.chat.voice_play_failed");
+            default -> PhoneText.tr("gui.huhutalk.chat.voice_seconds", voiceSeconds(ref));
+        };
+    }
+
+    private boolean hasActiveVoiceAnimation() {
+        for (ChatMessage message : messages) {
+            if (message.voice() == null) {
+                continue;
+            }
+            VoicePlaybackSession.State state = voicePlayer.stateFor(message.voice());
+            if (state == VoicePlaybackSession.State.LOADING
+                    || state == VoicePlaybackSession.State.PLAYING) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * QQ 风格语音条：圆角深灰蓝（玩家侧亮蓝）、白色声纹、纯几何播放/暂停指示与向上取整秒数。
+     * 玩家侧水平镜像（图标在右、时长在左），当前服务端只生成女仆侧。
+     */
+    private int drawVoiceBubble(GuiGraphics g, Font font, int baseX, int yBottom, int phoneW,
+                                ChatMessage m, boolean showAvatar, boolean groupTop) {
+        VoiceBubbleMetrics box = voiceBubbleMetrics(font, baseX, yBottom, phoneW, m);
+        boolean isPlayer = m.isPlayer();
+        int bgColor = isPlayer ? 0xFF5294BF : 0xFF525A6E;
+        PhoneShapes.fillRoundedRect(g, box.left(), box.top(), box.width(), box.height(),
+                Math.max(2, box.height() / 4), bgColor);
+
+        VoicePlaybackSession.State state = voicePlayer.stateFor(m.voice());
+        float textScale = PhoneText.scale(0.85f);
+        int padX = PhoneText.px(6);
+        int iconSize = Math.max(6, box.height() - PhoneText.px(10));
+        // 文案与图标各占一端，先按实际剩余空间截断，避免加载/错误文案压到播放图标上。
+        int textMaxW = Math.max(0, box.width() - padX * 2 - iconSize - PhoneText.px(4));
+        String status = PhoneText.truncate(font, voiceStatusText(state, m.voice()), textMaxW, textScale);
+        int textW = PhoneText.width(font, status, textScale);
+        int iconX = isPlayer
+                ? box.left() + box.width() - padX - iconSize
+                : box.left() + padX;
+        int textX = isPlayer
+                ? box.left() + padX
+                : box.left() + box.width() - padX - textW;
+        int textY = box.top() + (box.height() - PhoneText.height(font, textScale)) / 2;
+
+        PhoneText.draw(g, font, status, textX, textY, 0xFFFFFFFF, textScale);
+        drawVoiceGlyph(g, state, iconX, box.top() + (box.height() - iconSize) / 2,
+                iconSize, 0xFFFFFFFF);
+
+        int waveLeft = isPlayer ? textX + textW + PhoneText.px(4) : iconX + iconSize + PhoneText.px(4);
+        int waveRight = isPlayer ? iconX - PhoneText.px(4) : textX - PhoneText.px(4);
+        drawVoiceWaveform(g, waveLeft, box.top(), waveRight - waveLeft, box.height(), isPlayer);
+
+        if (showAvatar) {
+            drawAvatarPlaceholder(g, isPlayer ? baseX + phoneW - AVATAR - 2 : baseX + 2,
+                    box.top(), isPlayer);
+        }
+        if (groupTop) {
+            String timeText = formatGameTime(m.gameTime());
+            if (!timeText.isEmpty()) {
+                float ts = PhoneText.scale(0.5f);
+                int centerX = baseX + phoneW / 2;
+                PhoneText.draw(g, font, timeText,
+                        centerX - font.width(timeText) * ts / 2f, box.top() - timeH(),
+                        0xFF9A8A90, ts);
+            }
+        }
+        return box.height() + (groupTop ? timeH() : 0);
+    }
+
+    /** 播放三角 / 暂停双条 / 加载三点 / 失败感叹号，全部由矩形拼出。 */
+    private static void drawVoiceGlyph(GuiGraphics g, VoicePlaybackSession.State state,
+                                       int x, int y, int size, int color) {
+        if (state == VoicePlaybackSession.State.PLAYING) {
+            int barW = Math.max(1, size / 3);
+            int gap = Math.max(1, size / 5);
+            int left = x + (size - (barW * 2 + gap)) / 2;
+            g.fill(left, y, left + barW, y + size, color);
+            g.fill(left + barW + gap, y, left + barW * 2 + gap, y + size, color);
+            return;
+        }
+        if (state == VoicePlaybackSession.State.LOADING) {
+            int dot = Math.max(1, size / 4);
+            int gap = Math.max(1, size / 5);
+            int total = dot * 3 + gap * 2;
+            int left = x + (size - total) / 2;
+            int top = y + (size - dot) / 2;
+            for (int i = 0; i < 3; i++) {
+                int dx = left + i * (dot + gap);
+                g.fill(dx, top, dx + dot, top + dot, color);
+            }
+            return;
+        }
+        if (state == VoicePlaybackSession.State.FAILED) {
+            int barW = Math.max(1, size / 4);
+            int left = x + (size - barW) / 2;
+            g.fill(left, y + 1, left + barW, y + size - Math.max(2, size / 3), color);
+            g.fill(left, y + size - Math.max(1, size / 6), left + barW, y + size, color);
+            return;
+        }
+        // IDLE / PAUSED：实心右向三角。
+        for (int i = 0; i < size; i++) {
+            int half = size / 2;
+            int len = Math.max(1, half - Math.abs(i - half));
+            g.fill(x, y + i, x + len, y + i + 1, color);
+        }
+    }
+
+    /**
+     * 密集白色声纹：柱数按可用宽度与字体缩放动态计算（短气泡约 10 根，不再是固定 5 根），
+     * 高度取固定不规则序列循环采样；所有柱共用同一底边，最高柱保留上下内边距。
+     * 玩家侧左右镜像；窄气泡按可用宽度收窄/减柱，总绘制不越界。
+     */
+    private static void drawVoiceWaveform(GuiGraphics g, int left, int top, int width, int height,
+                                          boolean mirrored) {
+        if (width <= 0) {
+            return;
+        }
+        // 固定不规则高度序列（百分比），循环采样；镜像时反向取值即可左右对称。
+        int[] factors = {40, 68, 92, 55, 100, 74, 48, 86, 62, 100, 44, 78};
+        int barW = Math.max(1, PhoneText.px(2));
+        int minGap = Math.max(1, PhoneText.px(2));
+        // 按「柱宽 + 最小间隙」估算能放下的柱数，柱宽与间隙都随 PhoneText 缩放。
+        int count = Math.max(1, (width + minGap) / (barW + minGap));
+        if (barW > width) {
+            barW = width;
+            count = 1;
+        }
+        // 剩余宽度均分进间隙；柱数按最小间隙估算，所以间隙不会再小于 1 像素。
+        int gap = count > 1 ? Math.max(1, (width - count * barW) / (count - 1)) : 0;
+        int total = count * barW + (count - 1) * gap;
+        int start = left + Math.max(0, (width - total) / 2);
+        // 上下各留 5 像素内边距；所有柱统一以 bottom 为基线，不再逐根垂直居中。
+        int vPad = Math.max(1, PhoneText.px(5));
+        int maxH = Math.max(2, height - vPad * 2);
+        int bottom = top + height - vPad;
+        int color = 0xE6FFFFFF;
+        for (int i = 0; i < count; i++) {
+            int seq = i % factors.length;
+            int factor = factors[mirrored ? factors.length - 1 - seq : seq];
+            int barH = Math.max(2, maxH * factor / 100);
+            int x = start + i * (barW + gap);
+            int y = bottom - barH;
+            g.fill(x, y, x + barW, bottom, color);
+        }
     }
 
     // ==================== 物品气泡（M→P 传文件） ====================
@@ -1902,7 +2283,10 @@ public class ChatPage implements PhoneCameraHost {
      * 附加栏内的工具（图标 emoji + <b>语言键</b>）。目前第一个工具是"传文件"，后续可继续追加。
      * <p>名称在显示时用 {@link PhoneText#tr} 解析，绝不缓存静态译文：切语言下一帧即生效。
      */
-    private static final String[][] EXTRA_TOOLS = {{"📃", "gui.huhutalk.file_transfer.title"}};
+    private static final String[][] EXTRA_TOOLS = {
+            {"📃", "gui.huhutalk.file_transfer.title"},
+            {"🔊", "gui.huhutalk.chat.voice_preview_title"}
+    };
 
     /** 附加栏工具的圆角方框边长：跟随默认字体行高变化（约两倍行高），不写死像素。 */
     private static int toolTile() {
@@ -1936,6 +2320,26 @@ public class ChatPage implements PhoneCameraHost {
                     x + (tileS - font.width(toolName) * PhoneText.scale(0.8f)) / 2f,
                     y + tileS + 1, 0xFF6A5A5A, PhoneText.scale(0.8f));
         }
+        // 手动生成状态只在工具面板可见：生成中/已生成/失败都用玩家文案，不露错误码。
+        String status = voiceToolStatusText();
+        if (!status.isEmpty()) {
+            float ts = PhoneText.scale(0.75f);
+            String shown = PhoneText.truncate(font, status, w - padX * 2, ts);
+            PhoneText.draw(g, font, shown, startX,
+                    pBottom - padY - PhoneText.height(font, ts), 0xFF8A5B5B, ts);
+        }
+    }
+
+    private String voiceToolStatusText() {
+        if (demoIsolated) {
+            return "";
+        }
+        return switch (VoiceMessageClient.generationState()) {
+            case GENERATING -> PhoneText.tr("gui.huhutalk.chat.voice_generating");
+            case READY -> PhoneText.tr("gui.huhutalk.chat.voice_ready");
+            case FAILED -> PhoneText.tr("gui.huhutalk.chat.voice_generate_failed");
+            case IDLE -> "";
+        };
     }
 
     /** 命中附加栏里的某个工具。当前只有"传文件"，命中即返回 true。 */
@@ -1973,9 +2377,18 @@ public class ChatPage implements PhoneCameraHost {
     private void openExtraTool(int index) {
         if (index == 0) {
             PhoneOverlay.pushPage(new FileTransferPage(this));
+            bottomPanelOpen = false;
+            extPanelIcon = -1;
+            return;
         }
-        bottomPanelOpen = false;
-        extPanelIcon = -1;
+        if (index == 1) {
+            // 手动试听：固定测试句由服务端 SYNTHESIZE 生成；demo 页不发包、不写真实历史。
+            // 面板保持打开，让生成中/已生成/失败状态在小字里可见。
+            if (!demoIsolated) {
+                VoiceMessageClient.generate(stableId);
+            }
+            PhoneOverlay.requestRedraw();
+        }
     }
 
     /** 绘制语音面板里的圆形"按住说话"大按钮（#de7e7e 底白字，居中，直径 = 扩展栏高度 5/6） */
@@ -1983,20 +2396,33 @@ public class ChatPage implements PhoneCameraHost {
         int d = voiceBtnD();
         int cx = baseX + w / 2;
         int cy = (pTop + pBottom) / 2;
-        // 录音中高亮为更深的强调色
-        int color = voiceActive ? 0xFFC2605A : 0xFFDE7E7E;
+        boolean processing = !voiceActive && VoiceInput.isBusy();
+        // 录音中高亮为更深的强调色，处理中显示为中性灰
+        int color = voiceActive ? 0xFFC2605A : processing ? 0xFF9A8A8A : 0xFFDE7E7E;
         PhoneShapes.fillRoundedRect(g, cx - d / 2, cy - d / 2, d, d, d / 2, color);
         String label = voiceActive ? PhoneText.tr("gui.huhutalk.chat.voice_release")
+                : processing ? PhoneText.tr("gui.huhutalk.chat.voice_processing")
                 : PhoneText.tr("gui.huhutalk.chat.voice_hold");
         float ts = PhoneText.scale(0.9f);
         PhoneText.draw(g, font, label, cx - font.width(label) * ts / 2f,
                 cy - Minecraft.getInstance().font.lineHeight * ts / 2f, 0xFFFFFFFF, ts);
+        if (voiceFeedbackKey != null) {
+            String status = PhoneText.truncate(font, PhoneText.tr(voiceFeedbackKey),
+                    w - PhoneText.px(12), PhoneText.scale(0.72f));
+            PhoneText.draw(g, font, status, cx - font.width(status) * PhoneText.scale(0.72f) / 2f,
+                    cy + d / 2 + PhoneText.px(4), 0xFF8A5B5B, PhoneText.scale(0.72f));
+        }
     }
 
     // ==================== 拍照（📷）& 图片（🖼️） ====================
 
     /** 进入相机模式（替代聊天界面）。默认后摄；进入时清掉上一次的前摄残留。 */
     private void enterCameraMode() {
+        if (voiceActive) {
+            VoiceInput.stop(true);
+            voiceActive = false;
+        }
+        voicePlayer.reset();
         cameraActive = true;
         cameraShot = null;
         frontCamera = false;
@@ -2831,7 +3257,7 @@ public class ChatPage implements PhoneCameraHost {
             ChatMessage m = messages.get(i);
             if (m.image() != null && pendingImageKey.equals(m.image())) {
                 messages.set(i, new ChatMessage(m.text(), m.isPlayer(), true, false, m.gameTime(), m.emote(),
-                        m.image(), null, m.quote()));
+                        m.image(), null, m.quote(), m.voice()));
                 break;
             }
         }
@@ -3118,6 +3544,37 @@ public class ChatPage implements PhoneCameraHost {
         return bubbleH + (groupTop ? timeH() : 0);
     }
 
+    // ==================== 语音气泡点击播放 ====================
+
+    /**
+     * 检测本次左键点是否落在消息可见区内的某条语音气泡上，是则切换播放/暂停并返回 true。
+     * 消息布局与 render 同源：自底部逆序回溯，y 从 {@code inputTop(0)-2-4+scrollOffset} 起，
+     * 每条减去 {@code bubbleHeight+4}；命中框只取语音气泡本体，不含头像、时间与输入扩展面板。
+     */
+    private boolean tryPlayVoiceAt(double relX, double relY, int w) {
+        int msgTop = navH();
+        int msgBottom = inputTop(0) - 2;
+        if (relY < msgTop || relY > msgBottom || messages.isEmpty()) {
+            return false;
+        }
+        Font font = Minecraft.getInstance().font;
+        int[] gs = computeGroupStart();
+        int y = msgBottom - 4 + scrollOffset;
+        for (int i = messages.size() - 1; i >= 0 && y > msgTop; i--) {
+            ChatMessage m = messages.get(i);
+            if (m.voice() != null) {
+                VoiceBubbleMetrics box = voiceBubbleMetrics(font, 0, y, w, m);
+                if (hit(relX, relY, box.left(), box.top(), box.width(), box.height())) {
+                    voicePlayer.toggle(m.voice());
+                    PhoneOverlay.requestRedraw();
+                    return true;
+                }
+            }
+            y -= bubbleHeight(font, m, w, gs[i] == i) + 4;
+        }
+        return false;
+    }
+
     // ==================== 物品气泡点击领取（M→P） ====================
 
     /** 检测本次左键点是否落在某个"尚未接收"的物品气泡上，是则发领取包并返回 true。 */
@@ -3198,11 +3655,24 @@ public class ChatPage implements PhoneCameraHost {
             return true;
         }
 
+        if (hitCallEntry(relX, relY, w)) {
+            // 隔离演示页只消费点击：不开真实通话页、不读档案、不发包。
+            if (!demoIsolated) {
+                PhoneOverlay.pushPage(new VoiceCallPage(stableId, maidName));
+            }
+            return true;
+        }
+
         if (relX >= w - 24 && relX <= w && relY >= 0 && relY <= navH()) {
             // 隔离演示页不得进入真实女仆资料，避免由此读取真实归档；仅消费点击。
             if (!demoIsolated) {
                 PhoneOverlay.pushPage(new MaidInfoPage(stableId, maidName));
             }
+            return true;
+        }
+
+        // 语音气泡：点消息区里的语音条切换播放/暂停
+        if (tryPlayVoiceAt(relX, relY, w)) {
             return true;
         }
 
@@ -3384,12 +3854,19 @@ public class ChatPage implements PhoneCameraHost {
 
     /**
      * 一条聊天消息。emote/image 为资源/图片 key；item 为物品气泡负载（M→P 传文件），null=无；
-     * quote 为可选只读引用，只挂在该回复第一条断句的文本气泡上。
-     * 为了少改动已有调用点，保留旧 8 参（item）和 7 参便捷构造。
+     * quote 为可选只读引用，只挂在该回复第一条断句的文本气泡上；voice 为语音条引用，null=非语音。
+     * 为了少改动已有调用点，保留旧 9 参（quote）、8 参（item）和 7 参便捷构造。
      */
     private record ChatMessage(String text, boolean isPlayer, boolean isError, boolean pending, long gameTime,
                                String emote, String image, com.huhutalk.phone.ItemTransfer.Payload item,
-                               PhoneMessageQuote quote) {
+                               PhoneMessageQuote quote, VoiceMessageRef voice) {
+        /** 兼容旧的无 voice 字段的 9 参构造（voice 默认 null）。 */
+        private ChatMessage(String text, boolean isPlayer, boolean isError, boolean pending, long gameTime,
+                            String emote, String image, com.huhutalk.phone.ItemTransfer.Payload item,
+                            PhoneMessageQuote quote) {
+            this(text, isPlayer, isError, pending, gameTime, emote, image, item, quote, null);
+        }
+
         private ChatMessage(String text, boolean isPlayer, boolean isError, boolean pending, long gameTime,
                             String emote, String image, com.huhutalk.phone.ItemTransfer.Payload item) {
             this(text, isPlayer, isError, pending, gameTime, emote, image, item, null);
@@ -3397,7 +3874,7 @@ public class ChatPage implements PhoneCameraHost {
 
         private ChatMessage(String text, boolean isPlayer, boolean isError, boolean pending, long gameTime,
                             String emote, String image) {
-            this(text, isPlayer, isError, pending, gameTime, emote, image, null, null);
+            this(text, isPlayer, isError, pending, gameTime, emote, image, null);
         }
     }
 }
