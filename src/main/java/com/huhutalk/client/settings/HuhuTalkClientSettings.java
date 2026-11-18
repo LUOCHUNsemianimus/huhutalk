@@ -86,6 +86,7 @@ public final class HuhuTalkClientSettings {
      * 也不模拟黑白/低刷新——开关本身只有这一条渲染顺序差异。
      */
     private static boolean inkScreenEnabled = false;
+    private static boolean realisticVideoCall;
     /**
      * 手机内独立光标的鼠标灵敏度（0.05~2.0）。
      * <p>
@@ -194,6 +195,13 @@ public final class HuhuTalkClientSettings {
     public static float getScreenBrightness() { return screenBrightness; }
     /** 「墨水屏」开关：默认关闭（关闭 = 光影下沿用 Iris 晚绘） */
     public static boolean isInkScreenEnabled() { return inkScreenEnabled; }
+
+    public static boolean isRealisticVideoCall() { return realisticVideoCall; }
+
+    public static void setRealisticVideoCall(boolean enabled) {
+        realisticVideoCall = enabled;
+        save();
+    }
     public static String getHuhutalkIconStyle() { return huhutalkIconStyle; }
 
     /** 读取某女仆手动分组；未手动设置返回 null */
@@ -707,6 +715,7 @@ public final class HuhuTalkClientSettings {
                     ? 1f : Math.max(0f, Math.min(1f, data.screenBrightness));
             // 可空 Boolean + 缺失时按 false：老配置没有该字段时保持默认关闭
             inkScreenEnabled = data.inkScreenEnabled != null && data.inkScreenEnabled;
+            realisticVideoCall = Boolean.TRUE.equals(data.realisticVideoCall);
             phoneCursorSensitivity = data.phoneCursorSensitivity == null
                     ? 1.2f : Math.max(0.05f, Math.min(2.0f, data.phoneCursorSensitivity));
             if (data.huhutalkIconStyle != null) setHuhutalkIconStyle(data.huhutalkIconStyle);
@@ -827,6 +836,7 @@ public final class HuhuTalkClientSettings {
             data.uiFontScale = uiFontScale;
             data.screenBrightness = screenBrightness;
             data.inkScreenEnabled = inkScreenEnabled;
+            data.realisticVideoCall = realisticVideoCall;
             data.phoneCursorSensitivity = phoneCursorSensitivity;
             data.huhutalkIconStyle = huhutalkIconStyle;
             data.maidGroups = maidGroups;
@@ -877,6 +887,7 @@ public final class HuhuTalkClientSettings {
         Float screenBrightness; // 可空：缺失时默认满亮度 1.0
         /** 可空：缺失/空时默认关闭（老配置文件没有该字段） */
         Boolean inkScreenEnabled;
+        Boolean realisticVideoCall;
         Float phoneCursorSensitivity; // 可空：缺失时默认 1.2
         String huhutalkIconStyle; // 可空：缺失时默认 symbol2
         Map<String, String> maidGroups;

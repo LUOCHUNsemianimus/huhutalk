@@ -19,10 +19,13 @@
     "CameraSelfieMixin",
     "HumanoidModelSelfieMixin",
     "ItemInHandLayerSelfieMixin",
+    "ItemInHandRendererAccessor",
     "MicrophoneManagerMixin",
     "MaidMouthBedrockRendererMixin",
     "MaidMouthBedrockModelMixin",
-    "MaidMouthGeckoRendererMixin"
+    "MaidVideoHeldItemMixin",
+    "MaidMouthGeckoRendererMixin",
+    "EntityMaidVideoRendererAccessor"
   ],
   "injectors": {
     "defaultRequire": 1

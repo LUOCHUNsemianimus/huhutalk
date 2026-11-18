@@ -6,6 +6,7 @@ import com.huhutalk.api.phone.ui.PhoneTextArea;
 import com.huhutalk.api.phone.ui.PhoneTextInput;
 import com.huhutalk.client.theme.ColorScheme;
 import com.huhutalk.client.voice.VoiceSettingsClient;
+import com.huhutalk.common.voice.VoiceIds;
 import com.huhutalk.common.voice.VoiceSettingsProtocol;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphics;
@@ -81,9 +82,13 @@ public class MaidVoiceSettingsPage extends VoiceSettingsPageBase {
         int summaryH;
         int summaryTitleY;
         int effectiveY;
+        int effectiveModelLabelY;
+        int effectiveModelY;
         int globalY;
         int effectiveInstructionY;
         int globalInstructionY;
+        int modelHintY;
+        int modelHint2Y;
         int permissionY = -1;
         int voiceLabelY;
         int voiceY;
@@ -114,11 +119,19 @@ public class MaidVoiceSettingsPage extends VoiceSettingsPageBase {
         y = L.summaryTitleY + lineH + PhoneText.px(4);
         L.effectiveY = y;
         y += lineH + PhoneText.px(2);
+        L.effectiveModelLabelY = y;
+        y += lineH + PhoneText.px(2);
+        L.effectiveModelY = y;
+        y += lineH + PhoneText.px(2);
         L.globalY = y;
         y += lineH + PhoneText.px(2);
         L.effectiveInstructionY = y;
         y += lineH + PhoneText.px(2);
         L.globalInstructionY = y;
+        y += lineH + PhoneText.px(2);
+        L.modelHintY = y;
+        y += lineH + PhoneText.px(2);
+        L.modelHint2Y = y;
         y += lineH + PhoneText.px(2);
         if (!canEditMaid()) {
             L.permissionY = y;
@@ -187,6 +200,17 @@ public class MaidVoiceSettingsPage extends VoiceSettingsPageBase {
                 snapshot.effectiveVoiceId());
         drawWrapped(g, effective, innerX, originY + scrollY(L.effectiveY), innerW,
                 c.textSecondary(), PhoneText.scale(0.82f));
+        String effectiveModelLabel = PhoneText.tr(
+                "gui.huhutalk.voice_settings.maid.effective_model_label");
+        drawWrapped(g, effectiveModelLabel, innerX,
+                originY + scrollY(L.effectiveModelLabelY), innerW,
+                c.textMuted(), PhoneText.scale(0.68f));
+        String effectiveModel = snapshot == null ? "…"
+                : PhoneText.tr("gui.huhutalk.voice_settings.maid.effective_model",
+                VoiceIds.modelForVoice(snapshot.effectiveVoiceId()));
+        drawWrapped(g, effectiveModel, innerX,
+                originY + scrollY(L.effectiveModelY), innerW,
+                c.textSecondary(), PhoneText.scale(0.68f));
         String global = snapshot == null ? ""
                 : PhoneText.tr("gui.huhutalk.voice_settings.maid.global",
                 snapshot.defaultVoiceId());
@@ -204,6 +228,12 @@ public class MaidVoiceSettingsPage extends VoiceSettingsPageBase {
         drawWrapped(g, globalInstruction, innerX,
                 originY + scrollY(L.globalInstructionY), innerW,
                 c.textMuted(), PhoneText.scale(0.78f));
+        drawWrapped(g, PhoneText.tr("gui.huhutalk.voice_settings.maid.model_hint.1"),
+                innerX, originY + scrollY(L.modelHintY), innerW,
+                c.textMuted(), PhoneText.scale(0.68f));
+        drawWrapped(g, PhoneText.tr("gui.huhutalk.voice_settings.maid.model_hint.2"),
+                innerX, originY + scrollY(L.modelHint2Y), innerW,
+                c.textMuted(), PhoneText.scale(0.68f));
         if (L.permissionY >= 0) {
             drawWrapped(g, PhoneText.tr("gui.huhutalk.voice_settings.permission.owner_required"),
                     innerX, originY + scrollY(L.permissionY), innerW, c.dangerBg(),

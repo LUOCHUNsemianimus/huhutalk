@@ -104,7 +104,7 @@ public class PhoneInHandLayer<T extends Mob, R extends IGeoEntityRenderer<T>> ex
         // 只在「手机来源窗口」内渲染 —— 与 huhutalk_phone_* 动画用的是同一个客户端窗口缓存，
         // 因此手机的出现/消失天然与 raise/hold/lower 同步，不需要额外同步协议。
         String stableId = (maid instanceof StableIdProvider provider) ? provider.getStableId() : null;
-        if (!PhoneChatSourceCache.isActive(stableId)) {
+        if (VideoCallView.isMaidCamera(maid) || !PhoneChatSourceCache.isActive(stableId)) {
             diag("skip: chat window inactive, stableId=" + stableId);
             return;
         }
@@ -160,7 +160,8 @@ public class PhoneInHandLayer<T extends Mob, R extends IGeoEntityRenderer<T>> ex
             return false;
         }
         String stableId = (maid instanceof StableIdProvider provider) ? provider.getStableId() : null;
-        return PhoneChatSourceCache.isActive(stableId) && PhoneHelper.getPhoneTier(maid) != null;
+        return (VideoCallView.isMaidCamera(maid) || PhoneChatSourceCache.isActive(stableId))
+                && PhoneHelper.getPhoneTier(maid) != null;
     }
 
     /** 女仆实际佩戴的手机物品（Pro 优先）；没戴手机则不渲染。 */

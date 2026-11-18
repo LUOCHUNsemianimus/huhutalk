@@ -1,6 +1,7 @@
 package com.huhutalk.client.render;
 
 import com.huhutalk.init.HuhuTalkItems;
+import com.huhutalk.mixin.ItemInHandRendererAccessor;
 import com.huhutalk.phone.PhoneOverlay;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
@@ -24,9 +25,9 @@ import net.neoforged.neoforge.client.event.RenderHandEvent;
 import org.slf4j.Logger;
 
 /**
- * 玩家「主手持 Pro 手机」的第一人称手持渲染（地图式双手持握）。
+ * Pro 手机的第一人称手持渲染，分别采用原版地图的双手和副手姿势。
  *
- * <h2>为什么不用 mixin</h2>
+ * <h2>手持渲染入口</h2>
  * 第一人称手持渲染链是：
  * <pre>
  * ItemInHandRenderer.renderHandsWithItems
@@ -36,7 +37,7 @@ import org.slf4j.Logger;
  * （{@code ICancellableEvent}），并把它携带的 {@code poseStack / multiBufferSource / packedLight /
  * interpolatedPitch / swingProgress / equipProgress / stack} **原样**交给我们 ——
  * 这些正好是原版 {@code renderTwoHandedMap} 需要的全部参数。
- * 所以我们只需 {@code setCanceled(true)} 让原版整段让位，**不需要任何 mixin，也不会双重绘制**。
+ * 只取消手机所在手的事件。副手通过 invoker 复用原版单臂绘制。
  *
  * <h2>几何与坐标系约定</h2>
  * <ul>
@@ -76,6 +77,7 @@ public final class ProPhoneHandRenderer {
 
     /** 手机整体缩放（0~1 空间；1.0 = 原尺寸，约 0.175 宽） */
     private static final float PHONE_SCALE = 3.0F;
+    private static final float OFFHAND_SCALE = 0.84F;
     /**
      * 手机在双手之间的基础垂直偏移（手机局部高度，向上为正）。
      * 机身与离屏屏幕共享这一变换；静止参考姿态也使用同一常量，最终 HUD 对齐由投影补偿完成。
@@ -181,16 +183,10 @@ public final class ProPhoneHandRenderer {
 
     @SubscribeEvent
     public static void onRenderHand(RenderHandEvent event) {
-        if (event.getHand() != InteractionHand.MAIN_HAND) {
-            return;
-        }
         Minecraft mc = Minecraft.getInstance();
         AbstractClientPlayer player = mc.player;
-        if (player == null) {
-            return;
-        }
         ItemStack stack = event.getItemStack();
-        if (!shouldRender(mc, player, stack)) {
+        if (event.getHand() != activeHand(mc) || !isPhone(stack)) {
             return;
         }
 
@@ -199,12 +195,50 @@ public final class ProPhoneHandRenderer {
         int packedLight = event.getPackedLight();
 
         poseStack.pushPose();
-        renderTwoHandedPhone(mc, player, poseStack, buffer, packedLight,
-                event.getInterpolatedPitch(), event.getEquipProgress(), event.getSwingProgress(), stack);
-        poseStack.popPose();
+        try {
+            if (event.getHand() == InteractionHand.OFF_HAND) {
+                renderOffhandPhone(mc, player, poseStack, buffer, packedLight,
+                        event.getEquipProgress(), event.getSwingProgress(), stack);
+            } else {
+                renderTwoHandedPhone(mc, player, poseStack, buffer, packedLight,
+                        event.getInterpolatedPitch(), event.getEquipProgress(), event.getSwingProgress(), stack);
+            }
+        } finally {
+            poseStack.popPose();
+        }
 
         // 让原版 renderArmWithItem 整段让位（否则会再画一遍单手物品）
         event.setCanceled(true);
+    }
+
+    private static void renderOffhandPhone(Minecraft mc, AbstractClientPlayer player, PoseStack poseStack,
+                                           MultiBufferSource buffer, int light, float equip, float swing,
+                                           ItemStack stack) {
+        HumanoidArm arm = player.getMainArm().getOpposite();
+        float side = arm == HumanoidArm.RIGHT ? 1.0F : -1.0F;
+        // 与原版 renderOneHandedMap 共用视线坐标下的单臂和装备/挥动节奏。
+        poseStack.translate(side * 0.125F, -0.125F, 0.0F);
+        if (!player.isInvisible()) {
+            poseStack.pushPose();
+            try {
+                poseStack.mulPose(Axis.ZP.rotationDegrees(side * 10.0F));
+                var hands = (ItemInHandRendererAccessor) mc.getEntityRenderDispatcher().getItemInHandRenderer();
+                hands.huhutalk$renderPlayerArm(poseStack, buffer, light, equip, swing, arm);
+            } finally {
+                poseStack.popPose();
+            }
+        }
+
+        float rootSwing = Mth.sqrt(swing);
+        float swingArc = Mth.sin(rootSwing * (float) Math.PI);
+        // 大屏向内、向上留出空间，避免裁掉底栏。
+        poseStack.translate(side * (0.41F - 0.5F * swingArc),
+                0.04F - 1.2F * equip + 0.4F * Mth.sin(rootSwing * (float) (2 * Math.PI)) - 0.3F * swingArc,
+                -0.75F - 0.3F * Mth.sin(swing * (float) Math.PI));
+        poseStack.mulPose(Axis.XP.rotationDegrees(-45.0F * swingArc));
+        poseStack.mulPose(Axis.YP.rotationDegrees(-30.0F * side * swingArc));
+        poseStack.scale(OFFHAND_SCALE, OFFHAND_SCALE, OFFHAND_SCALE);
+        renderPhoneBody(mc, player, poseStack, null, buffer, light, stack, 0.0F);
     }
 
     // ==================== 姿势（照抄 ItemInHandRenderer.renderTwoHandedMap） ====================
@@ -375,10 +409,11 @@ public final class ProPhoneHandRenderer {
 
         // 参考姿态施加同一 body transform，但不含实际 equip/swing 运动：
         // 用它求屏幕底边中心对齐到原版生命/饱食度首行上沿所需的局部 Y 位移。
-        applyPhoneBodyTransform(referencePose);
-        float alignDelta = PhoneScreenTarget.localYCompensation(referencePose);
-        // 补偿加在机身与 renderScreen 共同绘制之前，两者共享同一位移。
-        poseStack.translate(0.0F, alignDelta * alignWeight, 0.0F);
+        if (referencePose != null && alignWeight > 0.0F) {
+            applyPhoneBodyTransform(referencePose);
+            float alignDelta = PhoneScreenTarget.localYCompensation(referencePose);
+            poseStack.translate(0.0F, alignDelta * alignWeight, 0.0F);
+        }
 
         ItemRenderer itemRenderer = mc.getItemRenderer();
         BakedModel model = itemRenderer.getModel(stackForMode(mc, stack), mc.level, player, 0);
@@ -446,20 +481,27 @@ public final class ProPhoneHandRenderer {
     /**
      * 本帧是否由本渲染器接管玩家第一人称手持。
      * <p>
-     * 与 {@link #onRenderHand} 共用同一个判据（{@link #shouldRender}），因此离屏出图
+     * 与 {@link #onRenderHand} 共用 {@link #activeHand}，因此离屏出图
      * （{@link PhoneScreenTarget#update}）与真正的接管**永远同步**：
      * 判据为真就一定画得出来，为假就完全不跑离屏渲染（关屏零开销）。
      */
     public static boolean isActive() {
-        if (!ENABLED) {
-            return false;
-        }
-        Minecraft mc = Minecraft.getInstance();
-        AbstractClientPlayer player = mc.player;
+        return activeHand(Minecraft.getInstance()) != null;
+    }
+
+    /** 双手都有手机时，主手的模型屏优先。此处只检查物品，供 UI 持有状态使用。 */
+    public static InteractionHand heldPhoneHand(AbstractClientPlayer player) {
         if (player == null) {
-            return false;
+            return null;
         }
-        return shouldRender(mc, player, mc.player.getMainHandItem());
+        if (isPhone(player.getMainHandItem())) {
+            return InteractionHand.MAIN_HAND;
+        }
+        return isPhone(player.getOffhandItem()) ? InteractionHand.OFF_HAND : null;
+    }
+
+    private static boolean isPhone(ItemStack stack) {
+        return stack.is(HuhuTalkItems.PHONE_SMART.get());
     }
 
     /**
@@ -484,16 +526,8 @@ public final class ProPhoneHandRenderer {
      * 只在 {@code isMouseGrabbed()} 时才调 {@code turnPlayer}，而 {@code setScreen} 会释放鼠标。
      * 这也是对的 —— 输入屏期间玩家的鼠标属于真实 GUI 光标，手机上那只应当停住。
      */
-    private static boolean shouldRender(Minecraft mc, AbstractClientPlayer player, ItemStack stack) {
-        // ⚠ 两个调用点必须严格同步：这里若比 onRenderHand 更宽松，就会出现
-        // 「离屏靶每帧都在出图，却没有任何模型去采样它」的纯浪费。
-        if (player != mc.player) {
-            return false;
-        }
+    private static InteractionHand activeHand(Minecraft mc) {
         // 只做第一人称：第三人称由原版手持层负责（模型本体照常显示）
-        if (!mc.options.getCameraType().isFirstPerson()) {
-            return false;
-        }
-        return stack.is(HuhuTalkItems.PHONE_SMART.get());
+        return ENABLED && mc.options.getCameraType().isFirstPerson() ? heldPhoneHand(mc.player) : null;
     }
 }

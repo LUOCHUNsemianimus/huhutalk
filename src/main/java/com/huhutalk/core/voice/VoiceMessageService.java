@@ -144,9 +144,10 @@ public final class VoiceMessageService {
     }
 
     /**
-     * 带可选风格 instruction 的合成入口。instruction 只在本次调用内规范化并不可变地
-     * 传到 HTTP，<b>不</b>写入存档 text；旧重载等价于空 instruction。当前卡不读取默认
-     * 场景指令，默认合成留待下一张卡。
+     * 带可选场景 instruction 的合成入口。instruction 只在本次调用内规范化并不可变地
+     * 传到 HTTP，<b>不</b>写入存档 text。本轮 instruction 非空（规范化后仍非空）时
+     * <b>完整取代</b>保存的默认场景；为空时才沿用联系人覆盖 &gt; 全局默认 &gt; 空串的
+     * 现有回退。旧重载等价于空 instruction，仍走默认回退。
      */
     public static void synthesizeMessage(ServerPlayer player, String maidStableId,
                                          String messageId, String text, String instruction,
@@ -429,9 +430,10 @@ public final class VoiceMessageService {
             voiceId = VoiceSettingsService.resolveVoiceId(state.server, owner, maid);
             String defaultInstruction = VoiceSettingsService.resolveInstruction(
                     state.server, owner, maid);
-            // 默认场景 + 本轮补充；组合上限 1100 由核心 API 校验，不走单字段 500。
-            synthesisInstruction = VoiceExpression.composeInstruction(
-                    defaultInstruction, instruction);
+            String turnInstruction = VoiceExpression.normalizeInstruction(instruction);
+            // 本轮非空场景完整取代默认；空或规范化后为空才走联系人→全局回退。
+            synthesisInstruction = turnInstruction.isEmpty()
+                    ? defaultInstruction : turnInstruction;
         } catch (VoiceException exception) {
             emit(sink, error(request, worldId, mapSynthesisError(exception.code())));
             return;

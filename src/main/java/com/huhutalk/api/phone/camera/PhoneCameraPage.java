@@ -293,22 +293,13 @@ public class PhoneCameraPage implements PhoneCameraHost {
         int cx = baseX + w / 2;
         int cy = (viewTop + viewBottom) / 2;
 
-        int fr = PhoneText.px(2);       // 框线宽
-        int corner = PhoneText.px(16);  // 四角边长
         int l = baseX + PhoneText.px(8);
         int r = baseX + w - PhoneText.px(8);
 
         // 前摄：先用核心镜像画面覆盖取景框（不透明、左右镜像的实时自拍预览），再叠四角框与准星。
         drawSelfiePreviewIfFront(graphics, font, l, viewTop, r - l, viewBottom - viewTop);
 
-        graphics.fill(l, viewTop, l + corner, viewTop + fr, 0xCCFFFFFF);
-        graphics.fill(r - corner, viewTop, r, viewTop + fr, 0xCCFFFFFF);
-        graphics.fill(l, viewBottom - fr, l + corner, viewBottom, 0xCCFFFFFF);
-        graphics.fill(r - corner, viewBottom - fr, r, viewBottom, 0xCCFFFFFF);
-        graphics.fill(l, viewTop, l + fr, viewTop + corner, 0xCCFFFFFF);
-        graphics.fill(r - fr, viewTop, r, viewTop + corner, 0xCCFFFFFF);
-        graphics.fill(l, viewBottom - corner, l + fr, viewBottom, 0xCCFFFFFF);
-        graphics.fill(r - fr, viewBottom - corner, r, viewBottom, 0xCCFFFFFF);
+        PhoneShapes.drawViewfinderCorners(graphics, l, viewTop, r - l, viewBottom - viewTop);
         graphics.fill(cx - 10, cy - 1, cx + 10, cy + 1, 0xAAFFFFFF);
         graphics.fill(cx - 1, cy - 10, cx + 1, cy + 10, 0xAAFFFFFF);
 

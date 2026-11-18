@@ -127,4 +127,21 @@ public final class PhoneShapes {
             px += w;
         }
     }
+    /** White corner marks shared by the camera and video call viewfinders. */
+    public static void drawViewfinderCorners(GuiGraphics graphics, int x, int y, int width, int height) {
+        int right = x + width;
+        int bottom = y + height;
+        int corner = Math.min(PhoneText.px(16), Math.min(width, height) / 2);
+        if (corner <= 0) return;
+        int stroke = Math.min(PhoneText.px(2), corner);
+        int color = 0xCCFFFFFF;
+        graphics.fill(x, y, x + corner, y + stroke, color);
+        graphics.fill(right - corner, y, right, y + stroke, color);
+        graphics.fill(x, bottom - stroke, x + corner, bottom, color);
+        graphics.fill(right - corner, bottom - stroke, right, bottom, color);
+        graphics.fill(x, y, x + stroke, y + corner, color);
+        graphics.fill(right - stroke, y, right, y + corner, color);
+        graphics.fill(x, bottom - corner, x + stroke, bottom, color);
+        graphics.fill(right - stroke, bottom - corner, right, bottom, color);
+    }
 }

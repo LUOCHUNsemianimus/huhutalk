@@ -42,7 +42,7 @@ public abstract class ItemInHandLayerSelfieMixin {
     private void huhutalk$hideSelfiePhone(LivingEntity entity, ItemStack stack, ItemDisplayContext context,
                                           HumanoidArm arm, PoseStack poses, MultiBufferSource buffers,
                                           int packedLight, CallbackInfo ci) {
-        if (SelfieCameraTarget.isRendering()
+        if (SelfieCameraTarget.isPlayerSelfiePass()
                 && entity == Minecraft.getInstance().player
                 && stack.is(HuhuTalkItems.PHONE_SMART.get())) {
             ci.cancel();

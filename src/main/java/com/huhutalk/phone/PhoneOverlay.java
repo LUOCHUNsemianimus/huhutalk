@@ -11,7 +11,6 @@ import com.huhutalk.client.theme.ColorScheme;
 import com.huhutalk.client.theme.PhoneCaseRenderer;
 import com.huhutalk.client.theme.ThemeManager;
 import com.huhutalk.client.voice.PhoneVoicePlayer;
-import com.huhutalk.init.HuhuTalkItems;
 import com.huhutalk.phone.anim.AnimEasing;
 import com.huhutalk.phone.anim.AnimTween;
 import com.huhutalk.phone.pages.ChatPage;
@@ -420,7 +419,7 @@ public class PhoneOverlay {
     }
 
     /**
-     * 主手此刻是否真的拿着 Pro 手机 —— 就是字面意义的"手里有没有这台手机"。
+     * 主手或副手是否持有 Pro 手机。
      * <p>
      * 刻意<b>只查物品、不看相机类型</b>（与 {@link ProPhoneHandRenderer#isActive()} 的区别就在这）：
      * <ul>
@@ -432,7 +431,7 @@ public class PhoneOverlay {
      */
     public static boolean isHoldingPhone() {
         Minecraft mc = Minecraft.getInstance();
-        return mc.player != null && mc.player.getMainHandItem().is(HuhuTalkItems.PHONE_SMART.get());
+        return ProPhoneHandRenderer.heldPhoneHand(mc.player) != null;
     }
 
     /**
@@ -914,13 +913,11 @@ public class PhoneOverlay {
     // ==================== 状态控制 ====================
 
     /**
-     * 「掏出即渲染」：主手开始举着 Pro 手机的那一 tick，自动把手机 UI 打开。
+     * 「掏出即渲染」：开始举着 Pro 手机的那一 tick，自动把手机 UI 打开。
      * <p>
      * 由 {@code ClientModEvents.onClientTick} 调用（不需要渲染上下文，只改状态）。
      * <p>
-     * <b>为什么可以不做意图门</b>：主手被手机占着时玩家根本没法挖矿/攻击，
-     * "把手机拿在手里"本身就是一个足够强的意图。等到将来做副手持有时才需要重新评估 ——
-     * 副手的地图式持握始终垂直于视角，那时低头阈值这套判据会被彻底绕开。
+     * 副手模型屏与视线对齐。低头阈值仍用于主动操控 UI，避免正常使用主手时减慢转向。
      * <p>
      * <b>为什么只认上升沿</b>：见 {@link #holderWasActive}。
      * 收起（O）之后只要不放下手机就不再自动打开，玩家说了算。

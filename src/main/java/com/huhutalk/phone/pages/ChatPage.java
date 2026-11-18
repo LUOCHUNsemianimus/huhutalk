@@ -73,6 +73,8 @@ public class ChatPage implements PhoneCameraHost {
     private static final float QUOTE_HEADER_SCALE = 0.75f;
     /** 引用右上角原发送时间比预览小一档，作为次要文字；header 高度仍按预览字号计算。 */
     private static final float QUOTE_TIME_SCALE = 0.5f;
+    /** 语音条最短宽度用这三个全宽汉字按普通文本气泡的排版结果来量。 */
+    private static final String VOICE_MIN_WIDTH_SAMPLE = "测测测";
     /** 引用右上角原发送时间：月-日 时:分（客户端本地时区）。 */
     private static final DateTimeFormatter QUOTE_TIME_FORMAT =
             DateTimeFormatter.ofPattern("MM-dd HH:mm");
@@ -420,6 +422,35 @@ public class ChatPage implements PhoneCameraHost {
         clearPending();
         scrollOffset = 0;
         messages.add(new ChatMessage("", false, false, false, currentGameTime(), null, null, payload));
+    }
+
+    /**
+     * 女仆独立自拍图片消息：只追加女仆一侧的图片气泡（历史已由客户端接收端落盘）。
+     * <p>
+     * 自拍是独立消息，不是对玩家提问的聊天回复：绝不清输入/草稿、
+     * 不改 {@code waitingResponse}/断句队列，也不触发玩家发图/识图路径。
+     */
+    public void onReceiveSelfieImage(String imageKey) {
+        if (demoIsolated || imageKey == null || imageKey.isEmpty()) {
+            return;
+        }
+        scrollOffset = 0;
+        messages.add(new ChatMessage("", false, false, false, currentGameTime(), null, imageKey));
+        HuhuTalkSounds.playMsgReceiveUi();
+        PhoneOverlay.requestRedraw();
+    }
+
+    /**
+     * 女仆自拍失败/不可用时的可翻译状态：只追加本地提示气泡，不落历史，
+     * 不改输入/等待/断句状态，也不结束本轮聊天。
+     */
+    public void onSelfieNotice(String text) {
+        if (demoIsolated || text == null || text.isEmpty()) {
+            return;
+        }
+        scrollOffset = 0;
+        messages.add(new ChatMessage(text, false, true, false, currentGameTime(), null, null));
+        PhoneOverlay.requestRedraw();
     }
 
     /** 收到领取结果后，更新对应物品气泡的待领取数（0 = 已接收）。 */
@@ -1618,7 +1649,7 @@ public class ChatPage implements PhoneCameraHost {
         if (m.emote() != null) {
             return emoteBubbleSize() + (groupTop ? timeH() : 0);
         }
-        // 玩家图片消息：固定高度
+        // 图片消息：固定高度（女仆竖图在同一绘制区内等比缩放，不改变共享气泡高度）
         if (m.image() != null) {
             return imageBubbleSize() + (groupTop ? timeH() : 0);
         }
@@ -1640,27 +1671,66 @@ public class ChatPage implements PhoneCameraHost {
      */
     private TextBubbleMetrics measureTextBubble(Font font, ChatMessage m, int phoneW) {
         boolean hasQuote = m.quote() != null;
-        // 引用气泡独占对侧头像留白，给单行预览更多横向空间；普通气泡宽度保持原样。
-        int bubbleMaxW = hasQuote
-                ? phoneW - AVATAR - MARGIN * 3
-                : phoneW - AVATAR * 2 - MARGIN * 2;
-        int textMaxPx = hasQuote
-                ? Math.max(1, bubbleMaxW - PhoneText.px(8))
-                : Math.max(1, phoneW - AVATAR * 2 - MARGIN * 4);
-        int maxTextW = Math.max(1, (int) (textMaxPx / uiScale()));
+        int maxTextW = textBubbleWrapWidth(phoneW, hasQuote);
         List<FormattedCharSequence> lines = font.split(Component.literal(m.text()), maxTextW);
 
+        int bubbleW = textBubbleWidth(font, lines, phoneW, hasQuote);
+        int headerBlock = hasQuote ? quoteHeaderBlockHeight(font) : 0;
+        int bubbleH = textBubbleHeight(lines.size(), headerBlock);
+        return new TextBubbleMetrics(lines, bubbleW, bubbleH, headerBlock);
+    }
+
+    /** 文本气泡外框最大宽度；引用气泡独占对侧头像留白，普通气泡保持原样。 */
+    private static int textBubbleMaxWidth(int phoneW, boolean hasQuote) {
+        return hasQuote
+                ? phoneW - AVATAR - MARGIN * 3
+                : phoneW - AVATAR * 2 - MARGIN * 2;
+    }
+
+    /** 当前换行像素预算折算成 font.split 使用的字体像素宽度。 */
+    private static int textBubbleWrapWidth(int phoneW, boolean hasQuote) {
+        int textMaxPx = hasQuote
+                ? Math.max(1, textBubbleMaxWidth(phoneW, true) - PhoneText.px(8))
+                : Math.max(1, phoneW - AVATAR * 2 - MARGIN * 4);
+        return Math.max(1, (int) (textMaxPx / uiScale()));
+    }
+
+    /** 按实际排版行计算气泡宽度：普通气泡按内容收窄，引用气泡固定内容区宽度。 */
+    private static int textBubbleWidth(Font font, List<FormattedCharSequence> lines, int phoneW,
+                                       boolean hasQuote) {
+        int bubbleMaxW = textBubbleMaxWidth(phoneW, hasQuote);
+        if (hasQuote) {
+            return bubbleMaxW;
+        }
         int longest = 0;
         for (FormattedCharSequence line : lines) {
             longest = Math.max(longest, font.width(line));
         }
-        int bubbleW = hasQuote
-                ? bubbleMaxW
-                : Math.min((int) (longest * uiScale()) + PhoneText.px(8), bubbleMaxW);
-        int lineH = lh() + 1;
-        int headerBlock = hasQuote ? quoteHeaderBlockHeight(font) : 0;
-        int bubbleH = headerBlock + lines.size() * lineH + PhoneText.px(4);
-        return new TextBubbleMetrics(lines, bubbleW, bubbleH, headerBlock);
+        return Math.min((int) (longest * uiScale()) + PhoneText.px(8), bubbleMaxW);
+    }
+
+    /** 文本气泡高度（行数 × 行高 + 内边距 + 可选引用 header），测量与绘制共用。 */
+    private static int textBubbleHeight(int lineCount, int headerBlock) {
+        return headerBlock + lineCount * (lh() + 1) + PhoneText.px(4);
+    }
+
+    /** 普通无引用单行文本气泡的高度，语音条外框严格复用。 */
+    private static int singleLineTextBubbleHeight() {
+        return textBubbleHeight(1, 0);
+    }
+
+    /** 普通无引用单行文本气泡能取到的最大宽度（含换行预算取整与内边距）。 */
+    private static int singleLineTextBubbleMaxWidth(int phoneW) {
+        int maxTextW = textBubbleWrapWidth(phoneW, false);
+        return Math.max(1, Math.min((int) (maxTextW * uiScale()) + PhoneText.px(8),
+                textBubbleMaxWidth(phoneW, false)));
+    }
+
+    /** 普通无引用文本气泡按内容排版后的宽度，供语音条量最短宽度。 */
+    private static int textBubbleContentWidth(Font font, String text, int phoneW) {
+        int maxTextW = textBubbleWrapWidth(phoneW, false);
+        List<FormattedCharSequence> lines = font.split(Component.literal(text), maxTextW);
+        return textBubbleWidth(font, lines, phoneW, false);
     }
 
     /** 引用 header 占用的额外高度：顶部留白 + 一行 header + 分隔线上下间距。 */
@@ -1688,7 +1758,7 @@ public class ChatPage implements PhoneCameraHost {
         if (m.emote() != null) {
             return drawEmoteBubble(g, font, baseX, yBottom, phoneW, m, showAvatar, groupTop);
         }
-        // 玩家图片消息：走本地图片气泡（始终带头像）
+        // 图片消息：走本地图片气泡（玩家右侧原尺寸；女仆左侧等比缩放）
         if (m.image() != null) {
             return drawImageBubble(g, font, baseX, yBottom, phoneW, m, showAvatar, groupTop);
         }
@@ -1812,17 +1882,21 @@ public class ChatPage implements PhoneCameraHost {
     }
 
     /**
-     * 语音条宽度随真实时长增长：最短保证可点，最长钳制到消息区可用宽度。
-     * 高度跟随字体行高，保证任意字体倍率下状态文字都放得下。
+     * 语音条宽度随真实时长线性增长：2 秒及以下取三个全宽汉字的普通文本气泡宽，
+     * 15 秒及以上取普通单行文本气泡的最大宽度；高度严格等于普通无引用单行文本气泡。
      */
     private VoiceBubbleMetrics voiceBubbleMetrics(Font font, int baseX, int yBottom, int phoneW,
                                                   ChatMessage m) {
-        long seconds = voiceSeconds(m.voice());
-        int maxW = Math.max(1, phoneW - AVATAR * 2 - MARGIN * 2);
-        int minW = Math.min(maxW, Math.max(1, PhoneText.px(72)));
-        int growSteps = (int) Math.min(12L, Math.max(0L, seconds - 1L));
-        int bubbleW = Math.max(minW, Math.min(maxW, minW + growSteps * PhoneText.px(6)));
-        int bubbleH = Math.max(PhoneText.px(24), lh() + PhoneText.px(12));
+        int maxW = singleLineTextBubbleMaxWidth(phoneW);
+        int minW = Math.min(maxW, Math.max(1,
+                textBubbleContentWidth(font, VOICE_MIN_WIDTH_SAMPLE, phoneW)));
+        VoiceMessageRef ref = m.voice();
+        long durationMillis = ref == null ? 0L : Math.max(0L, ref.durationMillis());
+        long clampedMillis = Math.max(2000L, Math.min(15000L, durationMillis));
+        double grow = (clampedMillis - 2000L) / 13000.0;
+        int bubbleW = minW + (int) Math.round((maxW - minW) * grow);
+        bubbleW = Math.max(minW, Math.min(maxW, bubbleW));
+        int bubbleH = singleLineTextBubbleHeight();
         int left = m.isPlayer()
                 ? baseX + phoneW - AVATAR - MARGIN - bubbleW
                 : baseX + AVATAR + MARGIN;
@@ -1872,11 +1946,31 @@ public class ChatPage implements PhoneCameraHost {
 
         VoicePlaybackSession.State state = voicePlayer.stateFor(m.voice());
         float textScale = PhoneText.scale(0.85f);
-        int padX = PhoneText.px(6);
+        // 紧凑高度下先按比例收横向留白；极窄时退到最小间距，优先保住播放图标与时长。
+        int padX = Math.min(Math.max(1, PhoneText.px(6)), Math.max(1, box.width() / 6));
+        int gap = Math.min(Math.max(1, PhoneText.px(4)), Math.max(1, box.width() / 12));
         int iconSize = Math.max(6, box.height() - PhoneText.px(10));
-        // 文案与图标各占一端，先按实际剩余空间截断，避免加载/错误文案压到播放图标上。
-        int textMaxW = Math.max(0, box.width() - padX * 2 - iconSize - PhoneText.px(4));
-        String status = PhoneText.truncate(font, voiceStatusText(state, m.voice()), textMaxW, textScale);
+        if (padX * 2 + iconSize + gap + 1 > box.width()) {
+            padX = 1;
+            gap = 1;
+            iconSize = Math.max(1, Math.min(iconSize, box.width() - 3));
+        }
+        // 文案与图标各占一端；极窄时继续收小横距与图标，先让时长/状态文案放得下。
+        String fullStatus = voiceStatusText(state, m.voice());
+        int fullStatusW = PhoneText.width(font, fullStatus, textScale);
+        int textMaxW = Math.max(0, box.width() - padX * 2 - iconSize - gap);
+        if (textMaxW < fullStatusW) {
+            padX = 1;
+            gap = 1;
+            int slot = Math.max(0, box.width() - 2 - iconSize - gap);
+            if (slot < fullStatusW) {
+                iconSize = Math.max(3, Math.min(iconSize, box.width() - 2 - gap - fullStatusW));
+            }
+            textMaxW = Math.max(0, box.width() - padX * 2 - iconSize - gap);
+        }
+        iconSize = Math.max(1, Math.min(iconSize, Math.max(1, box.width() - 3)));
+        textMaxW = Math.max(0, box.width() - padX * 2 - iconSize - gap);
+        String status = PhoneText.truncate(font, fullStatus, textMaxW, textScale);
         int textW = PhoneText.width(font, status, textScale);
         int iconX = isPlayer
                 ? box.left() + box.width() - padX - iconSize
@@ -1890,8 +1984,9 @@ public class ChatPage implements PhoneCameraHost {
         drawVoiceGlyph(g, state, iconX, box.top() + (box.height() - iconSize) / 2,
                 iconSize, 0xFFFFFFFF);
 
-        int waveLeft = isPlayer ? textX + textW + PhoneText.px(4) : iconX + iconSize + PhoneText.px(4);
-        int waveRight = isPlayer ? iconX - PhoneText.px(4) : textX - PhoneText.px(4);
+        int waveGap = Math.max(1, gap / 2);
+        int waveLeft = isPlayer ? textX + textW + waveGap : iconX + iconSize + waveGap;
+        int waveRight = isPlayer ? iconX - waveGap : textX - waveGap;
         drawVoiceWaveform(g, waveLeft, box.top(), waveRight - waveLeft, box.height(), isPlayer);
 
         if (showAvatar) {
@@ -1950,9 +2045,9 @@ public class ChatPage implements PhoneCameraHost {
     }
 
     /**
-     * 密集白色声纹：柱数按可用宽度与字体缩放动态计算（短气泡约 10 根，不再是固定 5 根），
-     * 高度取固定不规则序列循环采样；所有柱共用同一底边，最高柱保留上下内边距。
-     * 玩家侧左右镜像；窄气泡按可用宽度收窄/减柱，总绘制不越界。
+     * 密集白色声纹：柱数按可用宽度与字体缩放动态计算，窄气泡按可用宽度收窄/减柱。
+     * 柱宽取最小可见像素 {@code PhoneText.px(1)}；所有柱共用同一底边，紧凑高度下缩小纵向
+     * 内边距以保留高低变化；玩家侧左右镜像，总绘制不越界。
      */
     private static void drawVoiceWaveform(GuiGraphics g, int left, int top, int width, int height,
                                           boolean mirrored) {
@@ -1961,7 +2056,7 @@ public class ChatPage implements PhoneCameraHost {
         }
         // 固定不规则高度序列（百分比），循环采样；镜像时反向取值即可左右对称。
         int[] factors = {40, 68, 92, 55, 100, 74, 48, 86, 62, 100, 44, 78};
-        int barW = Math.max(1, PhoneText.px(2));
+        int barW = Math.max(1, PhoneText.px(1));
         int minGap = Math.max(1, PhoneText.px(2));
         // 按「柱宽 + 最小间隙」估算能放下的柱数，柱宽与间隙都随 PhoneText 缩放。
         int count = Math.max(1, (width + minGap) / (barW + minGap));
@@ -1973,8 +2068,8 @@ public class ChatPage implements PhoneCameraHost {
         int gap = count > 1 ? Math.max(1, (width - count * barW) / (count - 1)) : 0;
         int total = count * barW + (count - 1) * gap;
         int start = left + Math.max(0, (width - total) / 2);
-        // 上下各留 5 像素内边距；所有柱统一以 bottom 为基线，不再逐根垂直居中。
-        int vPad = Math.max(1, PhoneText.px(5));
+        // 紧凑气泡高度只有一行文字左右：收紧上下留白，底边仍对齐，柱高保留明显起伏。
+        int vPad = Math.max(0, Math.min(Math.max(1, PhoneText.px(2)), (height - 2) / 2));
         int maxH = Math.max(2, height - vPad * 2);
         int bottom = top + height - vPad;
         int color = 0xE6FFFFFF;
@@ -3495,9 +3590,13 @@ public class ChatPage implements PhoneCameraHost {
         return IMAGE_DRAW_SIZE + PhoneText.px(8);
     }
 
-    /** 绘制一条玩家发送的本地图片气泡（始终带头像）。 */
+    /**
+     * 绘制一条本地图片气泡。玩家图在右侧、保持原尺寸与识图标记；
+     * 女仆图（自拍）在左侧使用女仆气泡底色与头像，竖图在共享绘制区内完整等比缩放。
+     */
     private int drawImageBubble(GuiGraphics g, Font font, int baseX, int yBottom, int phoneW, ChatMessage m,
                                 boolean showAvatar, boolean groupTop) {
+        boolean isPlayer = m.isPlayer();
         int pad = PhoneText.px(4);
         int bubbleW = imageBubbleSize();
         int bubbleH = imageBubbleSize();
@@ -3506,32 +3605,50 @@ public class ChatPage implements PhoneCameraHost {
         ResourceLocation rl = PhotoLibrary.getOrLoadTexture(m.image());
         int[] d = PhotoLibrary.getTextureSize(m.image());
 
-        int bubbleLeft = baseX + phoneW - AVATAR - MARGIN - bubbleW; // 玩家图片在右侧
-        PhoneShapes.fillRoundedRect(g, bubbleLeft, yTop, bubbleW, bubbleH, radius, 0xFF5294BF);
-        if (rl != null) {
-            g.blit(rl, bubbleLeft + pad, yTop + pad, IMAGE_DRAW_SIZE, IMAGE_DRAW_SIZE,
-                    0.0f, 0.0f, d[0], d[1], d[0], d[1]);
-            // 等待识图：图片上盖一层 30% 灰色滤镜 + 白字"压缩中…"，示意"还没发过去、女仆暂时没看到"
-            if (m.pending()) {
+        int bubbleLeft;
+        if (isPlayer) {
+            // 玩家图片保留原语义：右侧、原始绘制尺寸与识图标记。
+            bubbleLeft = baseX + phoneW - AVATAR - MARGIN - bubbleW;
+            PhoneShapes.fillRoundedRect(g, bubbleLeft, yTop, bubbleW, bubbleH, radius, 0xFF5294BF);
+            if (rl != null) {
+                g.blit(rl, bubbleLeft + pad, yTop + pad, IMAGE_DRAW_SIZE, IMAGE_DRAW_SIZE,
+                        0.0f, 0.0f, d[0], d[1], d[0], d[1]);
+                // 等待识图：图片上盖一层 30% 灰色滤镜 + 白字"压缩中…"，示意"还没发过去、女仆暂时没看到"
+                if (m.pending()) {
+                    g.fill(bubbleLeft + pad, yTop + pad, bubbleLeft + pad + IMAGE_DRAW_SIZE,
+                            yTop + pad + IMAGE_DRAW_SIZE, 0x4D808080);
+                    float ts = PhoneText.scale(0.5f);
+                    String compressing = PhoneText.tr("gui.huhutalk.chat.image_compressing");
+                    PhoneText.draw(g, font, compressing,
+                            bubbleLeft + pad + (IMAGE_DRAW_SIZE - font.width(compressing) * ts) / 2f,
+                            yTop + pad + (IMAGE_DRAW_SIZE - font.lineHeight * ts) / 2f,
+                            0xFFFFFFFF, ts);
+                }
+            } else {
                 g.fill(bubbleLeft + pad, yTop + pad, bubbleLeft + pad + IMAGE_DRAW_SIZE,
-                        yTop + pad + IMAGE_DRAW_SIZE, 0x4D808080);
-                float ts = PhoneText.scale(0.5f);
-                String compressing = PhoneText.tr("gui.huhutalk.chat.image_compressing");
-                PhoneText.draw(g, font, compressing,
-                        bubbleLeft + pad + (IMAGE_DRAW_SIZE - font.width(compressing) * ts) / 2f,
-                        yTop + pad + (IMAGE_DRAW_SIZE - font.lineHeight * ts) / 2f,
-                        0xFFFFFFFF, ts);
+                        yTop + pad + IMAGE_DRAW_SIZE, 0xFFB0BEC5);
             }
+            // 识图出错：图片左侧标小红感叹号
+            if (m.isError()) {
+                PhoneText.draw(g, font, "!", bubbleLeft - PhoneText.px(8), yTop + PhoneText.px(2),
+                        0xFFFF3333, PhoneText.scale(1.0f));
+            }
+            drawAvatarPlaceholder(g, baseX + phoneW - AVATAR - 2, yTop, true);
         } else {
-            g.fill(bubbleLeft + pad, yTop + pad, bubbleLeft + pad + IMAGE_DRAW_SIZE,
-                    yTop + pad + IMAGE_DRAW_SIZE, 0xFFB0BEC5);
+            // 女仆图片（自拍）：左侧、女仆底色与女仆头像；竖图完整等比缩放，不裁切。
+            bubbleLeft = baseX + AVATAR + MARGIN;
+            PhoneShapes.fillRoundedRect(g, bubbleLeft, yTop, bubbleW, bubbleH, radius, 0xFF525A6E);
+            if (rl != null) {
+                PhoneImages.drawFit(g, rl, bubbleLeft + pad, yTop + pad,
+                        IMAGE_DRAW_SIZE, IMAGE_DRAW_SIZE, d[0], d[1]);
+            } else {
+                g.fill(bubbleLeft + pad, yTop + pad, bubbleLeft + pad + IMAGE_DRAW_SIZE,
+                        yTop + pad + IMAGE_DRAW_SIZE, 0xFFB0BEC5);
+            }
+            if (showAvatar) {
+                drawAvatarPlaceholder(g, baseX + 2, yTop, false);
+            }
         }
-        // 识图出错：图片左侧标小红感叹号
-        if (m.isError()) {
-            PhoneText.draw(g, font, "!", bubbleLeft - PhoneText.px(8), yTop + PhoneText.px(2),
-                    0xFFFF3333, PhoneText.scale(1.0f));
-        }
-        drawAvatarPlaceholder(g, baseX + phoneW - AVATAR - 2, yTop, true);
         if (groupTop) {
             String timeText = formatGameTime(m.gameTime());
             if (!timeText.isEmpty()) {

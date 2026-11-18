@@ -6,6 +6,8 @@ import com.github.tartaricacid.touhoulittlemaid.ai.manager.response.ResponseChat
 import com.github.tartaricacid.touhoulittlemaid.ai.service.llm.LLMMessage;
 import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
 import com.huhutalk.common.SystemText;
+import com.huhutalk.common.PhoneHelper;
+import com.huhutalk.common.StableIdProvider;
 import com.huhutalk.common.voice.VoiceProtocol;
 import com.huhutalk.core.archive.ArchiveException;
 import com.huhutalk.core.archive.ArchiveService;
@@ -13,6 +15,8 @@ import com.huhutalk.core.archive.ArchiveTurnContext;
 import com.huhutalk.core.voice.VoiceMessageService;
 import com.huhutalk.core.voice.VoiceSendIntent;
 import com.huhutalk.network.S2CMaidChatErrorPacket;
+import com.huhutalk.network.S2CMaidChatInfoPacket;
+import com.huhutalk.network.S2CMaidSelfiePacket;
 import com.huhutalk.network.S2CPhoneVoiceMessagePacket;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
@@ -57,6 +61,14 @@ public class HuhuTalkChatCallback extends LLMCallback {
     /** 本回调至多一条语音意图；工具只挂意图，最终成功后才由主线程消费。 */
     private final VoiceSendIntent voiceIntent = new VoiceSendIntent();
     private final AtomicBoolean voiceSubmitted = new AtomicBoolean(false);
+    /**
+     * 女仆自拍意图。默认关闭：只有 {@link MaidChatHandler} 的真实普通手机在线入口
+     * 调用 {@link #enableMaidSelfie()} 后才可挂；系统注入/语音通话保持拒绝。
+     */
+    private boolean maidSelfieEnabled;
+    private boolean maidSelfieAttached;
+    private boolean maidSelfieConsumed;
+    private boolean maidSelfieCancelled;
     /** 本次回复待附带的表情资源路径（空串=无）。由 {@link SendEmoteTool} 调用 {@link #attachEmote} 设置 */
     private String pendingEmote = "";
     /**
@@ -194,6 +206,7 @@ public class HuhuTalkChatCallback extends LLMCallback {
     void abandon() {
         clearPhoneChatActivity();
         voiceIntent.cancel();
+        cancelMaidSelfieIntent();
     }
 
     private static synchronized void markPhoneChatActive(EntityMaid maid) {
@@ -263,6 +276,52 @@ public class HuhuTalkChatCallback extends LLMCallback {
         return voiceIntent.attach(text, instruction);
     }
 
+    /** 工具挂自拍意图的一次性结果。 */
+    public enum SelfieIntentResult {
+        /** 首次挂上；最终成功后才会派发一次。 */
+        ATTACHED,
+        /** 本轮已经挂过，重复调用不重复执行。 */
+        DUPLICATE,
+        /** 当前不是真实普通手机在线聊天轮，或本轮已结束/已取消。 */
+        REJECTED
+    }
+
+    /**
+     * 仅由真实普通手机在线聊天入口显式启用。构造入口保持默认关闭，
+     * 因此系统注入、离线播报与实时语音通话都不会悄悄获得自拍能力。
+     */
+    public synchronized void enableMaidSelfie() {
+        this.maidSelfieEnabled = true;
+    }
+
+    /**
+     * 工具调用只登记意图：不读盘、不访问世界、不发送网络包。
+     * 同轮重复调用返回 {@link SelfieIntentResult#DUPLICATE}，保证只执行一次。
+     */
+    public synchronized SelfieIntentResult attachMaidSelfieIntent() {
+        if (!maidSelfieEnabled || isVoiceCall() || maidSelfieCancelled || maidSelfieConsumed) {
+            return SelfieIntentResult.REJECTED;
+        }
+        if (maidSelfieAttached) {
+            return SelfieIntentResult.DUPLICATE;
+        }
+        maidSelfieAttached = true;
+        return SelfieIntentResult.ATTACHED;
+    }
+
+    /** 最终成功时只取走一次；失败/取消后恒为 false。 */
+    private synchronized boolean consumeMaidSelfieIntent() {
+        if (!maidSelfieAttached || maidSelfieCancelled || maidSelfieConsumed) {
+            return false;
+        }
+        maidSelfieConsumed = true;
+        return true;
+    }
+
+    private synchronized void cancelMaidSelfieIntent() {
+        maidSelfieCancelled = true;
+    }
+
     /** 清掉本回调的引用，避免失败的 quote 尝试沿用旧结果。 */
     public void clearQuote() {
         this.pendingQuote = null;
@@ -329,13 +388,21 @@ public class HuhuTalkChatCallback extends LLMCallback {
             EntityMaid maid = getMaid();
             server.submit(() -> deliverVoice(server, sender, maid, pendingVoice));
         }
+
+        // 女仆自拍意图同样只在最终成功后消费一次，并交回服务端主线程做资格核对与单次请求。
+        if (consumeMaidSelfieIntent() && sender != null && sender.server != null) {
+            MinecraftServer server = sender.server;
+            EntityMaid maid = getMaid();
+            server.submit(() -> requestMaidSelfie(server, sender, maid));
+        }
     }
 
     @Override
     public void onFailure(HttpRequest request, Throwable throwable, int errorCode) {
         clearPhoneChatActivity();
-        // 失败轮次不允许再发送语音；consume 此后恒为 null。
+        // 失败轮次不允许再发送语音或自拍；consume 此后恒为 null/false。
         voiceIntent.cancel();
+        cancelMaidSelfieIntent();
         super.onFailure(request, throwable, errorCode);
         // 失败没有回复可显示，不会再有客户端回执 → 立即关闭窗口，避免动画卡在持机状态
         closePhoneSource();
@@ -361,6 +428,41 @@ public class HuhuTalkChatCallback extends LLMCallback {
         VoiceMessageService.synthesizeMessage(player, stableId, pending.messageId(),
                 pending.text(), pending.instruction(),
                 response -> onVoiceResponse(server, player, maid, pending, response));
+    }
+
+    /**
+     * 服务端主线程：LLM 最终成功后，重新核验连接仍属于原主人、女仆仍存活且归属主人、
+     * 仍佩戴手机、stableId 匹配并与主人同维度，然后向该主人发一次有界拍摄请求。
+     * 任一项失败都不进入聊天失败路径，只用既有手机提示通路告知。
+     */
+    private void requestMaidSelfie(MinecraftServer server, ServerPlayer owner, EntityMaid maid) {
+        if (!server.isSameThread()) {
+            return;
+        }
+        if (owner == null || owner.getServer() != server
+                || server.getPlayerList().getPlayer(owner.getUUID()) != owner
+                || !owner.isAlive()) {
+            LOGGER.info("[HuhuTalk/Selfie] 主人连接已失效，丢弃女仆自拍请求 stableId={}", stableId);
+            return;
+        }
+        boolean eligible = maid != null
+                && maid.isAlive()
+                && !maid.isRemoved()
+                && maid instanceof StableIdProvider provider
+                && stableId.equals(provider.getStableId())
+                && maid.isOwnedBy(owner)
+                && PhoneHelper.hasPhone(maid)
+                && maid.level() == owner.level();
+        if (!eligible) {
+            PacketDistributor.sendToPlayer(owner, new S2CMaidChatInfoPacket(stableId,
+                    SystemText.of("message.huhutalk.chat.selfie_unavailable"), false));
+            LOGGER.info("[HuhuTalk/Selfie] 女仆自拍资格核对失败，未发送请求 stableId={}", stableId);
+            return;
+        }
+        PacketDistributor.sendToPlayer(owner,
+                new S2CMaidSelfiePacket(stableId, maid.getId(), maid.getUUID()));
+        LOGGER.info("[HuhuTalk/Selfie] 已向主人发送女仆自拍请求 stableId={} entityId={}",
+                stableId, maid.getId());
     }
 
     /** 只有持久化 READY 才归档原话并投递独立语音包；ERROR 只发固定可翻译失败提示。 */

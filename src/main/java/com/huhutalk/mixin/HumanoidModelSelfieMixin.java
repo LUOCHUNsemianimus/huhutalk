@@ -36,7 +36,7 @@ public abstract class HumanoidModelSelfieMixin {
     @Inject(method = "setupAnim(Lnet/minecraft/world/entity/LivingEntity;FFFFF)V", at = @At("TAIL"))
     private void huhutalk$selfieArmPose(LivingEntity entity, float limbSwing, float limbSwingAmount,
                                         float ageInTicks, float netHeadYaw, float headPitch, CallbackInfo ci) {
-        if (!SelfieCameraTarget.isRendering()) {
+        if (!SelfieCameraTarget.isPlayerSelfiePass()) {
             return;
         }
         Minecraft mc = Minecraft.getInstance();

@@ -112,6 +112,17 @@ public class VoicePlatformSettingsPage extends VoiceSettingsPageBase {
         }
     }
 
+    /**
+     * 本页展示的“有效默认音色”：已保存的全局默认，空白时回落平台出厂音色。
+     * 不读取输入框的未保存草稿，避免模型展示与已保存通道不一致。
+     */
+    private String effectiveDefaultVoiceId() {
+        if (snapshot != null && !snapshot.defaultVoiceId().isEmpty()) {
+            return snapshot.defaultVoiceId();
+        }
+        return VoiceIds.DEFAULT_VOICE;
+    }
+
     @Override
     public void onClose() {
         keyInput.value("");
@@ -165,6 +176,7 @@ public class VoicePlatformSettingsPage extends VoiceSettingsPageBase {
         int platformTitleY;
         int modelLabelY;
         int modelValueY;
+        int modelHelpY;
         int workspaceLabelY;
         int workspaceY;
         int modeLabelY;
@@ -236,7 +248,9 @@ public class VoicePlatformSettingsPage extends VoiceSettingsPageBase {
         L.modelLabelY = y;
         y += PhoneText.px(LABEL_H);
         L.modelValueY = y;
-        y += lineH + PhoneText.px(GAP);
+        y += lineH + PhoneText.px(2);
+        L.modelHelpY = y;
+        y += lineH * 10 + PhoneText.px(GAP);
         L.workspaceLabelY = y;
         y += PhoneText.px(LABEL_H);
         L.workspaceY = y;
@@ -426,8 +440,15 @@ public class VoicePlatformSettingsPage extends VoiceSettingsPageBase {
                 PhoneText.scale(1.0f));
         drawLabel(g, innerX, originY + scrollY(L.modelLabelY),
                 "gui.huhutalk.voice_settings.platform.model", c.textSecondary());
-        drawWrapped(g, VoiceIds.MODEL, innerX, originY + scrollY(L.modelValueY),
-                innerW, c.textPrimary(), ts);
+        drawWrapped(g, VoiceIds.modelForVoice(effectiveDefaultVoiceId()), innerX,
+                originY + scrollY(L.modelValueY), innerW, c.textPrimary(),
+                PhoneText.scale(0.68f));
+        for (int line = 1; line <= 10; line++) {
+            drawWrapped(g, PhoneText.tr(
+                            "gui.huhutalk.voice_settings.platform.model.help." + line),
+                    innerX, originY + scrollY(L.modelHelpY + (line - 1) * lineH),
+                    innerW, c.textMuted(), PhoneText.scale(0.68f));
+        }
         drawLabel(g, innerX, originY + scrollY(L.workspaceLabelY),
                 "gui.huhutalk.voice_settings.platform.workspace", c.textSecondary());
         drawLabel(g, innerX, originY + scrollY(L.modeLabelY),

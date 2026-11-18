@@ -3,6 +3,8 @@ package com.huhutalk.mixin;
 import com.github.tartaricacid.touhoulittlemaid.client.renderer.entity.geckolayer.GeckoLayerMaidHeld;
 import com.github.tartaricacid.touhoulittlemaid.geckolib3.geo.animated.ILocationModel;
 import com.huhutalk.client.render.PhoneInHandLayer;
+import com.huhutalk.client.render.VideoCallView;
+import com.huhutalk.init.HuhuTalkItems;
 import com.mojang.blaze3d.vertex.PoseStack;
 import net.minecraft.client.renderer.MultiBufferSource;
 import net.minecraft.world.entity.HumanoidArm;
@@ -54,7 +56,9 @@ public abstract class GeckoLayerMaidHeldMixin {
             ItemDisplayContext displayContext, HumanoidArm arm,
             PoseStack poseStack, MultiBufferSource bufferSource, int packedLight,
             CallbackInfo ci) {
-        if (arm == HumanoidArm.RIGHT && PhoneInHandLayer.isUsingPhone(mob)) {
+        if ((arm == HumanoidArm.RIGHT && PhoneInHandLayer.isUsingPhone(mob))
+                || (VideoCallView.isMaidCamera(mob) && (itemStack.is(HuhuTalkItems.PHONE_SMART.get())
+                        || itemStack.is(HuhuTalkItems.PHONE_WATCH.get())))) {
             ci.cancel();
         }
     }

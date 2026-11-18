@@ -21,7 +21,9 @@ import net.minecraft.client.renderer.PostChain;
 import net.minecraft.client.renderer.texture.AbstractTexture;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.packs.resources.ResourceManager;
+import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.phys.HitResult;
 import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.SubscribeEvent;
@@ -118,8 +120,14 @@ public final class SelfieCameraTarget {
 
     /** 自拍固定 FOV（度） */
     private static final double SELFIE_FOV = 70.0D;
+    /** 女仆视频日常广角：约 88° 竖向自然透视，只用于视频通话支路。 */
+    private static final double MAID_VIDEO_FOV = 88.0D;
     /** 相机到玩家的距离（格），原版碰撞裁剪会在此基础上继续收短 */
     private static final float SELFIE_CAMERA_DISTANCE = 1.35F;
+    /** 女仆自拍距离上限；低于玩家距离时仍按玩家距离，避免贴脸 */
+    private static final float MAID_SELFIE_MAX_DISTANCE = 2.6F;
+    /** 女仆身高到相机距离的换算系数；玩家 1.8 格高正好得到 1.35 格 */
+    private static final float MAID_SELFIE_DISTANCE_PER_HEIGHT = 0.75F;
     /** 30fps 节流：两次出图的最小间隔（毫秒）。有拍照请求时跳过节流 */
     private static final long MIN_FRAME_INTERVAL_MS = 33L;
 
@@ -147,6 +155,8 @@ public final class SelfieCameraTarget {
     /** 重入守卫：自拍 pass 期间为 true，Mixin 全部据此判断（渲染线程写/读） */
     private static volatile boolean rendering;
     private static volatile Consumer<byte[]> pendingCapture;
+    /** 本次女仆 pass 的取景实体；只在 {@link #renderSelfie} 内非空，结束前务必清空。 */
+    private static volatile Entity passSubject;
     private static long lastRenderAt;
     /** 上次出图所属的 level，用于检测切世界；首次为 null 时只登记、不算切世界 */
     private static Object lastLevel;
@@ -159,6 +169,24 @@ public final class SelfieCameraTarget {
     /** 自拍 pass 是否正在执行。所有相关 Mixin 的唯一判据。 */
     public static boolean isRendering() {
         return rendering;
+    }
+
+    /**
+     * 当前是否正在渲染<b>本地玩家</b>的自拍 pass。玩家专用的手臂姿势/隐藏手机 mixin
+     * 必须用它判断，不能只看 {@link #isRendering()}，否则女仆自拍里也会改到本地玩家。
+     */
+    public static boolean isPlayerSelfiePass() {
+        return rendering && passSubject == null;
+    }
+
+    /** 女仆 pass 的取景实体；玩家 pass 或空闲时为 null。供 {@code CameraSelfieMixin} 替换实体实参。 */
+    public static Entity selfiePassSubject() {
+        return passSubject;
+    }
+
+    /** 是否还有未兑现的玩家快门请求（女仆出图不消费它）。 */
+    public static boolean hasPendingCapture() {
+        return pendingCapture != null;
     }
 
     /**
@@ -242,9 +270,13 @@ public final class SelfieCameraTarget {
             return; // 重入守卫
         }
         if (!active || failed) {
+            // 玩家预览未启用或已失败：不渲染、以 null 兑现未完成请求。
+            // 女仆自拍不走这里（见 captureSubjectNow），因此不会绕过这个玩家守卫。
             failPending();
             return;
         }
+        final Consumer<byte[]> callback = pendingCapture;
+        final boolean capturing = callback != null;
         Minecraft mc = Minecraft.getInstance();
         if (mc == null || mc.level == null || mc.player == null
                 || mc.gameRenderer == null || mc.levelRenderer == null) {
@@ -282,8 +314,6 @@ public final class SelfieCameraTarget {
             lastRenderAt = 0L;
         }
 
-        final Consumer<byte[]> callback = pendingCapture;
-        final boolean capturing = callback != null;
         long now = System.currentTimeMillis();
         if (!capturing && now - lastRenderAt < MIN_FRAME_INTERVAL_MS) {
             return;
@@ -301,7 +331,7 @@ public final class SelfieCameraTarget {
 
         byte[] png = null;
         try {
-            renderSelfie(mc, deltaTracker);
+            renderSelfie(mc, deltaTracker, null);
             hasRendered = true;
             if (capturing) {
                 png = capturePng();
@@ -313,7 +343,7 @@ public final class SelfieCameraTarget {
             LOGGER.warn("[HuhuTalk/Selfie] 自拍渲染失败，自拍取景已停用", e);
         }
 
-        if (capturing) {
+        if (callback != null && pendingCapture == callback) {
             pendingCapture = null;
             deliver(callback, png);
         }
@@ -329,6 +359,70 @@ public final class SelfieCameraTarget {
         pendingCapture = callback;
         if (old != null && old != callback) {
             deliver(old, null);
+        }
+    }
+
+    /**
+     * 立即用指定实体作为取景主体拍一张 PNG（未镜像、正常方向）；失败返回 {@code null}。
+     * <p>
+     * 这是女仆自拍的唯一入口。调用方已在 {@code RenderFrame.Pre} 同步完成请求登记，
+     * 因此这里直接复用 {@link #ensureTarget}/{@link #renderSelfie}/{@link #capturePng}
+     * 出图，<b>不再经过玩家 {@link #pendingCapture}</b>，也不更新玩家预览的
+     * {@code failed/hasRendered/lastRenderAt}。玩家前摄必须未活跃（由调用方先拒绝），
+     * 且不打开前摄取景、不改玩家 FOV/F5/实体旋转、不调用 {@code Minecraft.setCameraEntity}。
+     * 渲染或截图失败只返回 {@code null}，不污染下一帧玩家自拍状态。
+     */
+    public static byte[] captureSubjectNow(Entity subject, DeltaTracker deltaTracker) {
+        if (subject == null || rendering || active) {
+            return null;
+        }
+        Minecraft mc = Minecraft.getInstance();
+        if (mc == null || mc.level == null || mc.player == null
+                || mc.gameRenderer == null || mc.levelRenderer == null || mc.noRender) {
+            return null;
+        }
+        if (mc.getCameraEntity() != mc.player) {
+            // 与玩家自拍同一约束：pass 内不改 cameraEntity，等主视角合法时再拍。
+            return null;
+        }
+        Window window = mc.getWindow();
+        if (window == null || window.getWidth() <= 0 || window.getHeight() <= 0) {
+            return null;
+        }
+        if (lastLevel == null) {
+            lastLevel = mc.level;
+        } else if (mc.level != lastLevel) {
+            // 世界已切换：释放旧世界离屏资源，绝不把旧画面当新照片。
+            lastLevel = mc.level;
+            destroyTargets();
+        }
+        try {
+            ensureTarget(mc);
+        } catch (Exception e) {
+            LOGGER.warn("[HuhuTalk/Selfie] 女仆自拍离屏靶创建失败", e);
+            return null;
+        }
+        try {
+            renderSelfie(mc, deltaTracker, subject);
+            return capturePng();
+        } catch (Error error) {
+            throw error; // 不吞致命 Error；renderSelfie 的 finally 仍会恢复状态
+        } catch (Exception e) {
+            LOGGER.warn("[HuhuTalk/Selfie] 女仆自拍渲染/截图失败", e);
+            return null;
+        }
+    }
+
+    /** 视频直接绘制到调用方的靶，不经截图或玩家相册。 */
+    static void renderVideoFrame(TextureTarget output, Entity subject, DeltaTracker deltaTracker) {
+        Minecraft mc = Minecraft.getInstance();
+        configureShaderCrop(mc);
+        try {
+            renderSelfie(mc, deltaTracker, subject == mc.player ? null : subject, output);
+        } finally {
+            shaderPathActive = false;
+            shaderProjectionScaleX = 1.0F;
+            shaderProjectionScaleY = 1.0F;
         }
     }
 
@@ -379,6 +473,7 @@ public final class SelfieCameraTarget {
         failPending();
         active = false;
         rendering = false;
+        passSubject = null;
         lastLevel = null;
         failed = false;
         hasRendered = false;
@@ -397,15 +492,36 @@ public final class SelfieCameraTarget {
     @SubscribeEvent
     public static void onComputeFov(ViewportEvent.ComputeFov event) {
         if (rendering) {
-            event.setFOV(SELFIE_FOV);
+            // 手部相机有效时用女仆视频日常广角；挂点不可用则回退到原来的安全镜头/FOV。
+            boolean maidVideo = VideoCallView.isMaidCamera(passSubject)
+                    && MaidVideoCamera.cameraPose(passSubject) != null;
+            event.setFOV(maidVideo ? MAID_VIDEO_FOV : SELFIE_FOV);
         }
     }
 
-    /** 相机距玩家收到约 1.35 格（随后仍会经过原版碰撞裁剪） */
+    /** 相机距玩家收到约 1.35 格（随后仍会经过原版碰撞裁剪）；女仆 pass 按真实身高放宽距离 */
     @SubscribeEvent
     public static void onDetachedCameraDistance(CalculateDetachedCameraDistanceEvent event) {
         if (rendering) {
-            event.setDistance(SELFIE_CAMERA_DISTANCE);
+            Entity subject = passSubject;
+            if (subject != null) {
+                float distance = Math.max(SELFIE_CAMERA_DISTANCE,
+                        subject.getBbHeight() * MAID_SELFIE_DISTANCE_PER_HEIGHT);
+                event.setDistance(Math.min(MAID_SELFIE_MAX_DISTANCE, distance));
+            } else {
+                event.setDistance(SELFIE_CAMERA_DISTANCE);
+            }
+        }
+    }
+
+    @SubscribeEvent
+    public static void onVideoCameraAngles(ViewportEvent.ComputeCameraAngles event) {
+        // 手部相机有效时 Camera.setup TAIL 已写入真实取景 yaw/pitch，此处不能再改回身体朝向；
+        // 仅在探针不可用、走旧安全镜头时才做身体朝向修正。
+        if (passSubject instanceof LivingEntity subject && VideoCallView.isMaidCamera(subject)
+                && MaidVideoCamera.cameraPose(subject) == null) {
+            event.setYaw(Mth.rotLerp((float) event.getPartialTick(), subject.yBodyRotO, subject.yBodyRot));
+            event.setPitch(0.0F);
         }
     }
 
@@ -429,6 +545,10 @@ public final class SelfieCameraTarget {
             textureLocation = path;
         }
 
+        configureShaderCrop(mc);
+    }
+
+    private static void configureShaderCrop(Minecraft mc) {
         final RenderTarget main = mc.getMainRenderTarget();
         // 极小窗口保画质回退：宽或高低于照片像素数时不走裁切放大，仍用 400x600 独立渲染；
         // 这不是全场景性能保证。先做便宜的尺寸判断，再查询 Iris API。
@@ -502,8 +622,17 @@ public final class SelfieCameraTarget {
      * 普通路径不缩放。
      */
     public static Matrix4f buildProjection(float fovDegrees, float depthFar) {
+        // 仅活跃女仆视频且手部位姿有效时使用手部镜头近裁剪面；玩家自拍、普通拍照和
+        // 探针回退都保持 0.05F，不改变原有安全镜头的裁剪行为。
+        float nearPlane = 0.05F;
+        if (VideoCallView.isMaidCamera(passSubject)) {
+            MaidVideoCamera.Pose cameraPose = MaidVideoCamera.cameraPose(passSubject);
+            if (cameraPose != null) {
+                nearPlane = cameraPose.nearPlane();
+            }
+        }
         Matrix4f matrix = new Matrix4f().perspective(
-                (float) Math.toRadians(fovDegrees), ASPECT, 0.05F, depthFar);
+                (float) Math.toRadians(fovDegrees), ASPECT, nearPlane, depthFar);
         if (shaderPathActive) {
             matrix.m00(matrix.m00() * shaderProjectionScaleX);
             matrix.m11(matrix.m11() * shaderProjectionScaleY);
@@ -511,10 +640,13 @@ public final class SelfieCameraTarget {
         return matrix;
     }
 
-    private static void renderSelfie(Minecraft mc, DeltaTracker deltaTracker) {
+    private static void renderSelfie(Minecraft mc, DeltaTracker deltaTracker, Entity subject) {
+        renderSelfie(mc, deltaTracker, subject, fbo);
+    }
+
+    private static void renderSelfie(Minecraft mc, DeltaTracker deltaTracker, Entity subject, TextureTarget output) {
         final GameRenderer gameRenderer = mc.gameRenderer;
         final LevelRenderer levelRenderer = mc.levelRenderer;
-        final TextureTarget output = fbo;
         final RenderTarget oldMain = mc.getMainRenderTarget();
         // 光影生效时直接借用真实主靶（不替换其身份、不 resize），否则仍渲染到 400x600 输出靶
         final boolean cropped = shaderPathActive;
@@ -547,6 +679,8 @@ public final class SelfieCameraTarget {
         rendering = true;
         boolean pushedModelView = false;
         try {
+            // 女仆 pass 只把 Camera.setup 的实体实参换成女仆；恢复前必须清空，避免用女仆主体重建主相机。
+            passSubject = subject;
             // Fabulous 三重隔离：链 / 描边链 / 5 个临时靶全部置空 + useShaderTransparency() 返回 false。
             // 这些 PostChain 在创建时就绑定了"当时的主渲染靶"，不隔离会把结果写回原主画面。
             lr.huhutalk$setTransparencyChain(null);
@@ -594,6 +728,8 @@ public final class SelfieCameraTarget {
                 modelView.popMatrix();
                 RenderSystem.applyModelViewMatrix();
             }
+            // 主体与 rendering 同时清除：此后任何 mixin 都不会再把旧女仆当成 pass 主体。
+            passSubject = null;
             rendering = false;
 
             // ① 先恢复主靶：任何可能触发 PostChain 加载/绑定的操作都必须发生在主靶恢复之后，
@@ -636,7 +772,8 @@ public final class SelfieCameraTarget {
 
             // ⑦ 主相机恢复放最后（只写相机字段 + 派发事件，不加载 postEffect）：
             //    UI / 其他事件在同帧后面会立刻读相机，不能等到主 pass 再 setup。
-            //    此时 rendering 已为 false，CameraSelfieMixin 不会再强制；实体用 mc.player（全程未改）。
+            //    此时 rendering 已为 false 且 pass 主体已在 finally 开头清空，
+            //    CameraSelfieMixin 不会再强制；用真实主相机实体恢复，绝不能把女仆留给主相机。
             Camera camera = gameRenderer.getMainCamera();
             if (camera != null && mc.level != null) {
                 var cameraType = mc.options.getCameraType();
@@ -721,7 +858,7 @@ public final class SelfieCameraTarget {
 
     // ==================== 请求 / 失败处理 ====================
 
-    /** 以 null 兑现未完成的请求（只兑现一次，绝不重试/死循环） */
+    /** 以 null 兑现未完成的玩家快门请求（只兑现一次，绝不重试/死循环） */
     private static void failPending() {
         Consumer<byte[]> callback = pendingCapture;
         if (callback != null) {

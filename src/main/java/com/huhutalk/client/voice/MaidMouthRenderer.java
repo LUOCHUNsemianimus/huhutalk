@@ -5,6 +5,8 @@ import com.github.tartaricacid.touhoulittlemaid.client.model.bedrock.BedrockMode
 import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
 import com.github.tartaricacid.touhoulittlemaid.geckolib3.geo.animated.AnimatedGeoBone;
 import com.github.tartaricacid.touhoulittlemaid.geckolib3.geo.animated.AnimatedGeoModel;
+import com.github.tartaricacid.touhoulittlemaid.geckolib3.core.snapshot.BoneSnapshot;
+import com.huhutalk.client.render.VideoCallView;
 import com.huhutalk.common.StableIdProvider;
 import com.huhutalk.common.voice.LipSyncController.MouthPose;
 import com.huhutalk.common.voice.MouthPoseSelector;
@@ -12,6 +14,7 @@ import com.huhutalk.common.voice.MouthPoseSelector;
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 
@@ -25,17 +28,34 @@ import java.util.Optional;
  */
 public final class MaidMouthRenderer {
 
-    private static final ThreadLocal<Deque<MouthPoseSelector.Frame>> FRAMES =
+    private static final ThreadLocal<Deque<Scope>> FRAMES =
             ThreadLocal.withInitial(ArrayDeque::new);
+
+    /** 视频 pass 中按模型调整嘴叶本地 Z，避免部分几何仍埋在脸部。 */
+    private static final String WINE_FOX_SAINT = "geckolib:winefox_saint";
+    private static final String WINE_FOX_MINI = "geckolib:winefox_mini";
+    private static final String WINE_FOX_MATURED = "geckolib:winefox_matured";
+    /** 小小酒狐嘴叶在视频 pass 中抬高的模型单位，避免袖口遮挡。 */
+    private static final float MINI_MOUTH_Y_OFFSET = 0.35F;
 
     private MaidMouthRenderer() {
     }
 
     /** 在完整 render 外层创建恢复 scope；必须 try/finally 或 try-with-resources 关闭。 */
     public static Scope openScope() {
-        MouthPoseSelector.Frame frame = new MouthPoseSelector.Frame();
-        FRAMES.get().push(frame);
-        return new Scope(frame);
+        Scope scope = new Scope();
+        FRAMES.get().push(scope);
+        return scope;
+    }
+
+    /** Registers a temporary model change in the current entity render scope. */
+    public static boolean restoreAfterRender(Runnable restore) {
+        Scope scope = FRAMES.get().peek();
+        if (scope == null) {
+            return false;
+        }
+        scope.restores.push(restore);
+        return true;
     }
 
     /**
@@ -51,13 +71,84 @@ public final class MaidMouthRenderer {
         if (pose.isEmpty()) {
             return;
         }
+        String modelId = VideoCallView.isMaidCamera(maid) ? maid.getModelId() : null;
         Map<String, MouthPoseSelector.BoneVisibility> bones = new HashMap<>();
         for (Map.Entry<String, AnimatedGeoBone> entry : model.bones().entrySet()) {
-            if (MouthPoseSelector.isMouthBone(entry.getKey())) {
+            if (MouthPoseSelector.isMouthBone(entry.getKey())
+                    || MouthPoseSelector.isModelMouthBone(modelId, entry.getKey())) {
+                applyMouthDepth(modelId, entry.getKey(), entry.getValue());
                 bones.put(entry.getKey(), new GeckoBone(entry.getValue()));
             }
         }
-        frame.applyCubes(bones, pose.get());
+        frame.applyCubesForModel(bones, pose.get(), modelId);
+    }
+
+    /**
+     * 只在三模型视频 pass 中按嘴叶名临时调整本地 Y/Z；返回 null 的叶保持原位置。
+     * RenderUtils 把 positionZ 正向加到网格，负值把几何送到模型脸前；小小酒狐另加
+     * 固定 Y 抬高，同一 restore 一起恢复。
+     */
+    private static void applyMouthDepth(String modelId, String boneName, AnimatedGeoBone bone) {
+        if (modelId == null || boneName == null || bone == null) {
+            return;
+        }
+        String id = modelId.trim();
+        String boneKey = boneName.trim().toLowerCase(Locale.ROOT);
+        Float depth = mouthDepth(id, boneKey);
+        if (depth == null) {
+            return;
+        }
+        float yOffset = mouthYOffset(id, boneKey);
+        float previousZ = bone.getPositionZ();
+        float previousY = bone.getPositionY();
+        if (previousZ == depth && yOffset == 0.0F) {
+            return;
+        }
+        float targetY = previousY + yOffset;
+        if (restoreAfterRender(() -> {
+            bone.setPositionZ(previousZ);
+            bone.setPositionY(previousY);
+        })) {
+            bone.setPositionZ(depth);
+            if (yOffset != 0.0F) {
+                bone.setPositionY(targetY);
+            }
+        }
+    }
+
+    private static Float mouthDepth(String modelId, String boneName) {
+        if (WINE_FOX_MINI.equals(modelId)) {
+            return switch (boneName) {
+                case "w", "daov", "ww" -> -1.16F;
+                case "v" -> -0.16F;
+                default -> null;
+            };
+        }
+        if (WINE_FOX_MATURED.equals(modelId)) {
+            return switch (boneName) {
+                case "xiao" -> -1.86F;
+                case "weixiao", "jingya" -> -0.9F;
+                default -> null;
+            };
+        }
+        if (WINE_FOX_SAINT.equals(modelId)) {
+            return switch (boneName) {
+                case "weixiao", "xiao", "jingya" -> -0.95F;
+                default -> null;
+            };
+        }
+        return null;
+    }
+
+    /** 只有小小酒狐的候选嘴叶需要抬高；其他模型维持原 Y。 */
+    private static float mouthYOffset(String modelId, String boneName) {
+        if (!WINE_FOX_MINI.equals(modelId)) {
+            return 0.0F;
+        }
+        return switch (boneName) {
+            case "w", "v", "daov", "ww" -> MINI_MOUTH_Y_OFFSET;
+            default -> 0.0F;
+        };
     }
 
     /**
@@ -94,17 +185,17 @@ public final class MaidMouthRenderer {
     }
 
     private static MouthPoseSelector.Frame currentFrame() {
-        return FRAMES.get().peek();
+        Scope scope = FRAMES.get().peek();
+        return scope == null ? null : scope.frame;
     }
 
     /** 渲染入口持有的恢复句柄。 */
     public static final class Scope implements AutoCloseable {
-        private final MouthPoseSelector.Frame frame;
+        private final MouthPoseSelector.Frame frame = new MouthPoseSelector.Frame();
+        private final Deque<Runnable> restores = new ArrayDeque<>();
         private boolean closed;
 
-        private Scope(MouthPoseSelector.Frame frame) {
-            this.frame = frame;
-        }
+        private Scope() {}
 
         @Override
         public void close() {
@@ -112,11 +203,17 @@ public final class MaidMouthRenderer {
                 return;
             }
             closed = true;
-            Deque<MouthPoseSelector.Frame> frames = FRAMES.get();
+            Deque<Scope> frames = FRAMES.get();
             try {
-                frame.close();
+                try {
+                    frame.close();
+                } finally {
+                    while (!restores.isEmpty()) {
+                        restores.pop().run();
+                    }
+                }
             } finally {
-                frames.remove(frame);
+                frames.remove(this);
                 if (frames.isEmpty()) {
                     FRAMES.remove();
                 }
@@ -125,7 +222,7 @@ public final class MaidMouthRenderer {
     }
 
     private record GeckoBone(AnimatedGeoBone bone)
-            implements MouthPoseSelector.BoneVisibility {
+            implements MouthPoseSelector.ScalableBone {
         @Override
         public boolean isVisible() {
             return !bone.isHidden();
@@ -149,6 +246,22 @@ public final class MaidMouthRenderer {
         @Override
         public void setCubesHidden(boolean hidden) {
             bone.setCubesHidden(hidden);
+        }
+
+        @Override
+        public AutoCloseable resetScaleToInitial() {
+            float x = bone.getScaleX();
+            float y = bone.getScaleY();
+            float z = bone.getScaleZ();
+            BoneSnapshot initial = bone.getInitialSnapshot();
+            bone.setScaleX(initial.scaleValueX);
+            bone.setScaleY(initial.scaleValueY);
+            bone.setScaleZ(initial.scaleValueZ);
+            return () -> {
+                bone.setScaleX(x);
+                bone.setScaleY(y);
+                bone.setScaleZ(z);
+            };
         }
     }
 

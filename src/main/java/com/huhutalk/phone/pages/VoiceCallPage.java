@@ -43,7 +43,7 @@ public final class VoiceCallPage extends PhonePage {
     private boolean avatarTried;
 
     private enum Action {
-        DIAL, REDIAL, HANGUP, MUTE, UNMUTE, INTERRUPT, RETURN
+        DIAL, REDIAL, HANGUP, MUTE, UNMUTE, INTERRUPT, RETURN, VIDEO
     }
 
     private record Button(Action action, int x, int y, int w, int h) {
@@ -120,6 +120,10 @@ public final class VoiceCallPage extends PhonePage {
                     y, btnW, PhoneText.px(BTN_H)));
         }
         y += PhoneText.px(BTN_H) + GAP;
+        if (!isOtherCall(snapshot)) {
+            L.buttons.add(new Button(Action.VIDEO, PhoneText.px(OUTER), y, innerW, PhoneText.px(BTN_H)));
+            y += PhoneText.px(BTN_H) + GAP;
+        }
 
         L.transcriptTitleY = y;
         y += lineH + PhoneText.px(3);
@@ -266,6 +270,7 @@ public final class VoiceCallPage extends PhonePage {
             case UNMUTE -> PhoneText.tr("gui.huhutalk.call.unmute");
             case INTERRUPT -> PhoneText.tr("gui.huhutalk.call.interrupt");
             case RETURN -> PhoneText.tr("gui.huhutalk.call.return_to_call");
+            case VIDEO -> PhoneText.tr("gui.huhutalk.call.video.subtitle");
         };
     }
 
@@ -300,6 +305,7 @@ public final class VoiceCallPage extends PhonePage {
                 case MUTE -> VoiceCallClient.mute(true);
                 case UNMUTE -> VoiceCallClient.mute(false);
                 case INTERRUPT -> VoiceCallClient.interrupt();
+                case VIDEO -> PhoneOverlay.pushPage(new VideoCallPage(stableId, maidName));
                 case RETURN -> PhoneOverlay.pushPage(new VoiceCallPage(snapshot.maidId(),
                         snapshot.displayName()));
             }

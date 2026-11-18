@@ -253,7 +253,14 @@ public class SettingsPage extends PhonePage {
         out.add(new Section("gui.huhutalk.phone_settings.section.message", List.of(
                 row("gui.huhutalk.phone_settings.row.dnd", dndSwitch),
                 row("gui.huhutalk.phone_settings.row.whisper", whisperSwitch),
-                row("gui.huhutalk.phone_settings.row.immersive", immersiveSwitch))));
+                row("gui.huhutalk.phone_settings.row.immersive", immersiveSwitch),
+                row(() -> PhoneText.tr("gui.huhutalk.call.video.setting", PhoneText.tr(
+                                HuhuTalkClientSettings.isRealisticVideoCall()
+                                        ? "gui.huhutalk.call.video.realistic"
+                                        : "gui.huhutalk.call.video.performance")),
+                        new CapsuleButton("gui.huhutalk.phone_settings.button.switch",
+                                () -> HuhuTalkClientSettings.setRealisticVideoCall(
+                                        !HuhuTalkClientSettings.isRealisticVideoCall()))))));
 
         out.add(new Section("gui.huhutalk.phone_settings.section.rescue", List.of(
                 row("gui.huhutalk.phone_settings.row.potion_rescue", potionRescueSwitch),

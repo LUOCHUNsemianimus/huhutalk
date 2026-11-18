@@ -286,11 +286,23 @@ public final class QwenTtsClient {
         }
         final String validatedText;
         final String validatedInstruction;
+        final String model;
         final BailianVoiceCredentials credentials;
         try {
-            validatedText = validateText(text);
-            // 最终 HTTP 指令允许默认+当轮组合超过单字段 500，上限 1100。
-            validatedInstruction = VoiceExpression.normalizeSynthesisInstruction(instruction);
+            model = VoiceIds.modelForVoice(validatedVoice);
+            if (VoiceIds.COSYVOICE_MODEL.equals(model)) {
+                // CosyVoice 不识别 Qwen 内联标签：只删已知标签后沿用同一文本校验；
+                // 未知括号保留。转换只作用在本次请求，不回写调用方文本或存档。
+                validatedText = validateText(VoiceExpression.stripQwenTags(text));
+                // 最终 HTTP 指令允许默认+当轮组合超过单字段 500，上限 1100；
+                // 发给 CosyVoice 前再按 code point 与保守权重截断。
+                validatedInstruction = VoiceExpression.limitCosyInstruction(
+                        VoiceExpression.normalizeSynthesisInstruction(instruction));
+            } else {
+                validatedText = validateText(text);
+                // 最终 HTTP 指令允许默认+当轮组合超过单字段 500，上限 1100。
+                validatedInstruction = VoiceExpression.normalizeSynthesisInstruction(instruction);
+            }
             credentials = resolveCredentials();
         } catch (VoiceException exception) {
             return CompletableFuture.failedFuture(sanitize(exception));
@@ -300,8 +312,8 @@ public final class QwenTtsClient {
         }
         return executeRequest("voice synthesis exceeded total budget",
                 "voice synthesis was cancelled",
-                state -> performSynthesis(validatedText, validatedVoice, validatedInstruction,
-                        credentials, state));
+                state -> performSynthesis(validatedText, validatedVoice, model,
+                        validatedInstruction, credentials, state));
     }
 
     /**
@@ -416,10 +428,10 @@ public final class QwenTtsClient {
     }
 
     private CompletableFuture<VoiceSynthesis> performSynthesis(
-            String text, String voiceId, String instruction, BailianVoiceCredentials credentials,
-            RequestState state) {
+            String text, String voiceId, String model, String instruction,
+            BailianVoiceCredentials credentials, RequestState state) {
         JsonObject body = new JsonObject();
-        body.addProperty("model", MODEL);
+        body.addProperty("model", model);
         JsonObject input = new JsonObject();
         input.addProperty("text", text);
         input.addProperty("voice", voiceId);

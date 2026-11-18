@@ -6,6 +6,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.EnumMap;
+import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -28,8 +29,13 @@ import java.util.Set;
  */
 public final class MouthPoseSelector {
 
+    private static final String WINE_FOX_SAINT = "geckolib:winefox_saint";
+    private static final String WINE_FOX_MINI = "geckolib:winefox_mini";
+    private static final String WINE_FOX_MATURED = "geckolib:winefox_matured";
+
     private static final Map<MouthPose, List<String>> ALIASES;
     private static final Map<String, MouthPose> BY_ALIAS;
+    private static final Map<String, ModelMouth> MODEL_MOUTHS;
 
     static {
         Map<MouthPose, List<String>> aliases = new EnumMap<>(MouthPose.class);
@@ -49,6 +55,31 @@ public final class MouthPoseSelector {
         }
         ALIASES = Collections.unmodifiableMap(frozen);
         BY_ALIAS = Collections.unmodifiableMap(lookup);
+        MODEL_MOUTHS = createModelMouths();
+    }
+
+    private static Map<String, ModelMouth> createModelMouths() {
+        Map<MouthPose, String> fox = new EnumMap<>(MouthPose.class);
+        fox.put(MouthPose.REST_CHILL, "weixiao");
+        fox.put(MouthPose.SOFT_SMILE2, "weixiao");
+        fox.put(MouthPose.OPEN_SMILE1, "xiao");
+        fox.put(MouthPose.WIDE_SURPRISE, "jingya");
+        Map<MouthPose, String> frozenFox = Collections.unmodifiableMap(fox);
+
+        Map<MouthPose, String> mini = new EnumMap<>(MouthPose.class);
+        mini.put(MouthPose.REST_CHILL, "w");
+        mini.put(MouthPose.SOFT_SMILE2, "v");
+        mini.put(MouthPose.OPEN_SMILE1, "daov");
+        mini.put(MouthPose.WIDE_SURPRISE, "ww");
+
+        Map<String, ModelMouth> models = new HashMap<>();
+        models.put(WINE_FOX_SAINT, new ModelMouth(frozenFox,
+                List.of("weixiao", "xiao", "jingya", "kongju", "yinchang"), false));
+        models.put(WINE_FOX_MATURED, new ModelMouth(frozenFox,
+                List.of("weixiao", "xiao", "jingya", "kongju", "mao_zui_xiao"), false));
+        models.put(WINE_FOX_MINI, new ModelMouth(Collections.unmodifiableMap(mini),
+                List.of("w", "v", "daov", "ww", "LIUKOUSHUI"), true));
+        return Collections.unmodifiableMap(models);
     }
 
     private MouthPoseSelector() {
@@ -64,6 +95,15 @@ public final class MouthPoseSelector {
 
     public static boolean isMouthBone(String boneName) {
         return poseForBoneName(boneName) != null;
+    }
+
+    /** 该骨骼是否是登记模型专属映射中的嘴叶；未知模型恒为 false。 */
+    public static boolean isModelMouthBone(String modelId, String boneName) {
+        if (modelId == null || boneName == null) {
+            return false;
+        }
+        ModelMouth mapping = MODEL_MOUTHS.get(modelId.trim());
+        return mapping != null && mapping.containsNormalized(normalize(boneName));
     }
 
     /** 某个口型的全部可识别别名（小写、不可变）。 */
@@ -110,6 +150,46 @@ public final class MouthPoseSelector {
                 chosen != desired);
     }
 
+    /**
+     * 只在明确视频模型 ID 下使用的嘴叶映射。未登记模型返回 null，由调用方继续走原有
+     * 通用别名逻辑；不会把 {@code w}/{@code v}/{@code xiao} 等短名注册成全局别名。
+     */
+    public static <T> Selection<T> selectForModel(Map<String, T> bones, MouthPose desired,
+                                                  String modelId) {
+        ModelMouth mapping = modelId == null ? null : MODEL_MOUTHS.get(modelId.trim());
+        if (mapping == null || bones == null || bones.isEmpty() || desired == null) {
+            return null;
+        }
+        Map<String, Entry<T>> byName = new HashMap<>();
+        List<Entry<T>> controlled = new ArrayList<>();
+        for (Map.Entry<String, T> bone : bones.entrySet()) {
+            if (bone.getValue() == null) {
+                continue;
+            }
+            String name = normalize(bone.getKey());
+            if (!mapping.containsNormalized(name)) {
+                continue;
+            }
+            Entry<T> entry = new Entry<>(bone.getKey(), desired, bone.getValue());
+            byName.put(name, entry);
+            controlled.add(entry);
+        }
+        if (controlled.isEmpty()) {
+            return null;
+        }
+        controlled.sort(Comparator
+                .comparingInt((Entry<T> entry) -> mapping.normalizedIndex(normalize(entry.boneName())))
+                .thenComparing(entry -> normalize(entry.boneName())));
+        Entry<T> target = byName.get(normalize(mapping.targets().get(desired)));
+        boolean fallback = false;
+        if (target == null) {
+            // 模型缺少该档嘴叶时保持有源可见，选映射表里第一个实际存在的候选。
+            target = controlled.get(0);
+            fallback = true;
+        }
+        return new Selection<>(desired, desired, target, List.copyOf(controlled), fallback);
+    }
+
     private static MouthPose nearestPose(Set<MouthPose> available, MouthPose desired) {
         MouthPose best = null;
         int bestDistance = Integer.MAX_VALUE;
@@ -137,6 +217,27 @@ public final class MouthPoseSelector {
                                List<Entry<T>> matches, boolean fallback) {
     }
 
+    private record ModelMouth(Map<MouthPose, String> targets, List<String> bones,
+                              boolean resetTargetScale) {
+        boolean containsNormalized(String name) {
+            for (String bone : bones) {
+                if (normalize(bone).equals(name)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        int normalizedIndex(String name) {
+            for (int i = 0; i < bones.size(); i++) {
+                if (normalize(bones.get(i)).equals(name)) {
+                    return i;
+                }
+            }
+            return Integer.MAX_VALUE;
+        }
+    }
+
     /** 渲染层对骨骼可见状态的统一抽象。 */
     public interface BoneVisibility {
         boolean isVisible();
@@ -148,6 +249,14 @@ public final class MouthPoseSelector {
         void setHidden(boolean hidden, boolean childBonesHidden);
 
         void setCubesHidden(boolean hidden);
+    }
+
+    /**
+     * 可选能力：个别模型动画会把候选嘴叶 scale 到 0。只有实际选中的目标才恢复其
+     * 初始 scale，返回的句柄在帧结束时写回原 scale。
+     */
+    public interface ScalableBone extends BoneVisibility {
+        AutoCloseable resetScaleToInitial();
     }
 
     /** 单个骨骼修改前的完整可见状态；关闭时恢复。 */
@@ -188,6 +297,7 @@ public final class MouthPoseSelector {
      */
     public static final class Frame implements AutoCloseable {
         private final List<VisibilitySnapshot> snapshots = new ArrayList<>();
+        private final List<AutoCloseable> scaleRestores = new ArrayList<>();
         private boolean closed;
 
         public <T extends BoneVisibility> void applyCubes(Map<String, T> bones,
@@ -200,6 +310,28 @@ public final class MouthPoseSelector {
             apply(bones, desired, true);
         }
 
+        /**
+         * 已知视频模型优先走模型专属映射；未登记模型/无对应骨骼仍走原通用别名逻辑。
+         */
+        public <T extends BoneVisibility> void applyCubesForModel(Map<String, T> bones,
+                                                                  MouthPose desired,
+                                                                  String modelId) {
+            if (closed) {
+                throw new IllegalStateException("frame is already closed");
+            }
+            Selection<T> selection = selectForModel(bones, desired, modelId);
+            if (selection == null) {
+                apply(bones, desired, false);
+                return;
+            }
+            applySelection(selection, false, modelResetTargetScale(modelId));
+        }
+
+        private boolean modelResetTargetScale(String modelId) {
+            ModelMouth mapping = modelId == null ? null : MODEL_MOUTHS.get(modelId.trim());
+            return mapping != null && mapping.resetTargetScale();
+        }
+
         private <T extends BoneVisibility> void apply(Map<String, T> bones,
                                                       MouthPose desired,
                                                       boolean visibleMode) {
@@ -210,6 +342,12 @@ public final class MouthPoseSelector {
             if (selection == null) {
                 return;
             }
+            applySelection(selection, visibleMode, false);
+        }
+
+        private <T extends BoneVisibility> void applySelection(Selection<T> selection,
+                                                               boolean visibleMode,
+                                                               boolean resetTargetScale) {
             Set<BoneVisibility> seen = Collections.newSetFromMap(new IdentityHashMap<>());
             BoneVisibility target = selection.target().bone();
             for (Entry<T> entry : selection.matches()) {
@@ -232,6 +370,9 @@ public final class MouthPoseSelector {
                     if (show) {
                         bone.setHidden(false, bone.childBonesHidden());
                         bone.setCubesHidden(false);
+                        if (resetTargetScale && bone instanceof ScalableBone scalable) {
+                            scaleRestores.add(scalable.resetScaleToInitial());
+                        }
                     } else {
                         bone.setCubesHidden(true);
                     }
@@ -254,7 +395,18 @@ public final class MouthPoseSelector {
                     }
                 }
             }
+            for (int i = scaleRestores.size() - 1; i >= 0; i--) {
+                try {
+                    scaleRestores.get(i).close();
+                } catch (Exception exception) {
+                    if (failure == null) {
+                        failure = exception instanceof RuntimeException runtime
+                                ? runtime : new RuntimeException(exception);
+                    }
+                }
+            }
             snapshots.clear();
+            scaleRestores.clear();
             if (failure != null) {
                 throw failure;
             }

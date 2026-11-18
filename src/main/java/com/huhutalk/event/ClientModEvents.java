@@ -2,7 +2,9 @@ package com.huhutalk.event;
 
 import com.huhutalk.client.render.PhoneScreenTarget;
 import com.huhutalk.client.render.ProPhoneHandRenderer;
+import com.huhutalk.client.render.VideoCallView;
 import com.huhutalk.client.render.SelfieCameraTarget;
+import com.huhutalk.client.MaidSelfieClient;
 import com.huhutalk.client.settings.HuhuTalkClientSettings;
 import com.huhutalk.client.vision.VisionSiteCache;
 import com.huhutalk.client.voice.VoiceCallHud;
@@ -242,6 +244,11 @@ public class ClientModEvents {
             // 让稍后 PhoneScreenTarget.update 把最新一帧镜像预览复制进手机屏纹理。
             PhoneScreenTarget.markDirty();
         }
+
+        // 女仆自拍：独立的一次性请求，不要求打开前摄或举着手机；玩家前摄活跃时由客户端明确失败。
+        // 只在请求登记后的某帧执行一次离屏拍摄，空闲无额外渲染。
+        MaidSelfieClient.onRenderFramePre(event.getPartialTick());
+        VideoCallView.update(event.getPartialTick());
 
         if (ProPhoneHandRenderer.isActive()) {
             PhoneScreenTarget.update(event.getPartialTick().getGameTimeDeltaTicks());

@@ -6,6 +6,8 @@ import com.github.tartaricacid.touhoulittlemaid.geckolib3.core.AnimatableEntity;
 import com.github.tartaricacid.touhoulittlemaid.geckolib3.geo.GeoReplacedEntityRenderer;
 import com.github.tartaricacid.touhoulittlemaid.geckolib3.geo.animated.AnimatedGeoModel;
 import com.huhutalk.client.voice.MaidMouthRenderer;
+import com.huhutalk.client.render.MaidVideoCamera;
+import com.huhutalk.client.render.MaidVideoPose;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.mojang.blaze3d.vertex.PoseStack;
@@ -60,8 +62,10 @@ public abstract class MaidMouthGeckoRendererMixin {
                             + "predicate/AnimationEvent;)Z",
                     shift = At.Shift.AFTER
             ),
+            cancellable = true,
             remap = false
     )
+    @SuppressWarnings({"rawtypes", "unchecked"})
     private void huhutalk$applyMouth(LivingEntity entity, AnimatableEntity<?> animatable,
                                      float entityYaw, float partialTick, PoseStack poseStack,
                                      MultiBufferSource bufferSource, int packedLight,
@@ -71,8 +75,22 @@ public abstract class MaidMouthGeckoRendererMixin {
             return;
         }
         AnimatedGeoModel model = animatable.getCurrentModel();
-        if (model != null) {
-            MaidMouthRenderer.applyGecko(maid, model);
+        if (model == null) {
+            return;
+        }
+        MaidMouthRenderer.applyGecko(maid, model);
+        MaidVideoPose.applyGecko(maid, model);
+        if (!MaidVideoCamera.isProbeSubject(maid)) {
+            return;
+        }
+        // 探针帧：姿势和挂点已就绪，在真正提交几何之前取消。poseStack 是探针自己的
+        // identity 世界原点栈，取消后由 wrap scope 的 finally 统一恢复骨骼旋转。
+        try {
+            GeoReplacedEntityRenderer renderer = (GeoReplacedEntityRenderer) (Object) this;
+            MaidVideoCamera.captureProbe(maid, model, poseStack,
+                    renderer.getWidthScale(maid), renderer.getHeightScale(maid));
+        } finally {
+            ci.cancel();
         }
     }
 }

@@ -25,6 +25,38 @@ public class SendVoiceTool implements ITool<SendVoiceTool.Result> {
     public static final String TEXT = "text";
     public static final String INSTRUCTION = "instruction";
 
+    /** text 的共用说明；summary 与参数 schema 使用同一份文案，避免两处描述漂移。 */
+    private static final String TEXT_GUIDE = """
+            The exact short words to say aloud, 1-500 characters, natural spoken language.
+            Shape the feeling in emotion segments instead of choosing one tag for the whole message.
+            When the words naturally need it, you may set the opening tone with exactly one control tag
+            at the start of the first sentence; when the main emotion turns, switch at the start of the
+            first affected line to exactly one other matching control tag. At most one control tag per
+            switch point, never stacked. Consecutive sentences with the same tone keep the existing tag
+            without marking it again; with no clear turn, plain natural speech is enough.
+            Keep [asmr] and [whispers] off by default. A nonverbal tag such as [giggles], [sighing] or
+            [clears throat] only points to a concrete sound action at that exact spot, which is a
+            separate purpose from switching emotional tone; never add either kind of tag mechanically or
+            on every sentence.
+            Example (shows the writing only; choose tags to fit the actual words):
+            "[curious]你猜我刚才在窗外看见了什么？……[empathetic]可是它看起来有点冷，我有点担心。"
+            """.trim();
+
+    /** instruction 的共用说明：一句到两句独立场景；非空时完整取代保存的默认场景。 */
+    private static final String INSTRUCTION_GUIDE = """
+            One or two scene sentences (up to 500 characters) that say why you speak now, who is
+            listening, and the distance that applies, then ground at most one main emotional turn in
+            the actual words or story beat. If the spoken text switches tone, describe that same turn
+            here so the text tags and this instruction point to one turn, not two. Prefer a concrete
+            speaking action over listing emotions, a
+            fixed rhythm, or acting the text out sentence by sentence. If the words have no natural
+            turn, one steady tone is enough. It is NEVER read aloud; never put the words to speak into
+            it. A non-empty instruction fully replaces the saved default scene for this message; leave
+            it empty to keep the saved scene.
+            Example (a writing model to adapt to the current conversation, not a plot to copy):
+            "主人躺下了，我坐在床边给他讲睡前故事：开头压低声线留一点悬念，讲到小狐狸把尾巴借给淋湿的小兔子时声音自然转暖，最后轻轻收住。"
+            """.trim();
+
     private static final String TOOL_DESC = ("""
             Send a separate voice message to your master's phone chat.
             Only usable during HuhuTalk phone chats. You may choose this on your own when a short spoken
@@ -33,14 +65,10 @@ public class SendVoiceTool implements ITool<SendVoiceTool.Result> {
             Calling this tool only QUEUES the voice message for after your final reply. It is NOT sent yet,
             so never claim it has already been delivered. Do not also repeat the same words as your normal
             text reply; the voice message is an independent message. The master will tap it to play.
-            text: the exact short words you want to say aloud, 1-500 characters, natural spoken language.
-            Use expression tags naturally and only when they genuinely fit, for example
-            "[whispers] 主人，晚安", "[laughing] 嘿嘿，被你发现了", "[sighing] 好吧……",
-            "[excited] 真的吗？". Do not stack tags on every sentence and do not add tags that are not needed.
-            instruction: optional delivery style, up to 500 characters. It is NEVER read aloud; never put the
-            words to speak into it. Use it only when the default voice is not enough, for example
-            "用中文轻声安慰主人，语速稍慢". Leave it empty otherwise.
-            """).trim() + "\n" + VoiceExpression.TOOL_TAG_GUIDE;
+            """).trim()
+            + "\ntext: " + TEXT_GUIDE
+            + "\ninstruction: " + INSTRUCTION_GUIDE
+            + "\n" + VoiceExpression.TOOL_TAG_GUIDE;
 
     private static final Codec<Result> CODEC = RecordCodecBuilder.create(instance -> instance.group(
             Codec.STRING.fieldOf(TEXT).forGetter(Result::text),
@@ -60,15 +88,11 @@ public class SendVoiceTool implements ITool<SendVoiceTool.Result> {
     @Override
     public Parameter parameters(ObjectParameter root, EntityMaid maid) {
         StringParameter text = StringParameter.create()
-                .setDescription("The exact words to speak aloud, 1-500 characters. Required. "
-                        + "Optional official expression tags may be embedded verbatim, e.g. [whispers].")
+                .setDescription(TEXT_GUIDE + " Required.")
                 .setRange(1, VoiceSendIntent.MAX_TEXT_CHARS);
         root.addProperties(TEXT, text, true);
         StringParameter instruction = StringParameter.create()
-                .setDescription("Optional delivery style only, at most "
-                        + VoiceExpression.MAX_INSTRUCTION_CHARS
-                        + " characters. It is NOT read aloud; never put the spoken words here. "
-                        + "Example: 用中文轻声安慰主人，语速稍慢")
+                .setDescription(INSTRUCTION_GUIDE)
                 .setRange(0, VoiceExpression.MAX_INSTRUCTION_CHARS);
         root.addProperties(INSTRUCTION, instruction, false);
         return root;

@@ -47,6 +47,7 @@ public class ClientCacheEvents {
         VoiceInput.connectionReset();
         PlayerVoiceClient.onConnectionReset();
         VoiceCallClient.onConnectionReset();
+        MaidSelfieClient.onConnectionReset();
         PhoneVoicePlayer.resetAll();
         MaidLipSyncManager.clearAll();
         SosBindCache.clear();
@@ -120,6 +121,7 @@ public class ClientCacheEvents {
         VoiceInput.connectionReset();
         PlayerVoiceClient.onConnectionReset();
         VoiceCallClient.onConnectionReset();
+        MaidSelfieClient.onConnectionReset();
         PhoneVoicePlayer.resetAll();
         MaidLipSyncManager.clearAll();
         PhoneChatSourceCache.clear();

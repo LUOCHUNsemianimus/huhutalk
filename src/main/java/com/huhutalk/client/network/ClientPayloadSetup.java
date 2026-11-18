@@ -6,6 +6,7 @@ import com.huhutalk.client.ChatHistoryStorage;
 import com.huhutalk.client.ArchiveHistoryClient;
 import com.huhutalk.client.ArchiveAssetClient;
 import com.huhutalk.client.MaidListCache;
+import com.huhutalk.client.MaidSelfieClient;
 import com.huhutalk.client.MaidStatusCache;
 import com.huhutalk.client.NotificationManager;
 import com.huhutalk.client.PhoneChatSourceCache;
@@ -34,6 +35,7 @@ import com.huhutalk.network.S2CMaidItemClaimResultPacket;
 import com.huhutalk.network.S2CMaidItemTransferPacket;
 import com.huhutalk.network.S2CMaidListPacket;
 import com.huhutalk.network.S2CMaidItemsSendResultPacket;
+import com.huhutalk.network.S2CMaidSelfiePacket;
 import com.huhutalk.network.S2CMaidStatusPacket;
 import com.huhutalk.network.S2CSosBindPacket;
 import com.huhutalk.network.S2CSosTaskListPacket;
@@ -58,6 +60,9 @@ public class ClientPayloadSetup {
     /** 两条固定到达通知的精确编码；只有 info 与之完全相等才按到达通知处理（参数化/普通 info 不受影响）。 */
     private static final String ARRIVED_GUARD = SystemText.of("message.huhutalk.move.arrived_guard");
     private static final String ARRIVED_WAIT = SystemText.of("message.huhutalk.move.arrived_wait");
+    /** 女仆自拍资格失败：只走独立自拍提示，绝不进入普通聊天错误/回复处理。 */
+    private static final String SELFIE_UNAVAILABLE =
+            SystemText.of("message.huhutalk.chat.selfie_unavailable");
 
     @SubscribeEvent
     public static void onRegisterPayloads(RegisterPayloadHandlersEvent event) {
@@ -94,10 +99,14 @@ public class ClientPayloadSetup {
         registrar.playToClient(S2CPhoneVoiceMessagePacket.TYPE,
                 S2CPhoneVoiceMessagePacket.STREAM_CODEC,
                 ClientPayloadSetup::handlePhoneVoiceMessage);
-        // 服务端 → 客户端：实时语音通话 STATE/AUDIO_CHUNK/ERROR
+        // 服务端 → 客户端：即时语音通话 STATE/AUDIO_CHUNK/ERROR
         registrar.playToClient(S2CVoiceCallPacket.TYPE,
                 S2CVoiceCallPacket.STREAM_CODEC,
                 ClientPayloadSetup::handleVoiceCall);
+        // 服务端 → 客户端：一次有界女仆自拍请求（只含身份，不含图片）
+        registrar.playToClient(S2CMaidSelfiePacket.TYPE,
+                S2CMaidSelfiePacket.STREAM_CODEC,
+                ClientPayloadSetup::handleMaidSelfie);
     }
 
     /** 通话包解析失败只记录固定类别，不记录 metadata/text/ref/音频内容。 */
@@ -112,6 +121,11 @@ public class ClientPayloadSetup {
                         exception.getClass().getSimpleName());
             }
         });
+    }
+
+    /** 女仆自拍请求：主线程登记；未通过当前世界/实体校验的在客户端明确失败。 */
+    private static void handleMaidSelfie(S2CMaidSelfiePacket packet, IPayloadContext context) {
+        context.enqueueWork(() -> MaidSelfieClient.onRequest(packet));
     }
 
     /** 非法投递包只记录固定类别；即使解码成功也再走客户端 READY/ref 校验。 */
@@ -289,6 +303,13 @@ public class ClientPayloadSetup {
             // 并复用 AI 回复的女仆消息通路（正常气泡，而非「提示」气泡）。普通 info 不匹配此分支。
             if (ARRIVED_GUARD.equals(packet.info()) || ARRIVED_WAIT.equals(packet.info())) {
                 deliverResponse(packet.stableId(), PhoneText.system(packet.info()), "");
+                return;
+            }
+
+            // 女仆自拍资格失败：固定键窄分流。只显示独立自拍提示，
+            // 不落普通提示历史、不调用 onReceiveMessage/isError、不改变聊天等待/输入/断句状态。
+            if (SELFIE_UNAVAILABLE.equals(packet.info())) {
+                MaidSelfieClient.onServerUnavailable(packet.stableId());
                 return;
             }
 

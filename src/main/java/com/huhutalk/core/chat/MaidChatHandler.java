@@ -162,6 +162,8 @@ public class MaidChatHandler {
             }
             HuhuTalkChatCallback callback = new HuhuTalkChatCallback(manager, messages, player, stableIdIn,
                     bubbleMute, archiveTurnIn);
+            // 只有这条真实普通手机在线聊天入口显式启用自拍；系统注入构造入口保持默认关闭。
+            callback.enableMaidSelfie();
             // 构造器已登记 active；现在才能安全释放旧预留。
             pendingReservation.release();
             try {

@@ -12,6 +12,7 @@ import com.huhutalk.core.archive.GetPhoneMessageTool;
 import com.huhutalk.core.archive.SearchPhoneHistoryTool;
 import com.huhutalk.core.chat.MaidPhoneContexts;
 import com.huhutalk.core.chat.SendEmoteTool;
+import com.huhutalk.core.chat.TakeMaidSelfieTool;
 import com.huhutalk.core.voice.SendVoiceTool;
 import com.huhutalk.core.move.MoveToTool;
 import com.huhutalk.core.move.TaskMoveTo;
@@ -58,6 +59,8 @@ public class HuhuTalkTLMExtension implements ILittleMaid {
         register.register(new GetPhoneMessageTool());
         // 手机语音：女仆可自主选择发一条独立语音，主人点击气泡才播放（后台排队，不自动 TTS）
         register.register(new SendVoiceTool());
+        // 手机自拍：普通在线手机聊天里请求为女仆拍一张真实模型 + 身后世界的独立图片消息
+        register.register(new TakeMaidSelfieTool());
     }
 
     /**

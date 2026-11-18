@@ -205,6 +205,95 @@ public class MouthPoseSelectorTest {
         assertFalse(b.cubesHidden);
     }
 
+    @Test
+    public void modelSpecificLeavesAreNotGlobalAliases() {
+        assertNull(MouthPoseSelector.poseForBoneName("w"));
+        assertNull(MouthPoseSelector.poseForBoneName("weixiao"));
+        assertNull(MouthPoseSelector.poseForBoneName("jingya"));
+        assertNull(MouthPoseSelector.poseForBoneName("LIUKOUSHUI"));
+
+        Map<String, FakeBone> bones = new LinkedHashMap<>();
+        bones.put("weixiao", new FakeBone());
+        bones.put("xiao", new FakeBone());
+        bones.put("jingya", new FakeBone());
+        bones.put("kongju", new FakeBone());
+        bones.put("yinchang", new FakeBone());
+
+        assertNull(MouthPoseSelector.selectForModel(bones, MouthPose.OPEN_SMILE1,
+                "geckolib:winefox_little"));
+        assertNull(MouthPoseSelector.selectForModel(bones, MouthPose.OPEN_SMILE1, null));
+
+        Selection<FakeBone> saint = MouthPoseSelector.selectForModel(
+                bones, MouthPose.OPEN_SMILE1, "geckolib:winefox_saint");
+        assertEquals("xiao", saint.target().boneName());
+        assertEquals(5, saint.matches().size());
+        assertFalse(saint.fallback());
+
+        Selection<FakeBone> saintWide = MouthPoseSelector.selectForModel(
+                bones, MouthPose.WIDE_SURPRISE, "geckolib:winefox_saint");
+        assertEquals("jingya", saintWide.target().boneName());
+    }
+
+    @Test
+    public void miniModelMapsLevelsAndRestoresOnlySelectedScale() {
+        Map<String, FakeScalableBone> bones = new LinkedHashMap<>();
+        FakeScalableBone w = new FakeScalableBone(0.0F);
+        FakeScalableBone v = new FakeScalableBone(1.0F);
+        FakeScalableBone daov = new FakeScalableBone(1.0F);
+        FakeScalableBone ww = new FakeScalableBone(1.0F);
+        FakeScalableBone drool = new FakeScalableBone(1.0F);
+        bones.put("w", w);
+        bones.put("v", v);
+        bones.put("daov", daov);
+        bones.put("ww", ww);
+        bones.put("LIUKOUSHUI", drool);
+
+        Selection<FakeScalableBone> soft = MouthPoseSelector.selectForModel(
+                bones, MouthPose.SOFT_SMILE2, "geckolib:winefox_mini");
+        assertEquals("v", soft.target().boneName());
+        assertEquals(5, soft.matches().size());
+
+        Selection<FakeScalableBone> open = MouthPoseSelector.selectForModel(
+                bones, MouthPose.OPEN_SMILE1, "geckolib:winefox_mini");
+        assertEquals("daov", open.target().boneName());
+
+        try (Frame frame = new Frame()) {
+            frame.applyCubesForModel(bones, MouthPose.REST_CHILL, "geckolib:winefox_mini");
+            assertEquals(1.0F, w.scale, 0.0F);
+            assertFalse(((FakeBone) w).cubesHidden);
+            assertTrue(((FakeBone) v).cubesHidden);
+            assertTrue(((FakeBone) daov).cubesHidden);
+            assertTrue(((FakeBone) ww).cubesHidden);
+            assertTrue(((FakeBone) drool).cubesHidden);
+        }
+
+        // 离开渲染 scope 后，被主动恢复的 w scale 必须回到动画给的 0。
+        assertEquals(0.0F, w.scale, 0.0F);
+        assertFalse(((FakeBone) w).cubesHidden);
+        assertFalse(((FakeBone) v).cubesHidden);
+        assertFalse(((FakeBone) daov).cubesHidden);
+        assertFalse(((FakeBone) ww).cubesHidden);
+        assertFalse(((FakeBone) drool).cubesHidden);
+    }
+
+    @Test
+    public void unknownModelKeepsLegacyAliasBehaviorInModelEntryPoint() {
+        Map<String, FakeBone> bones = new LinkedHashMap<>();
+        FakeBone rest = new FakeBone();
+        FakeBone open = new FakeBone();
+        bones.put("Mouth_chill", rest);
+        bones.put("Mouth_smile1", open);
+
+        try (Frame frame = new Frame()) {
+            frame.applyCubesForModel(bones, MouthPose.REST_CHILL, null);
+            assertFalse(rest.cubesHidden);
+            assertTrue(open.cubesHidden);
+        }
+
+        assertFalse(rest.cubesHidden);
+        assertFalse(open.cubesHidden);
+    }
+
     /**
      * 在没有外部 shell/javap 的执行环境里，用测试运行期反射核对实际 TLM 1.5.3 类的
      * 目标方法与参数类型，避免只靠编译期字符串自证。
@@ -272,7 +361,7 @@ public class MouthPoseSelectorTest {
         };
     }
 
-    private static final class FakeBone implements MouthPoseSelector.BoneVisibility {
+    private static class FakeBone implements MouthPoseSelector.BoneVisibility {
         private boolean visible = true;
         private boolean cubesHidden;
         private boolean childHidden;
@@ -301,6 +390,22 @@ public class MouthPoseSelectorTest {
         @Override
         public void setCubesHidden(boolean hidden) {
             cubesHidden = hidden;
+        }
+    }
+
+    private static final class FakeScalableBone extends FakeBone
+            implements MouthPoseSelector.ScalableBone {
+        private float scale;
+
+        private FakeScalableBone(float scale) {
+            this.scale = scale;
+        }
+
+        @Override
+        public AutoCloseable resetScaleToInitial() {
+            float previous = scale;
+            scale = 1.0F;
+            return () -> scale = previous;
         }
     }
 }

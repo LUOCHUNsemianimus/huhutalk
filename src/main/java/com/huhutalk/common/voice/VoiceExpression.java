@@ -18,54 +18,91 @@ public final class VoiceExpression {
     public static final int MAX_INSTRUCTION_CHARS = 500;
     /** 默认场景指令 + 当轮指令拼接后的最大合成指令长度。 */
     public static final int MAX_COMPOSED_INSTRUCTION_CHARS = 1100;
+    /**
+     * CosyVoice 3.5 Plus 的保守指令权重上限：中日韩字符双计，其他字符单计。
+     * 只用于发给 CosyVoice 的请求，不放宽 tool / store / protocol 的单字段上限。
+     */
+    public static final int MAX_COSY_INSTRUCTION_WEIGHT = 100;
     /** 默认场景指令与当轮指令之间的明确分隔文本。 */
     public static final String TURN_INSTRUCTION_SEPARATOR = "本轮表达：";
 
+    /**
+     * control 标签的轻量有序元数据：精确方括号文本 + 一句选用情境。
+     * 标签清单与共享说明都从这里生成，避免两处漂移。
+     */
+    private static final List<TagInfo> CONTROL_TAG_INFO = List.of(
+            new TagInfo("[sad]", "grief or disappointment that lowers the voice"),
+            new TagInfo("[amazed]", "surprise at an unexpected result or sight"),
+            new TagInfo("[deep and loud shouting]",
+                    "a strong shout for real danger or great distance, only when clearly needed"),
+            new TagInfo("[trembling]", "a voice shaking with fear or held-back tears"),
+            new TagInfo("[angry]", "real anger at a person or an unfair act"),
+            new TagInfo("[excited]", "looking forward to something or sharing good news"),
+            new TagInfo("[sarcastic]", "teasing mockery with no real hostility"),
+            new TagInfo("[curious]", "genuinely wanting to understand or find out"),
+            new TagInfo("[like dracula]", "playful spooky imitation for a joke or story"),
+            new TagInfo("[bored]", "nothing interesting is happening"),
+            new TagInfo("[tired]", "low energy after effort or before sleep"),
+            new TagInfo("[scornful]", "contempt for something beneath notice"),
+            new TagInfo("[shouting]", "raised voice to be heard, short of the extreme shout"),
+            new TagInfo("[asmr]", "close-mic ASMR only when explicitly wanted; avoid by default"),
+            new TagInfo("[panicked]", "sudden loss of control in an emergency"),
+            new TagInfo("[mischievously]", "deliberately teasing or setting up a prank"),
+            new TagInfo("[empathetic]", "sincere concern for what the listener feels"),
+            new TagInfo("[whispers]", "quiet at the listener's ear or to stay unheard; avoid by default"),
+            new TagInfo("[reluctantly]", "agreeing while not wanting to"),
+            new TagInfo("[crying]", "tears actually breaking the voice"),
+            new TagInfo("[serious]", "an important matter with no joking"),
+            new TagInfo("[very slowly]", "a clearly slow line such as a warning, only when the plot needs it"),
+            new TagInfo("[very fast]", "rushed speech, only when the plot clearly needs it"));
+
     /** 官方 control 标签，保持文档中的精确方括号文本与顺序。 */
-    public static final List<String> CONTROL_TAGS = List.of(
-            "[sad]",
-            "[amazed]",
-            "[deep and loud shouting]",
-            "[trembling]",
-            "[angry]",
-            "[excited]",
-            "[sarcastic]",
-            "[curious]",
-            "[like dracula]",
-            "[bored]",
-            "[tired]",
-            "[scornful]",
-            "[shouting]",
-            "[asmr]",
-            "[panicked]",
-            "[mischievously]",
-            "[empathetic]",
-            "[whispers]",
-            "[reluctantly]",
-            "[crying]",
-            "[serious]",
-            "[very slowly]",
-            "[very fast]");
+    public static final List<String> CONTROL_TAGS = tagsOf(CONTROL_TAG_INFO);
+
+    /** nonverbal 标签的轻量有序元数据：精确方括号文本 + 实际发声情境。 */
+    private static final List<TagInfo> NONVERBAL_TAG_INFO = List.of(
+            new TagInfo("[gasp]", "a short sharp breath at sudden surprise"),
+            new TagInfo("[sighing]", "a long breath out of relief or weariness"),
+            new TagInfo("[clears throat]", "a real throat clear before speaking"),
+            new TagInfo("[giggles]", "a short light laugh at something small"),
+            new TagInfo("[laughing]", "clearly laughing out loud"),
+            new TagInfo("[cough]", "an actual cough from the throat"),
+            new TagInfo("[snorts]", "a sudden unplanned snort of laughter"));
 
     /** 官方 nonverbal 标签。 */
-    public static final List<String> NONVERBAL_TAGS = List.of(
-            "[gasp]",
-            "[sighing]",
-            "[clears throat]",
-            "[giggles]",
-            "[laughing]",
-            "[cough]",
-            "[snorts]");
+    public static final List<String> NONVERBAL_TAGS = tagsOf(NONVERBAL_TAG_INFO);
 
     /**
-     * 工具说明可展示的标签列表：只陈述模型可自然选用的官方标签，不要求每句都加。
+     * 工具说明可展示的标签列表：只陈述模型可自然选用的官方标签与简短情境，
+     * 不要求每句都加；无标签的自然台词始终有效。
      */
-    public static final String TOOL_TAG_GUIDE = "Supported expression tags (insert the exact bracketed text "
-            + "into the spoken text only when it genuinely fits; never stack tags on every sentence): "
-            + "control " + String.join(" ", CONTROL_TAGS)
-            + "; nonverbal " + String.join(" ", NONVERBAL_TAGS)
-            + ". Optional instruction controls delivery style and is never read aloud, e.g. "
-            + "\"用中文轻声安慰主人，语速稍慢\".";
+    public static final String TOOL_TAG_GUIDE = "Tags are optional and chosen by meaning; plain untagged speech "
+            + "is always valid. Control tags: " + describeTags(CONTROL_TAG_INFO)
+            + ". Nonverbal tags (a real sound at that exact spot, not an emotion switch): "
+            + describeTags(NONVERBAL_TAG_INFO)
+            + ". Use [deep and loud shouting], [shouting], [panicked], [crying], [very slowly] or [very fast] "
+            + "only when the plot clearly needs it; keep [asmr] and [whispers] off by default. Never tag every "
+            + "sentence, restate a continuing tone, or put two tags at one switch. Optional instruction controls "
+            + "delivery style and is never read aloud, e.g. \"用中文轻声安慰主人，语速稍慢\".";
+
+    private static List<String> tagsOf(List<TagInfo> infos) {
+        return infos.stream().map(TagInfo::tag).toList();
+    }
+
+    private static String describeTags(List<TagInfo> infos) {
+        StringBuilder description = new StringBuilder();
+        for (TagInfo info : infos) {
+            if (!description.isEmpty()) {
+                description.append("; ");
+            }
+            description.append(info.tag()).append(' ').append(info.situation());
+        }
+        return description.toString();
+    }
+
+    /** 单个官方标签及其一句选用情境。 */
+    private record TagInfo(String tag, String situation) {
+    }
 
     private VoiceExpression() {
     }
@@ -133,5 +170,60 @@ public final class VoiceExpression {
                     "composed instruction exceeds " + MAX_COMPOSED_INSTRUCTION_CHARS + " characters");
         }
         return composed;
+    }
+
+    /**
+     * 从发给 CosyVoice 的文本中删除<b>已知</b> Qwen control / nonverbal 标签。
+     *
+     * <p>只按 {@link #CONTROL_TAGS} 与 {@link #NONVERBAL_TAGS} 的精确方括号文本替换，
+     * 未知的 {@code [物品]}、普通中文括号和其余台词原样保留；不 trim、不改写。返回的
+     * 文本仅用于本次 HTTP 请求，不写回存档。</p>
+     */
+    public static String stripQwenTags(String text) {
+        if (text == null || text.isEmpty()) {
+            return "";
+        }
+        String stripped = text;
+        for (String tag : CONTROL_TAGS) {
+            stripped = stripped.replace(tag, "");
+        }
+        for (String tag : NONVERBAL_TAGS) {
+            stripped = stripped.replace(tag, "");
+        }
+        return stripped;
+    }
+
+    /**
+     * CosyVoice 3.5 Plus 的保守指令前缀：按 Unicode code point 遍历，绝不切开代理对；
+     * 中日韩字符按 2 计、其他字符按 1 计，累计不超过
+     * {@value #MAX_COSY_INSTRUCTION_WEIGHT}。已空或取不到任何字符时返回空串，
+     * 调用方据此省略 {@code input.instruction}。
+     */
+    public static String limitCosyInstruction(String instruction) {
+        if (instruction == null || instruction.isEmpty()) {
+            return "";
+        }
+        StringBuilder limited = new StringBuilder();
+        int weight = 0;
+        int index = 0;
+        while (index < instruction.length()) {
+            int codePoint = instruction.codePointAt(index);
+            int cost = isCjk(codePoint) ? 2 : 1;
+            if (weight + cost > MAX_COSY_INSTRUCTION_WEIGHT) {
+                break;
+            }
+            limited.appendCodePoint(codePoint);
+            weight += cost;
+            index += Character.charCount(codePoint);
+        }
+        return limited.toString();
+    }
+
+    private static boolean isCjk(int codePoint) {
+        Character.UnicodeScript script = Character.UnicodeScript.of(codePoint);
+        return script == Character.UnicodeScript.HAN
+                || script == Character.UnicodeScript.HIRAGANA
+                || script == Character.UnicodeScript.KATAKANA
+                || script == Character.UnicodeScript.HANGUL;
     }
 }

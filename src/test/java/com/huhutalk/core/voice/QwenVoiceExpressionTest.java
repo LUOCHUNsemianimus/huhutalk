@@ -2,6 +2,7 @@ package com.huhutalk.core.voice;
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.huhutalk.common.voice.VoiceIds;
 import com.mojang.serialization.JsonOps;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
@@ -40,6 +41,10 @@ import static org.junit.Assert.fail;
 public class QwenVoiceExpressionTest {
 
     private static final String TEST_KEY = "test-key-not-real";
+    private static final String PLUS_ID =
+            "qwen-audio-3.0-tts-plus-bailian-8895f2525a7846d993dc986612b749d1";
+    private static final String COSY_ID =
+            "cosyvoice-v3.5-plus-bailian-f3f0715ee09b47d29111491c0e6cae79";
     private static final byte[] MP3 = {'I', 'D', '3', 4, 0, 0, 0, 0, 0, 0};
 
     private HttpServer server;
@@ -122,12 +127,16 @@ public class QwenVoiceExpressionTest {
                 QwenTtsClient.REQUEST_TIMEOUT, Duration.ofSeconds(5));
     }
 
-    private JsonObject lastInput() {
+    private JsonObject lastBody() {
         String body;
         synchronized (synthesisBodies) {
             body = synthesisBodies.get(synthesisBodies.size() - 1);
         }
-        return JsonParser.parseString(body).getAsJsonObject().getAsJsonObject("input");
+        return JsonParser.parseString(body).getAsJsonObject();
+    }
+
+    private JsonObject lastInput() {
+        return lastBody().getAsJsonObject("input");
     }
 
     private static VoiceException expectFailure(CompletableFuture<?> future,
@@ -175,6 +184,77 @@ public class QwenVoiceExpressionTest {
         client.synthesize("默认音色旧调用").get(5, TimeUnit.SECONDS);
         assertFalse(lastInput().has("instruction"));
         assertEquals(QwenTtsClient.VOICE, lastInput().get("voice").getAsString());
+        assertEquals(QwenTtsClient.MODEL, lastBody().get("model").getAsString());
+    }
+
+    @Test
+    public void modelPrefixMatchingRequiresSeparator() {
+        assertEquals(VoiceIds.MODEL, VoiceIds.modelForVoice("longanhuan_v3.1"));
+        assertEquals(VoiceIds.MODEL, VoiceIds.modelForVoice(null));
+        assertEquals(VoiceIds.PLUS_MODEL, VoiceIds.modelForVoice(PLUS_ID));
+        assertEquals(VoiceIds.PLUS_MODEL,
+                VoiceIds.modelForVoice("qwen-audio-3.0-tts-plus-other-voice"));
+        assertEquals(VoiceIds.COSYVOICE_MODEL, VoiceIds.modelForVoice(COSY_ID));
+        assertEquals(VoiceIds.COSYVOICE_MODEL,
+                VoiceIds.modelForVoice("cosyvoice-v3.5-plus_some-voice"));
+        // 近似前缀不是匹配：模型名后必须紧跟分隔符。
+        assertEquals(VoiceIds.MODEL,
+                VoiceIds.modelForVoice("qwen-audio-3.0-tts-plusx-bailian-abc"));
+        assertEquals(VoiceIds.MODEL,
+                VoiceIds.modelForVoice("cosyvoice-v3.5-plus2-bailian-abc"));
+        assertEquals(VoiceIds.MODEL, VoiceIds.modelForVoice("cosyvoice-v3.5-plu"));
+    }
+
+    @Test
+    public void plusVoiceUsesPlusModelAndKeepsQwenTextAndInstruction() throws Exception {
+        String text = "主人，[whispers]晚安。[未知物品]还在桌上。";
+        client().synthesize(text, PLUS_ID, "用中文轻声安慰主人，语速稍慢")
+                .get(5, TimeUnit.SECONDS);
+
+        JsonObject body = lastBody();
+        assertEquals(VoiceIds.PLUS_MODEL, body.get("model").getAsString());
+        JsonObject input = body.getAsJsonObject("input");
+        assertEquals(text, input.get("text").getAsString());
+        assertEquals(PLUS_ID, input.get("voice").getAsString());
+        assertEquals("用中文轻声安慰主人，语速稍慢",
+                input.get("instruction").getAsString());
+    }
+
+    @Test
+    public void cosyVoiceUsesExactModelAndStripsOnlyKnownQwenTags() throws Exception {
+        String text = "[sad][whispers]主人，晚安。[未知物品]还在桌上。[sighing]";
+        client().synthesize(text, COSY_ID, "用中文轻声安慰主人，语速稍慢")
+                .get(5, TimeUnit.SECONDS);
+
+        JsonObject body = lastBody();
+        assertEquals(VoiceIds.COSYVOICE_MODEL, body.get("model").getAsString());
+        JsonObject input = body.getAsJsonObject("input");
+        assertEquals("主人，晚安。[未知物品]还在桌上。", input.get("text").getAsString());
+        assertEquals(COSY_ID, input.get("voice").getAsString());
+        assertEquals("用中文轻声安慰主人，语速稍慢",
+                input.get("instruction").getAsString());
+    }
+
+    @Test
+    public void cosyPureTagTextStillFailsTextValidationBeforeHttp() {
+        int before = synthesisRequests.get();
+        expectFailure(client().synthesize("[sad][sighing]", COSY_ID, ""),
+                VoiceException.Code.TEXT_EMPTY);
+        assertEquals("pure tag text must not hit HTTP", before, synthesisRequests.get());
+    }
+
+    @Test
+    public void cosyInstructionIsCodePointSafeAndCjkDoubleWeighted() throws Exception {
+        QwenTtsClient client = client();
+
+        client.synthesize("晚安", COSY_ID, "温".repeat(60)).get(5, TimeUnit.SECONDS);
+        assertEquals("温".repeat(50), lastInput().get("instruction").getAsString());
+
+        client.synthesize("晚安", COSY_ID, "😀".repeat(150)).get(5, TimeUnit.SECONDS);
+        assertEquals("😀".repeat(100), lastInput().get("instruction").getAsString());
+
+        client.synthesize("晚安", COSY_ID, "   ").get(5, TimeUnit.SECONDS);
+        assertFalse(lastInput().has("instruction"));
     }
 
     @Test
