@@ -54,7 +54,8 @@ public class MaidChatHandler {
     }
 
     /**
-     * 带本轮临时系统说明的兼容入口。
+     * 带本轮临时系统说明的兼容入口。默认不建立 Agent 目标能力，语音转写、物品附言等
+     * 共享调用方保持原聊天行为。
      *
      * <p>{@code requestSystemContext} 只绑定这一次请求：它会被捕获进 chatAction 闭包，
      * 在本轮消息列表构建完成后、最后一条 USER 之前作为 SYSTEM 插入。即使压缩管理器
@@ -65,6 +66,25 @@ public class MaidChatHandler {
                                   boolean bubbleMute, boolean chatBannerMute,
                                   @Nullable ArchiveTurnContext archiveTurn,
                                   @Nullable String requestSystemContext) {
+        handleChat(player, stableId, message, bubbleMute, chatBannerMute, archiveTurn,
+                requestSystemContext, false);
+    }
+
+    /**
+     * 仅由 {@link com.huhutalk.network.C2SMaidChatPacket} 的纯文本手机路径调用的可信入口。
+     * 复用本类全部归属/手机/长度/AI 校验，只额外允许本轮回调建立 Agent 目标；
+     * 语音转写、转移附言、系统注入、图片与实时通话继续走不带该标记的入口。
+     */
+    public static void handlePhoneTextChat(ServerPlayer player, String stableId, String message,
+                                           boolean bubbleMute, boolean chatBannerMute) {
+        handleChat(player, stableId, message, bubbleMute, chatBannerMute, null, null, true);
+    }
+
+    private static void handleChat(ServerPlayer player, String stableId, String message,
+                                   boolean bubbleMute, boolean chatBannerMute,
+                                   @Nullable ArchiveTurnContext archiveTurn,
+                                   @Nullable String requestSystemContext,
+                                   boolean agentGoalEnabled) {
         EntityMaid maid = findMaidByStableId(player.getServer(), stableId);
         if (maid == null) {
             handleOfflineMessage(player, stableId, message);
@@ -162,8 +182,12 @@ public class MaidChatHandler {
             }
             HuhuTalkChatCallback callback = new HuhuTalkChatCallback(manager, messages, player, stableIdIn,
                     bubbleMute, archiveTurnIn);
-            // 只有这条真实普通手机在线聊天入口显式启用自拍；系统注入构造入口保持默认关闭。
+            // 只有这条真实普通手机在线聊天入口显式启用自拍；Agent 目标仅由
+            // C2SMaidChatPacket 的可信纯文本入口额外开启，其他构造入口保持默认关闭。
             callback.enableMaidSelfie();
+            if (agentGoalEnabled) {
+                callback.enableAgentGoal(message);
+            }
             // 构造器已登记 active；现在才能安全释放旧预留。
             pendingReservation.release();
             try {

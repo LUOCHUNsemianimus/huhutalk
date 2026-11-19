@@ -2,7 +2,9 @@ package com.huhutalk.client.settings;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonParseException;
+import com.google.gson.JsonPrimitive;
 import com.huhutalk.api.phone.ui.PhoneText;
 import com.huhutalk.common.vision.VisionAppearance;
 import com.huhutalk.common.vision.VisionProvider;
@@ -86,7 +88,17 @@ public final class HuhuTalkClientSettings {
      * 也不模拟黑白/低刷新——开关本身只有这一条渲染顺序差异。
      */
     private static boolean inkScreenEnabled = false;
+    /**
+     * 视频画面档位：{@code false} = 性能（玩家主画面），{@code true} = 真实
+     * （女仆主画面 + 玩家小窗）。这是画面决策的唯一配置入口。
+     */
     private static boolean realisticVideoCall;
+    /** 视频帧率默认档：15 FPS，缺失或非法值都回退到这里。 */
+    public static final int DEFAULT_VIDEO_CALL_FPS = 15;
+    /** 无限制档用 0 表示；其余合法档为 60 / 30 / 15。 */
+    private static final int UNLIMITED_VIDEO_CALL_FPS = 0;
+    /** 视频帧率（与画面档位相互独立）；0 = 无限制。 */
+    private static int videoCallFps = DEFAULT_VIDEO_CALL_FPS;
     /**
      * 手机内独立光标的鼠标灵敏度（0.05~2.0）。
      * <p>
@@ -201,6 +213,22 @@ public final class HuhuTalkClientSettings {
     public static void setRealisticVideoCall(boolean enabled) {
         realisticVideoCall = enabled;
         save();
+    }
+
+    /** 视频帧率：0 = 无限制，其余为 60 / 30 / 15；缺失或非法值回退 15。 */
+    public static int getVideoCallFps() { return videoCallFps; }
+
+    public static void setVideoCallFps(int fps) {
+        videoCallFps = normalizeVideoCallFps(fps);
+        save();
+    }
+
+    /** 只允许 0 / 60 / 30 / 15，其他值（含负数、45 等）都回退默认 15。 */
+    private static int normalizeVideoCallFps(int fps) {
+        return switch (fps) {
+            case UNLIMITED_VIDEO_CALL_FPS, 60, 30, 15 -> fps;
+            default -> DEFAULT_VIDEO_CALL_FPS;
+        };
     }
     public static String getHuhutalkIconStyle() { return huhutalkIconStyle; }
 
@@ -715,7 +743,10 @@ public final class HuhuTalkClientSettings {
                     ? 1f : Math.max(0f, Math.min(1f, data.screenBrightness));
             // 可空 Boolean + 缺失时按 false：老配置没有该字段时保持默认关闭
             inkScreenEnabled = data.inkScreenEnabled != null && data.inkScreenEnabled;
-            realisticVideoCall = Boolean.TRUE.equals(data.realisticVideoCall);
+            // 画面档位与帧率各自独立：旧文件可能只有 realisticVideoCall，或两者都缺失/被手改成
+            // 非法值。这里逐项安全回退（缺省 false / 15），不让一个坏字段把整份设置判为损坏。
+            realisticVideoCall = readBoolean(data.realisticVideoCall, false);
+            videoCallFps = normalizeVideoCallFps(readInt(data.videoCallFps, DEFAULT_VIDEO_CALL_FPS));
             phoneCursorSensitivity = data.phoneCursorSensitivity == null
                     ? 1.2f : Math.max(0.05f, Math.min(2.0f, data.phoneCursorSensitivity));
             if (data.huhutalkIconStyle != null) setHuhutalkIconStyle(data.huhutalkIconStyle);
@@ -813,6 +844,50 @@ public final class HuhuTalkClientSettings {
         }
     }
 
+    /**
+     * 从手改/旧版 JSON 安全读取布尔值：仅接受真正的布尔或 "true"/"false" 文本，
+     * 缺失、null、数字、对象等一律回退 {@code fallback}。
+     */
+    private static boolean readBoolean(JsonElement element, boolean fallback) {
+        if (element == null || !element.isJsonPrimitive()) {
+            return fallback;
+        }
+        JsonPrimitive primitive = element.getAsJsonPrimitive();
+        if (primitive.isBoolean()) {
+            return primitive.getAsBoolean();
+        }
+        if (primitive.isString()) {
+            String value = primitive.getAsString().trim();
+            if ("true".equalsIgnoreCase(value)) {
+                return true;
+            }
+            if ("false".equalsIgnoreCase(value)) {
+                return false;
+            }
+        }
+        return fallback;
+    }
+
+    /** 从手改/旧版 JSON 安全读取整数；非数字、非整数文本或越界值都回退 {@code fallback}。 */
+    private static int readInt(JsonElement element, int fallback) {
+        if (element == null || !element.isJsonPrimitive()) {
+            return fallback;
+        }
+        JsonPrimitive primitive = element.getAsJsonPrimitive();
+        try {
+            if (primitive.isNumber()) {
+                // 先按精确十进制确认是整数且落在 int 范围：60.9、0.1、4294967356 都不得被截断或回绕。
+                return primitive.getAsBigDecimal().intValueExact();
+            }
+            if (primitive.isString()) {
+                return Integer.parseInt(primitive.getAsString().trim());
+            }
+        } catch (RuntimeException ignored) {
+            // 非整数 / 小数 / 超出 int 范围：按非法值回退。
+        }
+        return fallback;
+    }
+
     /** 落盘当前设置 */
     public static void save() {
         try {
@@ -836,7 +911,8 @@ public final class HuhuTalkClientSettings {
             data.uiFontScale = uiFontScale;
             data.screenBrightness = screenBrightness;
             data.inkScreenEnabled = inkScreenEnabled;
-            data.realisticVideoCall = realisticVideoCall;
+            data.realisticVideoCall = new JsonPrimitive(realisticVideoCall);
+            data.videoCallFps = new JsonPrimitive(videoCallFps);
             data.phoneCursorSensitivity = phoneCursorSensitivity;
             data.huhutalkIconStyle = huhutalkIconStyle;
             data.maidGroups = maidGroups;
@@ -887,7 +963,10 @@ public final class HuhuTalkClientSettings {
         Float screenBrightness; // 可空：缺失时默认满亮度 1.0
         /** 可空：缺失/空时默认关闭（老配置文件没有该字段） */
         Boolean inkScreenEnabled;
-        Boolean realisticVideoCall;
+        /** 可空：缺失/非法时回退 false（性能档）；仍保留旧的布尔持久化表示 */
+        JsonElement realisticVideoCall;
+        /** 可空：缺失/非法时回退 15；0 = 无限制，其余为 60 / 30 / 15 */
+        JsonElement videoCallFps;
         Float phoneCursorSensitivity; // 可空：缺失时默认 1.2
         String huhutalkIconStyle; // 可空：缺失时默认 symbol2
         Map<String, String> maidGroups;

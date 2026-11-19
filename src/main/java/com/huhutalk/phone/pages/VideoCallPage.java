@@ -28,8 +28,17 @@ public final class VideoCallPage extends PhonePage {
         return stableId.equals(VoiceCallClient.maidId()) && VoiceCallClient.phase() != null;
     }
 
-    public boolean showsPlayerVideo() {
+    /**
+     * 真实布局：女仆主画面 + 玩家小窗；性能布局：玩家主画面。
+     * <p>绘制与离屏渲染都只读这一处判定，避免出现两套分歧配置。
+     */
+    public boolean usesRealisticVideoLayout() {
         return HuhuTalkClientSettings.isRealisticVideoCall();
+    }
+
+    /** 玩家小窗是否显示（只有真实布局有主画面之外的玩家小窗）。 */
+    public boolean showsPlayerVideo() {
+        return usesRealisticVideoLayout();
     }
 
     @Override
@@ -55,15 +64,20 @@ public final class VideoCallPage extends PhonePage {
         int left = x + margin;
         int top = y + margin;
         boolean connected = hasActiveVideo();
+        boolean realistic = usesRealisticVideoLayout();
         String error = VoiceCallClient.localizedErrorKey();
         String state = PhoneText.tr(!VoiceCallClient.isActive() && error != null
                 ? error : VoiceCallClient.statusKey());
         graphics.fill(left, top, left + viewW, top + viewH, 0xFF050506);
-        if (!connected || !VideoCallView.drawMaid(this, graphics, left, top, viewW, viewH)) {
+        // 断开时连旧预览 blit 都不调用，避免挂断当帧残留上一通电话的画面。
+        boolean mainDrawn = connected && (realistic
+                ? VideoCallView.drawMaid(this, graphics, left, top, viewW, viewH)
+                : VideoCallView.drawPlayerMain(this, graphics, left, top, viewW, viewH));
+        if (!connected || !mainDrawn) {
             centerText(graphics, connected ? PhoneText.tr("gui.huhutalk.call.video.unavailable") : state,
                     left, top, viewW, viewH, 1.0F);
         }
-        if (connected && showsPlayerVideo()) {
+        if (connected && realistic) {
             int pipW = Math.max(1, Math.min(viewW / 4, viewH / 3));
             int pipH = Math.max(1, pipW * 3 / 2);
             int pipX = left + viewW - pipW - margin;

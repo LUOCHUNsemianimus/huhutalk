@@ -139,6 +139,11 @@ public final class SelfieCameraTarget {
     private static TextureTarget fbo;
     /** 当前帧是否走「借用真实主靶 + 中心裁切」的光影路径。 */
     private static boolean shaderPathActive;
+    /**
+     * 最近一次 {@link #configureShaderCrop} 的实际视频分支标签，仅供诊断读取。
+     * 只在 {@link #renderVideoFrame} 内、配置之后立即使用，不代表长期渲染模式。
+     */
+    private static String videoRenderPath = "direct/irisOff";
     /** 光影路径的中心裁切区域（像素，相对真实主靶）。仅 {@link #shaderPathActive} 时有效。 */
     private static int shaderCropX;
     private static int shaderCropY;
@@ -413,12 +418,25 @@ public final class SelfieCameraTarget {
         }
     }
 
-    /** 视频直接绘制到调用方的靶，不经截图或玩家相册。 */
-    static void renderVideoFrame(TextureTarget output, Entity subject, DeltaTracker deltaTracker) {
+    /**
+     * 视频直接绘制到调用方的靶，不经截图或玩家相册。
+     *
+     * @param metricsSegment 非空时由本帧实际裁切/直渲分支打开诊断 video 窗口；
+     *                       玩家小窗等复用出图但不单独计段时传 {@code null}
+     * @param playerPreview  玩家小窗是否开启，仅用于诊断分段标签
+     * @return 离屏 pass 正常完成时为 true；抛出异常时不返回，调用方据此只统计真实成功的新画面
+     */
+    static boolean renderVideoFrame(TextureTarget output, Entity subject, DeltaTracker deltaTracker,
+                                    String metricsSegment, boolean playerPreview) {
         Minecraft mc = Minecraft.getInstance();
         configureShaderCrop(mc);
+        if (metricsSegment != null) {
+            // 标签直接取本帧 configureShaderCrop 的真实结果，不用独立 Iris 查询复制阈值。
+            VideoCallMetrics.enterVideoWindow(metricsSegment, playerPreview, videoRenderPath);
+        }
         try {
             renderSelfie(mc, deltaTracker, subject == mc.player ? null : subject, output);
+            return true;
         } finally {
             shaderPathActive = false;
             shaderProjectionScaleX = 1.0F;
@@ -559,11 +577,14 @@ public final class SelfieCameraTarget {
             shaderPathActive = false;
             shaderProjectionScaleX = 1.0F;
             shaderProjectionScaleY = 1.0F;
+            // 尺寸回退先于 Iris 查询：这里只说明实际走了直渲，并区分“尺寸不足”和“Iris 未启用”。
+            videoRenderPath = enoughPixels ? "direct/irisOff" : "direct/targetSmall";
             return;
         }
 
         updateShaderCrop(main.width, main.height);
         shaderPathActive = true;
+        videoRenderPath = "iris/crop";
     }
 
     /**

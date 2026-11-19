@@ -1,0 +1,103 @@
+package com.huhutalk.core.agent;
+
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.world.level.Level;
+
+import java.util.List;
+import java.util.UUID;
+
+/**
+ * 服务端拥有的单女仆目标快照。
+ *
+ * <p>只保存建立目标时已经校验过的事实：玩家原话、所有者、stableId、实体 UUID、
+ * 维度、不可复用的目标标识，以及由服务端从原话冻结的验收契约、开始库存和状态。
+ * 它不替代手机或通话生命周期，也不存储进行中的导航/熔炉/LLM 请求。</p>
+ *
+ * <p>提示：{@code deliveries} 只接收已从库存扣除、绑定当前目标与所有者的证据。
+ * 当前 Agent 没有目标物资交付链路，因此生产路径始终为空；这不是转移入口。</p>
+ */
+public record AgentGoal(
+        String id,
+        UUID ownerUuid,
+        String stableId,
+        UUID maidUuid,
+        ResourceKey<Level> dimension,
+        String requestText,
+        long createdGameTime,
+        AgentGoalProgress.Contract contract,
+        AgentGoalProgress.Baseline baseline,
+        List<AgentGoalProgress.Delivery> deliveries,
+        List<AgentGoalProgress.ItemProgress> completionEvidence,
+        Status status,
+        String statusReason,
+        long endedGameTime
+) {
+
+    /** 目标生命周期；终态仍可读回，但不能被旧回调抢占新目标。 */
+    public enum Status {
+        ACTIVE,
+        COMPLETED,
+        CANCELLED,
+        EXPIRED,
+        INVALIDATED;
+
+        public boolean terminal() {
+            return this != ACTIVE;
+        }
+
+        public String jsonName() {
+            return name().toLowerCase(java.util.Locale.ROOT);
+        }
+
+        public static Status byJsonName(String value) {
+            if (value != null) {
+                for (Status status : values()) {
+                    if (status.jsonName().equals(value)) {
+                        return status;
+                    }
+                }
+            }
+            return ACTIVE;
+        }
+    }
+
+    public AgentGoal {
+        contract = contract == null
+                ? AgentGoalProgress.Contract.unverified("missing_contract") : contract;
+        baseline = baseline == null
+                ? AgentGoalProgress.Baseline.unavailable("missing_baseline") : baseline;
+        deliveries = deliveries == null ? List.of() : List.copyOf(deliveries);
+        completionEvidence = completionEvidence == null
+                ? List.of() : List.copyOf(completionEvidence);
+        status = status == null ? Status.ACTIVE : status;
+        statusReason = statusReason == null ? "" : statusReason;
+        if (status != Status.COMPLETED) {
+            completionEvidence = List.of();
+        }
+    }
+
+    /** 由“建立目标”使用的构造器：契约与开始库存必须由服务端提供。 */
+    public static AgentGoal begin(String id, UUID ownerUuid, String stableId, UUID maidUuid,
+                                  ResourceKey<Level> dimension, String requestText,
+                                  long createdGameTime, AgentGoalProgress.Contract contract,
+                                  AgentGoalProgress.Baseline baseline) {
+        return new AgentGoal(id, ownerUuid, stableId, maidUuid, dimension, requestText,
+                createdGameTime, contract, baseline, List.of(), List.of(),
+                Status.ACTIVE, "", 0L);
+    }
+
+    /** 同一目标进入非完成终态；不刷新开始时间，也不改写冻结契约。 */
+    public AgentGoal withStatus(Status terminalStatus, String reason, long gameTime) {
+        return new AgentGoal(id, ownerUuid, stableId, maidUuid, dimension, requestText,
+                createdGameTime, contract, baseline, deliveries, List.of(),
+                terminalStatus, reason, gameTime);
+    }
+
+    /** 完成时冻结每项已验证进度，之后库存变化或存档回读都不再重算。 */
+    public AgentGoal withCompletion(List<AgentGoalProgress.ItemProgress> evidence,
+                                    String reason, long gameTime) {
+        return new AgentGoal(id, ownerUuid, stableId, maidUuid, dimension, requestText,
+                createdGameTime, contract, baseline, deliveries, evidence,
+                Status.COMPLETED, reason, gameTime);
+    }
+}

@@ -1,5 +1,6 @@
 package com.huhutalk;
 
+import com.huhutalk.core.agent.AgentGoalService;
 import com.huhutalk.core.status.MaidDeathHandler;
 import com.huhutalk.core.status.MaidScanTicker;
 import com.huhutalk.core.status.MaidStatusTicker;
@@ -92,6 +93,11 @@ public class HuhuTalk {
         NeoForge.EVENT_BUS.register(new RemoteSupplyHook());
         NeoForge.EVENT_BUS.register(new TicketManager());
         NeoForge.EVENT_BUS.addListener(RegisterCommandsEvent.class, ModCommands::register);
+        // Agent 目标只存在于服务端内存；停服清空，避免跨存档/跨服务器残留。
+        NeoForge.EVENT_BUS.addListener(ServerStoppingEvent.class,
+                e -> AgentGoalService.onServerStopping(e.getServer()));
+        // Agent 导航动作：只按活动动作的实体 UUID + 维度推进，不遍历实体或加载区块。
+        NeoForge.EVENT_BUS.addListener(ServerTickEvent.Post.class, e -> AgentGoalService.tick(e.getServer()));
         NeoForge.EVENT_BUS.addListener(ServerStoppingEvent.class, e -> MaidMoveData.restoreOnServerStop());
         NeoForge.EVENT_BUS.addListener(ServerStoppingEvent.class, e -> ImmersiveBubbleController.restoreAll());
         NeoForge.EVENT_BUS.addListener(ServerStoppingEvent.class, e -> ChatBannerMuteController.restoreAll());

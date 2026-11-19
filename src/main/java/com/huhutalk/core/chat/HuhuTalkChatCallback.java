@@ -31,8 +31,11 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
+import java.util.WeakHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public class HuhuTalkChatCallback extends LLMCallback {
@@ -48,6 +51,11 @@ public class HuhuTalkChatCallback extends LLMCallback {
             TimeUnit.SECONDS.toNanos(PHONE_CHAT_PENDING_TTL_SECONDS);
     private static final Map<UUID, PhoneChatActivity> PHONE_CHAT_ACTIVITY = new HashMap<>();
     private static final Map<UUID, PhoneChatActivity> PHONE_CHAT_PENDING = new HashMap<>();
+    /**
+     * Agent 目标的当前会话登记：按服务器隔离、按女仆 UUID 索引，值为每个回调独占的轻量令牌。
+     * 只保存令牌而不保存回调/玩家/实体，避免跨服务器持有回调；新回调登记会自然淘汰旧令牌。
+     */
+    private static final Map<MinecraftServer, Map<UUID, Object>> AGENT_SESSIONS = new WeakHashMap<>();
 
     private final ServerPlayer sender;
     private final String stableId;
@@ -69,6 +77,19 @@ public class HuhuTalkChatCallback extends LLMCallback {
     private boolean maidSelfieAttached;
     private boolean maidSelfieConsumed;
     private boolean maidSelfieCancelled;
+    /**
+     * Agent 目标的普通手机文本能力标记。只有 {@link MaidChatHandler} 的真实普通在线手机
+     * 文本入口会调用 {@link #enableAgentGoal(String)} 并附上本轮玩家原话；语音、图片、
+     * 系统注入和其他 TLM 入口保持关闭。目标是服务端状态，不随回调成功/失败创建。
+     */
+    private boolean agentGoalEnabled;
+    private String agentGoalRequestText = "";
+    /** 本回调在 Agent 会话登记中的身份令牌；生命周期结束即撤销，不能跨回调复用。 */
+    private final Object agentSessionToken = new Object();
+    private boolean agentSessionActive;
+    private boolean agentSessionClosed;
+    private MinecraftServer agentSessionServer;
+    private UUID agentSessionMaidId;
     /** 本次回复待附带的表情资源路径（空串=无）。由 {@link SendEmoteTool} 调用 {@link #attachEmote} 设置 */
     private String pendingEmote = "";
     /**
@@ -207,6 +228,7 @@ public class HuhuTalkChatCallback extends LLMCallback {
         clearPhoneChatActivity();
         voiceIntent.cancel();
         cancelMaidSelfieIntent();
+        revokeAgentSession();
     }
 
     private static synchronized void markPhoneChatActive(EntityMaid maid) {
@@ -322,6 +344,110 @@ public class HuhuTalkChatCallback extends LLMCallback {
         maidSelfieCancelled = true;
     }
 
+    /**
+     * 仅由真实普通手机在线文本入口显式启用 Agent 目标能力，并附上本轮玩家原话。
+     * 构造入口保持默认关闭，因此语音通话、图片聊天、系统注入和 TLM 其他入口都不会
+     * 悄悄获得建立目标的能力。原话只在本回调内保存，不写历史、不截断（长度由工具校验）。
+     */
+    public synchronized void enableAgentGoal(String playerRequestText) {
+        if (agentSessionClosed) {
+            return;
+        }
+        this.agentGoalEnabled = true;
+        this.agentGoalRequestText = playerRequestText == null ? "" : playerRequestText;
+        if (agentSessionActive) {
+            return;
+        }
+        MinecraftServer server = sender == null ? null : sender.getServer();
+        EntityMaid maid = getMaid();
+        if (server == null || maid == null) {
+            return;
+        }
+        this.agentSessionServer = server;
+        this.agentSessionMaidId = maid.getUUID();
+        synchronized (AGENT_SESSIONS) {
+            AGENT_SESSIONS.computeIfAbsent(server, ignored -> new HashMap<>())
+                    .put(agentSessionMaidId, agentSessionToken);
+        }
+        this.agentSessionActive = true;
+    }
+
+    /**
+     * 当前回调是否仍是该服务器/女仆对应的活跃普通手机文本会话。除能力标记外还核对
+     * 回调登记令牌，因此上一个回调在 onSuccess/onFailure/abandon 之后不能继续调用工具，
+     * 也不能读取或取消新回调建立的目标。
+     */
+    public synchronized boolean isAgentGoalEnabled() {
+        return isAgentGoalEnabledLocked();
+    }
+
+    private boolean isAgentGoalEnabledLocked() {
+        if (!agentGoalEnabled || agentSessionClosed || isVoiceCall()
+                || !agentSessionActive || agentSessionServer == null || agentSessionMaidId == null) {
+            return false;
+        }
+        synchronized (AGENT_SESSIONS) {
+            Map<UUID, Object> sessions = AGENT_SESSIONS.get(agentSessionServer);
+            return sessions != null && sessions.get(agentSessionMaidId) == agentSessionToken;
+        }
+    }
+
+    /**
+     * 在回调身份仍有效时，于本回调监视器内执行一段有界同步操作。撤销、替换和启用
+     * 都使用同一把回调锁：终止请求要么在操作开始前完成（操作被拒绝），要么等待已经
+     * 进入临界区的工具结束。操作不得发网络请求、跨 tick 持锁或等待异步模型结果，
+     * 并应自行再次校验服务器线程、在线主人、女仆和手机等状态。
+     *
+     * @return 操作结果；回调已撤销、已结束或已被新回调替换时为空
+     */
+    public synchronized <T> Optional<T> runWithActiveAgentSession(Supplier<T> operation) {
+        Objects.requireNonNull(operation, "operation");
+        if (!isAgentGoalEnabledLocked()) {
+            return Optional.empty();
+        }
+        return Optional.of(operation.get());
+    }
+
+    /** 结束本回调的 Agent 能力；只有登记仍指向本回调令牌时才移除，旧回调不会撤销新回调。 */
+    private synchronized void revokeAgentSession() {
+        if (!agentSessionActive) {
+            agentSessionClosed = true;
+            return;
+        }
+        agentSessionActive = false;
+        agentSessionClosed = true;
+        MinecraftServer server = agentSessionServer;
+        UUID maidId = agentSessionMaidId;
+        Object token = agentSessionToken;
+        if (server == null || maidId == null) {
+            return;
+        }
+        synchronized (AGENT_SESSIONS) {
+            Map<UUID, Object> sessions = AGENT_SESSIONS.get(server);
+            if (sessions != null && sessions.get(maidId) == token) {
+                sessions.remove(maidId);
+                if (sessions.isEmpty()) {
+                    AGENT_SESSIONS.remove(server);
+                }
+            }
+        }
+    }
+
+    /** 停服时丢弃该服务器的全部 Agent 会话令牌；不接触实体、世界或回调链。 */
+    public static void onServerStopping(MinecraftServer server) {
+        if (server == null) {
+            return;
+        }
+        synchronized (AGENT_SESSIONS) {
+            AGENT_SESSIONS.remove(server);
+        }
+    }
+
+    /** 本轮真实玩家原话；未启用 Agent 目标时为空串。 */
+    public synchronized String getAgentGoalRequestText() {
+        return agentGoalRequestText;
+    }
+
     /** 清掉本回调的引用，避免失败的 quote 尝试沿用旧结果。 */
     public void clearQuote() {
         this.pendingQuote = null;
@@ -345,6 +471,7 @@ public class HuhuTalkChatCallback extends LLMCallback {
     @Override
     public void onSuccess(ResponseChat responseChat) {
         clearPhoneChatActivity();
+        revokeAgentSession();
         // 气泡抑制已由 ImmersiveBubbleController 在聊天发起时处理（覆盖整个回复周期 + 全局生效），
         // 这里无需再临时关气泡。
         super.onSuccess(responseChat);
@@ -400,6 +527,7 @@ public class HuhuTalkChatCallback extends LLMCallback {
     @Override
     public void onFailure(HttpRequest request, Throwable throwable, int errorCode) {
         clearPhoneChatActivity();
+        revokeAgentSession();
         // 失败轮次不允许再发送语音或自拍；consume 此后恒为 null/false。
         voiceIntent.cancel();
         cancelMaidSelfieIntent();

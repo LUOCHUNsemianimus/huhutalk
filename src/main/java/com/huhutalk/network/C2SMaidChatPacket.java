@@ -33,7 +33,7 @@ public record C2SMaidChatPacket(String stableId, String message,
     public static void handle(C2SMaidChatPacket packet, IPayloadContext context) {
         context.enqueueWork(() -> {
             if (context.player() instanceof net.minecraft.server.level.ServerPlayer serverPlayer) {
-                MaidChatHandler.handleChat(serverPlayer, packet.stableId(), packet.message(),
+                MaidChatHandler.handlePhoneTextChat(serverPlayer, packet.stableId(), packet.message(),
                         packet.bubbleMute(), packet.chatBannerMute());
             }
         });

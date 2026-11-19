@@ -109,6 +109,8 @@ public class SettingsPage extends PhonePage {
     private static final double[] CHAR_TYPING_STEPS = range(50, 3000, 50);
     /** 单句上限档位：100ms 起、100ms 一档 */
     private static final double[] MAX_TYPING_STEPS = range(100, 10000, 100);
+    /** 视频帧率档位：0 = 无限制，其余 60 / 30 / 15；默认 15。 */
+    private static final int[] VIDEO_FPS_STEPS = {0, 60, 30, 15};
 
     /** 生成等差数列，供 {@code PhoneStepper#steps} 使用。 */
     private static double[] range(double min, double max, double step) {
@@ -260,7 +262,10 @@ public class SettingsPage extends PhonePage {
                                         : "gui.huhutalk.call.video.performance")),
                         new CapsuleButton("gui.huhutalk.phone_settings.button.switch",
                                 () -> HuhuTalkClientSettings.setRealisticVideoCall(
-                                        !HuhuTalkClientSettings.isRealisticVideoCall()))))));
+                                        !HuhuTalkClientSettings.isRealisticVideoCall()))),
+                row(() -> PhoneText.tr("gui.huhutalk.call.video.fps", videoFpsLabel()),
+                        new CapsuleButton("gui.huhutalk.phone_settings.button.switch",
+                                this::cycleVideoFps)))));
 
         out.add(new Section("gui.huhutalk.phone_settings.section.rescue", List.of(
                 row("gui.huhutalk.phone_settings.row.potion_rescue", potionRescueSwitch),
@@ -527,6 +532,29 @@ public class SettingsPage extends PhonePage {
             default -> "symbol";
         };
         HuhuTalkClientSettings.setHuhutalkIconStyle(next);
+    }
+
+    /** 视频帧率显示文案：无限制 / 60 / 30 / 15；非法存量值已由设置层回退到 15。 */
+    private static String videoFpsLabel() {
+        return switch (HuhuTalkClientSettings.getVideoCallFps()) {
+            case 0 -> PhoneText.tr("gui.huhutalk.call.video.fps.unlimited");
+            case 60 -> PhoneText.tr("gui.huhutalk.call.video.fps.60");
+            case 30 -> PhoneText.tr("gui.huhutalk.call.video.fps.30");
+            default -> PhoneText.tr("gui.huhutalk.call.video.fps.15");
+        };
+    }
+
+    /** 在 无限制 / 60 / 30 / 15 档间循环；显式档位表避免与设置层校验分叉。 */
+    private void cycleVideoFps() {
+        int cur = HuhuTalkClientSettings.getVideoCallFps();
+        for (int i = 0; i < VIDEO_FPS_STEPS.length; i++) {
+            if (VIDEO_FPS_STEPS[i] == cur) {
+                HuhuTalkClientSettings.setVideoCallFps(
+                        VIDEO_FPS_STEPS[(i + 1) % VIDEO_FPS_STEPS.length]);
+                return;
+            }
+        }
+        HuhuTalkClientSettings.setVideoCallFps(HuhuTalkClientSettings.DEFAULT_VIDEO_CALL_FPS);
     }
 
     // ==================== 行内小胶囊按钮 ====================

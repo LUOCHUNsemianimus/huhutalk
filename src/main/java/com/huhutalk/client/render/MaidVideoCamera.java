@@ -44,9 +44,9 @@ public final class MaidVideoCamera {
     /** 光心沿手臂伸展方向（RightHandLocator 本地 -Y）挪到手机机身外侧镜头位置（格）。 */
     private static final double HAND_LENS_OFFSET = 0.17D;
     /** 光心相对挂点向上避开袖口的抬高（格）。 */
-    private static final double CUFF_CLEARANCE = 0.17D;
+    private static final double CUFF_CLEARANCE = 0.21D;
     /** 光心沿屏幕右方向移到手掌侧缘，让手/袖落在画面左下而嘴部居中（格）。 */
-    private static final double HAND_EDGE_SHIFT = 0.14D;
+    private static final double HAND_EDGE_SHIFT = 0.20D;
     /** 头骨 pivot 与脸中心的经验差（模型单位，1 单位 = 1/16 格）。 */
     private static final float HEAD_LIFT_UNITS = 3.0F;
     /** 瞄准点再向脸前方（模型本地 -Z）挪一点，避免视线落在头骨中心。 */

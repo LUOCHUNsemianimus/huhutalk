@@ -8,6 +8,11 @@ import com.github.tartaricacid.touhoulittlemaid.client.renderer.entity.GeckoEnti
 import com.github.tartaricacid.touhoulittlemaid.entity.task.TaskManager;
 import com.github.tartaricacid.touhoulittlemaid.item.bauble.BaubleManager;
 import com.huhutalk.client.render.PhoneInHandLayer;
+import com.huhutalk.core.agent.AgentGoalBeginTool;
+import com.huhutalk.core.agent.AgentGoalCancelTool;
+import com.huhutalk.core.agent.AgentGoalObserveTool;
+import com.huhutalk.core.agent.AgentMineTool;
+import com.huhutalk.core.agent.AgentNavigateTool;
 import com.huhutalk.core.archive.GetPhoneMessageTool;
 import com.huhutalk.core.archive.SearchPhoneHistoryTool;
 import com.huhutalk.core.chat.MaidPhoneContexts;
@@ -61,6 +66,16 @@ public class HuhuTalkTLMExtension implements ILittleMaid {
         register.register(new SendVoiceTool());
         // 手机自拍：普通在线手机聊天里请求为女仆拍一张真实模型 + 身后世界的独立图片消息
         register.register(new TakeMaidSelfieTool());
+        // Agent 目标：仅在真实普通在线手机文本回合内建立/观察/取消一个服务端目标；
+        // 观察只读女仆附近已加载区域，本卡不执行挖掘或拾取动作。
+        register.register(new AgentGoalBeginTool());
+        register.register(new AgentGoalObserveTool());
+        register.register(new AgentGoalCancelTool());
+        // 导航动作：只在匹配当前目标时排队，由服务端 tick 推进并给出实际终止原因。
+        register.register(new AgentNavigateTool());
+        // 近距开采：只在匹配当前目标、无活动导航且主手镐适配时破坏一个铁矿，
+        // 并用真实掉落实体与库存净增共同返回拾取证据。
+        register.register(new AgentMineTool());
     }
 
     /**

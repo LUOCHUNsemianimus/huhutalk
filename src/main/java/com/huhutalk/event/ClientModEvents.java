@@ -4,6 +4,7 @@ import com.huhutalk.client.render.PhoneScreenTarget;
 import com.huhutalk.client.render.ProPhoneHandRenderer;
 import com.huhutalk.client.render.VideoCallView;
 import com.huhutalk.client.render.SelfieCameraTarget;
+import com.huhutalk.client.render.VideoCallMetrics;
 import com.huhutalk.client.MaidSelfieClient;
 import com.huhutalk.client.settings.HuhuTalkClientSettings;
 import com.huhutalk.client.vision.VisionSiteCache;
@@ -222,6 +223,8 @@ public class ClientModEvents {
         if (SelfieCameraTarget.isRendering()) {
             return;
         }
+        // 视频基线：在离屏重入守卫之后，每个真实主渲染帧最多一次；默认关闭时立即返回。
+        VideoCallMetrics.onMainFrame(Minecraft.getInstance());
         // 上一帧若没等到 AFTER_LEVEL（切页/不持机/F3/第三人称/无 world pass），
         // 这里先作废暂存的离屏屏幕，避免旧帧四边形被补画到本帧。
         PhoneScreenTarget.beginFrame();
