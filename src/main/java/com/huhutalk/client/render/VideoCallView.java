@@ -23,8 +23,11 @@ public final class VideoCallView {
     private static final long NANOS_PER_SECOND = 1_000_000_000L;
     /** 出图异常后的固定退避，保证下一周期不再连续失败。 */
     private static final long FAILURE_BACKOFF = 1_000_000_000L;
-    private static final Feed MAID = new Feed("video_call_maid", 320, 480);
-    private static final Feed PLAYER = new Feed("video_call_player", 160, 240);
+    /** 固定 Feed 标识：窗口归属和逐路观测都只认这两个名字，不扫描实体或历史。 */
+    static final String FEED_MAID = "video_call_maid";
+    static final String FEED_PLAYER = "video_call_player";
+    private static final Feed MAID = new Feed(FEED_MAID, 320, 480);
+    private static final Feed PLAYER = new Feed(FEED_PLAYER, 160, 240);
     private static VideoCallPage currentPage;
     private static ClientLevel currentLevel;
     private static EntityMaid subject;
@@ -138,7 +141,8 @@ public final class VideoCallView {
                 }
             }
             // 玩家路始终存在：真实档是女仆主画面上的小窗，性能档就是主画面。
-            // 真实档女仆已开启视频窗口时玩家不重复计段；女仆缺位时由玩家路承载诊断窗口。
+            // 真实档女仆已开启视频窗口时玩家不重复计段（避免同一窗口来回切换），
+            // 但仍以固定 Feed 标识记录玩家小窗自己的实际分支与尺寸。
             String playerSegment = realistic && subject != null ? null : uiSegment;
             long playerStart = VideoCallMetrics.beginPlayerFrame();
             boolean playerRendered = false;
@@ -216,13 +220,17 @@ public final class VideoCallView {
     }
 
     private static final class Feed {
+        private final String name;
         private final ResourceLocation texture;
         private final int width;
         private final int height;
         private TextureTarget target;
+        /** 诊断创建/释放对账序号；创建时由 VideoCallMetrics 分配，关闭时原样传回。 */
+        private long targetSerial;
         private boolean ready;
 
         Feed(String name, int width, int height) {
+            this.name = name;
             this.texture = ResourceLocation.fromNamespaceAndPath("huhutalk", name);
             this.width = width;
             this.height = height;
@@ -232,6 +240,7 @@ public final class VideoCallView {
                        String metricsSegment, boolean playerPreview) {
             if (target == null) {
                 target = new TextureTarget(width, height, true, Minecraft.ON_OSX);
+                targetSerial = VideoCallMetrics.recordTargetCreated(name, width, height, true);
                 mc.getTextureManager().register(texture, new AbstractTexture() {
                     @Override public int getId() { return target.getColorTextureId(); }
                     @Override public void load(ResourceManager manager) {}
@@ -239,7 +248,7 @@ public final class VideoCallView {
                 });
             }
             boolean rendered = SelfieCameraTarget.renderVideoFrame(
-                    target, entity, deltaTracker, metricsSegment, playerPreview);
+                    target, entity, deltaTracker, metricsSegment, playerPreview, name);
             if (rendered) {
                 ready = true;
             }
@@ -275,6 +284,8 @@ public final class VideoCallView {
             ready = false;
             mc.getTextureManager().release(texture);
             target.destroyBuffers();
+            VideoCallMetrics.recordTargetReleased(targetSerial, name, width, height, true, "feed-close");
+            targetSerial = 0L;
             target = null;
             mc.getMainRenderTarget().bindWrite(true);
             return true;

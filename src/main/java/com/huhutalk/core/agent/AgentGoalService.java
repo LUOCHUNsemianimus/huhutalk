@@ -16,10 +16,13 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.pathfinder.Path;
 import net.neoforged.neoforge.items.IItemHandler;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.WeakHashMap;
@@ -41,6 +44,9 @@ public final class AgentGoalService {
     public static final int MAX_REQUEST_CHARS = 512;
     /** 目标存活上限（游戏刻）；超时后观察/取消返回 goal_invalidated。 */
     public static final long GOAL_TTL_TICKS = 20L * 60L * 20L;
+
+    /** 生命周期核验的最小间隔（游戏刻）：每间隔最多核验一个目标，轮转保证公平。 */
+    private static final long VERIFY_INTERVAL_TICKS = 10L;
 
     /** 导航速度倍率；走原版实体导航，不使用会迁家/传送的移动队列。 */
     private static final double NAVIGATION_SPEED = 0.65D;
@@ -181,6 +187,7 @@ public final class AgentGoalService {
                 }
                 // 终态或失效目标不再占用单女仆槽位；释放其动作后允许建立新目标。
                 state.goals.remove(maid.getUUID());
+                dequeueVerification(state, maid.getUUID());
                 cancelActiveAction(state, maid.getUUID(), "goal_replaced", maid, now);
                 discardOutcomes(state, existing.id());
             }
@@ -195,6 +202,7 @@ public final class AgentGoalService {
             state.resourceOutcomes.remove(maid.getUUID());
             state.furnaceJobs.remove(maid.getUUID());
             state.goals.put(maid.getUUID(), goal);
+            enqueueVerification(state, maid.getUUID());
             persist(validation.server(), goal);
             // 目标登记成功即交给后台续跑；首轮会等普通手机回合结束后才派发。
             AgentDecisionLoop.onGoalBegun(validation.server(), goal, maid);
@@ -222,7 +230,6 @@ public final class AgentGoalService {
         EntityMaid maid = validation.maid();
         PerServer state = state(validation.server());
         synchronized (state) {
-            purgeExpired(validation.server(), state);
             long now = validation.server().overworld().getGameTime();
             AgentGoal goal = state.goals.get(maid.getUUID());
             if (goal == null) {
@@ -237,15 +244,16 @@ public final class AgentGoalService {
             if (!goal.status().terminal()) {
                 String invalid = goalInvalidReason(goal, validation);
                 if (invalid != null) {
-                    goal = markTerminal(validation.server(), state, goal,
-                            terminalStatusFor(invalid), invalid, maid, now);
+                    // 观察只读：过期/失效只构造临时展示快照，不写 SavedData、不改变目标、
+                    // 不停止导航、不清回执；真实清理由 tick 生命周期入口负责。
+                    goal = goal.withStatus(terminalStatusFor(invalid), invalid, now);
                 }
             }
             if (!(maid.level() instanceof ServerLevel maidLevel)) {
                 return AgentGoalJson.error("maid_unavailable");
             }
-            // 观察只读：这里不把库存达到要求改写成完成终态；完成判定由服务端行动/
-            // 后台调度入口提交，避免一次只读查询改变目标生命周期。
+            // 观察只读：这里不把库存达到要求改写成完成终态，也不谎报完成；完成判定由
+            // 服务端 tick/行动入口提交，本入口只展示“数量已到但待核验”。
             AgentGoalProgress.Report report = progressForObservation(goal, maid);
             return AgentGoalObservation.build(goal, maid,
                     state.actions.get(maid.getUUID()), state.terminals.get(maid.getUUID()),
@@ -991,7 +999,8 @@ public final class AgentGoalService {
 
     /**
      * 每 tick 只按活动动作的实体 UUID 与维度查找实体，不遍历实体、不创建新状态表。
-     * 到达、超时、路径被替换、目标失效、实体/主人/手机变化都在这里形成 terminal summary。
+     * 动作先绑定当前 goalId：旧代次仅结束自己的导航；到期与确认的永久身份/归属失效
+     * 走持久终态；维度/实体暂时缺失或主人/手机暂时不可用时只停动作并保留目标与核验队列。
      */
     public static void tick(MinecraftServer server) {
         if (server == null || !server.isSameThread()) {
@@ -999,9 +1008,85 @@ public final class AgentGoalService {
         }
         tickActions(server);
         tickFurnaces(server);
+        // 完成/过期核验属于目标自身生命周期，独立于后台规划是否还能发下一次模型请求；
+        // 每 tick 最多核验一个目标，按队列轮转，避免全目标/全库存扫描。
+        tickGoalVerification(server);
         // 即使没有运行中的导航，也要推进“目标已登记、等待普通手机回合结束/终态唤醒”的
         // 后台续跑状态；没有目标时该调用只做一次只读查表。
         AgentDecisionLoop.tick(server);
+    }
+
+    /**
+     * 服务端目标的公平轮询核验：每 {@link #VERIFY_INTERVAL_TICKS} 游戏刻至多核验一个
+     * 活动目标，核验后重新排到队尾，因此 N 个活动目标各自在 O(N) 个间隔内被核验一次。
+     * 它与模型请求、冷却、预算和 {@code GoalRun} 是否存在完全无关；只读取当前已加载
+     * 女仆的既有背包/装备，不加载区块、不遍历世界。恢复目标仅登记后进入同一队列。
+     */
+    private static void tickGoalVerification(MinecraftServer server) {
+        PerServer state = state(server);
+        synchronized (state) {
+            long now = server.overworld().getGameTime();
+            if (now < state.nextVerifyTick || state.verifyQueue.isEmpty()) {
+                return;
+            }
+            state.nextVerifyTick = now + VERIFY_INTERVAL_TICKS;
+            UUID maidId = state.verifyQueue.pollFirst();
+            if (maidId == null) {
+                return;
+            }
+            state.verifyQueued.remove(maidId);
+            AgentGoal goal = state.goals.get(maidId);
+            if (goal == null || goal.status().terminal()) {
+                // 取消/替换/完成后的旧队列项直接丢弃；当前活动目标由 begin/恢复重新入队。
+                return;
+            }
+            // 期限只按绝对游戏刻判断，先于所有者/手机等在线条件收口；否则所有者长期
+            // 离线时过期目标会一直滞留。查找女仆不加载区块。
+            long age = now - goal.createdGameTime();
+            if (age < 0L || age > GOAL_TTL_TICKS) {
+                markTerminal(server, state, goal, AgentGoal.Status.EXPIRED, "goal_expired",
+                        findMaidForGoal(server, goal), now);
+                return;
+            }
+            EntityMaid maid = findMaidForGoal(server, goal);
+            if (maid == null) {
+                // 女仆所在区块未加载时不核验、不加载区块；重新排队，稍后公平重试。
+                enqueueVerification(state, maidId);
+                return;
+            }
+            String invalid = goalInvalidReasonForTick(goal, maid, server, now);
+            if (invalid != null) {
+                if ("goal_expired".equals(invalid)) {
+                    // 期限是生命周期事实，可以在这里收口。
+                    markTerminal(server, state, goal, AgentGoal.Status.EXPIRED, invalid, maid, now);
+                } else {
+                    // 所有者离线、手机暂缺、维度/代次变化等可能只是暂时状态：后台轮询
+                    // 不得因此持久终结目标，更不得完成；保留状态，稍后公平重试。
+                    enqueueVerification(state, maidId);
+                }
+                return;
+            }
+            AgentGoalProgress.Report report = evaluateProgress(goal, maid);
+            if (report.complete()) {
+                markCompleted(server, state, goal, report, maid, now);
+                return;
+            }
+            enqueueVerification(state, maidId);
+        }
+    }
+
+    /** 队列去重：同一女仆在队列中最多一项，保持轮转公平。 */
+    private static void enqueueVerification(PerServer state, UUID maidId) {
+        if (maidId != null && state.verifyQueued.add(maidId)) {
+            state.verifyQueue.addLast(maidId);
+        }
+    }
+
+    /** 目标离开活动表时移除其核验排队项；残留队列项也会在出队时被跳过。 */
+    private static void dequeueVerification(PerServer state, UUID maidId) {
+        if (maidId != null && state.verifyQueued.remove(maidId)) {
+            state.verifyQueue.remove(maidId);
+        }
     }
 
     /**
@@ -1068,40 +1153,95 @@ public final class AgentGoalService {
         }
     }
 
+    /**
+     * 导航动作在服务端 tick 的处理分类：先核验动作仍绑定当前 goalId，再区分确认的
+     * 永久身份/归属失效与可能恢复的临时不可用。未知原因按临时保留，避免把可恢复
+     * 状态误写成持久终态。
+     */
+    enum NavigationDisposition {
+        CURRENT,
+        STALE,
+        TEMPORARY_UNAVAILABLE,
+        PERMANENT_INVALIDATION,
+        EXPIRED,
+        TERMINAL_GOAL
+    }
+
+    static NavigationDisposition navigationDisposition(boolean sameGoal,
+                                                       boolean dimensionAvailable,
+                                                       boolean entityAvailable,
+                                                       String invalidReason) {
+        if (!sameGoal) {
+            return NavigationDisposition.STALE;
+        }
+        if (!dimensionAvailable || !entityAvailable) {
+            return NavigationDisposition.TEMPORARY_UNAVAILABLE;
+        }
+        if (invalidReason == null) {
+            return NavigationDisposition.CURRENT;
+        }
+        return switch (invalidReason) {
+            case "goal_expired" -> NavigationDisposition.EXPIRED;
+            case "goal_not_active" -> NavigationDisposition.TERMINAL_GOAL;
+            case "owner_changed", "stable_id_mismatch", "entity_mismatch" ->
+                    NavigationDisposition.PERMANENT_INVALIDATION;
+            default -> NavigationDisposition.TEMPORARY_UNAVAILABLE;
+        };
+    }
+
     private static void tickAction(MinecraftServer server, PerServer state, AgentNavigation action, long now) {
-        ServerLevel level = server.getLevel(action.dimension());
-        if (level == null) {
-            AgentGoal removed = state.goals.remove(action.maidUuid());
-            finishAction(state, action, AgentNavigation.Status.BLOCKED,
-                    "dimension_unavailable", now, null);
-            discardOutcomes(state, action.goalId());
-            if (removed != null) {
-                discardOutcomes(state, removed.id());
-            }
-            return;
-        }
-        Entity entity = level.getEntity(action.maidUuid());
-        if (!(entity instanceof EntityMaid maid) || maid.isRemoved() || !maid.isAlive()) {
-            AgentGoal removed = state.goals.remove(action.maidUuid());
-            finishAction(state, action, AgentNavigation.Status.BLOCKED, "entity_lost", now, null);
-            discardOutcomes(state, action.goalId());
-            if (removed != null) {
-                discardOutcomes(state, removed.id());
-            }
-            return;
-        }
+        // 先绑定动作与当前目标代次，再处理任何失效分支；迟到动作不得触碰新目标。
         AgentGoal goal = state.goals.get(action.maidUuid());
-        if (goal == null || !goal.id().equals(action.goalId())) {
-            finishAction(state, action, AgentNavigation.Status.CANCELLED, "goal_changed", now, maid);
-            discardOutcomes(state, action.goalId());
-            return;
+        boolean sameGoal = goal != null && goal.id().equals(action.goalId());
+        ServerLevel level = server.getLevel(action.dimension());
+        EntityMaid maid = null;
+        if (level != null) {
+            Entity entity = level.getEntity(action.maidUuid());
+            if (entity instanceof EntityMaid candidate
+                    && !candidate.isRemoved() && candidate.isAlive()) {
+                maid = candidate;
+            }
         }
-        String invalid = goalInvalidReasonForTick(goal, maid, server, now);
-        if (invalid != null) {
-            state.goals.remove(action.maidUuid(), goal);
-            finishAction(state, action, AgentNavigation.Status.CANCELLED, invalid, now, maid);
-            discardOutcomes(state, goal.id());
-            return;
+        String invalid = sameGoal && maid != null
+                ? goalInvalidReasonForTick(goal, maid, server, now) : null;
+        NavigationDisposition disposition = navigationDisposition(
+                sameGoal, level != null, maid != null, invalid);
+        switch (disposition) {
+            case STALE -> {
+                // 旧代次动作只结束自己的导航，不删除、不作废、不出队当前目标。
+                finishAction(state, action, AgentNavigation.Status.CANCELLED,
+                        "goal_changed", now, maid, false);
+                return;
+            }
+            case TEMPORARY_UNAVAILABLE -> {
+                // 维度/实体暂时查不到、主人离线或暂时无手机：停止本动作并保留同一
+                // 存档目标与核验登记；不发布恢复后可能被重放的旧回执。
+                String reason = level == null ? "dimension_unavailable"
+                        : maid == null ? "entity_lost" : invalid;
+                finishAction(state, action, AgentNavigation.Status.CANCELLED,
+                        reason, now, maid, false);
+                enqueueVerification(state, action.maidUuid());
+                return;
+            }
+            case EXPIRED -> {
+                // 真正到期走同一持久终态路径，内存与存档同时收口。
+                markTerminal(server, state, goal, AgentGoal.Status.EXPIRED,
+                        invalid, maid, now);
+                return;
+            }
+            case PERMANENT_INVALIDATION -> {
+                // 已确认的所有者/身份失效同样持久终结，避免内存删除而存档仍为活动。
+                markTerminal(server, state, goal, AgentGoal.Status.INVALIDATED,
+                        invalid, maid, now);
+                return;
+            }
+            case TERMINAL_GOAL -> {
+                finishAction(state, action, AgentNavigation.Status.CANCELLED,
+                        invalid, now, maid, false);
+                return;
+            }
+            case CURRENT -> {
+            }
         }
         BlockPos target = action.target();
         double dx = maid.getX() - (target.getX() + 0.5D);
@@ -1161,15 +1301,24 @@ public final class AgentGoalService {
     /** 结束一个仍处于活动表中的动作，写最近 terminal summary，并只停止自己拥有的路径。 */
     private static void finishAction(PerServer state, AgentNavigation action, AgentNavigation.Status status,
                                      String reason, long now, EntityMaid maid) {
+        finishAction(state, action, status, reason, now, maid, true);
+    }
+
+    private static void finishAction(PerServer state, AgentNavigation action, AgentNavigation.Status status,
+                                     String reason, long now, EntityMaid maid, boolean publishOutcome) {
         if (action == null || !state.actions.remove(action.maidUuid(), action)) {
             return;
         }
         action.finish(status, reason, now);
-        state.terminals.put(action.maidUuid(), action);
-        // 只有动作仍属于当前活动目标时才产生可消费回执；被替换/取消/移除目标的晚到终态
-        // 只保留上面的公开最近终态展示，不能跨目标被下一次续跑读到。
         AgentGoal active = state.goals.get(action.maidUuid());
-        if (active != null && active.id().equals(action.goalId())) {
+        boolean currentGoal = active != null && active.id().equals(action.goalId());
+        // 迟到动作仍结束自己的路径与动作记录，但不覆盖当前代次的最近终态展示。
+        if (active == null || currentGoal) {
+            state.terminals.put(action.maidUuid(), action);
+        }
+        // 只有动作仍属于当前活动目标时才产生可消费回执；临时不可用等路径明确不发布
+        // 旧回执，恢复前不会被下一次续跑重放。
+        if (publishOutcome && currentGoal) {
             state.outcomes.add(action.outcome());
         }
         if (maid != null && action.owns(maid.getNavigation())) {
@@ -1250,6 +1399,10 @@ public final class AgentGoalService {
             for (AgentGoal goal : AgentGoalSavedData.get(server).all()) {
                 if (goal.maidUuid() != null) {
                     state.goals.putIfAbsent(goal.maidUuid(), goal);
+                    // 恢复只登记状态并交给服务端生命周期核验；不重放动作、不启动后台规划。
+                    if (!goal.status().terminal()) {
+                        enqueueVerification(state, goal.maidUuid());
+                    }
                 }
             }
         }
@@ -1271,6 +1424,7 @@ public final class AgentGoalService {
             return goal;
         }
         state.goals.remove(goal.maidUuid(), goal);
+        dequeueVerification(state, goal.maidUuid());
         cancelActiveAction(state, goal.maidUuid(), reason, maid, now);
         discardOutcomes(state, goal.id());
         AgentGoal terminal = goal.withStatus(status, reason, now);
@@ -1289,6 +1443,7 @@ public final class AgentGoalService {
             return goal;
         }
         state.goals.remove(goal.maidUuid(), goal);
+        dequeueVerification(state, goal.maidUuid());
         cancelActiveAction(state, goal.maidUuid(), "requirements_met", maid, now);
         discardOutcomes(state, goal.id());
         AgentGoal terminal = goal.withCompletion(report.items(), "requirements_met", now);
@@ -1349,7 +1504,7 @@ public final class AgentGoalService {
 
     /**
      * 观察用的只读进度：完成终态只读持久证据；取消/过期/失效不读可变库存；
-     * 只有活动目标才按当前库存对账。
+     * 活动目标按当前库存对账，但“数量已到”只显示为待服务端核验，不显示完成。
      */
     private static AgentGoalProgress.Report progressForObservation(AgentGoal goal, EntityMaid maid) {
         if (goal.status() == AgentGoal.Status.COMPLETED) {
@@ -1358,7 +1513,7 @@ public final class AgentGoalService {
         if (goal.status().terminal()) {
             return AgentGoalProgress.terminalReport(goal.contract());
         }
-        return evaluateProgress(goal, maid);
+        return AgentGoalProgress.pendingVerification(evaluateProgress(goal, maid));
     }
 
     private static PerServer state(MinecraftServer server) {
@@ -1474,5 +1629,10 @@ public final class AgentGoalService {
         private final Map<UUID, AgentFurnaceAction.Job> furnaceJobs = new HashMap<>();
         /** 每女仆至多一个待消费的生产完成回执；目标失效时随目标清除。 */
         private final Map<UUID, ResourceOutcome> resourceOutcomes = new HashMap<>();
+        /** 服务端生命周期核验的公平轮转队列；每女仆至多一项。 */
+        private final ArrayDeque<UUID> verifyQueue = new ArrayDeque<>();
+        private final Set<UUID> verifyQueued = new HashSet<>();
+        /** 下一次允许核验的游戏刻；限制每 tick 的库存读取量。 */
+        private long nextVerifyTick;
     }
 }

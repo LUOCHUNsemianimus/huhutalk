@@ -3,13 +3,18 @@ package com.huhutalk.client.render;
 import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
 import com.github.tartaricacid.touhoulittlemaid.geckolib3.geo.GeoLayerRenderer;
 import com.github.tartaricacid.touhoulittlemaid.geckolib3.geo.IGeoEntityRenderer;
+import com.github.tartaricacid.touhoulittlemaid.geckolib3.geo.animated.AnimatedGeoModel;
 import com.github.tartaricacid.touhoulittlemaid.geckolib3.geo.animated.ILocationModel;
 import com.github.tartaricacid.touhoulittlemaid.geckolib3.util.RenderUtils;
 import com.huhutalk.client.PhoneChatSourceCache;
+import com.huhutalk.client.voice.VoiceCallClient;
 import com.huhutalk.common.PhoneHelper;
 import com.huhutalk.common.StableIdProvider;
+import com.huhutalk.common.voice.VoiceCallClientState;
 import com.huhutalk.init.HuhuTalkItems;
 import com.huhutalk.init.MaidPhoneTier;
+import com.huhutalk.phone.PhoneOverlay;
+import com.huhutalk.phone.pages.VideoCallPage;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.math.Axis;
 import net.minecraft.client.renderer.ItemInHandRenderer;
@@ -56,6 +61,13 @@ import net.minecraft.world.item.ItemStack;
  *   <li><b>窗口关着</b> → 本层不画,手持物照常由 TLM 渲染。</li>
  * </ul>
  * 判定入口是 {@link #isUsingPhone(Entity)}，两边共用同一个条件。
+ *
+ * <h2>本地语音/视频通话姿势</h2>
+ * 除发消息窗口外，发起者视角里已接通、stableId 匹配的女仆也会持机：视频页
+ * （{@link VideoCallPage} 在当前导航栈页）用视频姿势，其余通话页用语音贴耳姿势。
+ * 手机界面隐藏时 {@link PhoneOverlay#getCurrentPage()} 仍是栈顶页，所以模式不丢；
+ * 切回非视频页即回到语音姿势。拨号/失败/挂断只认 {@link VoiceCallClientState.Status#ACTIVE}，
+ * 因此不会误触发。手机本体、挂点和渲染仍完全复用本层，未新增网络或通话状态。
  */
 public class PhoneInHandLayer<T extends Mob, R extends IGeoEntityRenderer<T>> extends GeoLayerRenderer<T, R> {
 
@@ -104,8 +116,9 @@ public class PhoneInHandLayer<T extends Mob, R extends IGeoEntityRenderer<T>> ex
         // 只在「手机来源窗口」内渲染 —— 与 huhutalk_phone_* 动画用的是同一个客户端窗口缓存，
         // 因此手机的出现/消失天然与 raise/hold/lower 同步，不需要额外同步协议。
         String stableId = (maid instanceof StableIdProvider provider) ? provider.getStableId() : null;
-        if (VideoCallView.isMaidCamera(maid) || !PhoneChatSourceCache.isActive(stableId)) {
-            diag("skip: chat window inactive, stableId=" + stableId);
+        boolean callPose = isCallPose(maid);
+        if (VideoCallView.isMaidCamera(maid) || !(callPose || PhoneChatSourceCache.isActive(stableId))) {
+            diag("skip: chat window/call inactive, stableId=" + stableId);
             return;
         }
         // 主手物品此时已被 {@code GeckoLayerMaidHeldMixin} 隐藏掉了（她正拿着手机，
@@ -129,6 +142,11 @@ public class PhoneInHandLayer<T extends Mob, R extends IGeoEntityRenderer<T>> ex
             diag("skip: rightHandBones() empty (model has no RightHandLocator)");
             return;
         }
+        // 世界通话缺右臂姿势所需骨骼时，不画手机也不改骨骼，让基础动画和原手持物保持原样。
+        if (callPose && !hasCallArmBones(geoModel)) {
+            diag("skip: call pose needs RightArm/RightForeArm bones");
+            return;
+        }
 
         poseStack.pushPose();
         boolean scaleIsZero = RenderUtils.prepMatrixForLocator(poseStack, geoModel.rightHandBones());
@@ -150,18 +168,92 @@ public class PhoneInHandLayer<T extends Mob, R extends IGeoEntityRenderer<T>> ex
      * <p>
      * {@code GeckoLayerMaidHeldMixin} 用它来**隐藏女仆右手上的真实手持物** ——
      * 手机和手持物挂的是同一根 {@code RightHandLocator} 骨骼，只能画一个。
-     * 这里的条件必须与 {@link #render} 里"真的要画手机"的条件完全一致，
+     * 这里的条件必须与 {@link #render} 里"真的要画手机"的条件一致，
      * 否则会出现「手持物被藏了但手机没画」的空手窗口。
+     * <p>
+     * 世界通话额外要求本帧手机实际可绘制：手机配饰存在、右臂姿势所需骨骼存在、
+     * {@code RightHandLocator} 链可用且缩放不把挂点压成空。缺任一项时保留基础动画
+     * 和原有右手手持物。离屏相机/探针仍沿用原判据，不改变其完整构图。
      *
-     * @param entity 任意实体；非 {@link EntityMaid} 一律返回 false
+     * @param entity   任意实体；非 {@link EntityMaid} 一律返回 false
+     * @param geoModel 本帧实际参与渲染的 Gecko 模型；离屏相机判据不依赖它
      */
-    public static boolean isUsingPhone(Entity entity) {
+    public static boolean isUsingPhone(Entity entity, ILocationModel geoModel) {
         if (!(entity instanceof EntityMaid maid)) {
             return false;
         }
+        if (VideoCallView.isMaidCamera(maid)) {
+            // 离屏主体/探针不经过本层的世界绘制，保持原有的手持物抑制语义。
+            return hasPhone(maid);
+        }
         String stableId = (maid instanceof StableIdProvider provider) ? provider.getStableId() : null;
-        return (VideoCallView.isMaidCamera(maid) || PhoneChatSourceCache.isActive(stableId))
-                && PhoneHelper.getPhoneTier(maid) != null;
+        boolean callPose = isCallPose(maid);
+        if (!callPose && !PhoneChatSourceCache.isActive(stableId)) {
+            return false;
+        }
+        if (!hasPhone(maid) || !hasDrawableAttachment(geoModel)) {
+            return false;
+        }
+        return !callPose || hasCallArmBones(geoModel);
+    }
+
+    /** 客户端是否知道该女仆佩戴了可绘制的手机物品。 */
+    static boolean hasPhone(EntityMaid maid) {
+        return PhoneHelper.getPhoneTier(maid) != null;
+    }
+
+    /**
+     * 本帧 {@code RightHandLocator} 链是否真的能落笔：存在完整父级链且未被零缩放压掉。
+     * <p>
+     * 与 {@link #render} 使用同一个 {@link RenderUtils#prepMatrixForLocator} 判据，
+     * 只读骨骼状态，不改动调用方的 PoseStack。
+     */
+    static boolean hasDrawableAttachment(ILocationModel geoModel) {
+        if (geoModel == null || geoModel.rightHandBones().isEmpty()) {
+            return false;
+        }
+        return !RenderUtils.prepMatrixForLocator(new PoseStack(), geoModel.rightHandBones());
+    }
+
+    /** 世界通话姿势需要的右臂骨骼是否齐全；缺失时保留基础动画。 */
+    static boolean hasCallArmBones(ILocationModel geoModel) {
+        if (!(geoModel instanceof AnimatedGeoModel animated)) {
+            return false;
+        }
+        return animated.bones().containsKey("RightArm")
+                && animated.bones().containsKey("RightForeArm");
+    }
+
+    /**
+     * 本地发起者视角里，该女仆是否是「已接通通话」的对方。
+     * <p>
+     * 只读 {@link VoiceCallClient} 的既有已接通状态和 stableId，不读取 transcript，
+     * 也不新增客户端状态。DIALING/失败/挂断/断线都返回 false。
+     */
+    static boolean isCallPose(Entity entity) {
+        if (!(entity instanceof EntityMaid maid)
+                || VoiceCallClient.status() != VoiceCallClientState.Status.ACTIVE) {
+            return false;
+        }
+        String stableId = (maid instanceof StableIdProvider provider) ? provider.getStableId() : null;
+        return stableId != null && stableId.equals(VoiceCallClient.maidId());
+    }
+
+    /**
+     * 通话是否处于本地视频模式：当前导航栈页是匹配本通电话的视频页。
+     * <p>
+     * 隐藏手机界面不会改动栈顶页，因此仍沿用视频姿势；切回语音通话页或别的页面
+     * 立刻变为语音姿势。画面档位（真实/性能）不影响模式判断。
+     */
+    static boolean isCallVideoPose(Entity entity) {
+        return isCallPose(entity)
+                && PhoneOverlay.getCurrentPage() instanceof VideoCallPage page
+                && page.callMaidId().equals(VoiceCallClient.maidId());
+    }
+
+    /** 已接通通话且当前不是视频页 → 语音贴耳姿势。 */
+    static boolean isCallVoicePose(Entity entity) {
+        return isCallPose(entity) && !isCallVideoPose(entity);
     }
 
     /** 女仆实际佩戴的手机物品（Pro 优先）；没戴手机则不渲染。 */

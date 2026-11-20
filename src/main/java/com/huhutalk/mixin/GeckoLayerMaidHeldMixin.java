@@ -32,11 +32,10 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  * 把整个方法取消掉正好一次解决。
  *
  * <h2>触发条件</h2>
- * 直接用 {@link PhoneInHandLayer#isUsingPhone} —— 与"这一帧到底画不画手机"是同一个判据
- * （窗口开着 + 客户端知道她戴着手机），因此正常情况下不存在"手持物藏了、手机却没画"的空手帧。
- * <b>唯一例外</b>：模型缺 {@code RightHandLocator} 骨骼、或该骨骼 scale 为 0 —— 这两种情况
- * 手机层会早退。实际模型都自带这根骨骼、动画也不动它的 scale，所以碰不到。
- * 窗口关闭（含播放下段动画）时条件立刻变假，手持物当帧恢复。
+ * 直接用 {@link PhoneInHandLayer#isUsingPhone(Entity, ILocationModel)} —— 与"这一帧到底画不画手机"是同一个判据
+ * （发消息窗口开着、视频离屏探针，或本地已接通通话的匹配女仆；且客户端知道她戴着手机）。
+ * 世界通话还要求右臂骨骼、{@code RightHandLocator} 链和缩放都能实际落笔；缺任一项时
+ * 保留基础动画与原有手持物。窗口关闭（含播放下段动画）时条件立刻变假，手持物当帧恢复。
  */
 @Mixin(GeckoLayerMaidHeld.class)
 public abstract class GeckoLayerMaidHeldMixin {
@@ -56,7 +55,7 @@ public abstract class GeckoLayerMaidHeldMixin {
             ItemDisplayContext displayContext, HumanoidArm arm,
             PoseStack poseStack, MultiBufferSource bufferSource, int packedLight,
             CallbackInfo ci) {
-        if ((arm == HumanoidArm.RIGHT && PhoneInHandLayer.isUsingPhone(mob))
+        if ((arm == HumanoidArm.RIGHT && PhoneInHandLayer.isUsingPhone(mob, geoModel))
                 || (VideoCallView.isMaidCamera(mob) && (itemStack.is(HuhuTalkItems.PHONE_SMART.get())
                         || itemStack.is(HuhuTalkItems.PHONE_WATCH.get())))) {
             ci.cancel();

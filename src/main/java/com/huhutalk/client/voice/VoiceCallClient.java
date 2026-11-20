@@ -131,7 +131,9 @@ public final class VoiceCallClient {
         waitingForState = false;
         paused = false;
         recognitionFailures = 0;
-        displayName = displayName == null ? "" : displayName.strip();
+        // 修正参数遮蔽：写入会话快照字段；实体的 stableId 只用于路由，不能当显示名。
+        String requestedName = displayName == null ? "" : displayName.strip();
+        VoiceCallClient.displayName = requestedName.equals(maidId) ? "" : requestedName;
         acceptedAtNanos = 0L;
         endedAtNanos = 0L;
         timeoutWaitDeadlineNanos = 0L;

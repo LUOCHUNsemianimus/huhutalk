@@ -39,6 +39,8 @@ public final class AgentGoalProgress {
     public static final String CONTRACT_VERIFIED = "verified";
     public static final String CONTRACT_UNVERIFIED = "unverified";
     public static final String STAGE_COLLECTING = "collecting";
+    /** 库存数量已到、但服务端完成证据尚未冻结时的只读展示阶段。 */
+    public static final String STAGE_VERIFYING = "verifying";
     public static final String STAGE_COMPLETED = "completed";
     public static final String STAGE_UNVERIFIED = "unverified";
 
@@ -273,6 +275,20 @@ public final class AgentGoalProgress {
         }
         return new Report(true, "", complete ? STAGE_COMPLETED : STAGE_COLLECTING,
                 complete ? "" : null, items, requiredTotal, confirmedTotal, complete, rejected);
+    }
+
+    /**
+     * 只读观察对活动目标的展示降级：真实库存可能已达到契约数量，但完成证据只在服务端
+     * 生命周期入口冻结，因此观察不得把“数量已到”显示为完成。数量与逐项进度原样保留，
+     * 仅把整体完成标志与阶段改为待核验，避免同一目标同时显示 active 与 completed。
+     */
+    public static Report pendingVerification(Report evaluated) {
+        if (evaluated == null || !evaluated.complete()) {
+            return evaluated;
+        }
+        return new Report(evaluated.verified(), "requirements_reached_pending_verification",
+                STAGE_VERIFYING, null, evaluated.items(), evaluated.requiredTotal(),
+                evaluated.confirmedTotal(), false, evaluated.rejectedEvidence());
     }
 
     /**

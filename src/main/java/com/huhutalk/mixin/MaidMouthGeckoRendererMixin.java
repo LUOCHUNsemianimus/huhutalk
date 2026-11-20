@@ -6,6 +6,7 @@ import com.github.tartaricacid.touhoulittlemaid.geckolib3.core.AnimatableEntity;
 import com.github.tartaricacid.touhoulittlemaid.geckolib3.geo.GeoReplacedEntityRenderer;
 import com.github.tartaricacid.touhoulittlemaid.geckolib3.geo.animated.AnimatedGeoModel;
 import com.huhutalk.client.voice.MaidMouthRenderer;
+import com.huhutalk.client.render.MaidCallExpression;
 import com.huhutalk.client.render.MaidVideoCamera;
 import com.huhutalk.client.render.MaidVideoPose;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
@@ -80,6 +81,8 @@ public abstract class MaidMouthGeckoRendererMixin {
         }
         MaidMouthRenderer.applyGecko(maid, model);
         MaidVideoPose.applyGecko(maid, model);
+        // 在视频姿势（含离屏头部归正）之后叠加思考阶段表情；探针在表达式内部排除。
+        MaidCallExpression.applyGecko(maid, model);
         if (!MaidVideoCamera.isProbeSubject(maid)) {
             return;
         }

@@ -15,6 +15,7 @@ import java.util.UUID;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 /**
@@ -172,6 +173,34 @@ public class AgentGoalProgressTest {
     }
 
     @Test
+    public void activeGoalReachedCountsNeverDisplayAsCompleted() {
+        AgentGoalProgress.Report reached = evaluate(contract(IRON, 3),
+                counts(IRON, 0), counts(IRON, 3), List.of());
+        assertTrue(reached.complete());
+
+        AgentGoalProgress.Report pending = AgentGoalProgress.pendingVerification(reached);
+        assertTrue(pending.verified());
+        assertFalse(pending.complete());
+        assertEquals(AgentGoalProgress.STAGE_VERIFYING, pending.stage());
+        assertEquals("requirements_reached_pending_verification", pending.reason());
+        // 数量事实保留，但整体完成只能由服务端冻结证据后给出。
+        assertEquals(3, pending.confirmedTotal());
+        assertEquals(3, pending.items().get(0).currentCount());
+        assertEquals(0, pending.items().get(0).remaining());
+    }
+
+    @Test
+    public void incompleteProgressIsUnchangedByPendingVerificationDisplay() {
+        AgentGoalProgress.Report partial = evaluate(contract(IRON, 10),
+                counts(IRON, 0), counts(IRON, 3), List.of());
+        AgentGoalProgress.Report pending = AgentGoalProgress.pendingVerification(partial);
+        assertFalse(pending.complete());
+        assertEquals(AgentGoalProgress.STAGE_COLLECTING, pending.stage());
+        assertEquals(partial, pending);
+        assertNull(AgentGoalProgress.pendingVerification(null));
+    }
+
+    @Test
     public void completionEvidenceSurvivesSavedDataRoundTripAndCancellationClearsIt() {
         AgentGoalProgress.Contract contract = contract(IRON, 3);
         AgentGoalProgress.Report completed = evaluate(contract, counts(IRON, 0),
@@ -222,5 +251,72 @@ public class AgentGoalProgressTest {
                 AgentGoalProgress.completedReport(contract, List.of());
         assertFalse(missing.complete());
         assertEquals("completion_evidence_missing", missing.reason());
+    }
+
+    @Test
+    public void navigationDispositionBindsCurrentGoalBeforeInvalidation() {
+        // 旧代次动作一律只结束自己，即使目标已到期或维度/实体暂时不可用。
+        assertEquals(AgentGoalService.NavigationDisposition.STALE,
+                AgentGoalService.navigationDisposition(false, true, true, null));
+        assertEquals(AgentGoalService.NavigationDisposition.STALE,
+                AgentGoalService.navigationDisposition(false, false, false, "goal_expired"));
+
+        // 当前目标遇到维度/实体暂时不可用或临时在线/手机状态时保留目标。
+        assertEquals(AgentGoalService.NavigationDisposition.TEMPORARY_UNAVAILABLE,
+                AgentGoalService.navigationDisposition(true, false, false, null));
+        assertEquals(AgentGoalService.NavigationDisposition.TEMPORARY_UNAVAILABLE,
+                AgentGoalService.navigationDisposition(true, true, false, null));
+        assertEquals(AgentGoalService.NavigationDisposition.TEMPORARY_UNAVAILABLE,
+                AgentGoalService.navigationDisposition(true, true, true, "owner_unavailable"));
+        assertEquals(AgentGoalService.NavigationDisposition.TEMPORARY_UNAVAILABLE,
+                AgentGoalService.navigationDisposition(true, true, true, "phone_unavailable"));
+        assertEquals(AgentGoalService.NavigationDisposition.TEMPORARY_UNAVAILABLE,
+                AgentGoalService.navigationDisposition(true, true, true, "dimension_mismatch"));
+
+        // 已确认的归属/身份失效与到期才进入持久终态。
+        assertEquals(AgentGoalService.NavigationDisposition.PERMANENT_INVALIDATION,
+                AgentGoalService.navigationDisposition(true, true, true, "owner_changed"));
+        assertEquals(AgentGoalService.NavigationDisposition.PERMANENT_INVALIDATION,
+                AgentGoalService.navigationDisposition(true, true, true, "stable_id_mismatch"));
+        assertEquals(AgentGoalService.NavigationDisposition.PERMANENT_INVALIDATION,
+                AgentGoalService.navigationDisposition(true, true, true, "entity_mismatch"));
+        assertEquals(AgentGoalService.NavigationDisposition.EXPIRED,
+                AgentGoalService.navigationDisposition(true, true, true, "goal_expired"));
+        assertEquals(AgentGoalService.NavigationDisposition.TERMINAL_GOAL,
+                AgentGoalService.navigationDisposition(true, true, true, "goal_not_active"));
+        assertEquals(AgentGoalService.NavigationDisposition.CURRENT,
+                AgentGoalService.navigationDisposition(true, true, true, null));
+    }
+
+    @Test
+    public void terminalExpiryAndInvalidationSurviveSameProcessRoundTrip() {
+        AgentGoalProgress.Contract contract = contract(IRON, 3);
+        AgentGoal goal = AgentGoal.begin("goal-terminal", OWNER, "stable-terminal", MAID,
+                ResourceKey.create(Registries.DIMENSION,
+                        ResourceLocation.tryParse("minecraft:overworld")),
+                "取得3铁锭", 100L, contract, AgentGoalProgress.Baseline.of(Map.of()));
+
+        AgentGoal expired = goal.withStatus(AgentGoal.Status.EXPIRED, "goal_expired", 200L);
+        AgentGoalSavedData expiredData = new AgentGoalSavedData();
+        expiredData.put(expired);
+        AgentGoal rereadExpired = AgentGoalSavedData.load(
+                expiredData.save(new CompoundTag(), null), null).get(MAID);
+        assertNotNull(rereadExpired);
+        assertEquals(AgentGoal.Status.EXPIRED, rereadExpired.status());
+        assertEquals("goal_expired", rereadExpired.statusReason());
+        assertEquals(200L, rereadExpired.endedGameTime());
+        assertTrue(rereadExpired.status().terminal());
+
+        AgentGoal invalidated = goal.withStatus(
+                AgentGoal.Status.INVALIDATED, "owner_changed", 300L);
+        AgentGoalSavedData invalidatedData = new AgentGoalSavedData();
+        invalidatedData.put(invalidated);
+        AgentGoal rereadInvalidated = AgentGoalSavedData.load(
+                invalidatedData.save(new CompoundTag(), null), null).get(MAID);
+        assertNotNull(rereadInvalidated);
+        assertEquals(AgentGoal.Status.INVALIDATED, rereadInvalidated.status());
+        assertEquals("owner_changed", rereadInvalidated.statusReason());
+        assertEquals(300L, rereadInvalidated.endedGameTime());
+        assertTrue(rereadInvalidated.status().terminal());
     }
 }

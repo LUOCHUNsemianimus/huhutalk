@@ -67,7 +67,7 @@ public final class VoiceCallPage extends PhonePage {
 
     @Override
     protected String title() {
-        return PhoneText.tr("gui.huhutalk.call.title", maidName);
+        return PhoneText.tr("gui.huhutalk.call.title", displayNameFor(VoiceCallClient.snapshot()));
     }
 
     @Override
@@ -174,7 +174,7 @@ public final class VoiceCallPage extends PhonePage {
         float s = PhoneText.scale(1.0f);
         int lineH = Math.max(1, PhoneText.height(font, s));
 
-        renderHeader(g, font, c, L, originX, originY, s);
+        renderHeader(g, font, c, L, snapshot, originX, originY, s);
         renderStatus(g, font, c, L, snapshot, originX, originY, s);
         String roundHint = PhoneText.truncate(font, PhoneText.tr("gui.huhutalk.call.round_hint"),
                 Math.max(1, width() - PhoneText.px(OUTER) * 2), s);
@@ -209,7 +209,7 @@ public final class VoiceCallPage extends PhonePage {
     }
 
     private void renderHeader(GuiGraphics g, Font font, ColorScheme c, Layout L,
-                              int originX, int originY, float s) {
+                              VoiceCallClient.Snapshot snapshot, int originX, int originY, float s) {
         int x = originX + L.avatarX;
         int y = originY + scrollY(L.avatarY);
         ResourceLocation texture = avatarTexture();
@@ -220,7 +220,7 @@ public final class VoiceCallPage extends PhonePage {
             PhoneShapes.fillRoundedRect(g, x, y, L.avatarSize, L.avatarSize, 8, 0xFFB0BEC5);
         }
         int nameMaxW = Math.max(1, width() - L.nameX - PhoneText.px(OUTER));
-        String name = PhoneText.truncate(font, maidName, nameMaxW, s);
+        String name = PhoneText.truncate(font, displayNameFor(snapshot), nameMaxW, s);
         PhoneText.draw(g, font, name, originX + L.nameX, originY + scrollY(L.nameY),
                 c.textPrimary(), s);
         PhoneText.draw(g, font, PhoneText.tr("gui.huhutalk.call.subtitle"),
@@ -252,7 +252,7 @@ public final class VoiceCallPage extends PhonePage {
 
     private String stateText(VoiceCallClient.Snapshot snapshot) {
         if (isOtherCall(snapshot)) {
-            String name = snapshot.displayName().isBlank() ? snapshot.maidId() : snapshot.displayName();
+            String name = friendlyName(snapshot.displayName(), snapshot.maidId());
             return PhoneText.tr("gui.huhutalk.call.busy_other", name);
         }
         if (!snapshot.active() && snapshot.errorKey() != null) {
@@ -290,7 +290,7 @@ public final class VoiceCallPage extends PhonePage {
             if (y >= 0 && hit(PhoneText.px(OUTER), y,
                     width() - PhoneText.px(OUTER) * 2, PhoneText.px(BTN_H), localX, logical)) {
                 PhoneOverlay.pushPage(new VoiceCallPage(snapshot.maidId(),
-                        snapshot.displayName().isBlank() ? maidName : snapshot.displayName()));
+                        friendlyName(snapshot.displayName(), snapshot.maidId())));
                 return true;
             }
             return false;
@@ -307,7 +307,7 @@ public final class VoiceCallPage extends PhonePage {
                 case INTERRUPT -> VoiceCallClient.interrupt();
                 case VIDEO -> PhoneOverlay.pushPage(new VideoCallPage(stableId, maidName));
                 case RETURN -> PhoneOverlay.pushPage(new VoiceCallPage(snapshot.maidId(),
-                        snapshot.displayName()));
+                        friendlyName(snapshot.displayName(), snapshot.maidId())));
             }
             PhoneOverlay.requestRedraw();
             return true;
@@ -316,6 +316,25 @@ public final class VoiceCallPage extends PhonePage {
     }
 
     // ==================== 工具 ====================
+
+    /**
+     * 通话页姓名：本页正在进行的通话以会话快照为准；否则用页面携带的联系人名。
+     * 空名或等于 stableId 时回退本地化通用名，任何显示路径都不落回 UUID。
+     */
+    private String displayNameFor(VoiceCallClient.Snapshot snapshot) {
+        if (snapshot.active() && stableId.equals(snapshot.maidId())) {
+            return friendlyName(snapshot.displayName(), snapshot.maidId());
+        }
+        return friendlyName(maidName, stableId);
+    }
+
+    private static String friendlyName(String name, String stableId) {
+        String trimmed = name == null ? "" : name.strip();
+        if (trimmed.isEmpty() || trimmed.equals(stableId)) {
+            return PhoneText.tr("gui.huhutalk.call.unknown_name");
+        }
+        return trimmed;
+    }
 
     /**
      * 头像只在第一次显示时查一次；未拍过头像时立即回退占位，不会每帧 Files.exists。

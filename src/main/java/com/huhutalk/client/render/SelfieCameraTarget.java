@@ -424,18 +424,59 @@ public final class SelfieCameraTarget {
      * @param metricsSegment 非空时由本帧实际裁切/直渲分支打开诊断 video 窗口；
      *                       玩家小窗等复用出图但不单独计段时传 {@code null}
      * @param playerPreview  玩家小窗是否开启，仅用于诊断分段标签
+     * @param feedName       固定 Feed 标识（{@code video_call_maid}/{@code video_call_player}），
+     *                       用于逐路观测；不参与窗口归属，避免真实双路来回切窗口
      * @return 离屏 pass 正常完成时为 true；抛出异常时不返回，调用方据此只统计真实成功的新画面
      */
     static boolean renderVideoFrame(TextureTarget output, Entity subject, DeltaTracker deltaTracker,
-                                    String metricsSegment, boolean playerPreview) {
+                                    String metricsSegment, boolean playerPreview, String feedName) {
         Minecraft mc = Minecraft.getInstance();
         configureShaderCrop(mc);
-        if (metricsSegment != null) {
+        final boolean metrics = VideoCallMetrics.isEnabled();
+        // 只在诊断开启时读取本帧真实分支；关闭时不构造标签、不留额外状态。
+        final boolean cropped;
+        final String renderPath;
+        final int worldWidth;
+        final int worldHeight;
+        final int cropX;
+        final int cropY;
+        final int cropWidth;
+        final int cropHeight;
+        if (metrics) {
             // 标签直接取本帧 configureShaderCrop 的真实结果，不用独立 Iris 查询复制阈值。
-            VideoCallMetrics.enterVideoWindow(metricsSegment, playerPreview, videoRenderPath);
+            cropped = shaderPathActive;
+            renderPath = videoRenderPath;
+            final RenderTarget main = cropped ? mc.getMainRenderTarget() : null;
+            // 世界渲染靶：裁切路径借用主靶（本客户端不拥有），直渲路径就是 Feed 的输出靶。
+            worldWidth = cropped && main != null ? main.width : output.width;
+            worldHeight = cropped && main != null ? main.height : output.height;
+            cropX = cropped ? shaderCropX : 0;
+            cropY = cropped ? shaderCropY : 0;
+            cropWidth = cropped ? shaderCropWidth : 0;
+            cropHeight = cropped ? shaderCropHeight : 0;
+            if (metricsSegment != null) {
+                VideoCallMetrics.enterVideoWindow(metricsSegment, playerPreview, renderPath,
+                        cropped, worldWidth, worldHeight, output.width, output.height,
+                        cropX, cropY, cropWidth, cropHeight);
+            }
+        } else {
+            cropped = false;
+            renderPath = null;
+            worldWidth = 0;
+            worldHeight = 0;
+            cropX = 0;
+            cropY = 0;
+            cropWidth = 0;
+            cropHeight = 0;
         }
         try {
             renderSelfie(mc, deltaTracker, subject == mc.player ? null : subject, output);
+            if (metrics) {
+                // 只有离屏 pass 正常完成才记该路实际尺寸；异常/未出图的窗口不被当成有效出图。
+                VideoCallMetrics.recordFeedRendered(feedName, renderPath, cropped,
+                        worldWidth, worldHeight, output.width, output.height,
+                        cropX, cropY, cropWidth, cropHeight);
+            }
             return true;
         } finally {
             shaderPathActive = false;

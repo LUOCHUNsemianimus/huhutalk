@@ -1,5 +1,6 @@
 package com.huhutalk.client.render;
 
+import com.huhutalk.client.voice.VoiceCallClient;
 import com.mojang.logging.LogUtils;
 import net.minecraft.client.Minecraft;
 import org.slf4j.Logger;
@@ -18,7 +19,13 @@ import java.util.Locale;
  *   <li><b>主帧窗口</b>：{@code RenderFrameEvent.Pre} 中每次真实主帧记录与前一次主帧的墙钟差，
  *       不是 GPU 时间。诊断开启时，正常世界（已加载、未暂停、无菜单遮挡、非离屏重入）会形成
  *       idle 窗口；视频页活跃时由女仆出图改为 video 窗口。世界、页面/通话、idle/video 状态、
- *       玩家小窗和实际渲染分支变化都会结束旧窗口并另起一段，避免跨条件混算；</li>
+ *       玩家小窗和实际渲染分支变化都会结束旧窗口并另起一段，避免跨条件混算。非视频页面的
+ *       持续通话仍归 idle 窗口，但标签带 {@code call=none/dialing/active}（读现有
+ *       {@link VoiceCallClient} 状态），不把有通话误记成无通话，也不把拨号/接通混成一段；</li>
+ *   <li><b>逐路 Feed 尺寸</b>：每个固定 Feed（{@code video_call_maid}/{@code video_call_player}）
+ *       在自己的离屏 pass 成功后单独记录实际 source world/输出靶宽高、裁切与是否借用主靶。
+ *       逐路观测不决定 video 窗口归属，因此真实档双路同帧不会来回切同一诊断窗口；未成功出图的
+ *       Feed 不产生该路观测；</li>
  *   <li><b>女仆新画面</b>：{@code VideoCallView} 中 {@code MAID.render} 成功返回的次数，
  *       重复 GUI 纹理 blit 与抛出异常的未完成离屏渲染都不计入；</li>
  *   <li><b>玩家路新画面</b>：性能档主画面或真实档玩家小窗的 {@code PLAYER.render} 成功返回次数；
@@ -47,6 +54,14 @@ public final class VideoCallMetrics {
     private static final Samples MAID_INTERVAL = new Samples();
     private static final Samples MAID_RENDER = new Samples();
     private static final Samples PLAYER_RENDER = new Samples();
+    /** 两个固定 Feed 的逐路当前分支/尺寸；只为窗口内已成功出图的 Feed 保留一份，不缓存历史。 */
+    private static final FeedPath MAID_PATH = new FeedPath(VideoCallView.FEED_MAID);
+    private static final FeedPath PLAYER_PATH = new FeedPath(VideoCallView.FEED_PLAYER);
+
+    /** 诊断靶序号：只在开启时递增；同一靶的创建与释放共用该序号。 */
+    private static long nextTargetSerial;
+    /** 已记录但尚未记录释放的靶数量；只随创建/释放变化，不做每帧统计。 */
+    private static int activeTargets;
 
     private enum WindowKind {
         IDLE,
@@ -85,7 +100,8 @@ public final class VideoCallMetrics {
      *
      * <p>idle 与 video 都在这里做“是否需要换段”的判断；真正的 video 窗口由
      * {@link #enterVideoWindow} 在实际女仆出图分支上打开。菜单/暂停/无世界等非空闲帧
-     * 不会被计成 idle，也不会让 idle 窗口每帧重建。
+     * 不会被计成 idle，也不会让 idle 窗口每帧重建。非视频页面即使仍在通话，也按
+     * {@code call=none/dialing/active} 另起 idle 段，不把有通话混进无通话样本。
      */
     public static void onMainFrame(Minecraft mc) {
         if (!ENABLED) {
@@ -101,7 +117,8 @@ public final class VideoCallMetrics {
                 endWindow("video-start");
             }
         } else if (isIdleEligible(mc)) {
-            started = enterWindow(WindowKind.IDLE, "scene=idle,world=" + worldLabel);
+            started = enterWindow(WindowKind.IDLE,
+                    "scene=idle,world=" + worldLabel + ",call=" + callClass());
         } else if (windowActive) {
             // 菜单、暂停、无世界或非本地玩家视角：任何窗口都结束，不把这段间隔算进空闲或通话。
             endWindow("not-idle");
@@ -127,10 +144,143 @@ public final class VideoCallMetrics {
         if (!ENABLED) {
             return;
         }
-        enterWindow(WindowKind.VIDEO, "scene=video,world=" + worldLabel
+        enterWindow(WindowKind.VIDEO, windowLabel(uiSegment, playerPreview, renderPath));
+    }
+
+    /**
+     * 同一 video 窗口入口，附带本帧实际世界渲染靶与输出靶尺寸。
+     *
+     * <p>直渲路径的世界渲染靶就是 Feed 自己的输出靶；Iris 裁切路径的世界渲染靶是本客户端
+     * <b>不拥有</b>的真实主靶，只读取其已有宽高与裁切区域，不创建、不 resize、不做 GPU 查询。
+     * 尺寸或分支变化会进入窗口标签并另起一段，避免把不同尺寸混进同一摘要。
+     *
+     * @param cropped       本帧是否走 Iris 中央裁切
+     * @param worldWidth    实际承载世界渲染的靶宽（直渲为 Feed 靶，裁切为主靶）
+     * @param worldHeight   实际承载世界渲染的靶高
+     * @param outputWidth   最终视频输出靶宽
+     * @param outputHeight  最终视频输出靶高
+     * @param cropX/cropY/cropWidth/cropHeight 仅裁切路径有效的中央裁切区域
+     */
+    static void enterVideoWindow(String uiSegment, boolean playerPreview, String renderPath,
+                                 boolean cropped, int worldWidth, int worldHeight,
+                                 int outputWidth, int outputHeight,
+                                 int cropX, int cropY, int cropWidth, int cropHeight) {
+        if (!ENABLED) {
+            return;
+        }
+        StringBuilder labelBuilder = new StringBuilder(windowLabel(uiSegment, playerPreview, renderPath));
+        labelBuilder.append(",worldTarget=").append(worldWidth).append('x').append(worldHeight)
+                .append(",worldOwner=").append(cropped ? "external-main" : "feed")
+                .append(",outputTarget=").append(outputWidth).append('x').append(outputHeight);
+        if (cropped) {
+            labelBuilder.append(",crop=").append(cropX).append(',').append(cropY)
+                    .append(',').append(cropWidth).append(',').append(cropHeight);
+        }
+        enterWindow(WindowKind.VIDEO, labelBuilder.toString());
+    }
+
+    /**
+     * 记录一路 Feed 成功出图后的实际分支与尺寸。只按固定 Feed 标识更新一份当前状态：
+     * 条件不变时除计数外不做任何日志或分配；变化时才输出一行，汇总时再各采样一行。
+     * 尺寸来自本帧已实际用于渲染的靶字段，<b>不是</b>显存、留存或进程读数。
+     *
+     * @param feed          固定 Feed 标识，见 {@code VideoCallView.FEED_MAID/FEED_PLAYER}
+     * @param renderPath    本帧实际分支（直渲/Iris 裁切/尺寸回退）
+     * @param cropped       本帧是否借用真实主靶并中央裁切
+     * @param worldWidth    实际承载世界渲染的靶宽
+     * @param worldHeight   实际承载世界渲染的靶高
+     * @param outputWidth   该 Feed 最终输出靶宽
+     * @param outputHeight  该 Feed 最终输出靶高
+     * @param cropX/cropY/cropWidth/cropHeight 裁切区域；非裁切路径传 0
+     */
+    static void recordFeedRendered(String feed, String renderPath, boolean cropped,
+                                   int worldWidth, int worldHeight,
+                                   int outputWidth, int outputHeight,
+                                   int cropX, int cropY, int cropWidth, int cropHeight) {
+        if (!ENABLED) {
+            return;
+        }
+        // 只在当前有效的 video 诊断窗口内记录逐路成功状态；窗口外的复用出图
+        //（例如玩家小窗不单独计段或窗口刚结束）不更新 Feed 状态，也不产生孤立观测。
+        if (!windowActive || windowKind != WindowKind.VIDEO) {
+            return;
+        }
+        FeedPath state = feedPath(feed);
+        if (state == null) {
+            return;
+        }
+        state.frames++;
+        boolean changed = !state.initialized
+                || state.cropped != cropped
+                || !state.renderPath.equals(renderPath)
+                || state.worldWidth != worldWidth
+                || state.worldHeight != worldHeight
+                || state.outputWidth != outputWidth
+                || state.outputHeight != outputHeight
+                || (cropped && (state.cropX != cropX || state.cropY != cropY
+                || state.cropWidth != cropWidth || state.cropHeight != cropHeight));
+        if (!changed) {
+            return;
+        }
+        state.initialized = true;
+        state.renderPath = renderPath;
+        state.cropped = cropped;
+        state.worldWidth = worldWidth;
+        state.worldHeight = worldHeight;
+        state.outputWidth = outputWidth;
+        state.outputHeight = outputHeight;
+        state.cropX = cropX;
+        state.cropY = cropY;
+        state.cropWidth = cropWidth;
+        state.cropHeight = cropHeight;
+        logFeedPath("change", state);
+    }
+
+    private static FeedPath feedPath(String feed) {
+        if (VideoCallView.FEED_MAID.equals(feed)) {
+            return MAID_PATH;
+        }
+        if (VideoCallView.FEED_PLAYER.equals(feed)) {
+            return PLAYER_PATH;
+        }
+        return null;
+    }
+
+    /** 逐路日志只在条件变化或汇总采样时输出；明确尺寸来自渲染靶配置字段。 */
+    private static void logFeedPath(String reason, FeedPath state) {
+        LOGGER.info("[HuhuTalk/VideoMetrics] phase=feed-path window={} reason={} feed={} path={} "
+                        + "cropped={} worldTarget={}x{} worldOwner={} outputTarget={}x{}{} "
+                        + "frames={} note=renderedFeedTargets;notVram;notRetained",
+                windowId, reason, state.feed, state.renderPath, state.cropped,
+                state.worldWidth, state.worldHeight,
+                state.cropped ? "external-main" : "feed",
+                state.outputWidth, state.outputHeight,
+                state.cropped
+                        ? ",crop=" + state.cropX + ',' + state.cropY + ','
+                        + state.cropWidth + ',' + state.cropHeight
+                        : "",
+                state.frames);
+    }
+
+    private static void logFeedPaths(String reason) {
+        if (MAID_PATH.initialized) {
+            logFeedPath(reason, MAID_PATH);
+        }
+        if (PLAYER_PATH.initialized) {
+            logFeedPath(reason, PLAYER_PATH);
+        }
+    }
+
+    private static void clearFeedPaths() {
+        MAID_PATH.clear();
+        PLAYER_PATH.clear();
+    }
+
+    private static String windowLabel(String uiSegment, boolean playerPreview, String renderPath) {
+        return "scene=video,world=" + worldLabel
                 + ",ui=" + (uiSegment == null || uiSegment.isEmpty() ? "?" : uiSegment)
                 + ",playerPreview=" + (playerPreview ? "on" : "off")
-                + ",path=" + renderPath);
+                + ",path=" + renderPath;
     }
 
     /** 换页、切世界或通话结束时清空 video 基线；idle 窗口由主帧资格自行结束。 */
@@ -223,6 +373,51 @@ public final class VideoCallMetrics {
         }
     }
 
+    /**
+     * 记录一个视频渲染靶的真实创建。返回的序号必须在同一靶销毁时原样传回
+     * {@link #recordTargetReleased}，使创建/释放可对账。关闭诊断时返回 0 且不建记录。
+     *
+     * @param kind  固定为 feed 名称，如 {@code video_call_maid}/{@code video_call_player}
+     * @param depth 该靶是否带深度附件（与 {@code TextureTarget} 构造参数一致）
+     */
+    static long recordTargetCreated(String kind, int width, int height, boolean depth) {
+        if (!ENABLED) {
+            return 0L;
+        }
+        long serial = ++nextTargetSerial;
+        activeTargets++;
+        LOGGER.info("[HuhuTalk/VideoMetrics] phase=target-create serial={} kind={} "
+                        + "size={}x{} depth={} activeTargets={}",
+                serial, kind, width, height, depth, activeTargets);
+        return serial;
+    }
+
+    /** 记录同一序号视频靶的真实释放；关闭诊断或序号为 0 时立即返回。 */
+    static void recordTargetReleased(long serial, String kind, int width, int height,
+                                     boolean depth, String reason) {
+        if (!ENABLED || serial == 0L) {
+            return;
+        }
+        if (activeTargets > 0) {
+            activeTargets--;
+        }
+        LOGGER.info("[HuhuTalk/VideoMetrics] phase=target-release serial={} kind={} "
+                        + "size={}x{} depth={} activeTargets={} reason={}",
+                serial, kind, width, height, depth, activeTargets, reason);
+    }
+
+    /**
+     * 非视频页面帧的通话分类：只读现有 {@link VoiceCallClient} 状态，区分无通话、拨号和已接通。
+     * 不按语音轮次/子状态细分，避免诊断窗口随每轮对话抖动；也不把视频页当成另一种通话状态。
+     */
+    private static String callClass() {
+        return switch (VoiceCallClient.status()) {
+            case IDLE -> "none";
+            case DIALING -> "dialing";
+            case ACTIVE -> "active";
+        };
+    }
+
     private static boolean isIdleEligible(Minecraft mc) {
         // 正常世界主帧：没有可见菜单/输入屏遮挡，非暂停，且主相机仍是本地玩家。
         return mc != null && mc.level != null && mc.player != null
@@ -274,6 +469,8 @@ public final class VideoCallMetrics {
         MAID_INTERVAL.clear();
         MAID_RENDER.clear();
         PLAYER_RENDER.clear();
+        // 逐路观测跟随窗口：旧窗口已在 endWindow 汇总；新窗口只保留本窗实际出图的 Feed。
+        clearFeedPaths();
         LOGGER.info("[HuhuTalk/VideoMetrics] phase=start window={} label={} property={}",
                 windowId, label, ENABLE_PROPERTY);
         return true;
@@ -310,6 +507,23 @@ public final class VideoCallMetrics {
                 MAID_INTERVAL.summary(), MAID_RENDER.summary(),
                 playerFrames, PLAYER_RENDER.summary(),
                 maidFailures, playerFailures, noMaidUpdates, previewFailures);
+        logHeapSnapshot(reason);
+        // 汇总采样：只输出窗口内实际成功出过图的固定 Feed，条件未变化也不做额外统计。
+        logFeedPaths(reason);
+    }
+
+    /**
+     * Java 堆快照单独成行，只报 {@link Runtime} 的 used/committed。
+     * 不强制 GC，因此 used 是采样时刻的实际占用；不声称 retained、进程 RSS 或显存。
+     */
+    private static void logHeapSnapshot(String reason) {
+        Runtime runtime = Runtime.getRuntime();
+        long committed = runtime.totalMemory();
+        long used = committed - runtime.freeMemory();
+        LOGGER.info("[HuhuTalk/VideoMetrics] phase=heap-snapshot window={} reason={} "
+                        + "usedBytes={} committedBytes={} "
+                        + "note=runtimeHeapUsed;notRetained;notProcessRss;notVram",
+                windowId, reason, used, committed);
     }
 
     private static String fmt(double value) {
@@ -318,6 +532,42 @@ public final class VideoCallMetrics {
 
     private static String ms(long nanos) {
         return fmt(nanos / 1_000_000.0D);
+    }
+
+    /** 单个固定 Feed 的当前观测；只有固定两个实例，不按实体/历史增长。 */
+    private static final class FeedPath {
+        final String feed;
+        boolean initialized;
+        String renderPath = "";
+        boolean cropped;
+        int worldWidth;
+        int worldHeight;
+        int outputWidth;
+        int outputHeight;
+        int cropX;
+        int cropY;
+        int cropWidth;
+        int cropHeight;
+        long frames;
+
+        FeedPath(String feed) {
+            this.feed = feed;
+        }
+
+        void clear() {
+            initialized = false;
+            renderPath = "";
+            cropped = false;
+            worldWidth = 0;
+            worldHeight = 0;
+            outputWidth = 0;
+            outputHeight = 0;
+            cropX = 0;
+            cropY = 0;
+            cropWidth = 0;
+            cropHeight = 0;
+            frames = 0L;
+        }
     }
 
     /** 固定容量样本环 + 全量计数/均值；汇总时才排序求分位数。 */

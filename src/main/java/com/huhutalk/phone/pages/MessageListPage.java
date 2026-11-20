@@ -110,9 +110,14 @@ public class MessageListPage extends PhonePage {
 
         @Override
         protected void onItemClick(int index, String stableId) {
-            // 点击会话条目：清未读 → 直接进入与该女仆的聊天界面
+            // 点击会话条目：清未读 → 直接进入与该女仆的聊天界面。
+            // 列表行可保留 ID 占位，但进入聊天/通话链路时缺名用本地化通用名，不能把 UUID 当姓名。
             NotificationManager.clear(stableId);
-            PhoneOverlay.pushPage(new ChatPage(stableId, nameMap.getOrDefault(stableId, stableId)));
+            String name = nameMap.get(stableId);
+            if (name == null || name.isBlank() || name.equals(stableId)) {
+                name = PhoneText.tr("gui.huhutalk.call.unknown_name");
+            }
+            PhoneOverlay.pushPage(new ChatPage(stableId, name));
         }
     };
 

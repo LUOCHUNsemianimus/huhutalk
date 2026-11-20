@@ -10,6 +10,7 @@ import com.huhutalk.client.PhotoLibrary;
 import com.huhutalk.client.render.SelfieCameraTarget;
 import com.huhutalk.client.settings.HuhuTalkClientSettings;
 import com.huhutalk.client.voice.PhoneVoicePlayer;
+import com.huhutalk.client.voice.VoiceCallClient;
 import com.huhutalk.client.voice.VoiceMessageClient;
 import com.huhutalk.common.voice.VoiceMessageRef;
 import com.huhutalk.common.voice.VoicePlaybackSession;
@@ -1295,8 +1296,8 @@ public class ChatPage implements PhoneCameraHost {
         if (extPanelIcon == 1) return (int)(phoneH() * 0.45);
         // 图片面板（🖼️）：高度 = 缩放后的图片边长 + 上下留白，保证图片完整可见
         if (extPanelIcon == 2) return galleryItemSize() + PhoneText.px(12);
-        // 附加栏工具网格（第5个"+"）：略高于默认占位，好放 app 图标 + 名称
-        if (extPanelIcon == 4) return (int)(phoneH() * 0.22);
+        // 附加栏工具网格（第5个"+"）：按实际行列数取高，窄屏换行时工具和名称仍完整可见
+        if (extPanelIcon == 4) return extraToolsPanelH();
         return (int)(phoneH() * 0.18);
     }
     /** 面板顶：直接位于拓展功能栏上方；打开时把输入框往上顶，而不是从输入框上方伸出 */
@@ -2380,48 +2381,104 @@ public class ChatPage implements PhoneCameraHost {
      */
     private static final String[][] EXTRA_TOOLS = {
             {"📃", "gui.huhutalk.file_transfer.title"},
-            {"🔊", "gui.huhutalk.chat.voice_preview_title"}
+            {"🔊", "gui.huhutalk.chat.voice_preview_title"},
+            {"☎", "gui.huhutalk.chat.tool_audio_call"},
+            {"📹", "gui.huhutalk.chat.tool_video_call"}
     };
+    private static final int EXTRA_TOOL_FILE_TRANSFER = 0;
+    private static final int EXTRA_TOOL_VOICE_PREVIEW = 1;
+    private static final int EXTRA_TOOL_AUDIO_CALL = 2;
+    private static final int EXTRA_TOOL_VIDEO_CALL = 3;
 
-    /** 附加栏工具的圆角方框边长：跟随默认字体行高变化（约两倍行高），不写死像素。 */
+    /** 附加栏工具的圆角方框理想边长：跟随默认字体行高变化（约两倍行高），不写死像素。 */
     private static int toolTile() {
         return Math.max(10, Math.round(2 * lh()));
     }
 
-    /** 绘制附加栏工具网格：app 风格圆角方块图标 + 名称。 */
-    private void renderToolsPanel(GuiGraphics g, Font font, int baseX, int pTop, int pBottom, int w) {
+    /**
+     * 附加栏工具网格的私有布局快照。
+     * <p>
+     * <b>绘制、命中、面板高度全部共用同一份</b>：磁贴的实际矩形只由这里的 {@code tileS/cols}
+     * 决定，不再让渲染与命中各算一套列宽/行高，窄屏换行时也不会点偏。
+     */
+    private record ExtraToolLayout(int padX, int padY, int gap, int labelH,
+                                   int tileS, int cols, int rows, int statusH, int panelH) {
+        int rowStep() { return tileS + labelH + PhoneText.px(2); }
+        int gridX(int index) { return padX + (index % cols) * (tileS + gap); }
+        int gridY(int index, int pTop) { return pTop + padY + (index / cols) * rowStep(); }
+    }
+
+    /**
+     * 计算附加栏工具网格：先按可用宽度定列数，再同时受可用高度约束缩放磁贴。
+     * <p>
+     * 高度上限刻意扣掉当前输入框与顶部导航，保证面板顶部不会把聊天输入顶出可见区；
+     * 磁贴的 x/y 由 {@link ExtraToolLayout} 统一给出，所以绘制和命中都不会越过面板可见区域。
+     */
+    private ExtraToolLayout extraToolLayout() {
+        Font font = Minecraft.getInstance().font;
         int padX = PhoneText.px(8);
         int padY = PhoneText.px(6);
-        int labelH = lh();
-        int availH = pBottom - pTop;
-        int tileS = toolTile();
         int gap = PhoneText.px(6);
-        int cols = Math.max(1, (w - padX * 2 + gap) / (tileS + gap));
-        int startX = baseX + padX;
-        int startY = pTop + padY;
+        int labelH = lh();
+        int statusH = voiceToolStatusText().isEmpty() ? 0
+                : PhoneText.height(font, PhoneText.scale(0.75f)) + PhoneText.px(4);
+        int idealTile = toolTile();
+        int availW = Math.max(1, phoneW() - padX * 2);
+        int cols = Math.max(1, (availW + gap) / (idealTile + gap));
+        int rows = (EXTRA_TOOLS.length + cols - 1) / cols;
+        // 面板最多占到这里：当前输入框（含多行）和导航栏仍留在屏内，不会被无限挤压。
+        int maxPanelH = Math.max(0, extBarTop(0) - inputHeight() - navH());
+        int tileByW = Math.max(1, (availW - (cols - 1) * gap) / cols);
+        int tileByH = Math.max(1,
+                (maxPanelH - padY * 2 - statusH) / rows - labelH - PhoneText.px(2));
+        int tileS = Math.max(1, Math.min(idealTile, Math.min(tileByW, tileByH)));
+        int panelH = padY * 2 + rows * (tileS + labelH + PhoneText.px(2)) + statusH;
+        return new ExtraToolLayout(padX, padY, gap, labelH, tileS, cols, rows, statusH, panelH);
+    }
+
+    /** 工具网格面板高度：与 {@link #extraToolLayout()} 的磁贴尺寸严格一致。 */
+    private int extraToolsPanelH() {
+        return extraToolLayout().panelH();
+    }
+
+    /** 绘制附加栏工具网格：app 风格圆角方块图标 + 名称（全部使用 {@link #extraToolLayout()} 的同一矩形）。 */
+    private void renderToolsPanel(GuiGraphics g, Font font, int baseX, int pTop, int pBottom, int w) {
+        ExtraToolLayout layout = extraToolLayout();
+        int tileS = layout.tileS();
+        g.enableScissor(baseX, pTop, baseX + w, pBottom);
         for (int i = 0; i < EXTRA_TOOLS.length; i++) {
-            int col = i % cols;
-            int row = i / cols;
-            int x = startX + col * (tileS + gap);
-            int y = startY + row * (tileS + labelH + PhoneText.px(2));
+            int x = baseX + layout.gridX(i);
+            int y = layout.gridY(i, pTop);
+            // 防御：布局已把磁贴限制在面板内，这里再挡一次，绝不画到可见区域外。
+            if (x < baseX || x + tileS > baseX + w || y < pTop || y + tileS > pBottom) {
+                continue;
+            }
             PhoneShapes.fillRoundedRect(g, x, y, tileS, tileS, Math.max(3, tileS / 5), 0xFFFFFFFF);
             String icon = EXTRA_TOOLS[i][0];
             float ts = PhoneText.scale(1.5f);
+            int iconW = font.width(icon);
+            if (iconW > 0 && iconW * ts > tileS) {
+                // 窄屏缩到格内，避免图标压到相邻格/标签。
+                ts = tileS / (float) iconW;
+            }
             PhoneText.draw(g, font, icon,
                     x + (tileS - font.width(icon) * ts) / 2f,
                     y + (tileS - lh() * ts) / 2f, 0xFFDE6F8D, ts);
-            String toolName = PhoneText.tr(EXTRA_TOOLS[i][1]);
+            // 名称按单格实际宽度截断，绝不超过磁贴边界。
+            String toolName = PhoneText.truncate(font, PhoneText.tr(EXTRA_TOOLS[i][1]), tileS,
+                    PhoneText.scale(0.8f));
             PhoneText.draw(g, font, toolName,
                     x + (tileS - font.width(toolName) * PhoneText.scale(0.8f)) / 2f,
                     y + tileS + 1, 0xFF6A5A5A, PhoneText.scale(0.8f));
         }
+        g.disableScissor();
         // 手动生成状态只在工具面板可见：生成中/已生成/失败都用玩家文案，不露错误码。
         String status = voiceToolStatusText();
         if (!status.isEmpty()) {
             float ts = PhoneText.scale(0.75f);
-            String shown = PhoneText.truncate(font, status, w - padX * 2, ts);
-            PhoneText.draw(g, font, shown, startX,
-                    pBottom - padY - PhoneText.height(font, ts), 0xFF8A5B5B, ts);
+            String shown = PhoneText.truncate(font, status, w - layout.padX() * 2, ts);
+            PhoneText.draw(g, font, shown, baseX + layout.padX(),
+                    pBottom - layout.padY() - PhoneText.height(font, ts), 0xFF8A5B5B, ts);
         }
     }
 
@@ -2437,51 +2494,71 @@ public class ChatPage implements PhoneCameraHost {
         };
     }
 
-    /** 命中附加栏里的某个工具。当前只有"传文件"，命中即返回 true。 */
-    private boolean hitExtraTool(double relX, double relY) {
+    /** 命中附加栏里的某个工具，返回 {@link #EXTRA_TOOLS} 下标；-1=未命中。 */
+    private int hitExtraTool(double relX, double relY) {
         if (!bottomPanelOpen || extPanelIcon != 4) {
-            return false;
+            return -1;
         }
+        ExtraToolLayout layout = extraToolLayout();
         int pTop = panelTop(0);
         int pBottom = extBarTop(0);
         if (relY < pTop || relY >= pBottom) {
-            return false;
+            return -1;
         }
-        int padX = PhoneText.px(8);
-        int padY = PhoneText.px(6);
-        int labelH = lh();
-        int availH = pBottom - pTop;
-        int tileS = toolTile();
-        int gap = PhoneText.px(6);
-        int cols = Math.max(1, (phoneW() - padX * 2 + gap) / (tileS + gap));
-        int startX = padX;
-        int startY = pTop + padY;
+        int tileS = layout.tileS();
         for (int i = 0; i < EXTRA_TOOLS.length; i++) {
-            int col = i % cols;
-            int row = i / cols;
-            int x = startX + col * (tileS + gap);
-            int y = startY + row * (tileS + labelH + PhoneText.px(2));
-            if (relX >= x && relX <= x + tileS && relY >= y && relY <= y + tileS) {
-                return true;
+            int x = layout.gridX(i);
+            int y = layout.gridY(i, pTop);
+            // 与 renderToolsPanel 使用完全相同的实际磁贴矩形（含可见边界）。
+            if (x < 0 || x + tileS > phoneW() || y < pTop || y + tileS > pBottom) {
+                continue;
+            }
+            if (relX >= x && relX < x + tileS && relY >= y && relY < y + tileS) {
+                return i;
             }
         }
-        return false;
+        return -1;
     }
 
-    /** 打开选中的附加工具页面。当前为"传文件"发送页（与当前聊天共用发送队列）。 */
+    /**
+     * 打开选中的附加工具页面。
+     * 音频/视频入口：先收起附加面板，再压入现有通话页；仅空闲时发起一次拨号。
+     * 隔离演示页只消费点击，不打开真实通话页也不发包。
+     */
     private void openExtraTool(int index) {
-        if (index == 0) {
+        if (index == EXTRA_TOOL_FILE_TRANSFER) {
             PhoneOverlay.pushPage(new FileTransferPage(this));
             bottomPanelOpen = false;
             extPanelIcon = -1;
             return;
         }
-        if (index == 1) {
+        if (index == EXTRA_TOOL_VOICE_PREVIEW) {
             // 手动试听：固定测试句由服务端 SYNTHESIZE 生成；demo 页不发包、不写真实历史。
             // 面板保持打开，让生成中/已生成/失败状态在小字里可见。
             if (!demoIsolated) {
                 VoiceMessageClient.generate(stableId);
             }
+            PhoneOverlay.requestRedraw();
+            return;
+        }
+        if (index == EXTRA_TOOL_AUDIO_CALL || index == EXTRA_TOOL_VIDEO_CALL) {
+            bottomPanelOpen = false;
+            extPanelIcon = -1;
+            if (demoIsolated) {
+                PhoneOverlay.requestRedraw();
+                return;
+            }
+            // 任何已有通话（无论属于哪个联系人）都保持现有会话：本次点击只在聊天页消费，
+            // 不压入未接通的通话页，也不重复 dial（dial 自身也会拒绝，这里提前短路避免误显示）。
+            if (VoiceCallClient.isActive()) {
+                PhoneOverlay.requestRedraw();
+                return;
+            }
+            PhoneOverlay.pushPage(index == EXTRA_TOOL_VIDEO_CALL
+                    ? new VideoCallPage(stableId, maidName)
+                    : new VoiceCallPage(stableId, maidName));
+            // 一次有效按下只对当前联系人拨一次；dial 同步置为活跃，后续连点不会再发第二个请求。
+            VoiceCallClient.dial(stableId, maidName);
             PhoneOverlay.requestRedraw();
         }
     }
@@ -3841,30 +3918,12 @@ public class ChatPage implements PhoneCameraHost {
             }
         }
 
-        // 附加栏(第5个"+"，index4)的工具面板：点工具图标则打开对应工具页
+        // 附加栏(第5个"+"，index4)的工具面板：点工具图标则打开对应工具页/通话页
         if (bottomPanelOpen && extPanelIcon == 4) {
-            int pTop = panelTop(0);
-            int pBottom = extBarTop(0);
-            if (relY >= pTop && relY < pBottom) {
-                int padX = PhoneText.px(8);
-                int padY = PhoneText.px(6);
-                int labelH = lh();
-                int availH = pBottom - pTop;
-                int tileS = toolTile();
-                int gap = PhoneText.px(6);
-                int cols = Math.max(1, (w - padX * 2 + gap) / (tileS + gap));
-                int startX = padX;
-                int startY = pTop + padY;
-                for (int i = 0; i < EXTRA_TOOLS.length; i++) {
-                    int col = i % cols;
-                    int row = i / cols;
-                    int x = startX + col * (tileS + gap);
-                    int y = startY + row * (tileS + labelH + PhoneText.px(2));
-                    if (relX >= x && relX <= x + tileS && relY >= y && relY <= y + tileS) {
-                        openExtraTool(i);
-                        return true;
-                    }
-                }
+            int toolIndex = hitExtraTool(relX, relY);
+            if (toolIndex >= 0) {
+                openExtraTool(toolIndex);
+                return true;
             }
         }
 

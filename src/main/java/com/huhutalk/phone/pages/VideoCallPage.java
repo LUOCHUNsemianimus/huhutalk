@@ -43,7 +43,17 @@ public final class VideoCallPage extends PhonePage {
 
     @Override
     protected String title() {
-        return PhoneText.tr("gui.huhutalk.call.video.title", maidName);
+        return PhoneText.tr("gui.huhutalk.call.video.title", displayNameFor());
+    }
+
+    /** 本页拨出的通话以快照姓名为准；缺名或等于 stableId 时用本地化通用名。 */
+    private String displayNameFor() {
+        String name = ownsActiveCall() ? VoiceCallClient.displayName() : maidName;
+        String trimmed = name == null ? "" : name.strip();
+        if (trimmed.isEmpty() || trimmed.equals(stableId)) {
+            return PhoneText.tr("gui.huhutalk.call.unknown_name");
+        }
+        return trimmed;
     }
 
     @Override

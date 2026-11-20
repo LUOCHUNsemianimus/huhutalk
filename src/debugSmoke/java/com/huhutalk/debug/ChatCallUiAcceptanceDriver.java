@@ -1,0 +1,2712 @@
+package com.huhutalk.debug;
+
+import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.huhutalk.client.MaidListCache;
+import com.huhutalk.client.settings.HuhuTalkClientSettings;
+import com.huhutalk.client.voice.VoiceCallClient;
+import com.huhutalk.common.MaidStableIdHelper;
+import com.huhutalk.common.PhoneHelper;
+import com.huhutalk.common.voice.VoiceCallProtocol;
+import com.huhutalk.common.voice.VoiceCallState;
+import com.huhutalk.common.voice.VoiceDeviceSlots;
+import com.huhutalk.core.contact.MaidContactBook;
+import com.huhutalk.init.HuhuTalkItems;
+import com.huhutalk.network.C2SVoiceCallPacket;
+import com.huhutalk.network.S2CMaidListPacket;
+import com.huhutalk.network.S2CVoiceCallPacket;
+import com.huhutalk.phone.PhoneOverlay;
+import com.huhutalk.phone.pages.ChatPage;
+import com.huhutalk.phone.pages.ContactListPage;
+import com.huhutalk.phone.pages.VideoCallPage;
+import com.huhutalk.phone.pages.VoiceCallPage;
+import com.mojang.blaze3d.platform.NativeImage;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.Screenshot;
+import net.minecraft.network.chat.Component;
+import net.minecraft.network.protocol.common.ClientboundCustomPayloadPacket;
+import net.minecraft.network.protocol.common.ServerboundCustomPayloadPacket;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.item.ItemStack;
+import net.neoforged.api.distmarker.Dist;
+import net.neoforged.bus.api.SubscribeEvent;
+import net.neoforged.fml.common.EventBusSubscriber;
+import net.neoforged.neoforge.client.event.ClientTickEvent;
+import net.neoforged.neoforge.client.event.RenderFrameEvent;
+import net.neoforged.neoforge.event.tick.ServerTickEvent;
+import io.netty.channel.Channel;
+import io.netty.channel.ChannelDuplexHandler;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelPromise;
+import org.lwjgl.glfw.GLFW;
+
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * 聊天附件栏通话/联系人验收驱动（固定入口 profile=chat-call-ui）。
+ *
+ * <p>客户端在同一隔离存档内打开真实 {@link ChatPage}，只通过
+ * {@link PhoneOverlay#handlePhoneLocalMouse} 的公开鼠标路径（左键按下 + 释放，坐标含顶部
+ * 状态栏）点击附件栏；音频/视频的拨号由真实 {@code ChatPage.mouseClicked} 工具分支触发，
+ * 驱动不直接调用 dial。服务端复用 {@link VoiceCallSmokeBackend} 的只读 call 探针、假 TLM
+ * 凭据与电话装卸，不连接真实联系人、在线服务或真实密钥。</p>
+ */
+@EventBusSubscriber(modid = "huhutalk", value = Dist.CLIENT)
+public final class ChatCallUiAcceptanceDriver {
+    private static final String PROP_PROFILE = "huhutalk.acceptanceProfile";
+    private static final String PROP_OUTPUT = "huhutalk.acceptanceOutput";
+    private static final String PROFILE = "chat-call-ui";
+    private static final String[] REQUIRED = {
+            "attachment-audio", "attachment-video", "single-request", "narrow-layout",
+            "back-cancel", "failure-retry", "repeat-click", "contact-names", "dialing-cancel"
+    };
+    private static final long MAX_RUN_NANOS = 330_000_000_000L;
+    private static final String DIAL_OBSERVER_NAME = "huhutalk_acceptance_dial_observer";
+    private static final Object DIAL_LOCK = new Object();
+    private static final List<DialObservation> DIAL_OBSERVATIONS = new ArrayList<>();
+    private static final List<InboundObservation> INBOUND_OBSERVATIONS = new ArrayList<>();
+    private static final List<HangupObservation> HANGUP_OBSERVATIONS = new ArrayList<>();
+    private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+
+    private static final String NAME_A = "验收小雨";
+    private static final String NAME_B = "长名测试女仆·这是一个很长的联系人名称用于窄屏省略验证";
+    private static final String FILE_TRANSFER_KEY = "gui.huhutalk.file_transfer.title";
+    private static final String AUDIO_CALL_KEY = "gui.huhutalk.chat.tool_audio_call";
+    private static final String VIDEO_CALL_KEY = "gui.huhutalk.chat.tool_video_call";
+
+    private static final Map<String, Map<String, Object>> SCENARIOS = new LinkedHashMap<>();
+    private static final List<Map<String, Object>> TRANSITIONS = new ArrayList<>();
+
+    private static volatile boolean finished;
+    private static volatile long startedNanos = -1L;
+    private static int phase;
+    private static int ticks;
+    private static MinecraftServer server;
+    private static ChatPage chatA;
+    private static ChatPage chatB;
+    private static int normalPhoneWidth;
+    private static int normalPhoneHeight;
+    private static int narrowPhoneWidth;
+    private static int narrowPhoneHeight;
+    private static VoiceDeviceSlots.Lease leaseOne;
+    private static VoiceDeviceSlots.Lease leaseTwo;
+    private static String stableA;
+    private static String stableB;
+    private static String originalAspect;
+    private static float originalSize;
+    private static boolean cleanupsDone;
+
+    // 集成服务器与客户端同进程；以下状态只由服务端线程写、客户端线程读。
+    private static volatile boolean serverSetupStarted;
+    private static volatile boolean serverSetupDone;
+    private static volatile String serverSetupError;
+    private static volatile boolean serverCredentialReady;
+    private static volatile boolean phoneRemovedByServer;
+    private static volatile boolean phoneRestoredByServer;
+
+    // 截图。
+    private static boolean shotPending;
+    private static boolean shotDone;
+    private static String shotName;
+    private static String shotScenario;
+
+    // 回环发起记录。
+    private static int observedDialAcceptances;
+    private static String firstAudioCallId;
+    private static String repeatCallId;
+    private static String videoCallId;
+    private static String retryCallId;
+    private static String failedErrorKey;
+    private static boolean audioAccepted;
+    private static boolean videoAccepted;
+    private static boolean retryAccepted;
+    private static boolean faultObserved;
+
+    // 真实 C2S DIAL 发包观察器；counts 只在客户端连接 pipeline 内累加。
+    private static volatile Channel dialChannel;
+    private static volatile boolean dialObserverInstalled;
+    private static volatile boolean dialObserverEverInstalled;
+    private static volatile boolean dialObserverRemoved;
+    private static volatile String dialObserverError;
+    private static int firstClickDialBefore = -1;
+    private static int firstClickDialAfter = -1;
+    private static int repeatClickDialBefore = -1;
+    private static int repeatClickDialAfter = -1;
+    private static boolean repeatClickPerformed;
+
+    // DIALING 阶段取消：同一客户端 tick 内先点真实音频入口，再点通话页取消。
+    private static boolean dialingCancelOriginalUiAnimation;
+    private static boolean dialingCancelAnimationDisabled;
+    private static boolean dialingCancelPhaseCaptured;
+    private static boolean dialingCancelCancelled;
+    private static boolean dialingCancelClientStayedInactive = true;
+    private static int dialingCancelDialBefore = -1;
+    private static int dialingCancelDialDelta = -1;
+    private static boolean dialingCancelDialTargetMatches;
+    private static String dialingCancelNonce;
+    private static String dialingCancelServerCallId;
+    private static String dialingCancelServerPhase;
+    private static int dialingCancelServerPeakCount = -1;
+    private static int dialingCancelServerFinalCount = -1;
+    private static int dialingCancelServerZeroTicks;
+    private static boolean dialingCancelWireAccepted;
+    private static String dialingCancelWireCallId;
+    private static String dialingCancelWirePhase;
+    private static String dialingCancelWireErrorCode;
+    private static boolean dialingCancelWireHangupObserved;
+    private static String dialingCancelWireHangupCallId;
+    private static int dialingCancelWireHangupCount;
+    private static boolean dialingCancelWireCallIdMatches;
+    private static int dialingCancelRedialDialBefore = -1;
+    private static int dialingCancelRedialDialDelta = -1;
+    private static boolean dialingCancelRedialTargetMatches;
+    private static String dialingCancelRedialNonce;
+    private static String dialingCancelRedialCallId;
+    private static boolean dialingCancelRedialAccepted;
+    private static boolean dialingCancelRedialClean;
+
+    private ChatCallUiAcceptanceDriver() {
+    }
+
+    /** 只保存路由所需字段；不保存请求 JSON、凭据或音频。 */
+    private record DialObservation(String maidStableId, String dialNonce, long atMillis) {
+    }
+
+    /** 入站 S2C 回包：取消场景只需要真实 STATE/ERROR 的 nonce、callId 与阶段。 */
+    private record InboundObservation(String dialNonce, String callId, String maidStableId,
+                                      String phase, String errorCode, long atMillis) {
+    }
+
+    /** 客户端真实写出的 HANGUP；用于证明迟到 ACCEPTED 后确实补发了一次。 */
+    private record HangupObservation(String dialNonce, String callId, String maidStableId,
+                                     long atMillis) {
+    }
+
+    /**
+     * 同一 Netty handler 双向观察本地测试通道：
+     * <ul>
+     *   <li>出站：只统计真实 DIAL / HANGUP，始终把原 msg/promise 交给 {@code ctx.write}；</li>
+     *   <li>入站：只读取真实 S2C STATE/ERROR，随后原样 {@code fireChannelRead}。</li>
+     * </ul>
+     * 不消费、不改写、不延迟、不阻断任何包；观察失败只记录到检查证据。
+     * 入站必须挂在 {@code packet_handler} 之前，因为 MC 的 Connection 是
+     * {@code SimpleChannelInboundHandler}，在其之后追加的 handler 收不到入站包。
+     */
+    private static final class VoiceCallWireObserver extends ChannelDuplexHandler {
+        @Override
+        public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise)
+                throws Exception {
+            try {
+                if (msg instanceof ServerboundCustomPayloadPacket packet
+                        && packet.payload() instanceof C2SVoiceCallPacket payload) {
+                    VoiceCallProtocol.Request request =
+                            VoiceCallProtocol.Request.decodeJson(payload.payloadJson());
+                    if (request.op() == VoiceCallProtocol.Operation.DIAL) {
+                        synchronized (DIAL_LOCK) {
+                            DIAL_OBSERVATIONS.add(new DialObservation(request.maidStableId(),
+                                    request.dialNonce(), elapsedMs()));
+                        }
+                    } else if (request.op() == VoiceCallProtocol.Operation.HANGUP) {
+                        synchronized (DIAL_LOCK) {
+                            HANGUP_OBSERVATIONS.add(new HangupObservation(request.dialNonce(),
+                                    request.callId(), request.maidStableId(), elapsedMs()));
+                        }
+                    }
+                }
+            } catch (Throwable throwable) {
+                synchronized (DIAL_LOCK) {
+                    dialObserverError = "observe_outbound_failed: "
+                            + throwable.getClass().getName() + ": " + throwable.getMessage();
+                }
+            } finally {
+                ctx.write(msg, promise);
+            }
+        }
+
+        @Override
+        public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
+            try {
+                if (msg instanceof ClientboundCustomPayloadPacket packet
+                        && packet.payload() instanceof S2CVoiceCallPacket payload) {
+                    VoiceCallProtocol.Response response =
+                            VoiceCallProtocol.Response.decodeJson(payload.metadataJson(),
+                                    payload.data());
+                    if (response.type() == VoiceCallProtocol.Type.STATE) {
+                        synchronized (DIAL_LOCK) {
+                            INBOUND_OBSERVATIONS.add(new InboundObservation(
+                                    response.dialNonce(), response.callId(),
+                                    response.maidStableId(), String.valueOf(response.phase()),
+                                    null, elapsedMs()));
+                        }
+                    } else if (response.type() == VoiceCallProtocol.Type.ERROR) {
+                        synchronized (DIAL_LOCK) {
+                            INBOUND_OBSERVATIONS.add(new InboundObservation(
+                                    response.dialNonce(), response.callId(),
+                                    response.maidStableId(), null,
+                                    String.valueOf(response.errorCode()), elapsedMs()));
+                        }
+                    }
+                }
+            } catch (Throwable throwable) {
+                synchronized (DIAL_LOCK) {
+                    dialObserverError = "observe_inbound_failed: "
+                            + throwable.getClass().getName() + ": " + throwable.getMessage();
+                }
+            } finally {
+                ctx.fireChannelRead(msg);
+            }
+        }
+    }
+
+    private static boolean installDialObserver(Minecraft mc) {
+        if (dialObserverInstalled) {
+            return true;
+        }
+        try {
+            if (mc.getConnection() == null || mc.getConnection().getConnection() == null) {
+                dialObserverError = "client connection unavailable";
+                return false;
+            }
+            Channel channel = mc.getConnection().getConnection().channel();
+            if (channel == null || !channel.isOpen()) {
+                dialObserverError = "client channel unavailable or closed";
+                return false;
+            }
+            if (channel.pipeline().get(DIAL_OBSERVER_NAME) != null) {
+                channel.pipeline().remove(DIAL_OBSERVER_NAME);
+            }
+            channel.pipeline().addBefore("packet_handler", DIAL_OBSERVER_NAME,
+                    new VoiceCallWireObserver());
+            if (channel.pipeline().get(DIAL_OBSERVER_NAME) == null) {
+                dialObserverError = "pipeline observer not present after install";
+                return false;
+            }
+            dialChannel = channel;
+            dialObserverInstalled = true;
+            dialObserverEverInstalled = true;
+            dialObserverError = null;
+            return true;
+        } catch (Throwable throwable) {
+            dialObserverError = "install_failed: " + throwable.getClass().getName()
+                    + ": " + throwable.getMessage();
+            dialObserverInstalled = false;
+            return false;
+        }
+    }
+
+    private static boolean removeDialObserver() {
+        Channel channel = dialChannel;
+        if (channel == null) {
+            dialObserverRemoved = true;
+            return true;
+        }
+        try {
+            if (channel.pipeline().get(DIAL_OBSERVER_NAME) != null) {
+                channel.pipeline().remove(DIAL_OBSERVER_NAME);
+            }
+            dialObserverRemoved = channel.pipeline().get(DIAL_OBSERVER_NAME) == null;
+        } catch (Throwable throwable) {
+            dialObserverError = "remove_failed: " + throwable.getClass().getName()
+                    + ": " + throwable.getMessage();
+            dialObserverRemoved = false;
+        } finally {
+            dialObserverInstalled = false;
+            dialChannel = null;
+        }
+        return dialObserverRemoved;
+    }
+
+    private static int dialCount() {
+        synchronized (DIAL_LOCK) {
+            return DIAL_OBSERVATIONS.size();
+        }
+    }
+
+    private static List<DialObservation> dialsBetween(int fromInclusive, int toExclusive) {
+        synchronized (DIAL_LOCK) {
+            int from = Math.max(0, Math.min(fromInclusive, DIAL_OBSERVATIONS.size()));
+            int to = Math.max(from, Math.min(toExclusive, DIAL_OBSERVATIONS.size()));
+            return new ArrayList<>(DIAL_OBSERVATIONS.subList(from, to));
+        }
+    }
+
+    private static List<String> dialTargets(List<DialObservation> observations) {
+        Set<String> targets = new LinkedHashSet<>();
+        for (DialObservation observation : observations) {
+            targets.add(observation.maidStableId());
+        }
+        return new ArrayList<>(targets);
+    }
+
+    private static List<InboundObservation> inboundObservations() {
+        synchronized (DIAL_LOCK) {
+            return new ArrayList<>(INBOUND_OBSERVATIONS);
+        }
+    }
+
+    private static List<HangupObservation> hangupObservations() {
+        synchronized (DIAL_LOCK) {
+            return new ArrayList<>(HANGUP_OBSERVATIONS);
+        }
+    }
+
+    private static String dialObserverState() {
+        synchronized (DIAL_LOCK) {
+            return dialObserverError;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 事件入口
+    // ------------------------------------------------------------------
+
+    @SubscribeEvent
+    public static void onServerTick(ServerTickEvent.Post event) {
+        if (!enabled()) {
+            return;
+        }
+        MinecraftServer current = event.getServer();
+        server = current;
+        VoiceCallSmokeBackend.onServerTick(current);
+        if (serverSetupStarted) {
+            return;
+        }
+        if (current.getPlayerList().getPlayers().isEmpty()) {
+            return;
+        }
+        serverSetupStarted = true;
+        try {
+            setupServer(current, current.getPlayerList().getPlayers().get(0));
+        } catch (Throwable throwable) {
+            serverSetupError = throwable.getClass().getName() + ": " + throwable.getMessage();
+            error("serverSetup", throwable);
+        } finally {
+            serverSetupDone = true;
+        }
+    }
+
+    @SubscribeEvent
+    public static void onClientTick(ClientTickEvent.Post event) {
+        if (!enabled() || finished) {
+            return;
+        }
+        if (startedNanos < 0L) {
+            startedNanos = System.nanoTime();
+        }
+        Minecraft mc = Minecraft.getInstance();
+        if (System.nanoTime() - startedNanos > MAX_RUN_NANOS) {
+            markAllPending("driver_timeout");
+            finish(mc);
+            return;
+        }
+        try {
+            tickClient(mc);
+        } catch (Throwable throwable) {
+            error("clientTick", throwable);
+            markAllPending("driver_exception");
+            finish(mc);
+        }
+    }
+
+    @SubscribeEvent
+    public static void onRenderFrame(RenderFrameEvent.Post event) {
+        if (!enabled() || finished || !shotPending) {
+            return;
+        }
+        shotPending = false;
+        Minecraft mc = Minecraft.getInstance();
+        Path out = outputDirectory().resolve(shotName + ".png");
+        try {
+            Files.createDirectories(out.getParent());
+            NativeImage image = Screenshot.takeScreenshot(mc.getMainRenderTarget());
+            if (image == null) {
+                put(shotScenario, "screenshotError", "Screenshot.takeScreenshot returned null");
+            } else {
+                try {
+                    image.writeToFile(out.toFile());
+                    if (Files.isRegularFile(out) && Files.size(out) > 0L) {
+                        addEvidence(shotScenario, shotName + ".png");
+                    }
+                } finally {
+                    image.close();
+                }
+            }
+        } catch (Throwable throwable) {
+            error("screenshot:" + shotName, throwable);
+            put(shotScenario, "screenshotError", throwable.getClass().getName());
+        }
+        shotDone = true;
+    }
+
+    // ------------------------------------------------------------------
+    // 主状态机
+    // ------------------------------------------------------------------
+
+    private static void tickClient(Minecraft mc) {
+        if (mc.player == null || mc.level == null) {
+            return;
+        }
+        switch (phase) {
+            case 0 -> initialize(mc);
+            case 1 -> waitServerReady(mc);
+            case 2 -> waitChatOpen(mc);
+            case 3 -> afterChatShot(mc);
+            case 4 -> openNormalPanel(mc);
+            case 5 -> clickAudioNormal(mc);
+            case 6 -> waitAudioAccepted(mc);
+            case 7 -> hideForHud(mc);
+            case 8 -> captureHud(mc);
+            case 9 -> showPhoneAgain(mc);
+            case 10 -> backToChat(mc);
+            case 11 -> repeatAudioClick(mc);
+            case 12 -> verifyRepeat(mc);
+            case 13 -> enterCallPage(mc);
+            case 14 -> hangupNormal(mc);
+            case 15 -> afterNormalHangup(mc);
+            case 16 -> narrowChatOpen(mc);
+            case 17 -> openNarrowPanel(mc);
+            case 18 -> clickVideoNarrow(mc);
+            case 19 -> waitVideoAccepted(mc);
+            case 20 -> backFromVideo(mc);
+            case 21 -> verifyNarrowBack(mc);
+            case 22 -> hangupVideo(mc);
+            case 23 -> removePhoneForFault(mc);
+            case 24 -> openFaultPanel(mc);
+            case 25 -> clickAudioFault(mc);
+            case 26 -> waitFault(mc);
+            case 27 -> restorePhoneForRetry(mc);
+            case 28 -> openRetryPanel(mc);
+            case 29 -> clickAudioRetry(mc);
+            case 30 -> waitRetryAccepted(mc);
+            case 31 -> afterRetryShot(mc);
+            case 32 -> openContactList(mc);
+            case 33 -> captureContactList(mc);
+            case 34 -> openLongNameChat(mc);
+            case 35 -> captureLongName(mc);
+            case 36 -> reopenCustomChat(mc);
+            case 37 -> prepareDialingCancel(mc);
+            case 38 -> openDialingCancelPanel(mc);
+            case 39 -> clickAudioThenCancel(mc);
+            case 40 -> waitDialingCancelCleanup(mc);
+            case 41 -> redialAfterCancel(mc);
+            case 42 -> waitRedialAccepted(mc);
+            case 43 -> hangupRedial(mc);
+            case 44 -> waitRedialHangup(mc);
+            case 45 -> returnToChatAfterCancel(mc);
+            case 46 -> finalizeScenarios(mc);
+            default -> {
+                put("attachment-audio", "phaseError", "unknown phase " + phase);
+                finish(mc);
+            }
+        }
+    }
+
+    private static void initialize(Minecraft mc) {
+        mc.options.guiScale().set(2);
+        mc.options.fov().set(70);
+        if (mc.player != null) {
+            mc.player.setXRot(0.0F);
+        }
+        try {
+            var resize = mc.getClass().getDeclaredMethod("resizeDisplay");
+            resize.setAccessible(true);
+            resize.invoke(mc);
+        } catch (Throwable ignored) {
+            // 真实分辨率由显示证据记录；这里不改变失败语义。
+        }
+        leaseOne = VoiceDeviceSlots.tryAcquire();
+        leaseTwo = VoiceDeviceSlots.tryAcquire();
+        originalAspect = HuhuTalkClientSettings.getPhoneAspect();
+        originalSize = HuhuTalkClientSettings.getPhoneSize();
+        HuhuTalkClientSettings.setPhoneAspect("9:16");
+        HuhuTalkClientSettings.setPhoneSize(0.75F);
+        installDialObserver(mc);
+        put("single-request", "observerInstalled", dialObserverInstalled);
+        put("single-request", "observerError", dialObserverState());
+        put("attachment-audio", "display", display(mc));
+        put("attachment-audio", "deviceSlotsBlocked",
+                leaseOne != null && leaseTwo != null && !leaseOne.isClosed() && !leaseTwo.isClosed());
+        phase = 1;
+        ticks = 0;
+    }
+
+    private static void waitServerReady(Minecraft mc) {
+        if (!serverSetupDone) {
+            return;
+        }
+        if (serverSetupError != null) {
+            abortRemaining(mc, "server_setup_failed", serverSetupError);
+            return;
+        }
+        if (!serverCredentialReady) {
+            abortRemaining(mc, "credential_adapter_failed",
+                    "voiceCallSmoke fake credential check is false");
+            return;
+        }
+        if (!PhoneOverlay.isVisible()) {
+            PhoneOverlay.toggle();
+        }
+        if (!dialObserverInstalled) {
+            installDialObserver(mc);
+        }
+        put("single-request", "observerInstalled", dialObserverInstalled);
+        put("single-request", "observerError", dialObserverState());
+        ticks++;
+        if (ticks < 15 || !uiSettled()) {
+            return;
+        }
+        chatA = new ChatPage(stableA, NAME_A);
+        PhoneOverlay.pushPage(chatA);
+        phase = 2;
+        ticks = 0;
+    }
+
+    private static void waitChatOpen(Minecraft mc) {
+        ticks++;
+        if (ticks < 25 || !uiSettled()) {
+            return;
+        }
+        if (PhoneOverlay.getCurrentPage() != chatA) {
+            abortRemaining(mc, "chat_not_open", "currentPage=" + PhoneOverlay.getCurrentPage());
+            return;
+        }
+        put("contact-names", "chatTitleCustom", chatName(chatA));
+        put("contact-names", "chatStableIdCustom", chatA.getStableId());
+        recordExtraToolTable();
+        requestShot("01-chat-normal", "contact-names");
+        phase = 3;
+    }
+
+    private static void afterChatShot(Minecraft mc) {
+        if (!shotDone) {
+            return;
+        }
+        openAttachmentPanel("attachment-audio", "openPanelNormal");
+        ticks = 0;
+        phase = 4;
+    }
+
+    private static void openNormalPanel(Minecraft mc) {
+        ticks++;
+        if (ticks < 4) {
+            return;
+        }
+        if (!panelOpen(chatA)) {
+            abortRemaining(mc, "attachment_panel_not_open",
+                    "bottomPanelOpen/extPanelIcon did not become the '+' tools panel");
+            return;
+        }
+        recordPanelLayout("attachment-audio", "normalPanel");
+        requestShot("02-attachment-normal", "attachment-audio");
+        phase = 5;
+    }
+
+    private static void clickAudioNormal(Minecraft mc) {
+        if (!shotDone) {
+            return;
+        }
+        ToolLayout layout = readToolLayout(chatA, "attachment-audio", "audioTileNormal");
+        if (layout == null) {
+            abortRemaining(mc, "attachment_layout_unreadable",
+                    "extraToolLayout reflection failed");
+            return;
+        }
+        firstClickDialBefore = dialCount();
+        put("single-request", "firstClickDialCountBefore", firstClickDialBefore);
+        clickTool("attachment-audio", layout, 2, "audioTileNormal");
+        ticks = 0;
+        phase = 6;
+    }
+
+    private static void waitAudioAccepted(Minecraft mc) {
+        ticks++;
+        if (ticks < 2) {
+            return;
+        }
+        if (!(PhoneOverlay.getCurrentPage() instanceof VoiceCallPage)) {
+            if (ticks < 20) {
+                return;
+            }
+            mark("attachment-audio", false, "audio tile did not push VoiceCallPage");
+            abortRemaining(mc, "audio_call_page_missing",
+                    "currentPage=" + PhoneOverlay.getCurrentPage());
+            return;
+        }
+        VoiceCallSmokeBackend.CallInfo info = serverCallInfo(mc);
+        if (!VoiceCallClient.isActive() || info == null
+                || info.phase() != VoiceCallState.Phase.LISTENING
+                || !stableA.equals(info.maidStableId())) {
+            if (ticks < 200) {
+                return;
+            }
+            mark("attachment-audio", false, "audio call was not accepted before timeout");
+            recordState("attachment-audio", "audioTimeout");
+            phase = 16;
+            ticks = 0;
+            return;
+        }
+        audioAccepted = true;
+        firstAudioCallId = info.callId();
+        observedDialAcceptances++;
+        firstClickDialAfter = dialCount();
+        List<DialObservation> firstWindow =
+                dialsBetween(firstClickDialBefore, firstClickDialAfter);
+        List<String> firstTargets = dialTargets(firstWindow);
+        boolean firstObserved = dialObserverInstalled && dialObserverState() == null
+                && firstClickDialBefore >= 0 && firstWindow.size() == 1
+                && stableA.equals(firstWindow.get(0).maidStableId());
+        int firstServerCount = VoiceCallSmokeBackend.serverCallCount(server);
+        mark("attachment-audio", true,
+                "one real mouse click on the audio tile dialed the current contact exactly once; "
+                        + "server LISTENING callId=" + firstAudioCallId);
+        put("attachment-audio", "callId", firstAudioCallId);
+        put("attachment-audio", "serverCallCountAfter", firstServerCount);
+        put("attachment-audio", "clientStatus", VoiceCallClient.statusKey());
+        put("attachment-audio", "clientSubstatus", String.valueOf(VoiceCallClient.substatus()));
+        put("attachment-audio", "serverPhase", String.valueOf(info.phase()));
+        put("attachment-audio", "serverMaidStableId", info.maidStableId());
+        put("attachment-audio", "serverTurn", info.turn());
+        recordState("attachment-audio", "audioAccepted");
+        recordDial("single-request", "audio-first-click", firstAudioCallId, firstServerCount);
+        put("single-request", "firstClickDialCountAfter", firstClickDialAfter);
+        put("single-request", "firstClickDialDelta",
+                firstClickDialBefore < 0 ? -1 : firstClickDialAfter - firstClickDialBefore);
+        put("single-request", "firstClickDialTargets", firstTargets);
+        put("single-request", "firstClickDialObserved", firstObserved);
+        put("single-request", "firstClickServerCallCount", firstServerCount);
+        put("single-request", "firstClickCallId", firstAudioCallId);
+        put("single-request", "firstClickMaidStableId", info.maidStableId());
+        requestShot("03-call-audio", "attachment-audio");
+        phase = 7;
+    }
+
+    private static void hideForHud(Minecraft mc) {
+        if (!shotDone) {
+            return;
+        }
+        if (PhoneOverlay.isVisible()) {
+            PhoneOverlay.toggle();
+        }
+        ticks = 0;
+        phase = 8;
+    }
+
+    private static void captureHud(Minecraft mc) {
+        ticks++;
+        if (ticks < 6) {
+            return;
+        }
+        put("contact-names", "hudDisplayName", VoiceCallClient.snapshot().displayName());
+        put("contact-names", "hudMaidId", VoiceCallClient.snapshot().maidId());
+        put("contact-names", "hudNameMatchesCustom",
+                NAME_A.equals(VoiceCallClient.snapshot().displayName()));
+        put("contact-names", "hudUsesStableIdOnlyAsIdentity",
+                stableA.equals(VoiceCallClient.snapshot().maidId())
+                        && !stableA.equals(VoiceCallClient.snapshot().displayName()));
+        requestShot("04-hud-audio", "contact-names");
+        phase = 9;
+    }
+
+    private static void showPhoneAgain(Minecraft mc) {
+        if (!shotDone) {
+            return;
+        }
+        if (!PhoneOverlay.isVisible()) {
+            PhoneOverlay.toggle();
+        }
+        ticks = 0;
+        phase = 10;
+    }
+
+    private static void backToChat(Minecraft mc) {
+        ticks++;
+        if (ticks < 15 || !uiSettled()) {
+            return;
+        }
+        put("back-cancel", "callActiveBeforeBack", VoiceCallClient.isActive());
+        clickBack("back-cancel", "backFromCall");
+        ticks = 0;
+        phase = 11;
+    }
+
+    private static void repeatAudioClick(Minecraft mc) {
+        ticks++;
+        if (ticks < 6) {
+            return;
+        }
+        boolean onChat = PhoneOverlay.getCurrentPage() instanceof ChatPage;
+        put("back-cancel", "backToChatPage", onChat);
+        put("back-cancel", "callStillActiveAfterBack", VoiceCallClient.isActive());
+        recordState("back-cancel", "backToChat");
+        if (!onChat) {
+            mark("back-cancel", false, "back did not return to ChatPage");
+            PhoneOverlay.popPage();
+            ticks = 0;
+            phase = 12;
+            return;
+        }
+        if (!VoiceCallClient.isActive()) {
+            mark("back-cancel", false, "back unexpectedly ended the call");
+        }
+        openAttachmentPanel("repeat-click", "openPanelRepeat");
+        ticks = 0;
+        phase = 12;
+    }
+
+    private static void verifyRepeat(Minecraft mc) {
+        ticks++;
+        if (ticks < 4) {
+            return;
+        }
+        if (!panelOpen(chatA)) {
+            mark("repeat-click", false, "attachment panel did not open for repeat click");
+            mark("single-request", false, "repeat-click step could not be executed");
+            ticks = 0;
+            phase = 13;
+            return;
+        }
+        ToolLayout layout = readToolLayout(chatA, "repeat-click", "audioTileRepeat");
+        if (layout != null) {
+            repeatClickDialBefore = dialCount();
+            put("single-request", "repeatClickDialCountBefore", repeatClickDialBefore);
+            repeatClickPerformed = true;
+            clickTool("repeat-click", layout, 2, "audioTileRepeat");
+        }
+        ticks = 0;
+        phase = 13;
+    }
+
+    private static void enterCallPage(Minecraft mc) {
+        ticks++;
+        if (ticks < 6) {
+            return;
+        }
+        VoiceCallSmokeBackend.CallInfo info = serverCallInfo(mc);
+        int count = VoiceCallSmokeBackend.serverCallCount(server);
+        String callId = info == null ? null : info.callId();
+        boolean stayedOnChat = PhoneOverlay.getCurrentPage() instanceof ChatPage;
+        boolean sameCall = callId != null && callId.equals(firstAudioCallId);
+        boolean oneCall = count == 1;
+        repeatCallId = callId;
+        put("repeat-click", "stayedOnChatPage", stayedOnChat);
+        put("repeat-click", "serverCallCount", count);
+        put("repeat-click", "callIdAfterRepeat", callId);
+        put("repeat-click", "callIdUnchanged", sameCall);
+        put("repeat-click", "noSecondDial", stayedOnChat && oneCall && sameCall);
+        recordState("repeat-click", "repeatClickHandled");
+        mark("repeat-click", stayedOnChat && oneCall && sameCall,
+                "clicking the audio tile while the same call is active closes the panel without "
+                        + "dialing again; serverCallCount=" + count);
+
+        repeatClickDialAfter = dialCount();
+        List<DialObservation> repeatWindow = repeatClickPerformed
+                ? dialsBetween(repeatClickDialBefore, repeatClickDialAfter)
+                : List.of();
+        List<String> repeatTargets = dialTargets(repeatWindow);
+        int repeatDelta = repeatClickDialBefore < 0
+                ? -1 : repeatClickDialAfter - repeatClickDialBefore;
+        boolean observerHealthy = dialObserverInstalled && dialObserverState() == null;
+        boolean firstObserved = Boolean.TRUE.equals(
+                scenario("single-request").get("firstClickDialObserved"));
+        boolean repeatObserved = observerHealthy && repeatClickPerformed && repeatDelta == 0;
+        Set<String> dedupedCallIds = new LinkedHashSet<>();
+        if (firstAudioCallId != null) {
+            dedupedCallIds.add(firstAudioCallId);
+        }
+        if (callId != null) {
+            dedupedCallIds.add(callId);
+        }
+        boolean dedupedSame = dedupedCallIds.size() == 1
+                && dedupedCallIds.contains(firstAudioCallId);
+        put("single-request", "observerInstalled", dialObserverInstalled);
+        put("single-request", "observerError", dialObserverState());
+        put("single-request", "repeatClickExecuted", repeatClickPerformed);
+        put("single-request", "repeatClickDialCountAfter", repeatClickDialAfter);
+        put("single-request", "repeatClickDialDelta", repeatDelta);
+        put("single-request", "repeatClickDialTargets", repeatTargets);
+        put("single-request", "repeatClickDialObserved", repeatObserved);
+        put("single-request", "repeatCallId", repeatCallId);
+        put("single-request", "dedupedCallIds", new ArrayList<>(dedupedCallIds));
+        put("single-request", "serverCallCountAfterRepeat", count);
+        if (!observerHealthy) {
+            Map<String, Object> single = scenario("single-request");
+            single.put("ok", false);
+            single.put("blocked", true);
+            single.put("note", "real DIAL observer unavailable: "
+                    + (dialObserverState() == null ? "not installed" : dialObserverState()));
+        } else {
+            boolean singleOk = firstObserved && oneCall && sameCall
+                    && repeatObserved && dedupedSame;
+            mark("single-request", singleOk,
+                    "first click wrote exactly one DIAL to targets="
+                            + scenario("single-request").get("firstClickDialTargets")
+                            + "; the repeat click added zero DIAL; the server still had one "
+                            + "valid call with the same callId=" + callId
+                            + "; dedupedCallIds=" + dedupedCallIds);
+        }
+        clickCallEntry("back-cancel", "reenterCallPage");
+        ticks = 0;
+        phase = 14;
+    }
+
+    private static void hangupNormal(Minecraft mc) {
+        ticks++;
+        if (ticks < 6) {
+            return;
+        }
+        if (!(PhoneOverlay.getCurrentPage() instanceof VoiceCallPage)) {
+            PhoneOverlay.pushPage(new VoiceCallPage(stableA, NAME_A));
+        }
+        VoiceCallClient.hangup();
+        put("back-cancel", "cancelIssued", true);
+        ticks = 0;
+        phase = 15;
+    }
+
+    private static void afterNormalHangup(Minecraft mc) {
+        ticks++;
+        boolean inactive = !VoiceCallClient.isActive();
+        int count = VoiceCallSmokeBackend.serverCallCount(server);
+        if ((!inactive || count != 0) && ticks < 120) {
+            return;
+        }
+        put("back-cancel", "serverCallCountAfterHangup", count);
+        put("back-cancel", "clientInactiveAfterHangup", inactive);
+        recordState("back-cancel", "afterHangup");
+        boolean backOk = Boolean.TRUE.equals(scenario("back-cancel").get("backToChatPage"));
+        boolean keptCall = Boolean.TRUE.equals(scenario("back-cancel")
+                .get("callStillActiveAfterBack"));
+        mark("back-cancel", backOk && keptCall && inactive && count == 0,
+                "back returned to chat and kept the call; explicit hangup released client and "
+                        + "server; serverCallCount=" + count);
+        // 窄布局：先记录仍显示正常 9:16 时的真实宽度，再切到已支持的 20:9 与 50% 尺寸。
+        normalPhoneWidth = PhoneOverlay.getPhoneWidth();
+        normalPhoneHeight = PhoneOverlay.getPhoneHeight();
+        put("narrow-layout", "normalPhoneWidth", normalPhoneWidth);
+        put("narrow-layout", "normalPhoneHeight", normalPhoneHeight);
+        put("narrow-layout", "normalAspect", HuhuTalkClientSettings.getPhoneAspect());
+        put("narrow-layout", "normalPhoneSize", HuhuTalkClientSettings.getPhoneSize());
+        HuhuTalkClientSettings.setPhoneAspect("20:9");
+        HuhuTalkClientSettings.setPhoneSize(0.5F);
+        // 新页面必须成为被读取/点击的当前 chatA，否则 panelOpen 与布局反射会检查旧实例。
+        chatA = new ChatPage(stableA, NAME_A);
+        PhoneOverlay.pushPage(chatA);
+        ticks = 0;
+        phase = 16;
+    }
+
+    private static void narrowChatOpen(Minecraft mc) {
+        ticks++;
+        if (ticks < 20 || !uiSettled()) {
+            return;
+        }
+        if (!requireTrackedChat(mc, "narrow-layout", "narrow_chat_instance_mismatch",
+                "narrowChatOpen")) {
+            return;
+        }
+        narrowPhoneWidth = PhoneOverlay.getPhoneWidth();
+        narrowPhoneHeight = PhoneOverlay.getPhoneHeight();
+        put("narrow-layout", "phoneWidth", narrowPhoneWidth);
+        put("narrow-layout", "phoneHeight", narrowPhoneHeight);
+        put("narrow-layout", "narrowerThanNormal", narrowPhoneWidth < normalPhoneWidth);
+        put("narrow-layout", "aspect", "20:9");
+        put("narrow-layout", "phoneSize", HuhuTalkClientSettings.getPhoneSize());
+        requestShot("06-chat-narrow", "narrow-layout");
+        phase = 17;
+    }
+
+    private static void openNarrowPanel(Minecraft mc) {
+        if (!shotDone) {
+            return;
+        }
+        if (!requireTrackedChat(mc, "narrow-layout", "narrow_panel_stale_page",
+                "openNarrowPanel")) {
+            return;
+        }
+        openAttachmentPanel("narrow-layout", "openPanelNarrow");
+        ticks = 0;
+        phase = 18;
+    }
+
+    private static void clickVideoNarrow(Minecraft mc) {
+        ticks++;
+        if (ticks < 4) {
+            return;
+        }
+        if (!requireTrackedChat(mc, "narrow-layout", "narrow_layout_stale_page",
+                "clickVideoNarrow")) {
+            return;
+        }
+        if (!panelOpen(chatA)) {
+            abortRemaining(mc, "narrow_panel_not_open",
+                    "narrow '+' tools panel did not open");
+            return;
+        }
+        put("narrow-layout", "toolbarOpened", true);
+        ToolLayout layout = readToolLayout(chatA, "narrow-layout", "videoTileNarrow");
+        if (layout == null) {
+            abortRemaining(mc, "narrow_layout_unreadable",
+                    "extraToolLayout reflection failed");
+            return;
+        }
+        boolean tileOk = layout.tileInside(3);
+        boolean narrower = narrowPhoneWidth < normalPhoneWidth;
+        put("narrow-layout", "columns", layout.cols);
+        put("narrow-layout", "rows", layout.rows);
+        put("narrow-layout", "tileSize", layout.tileS);
+        put("narrow-layout", "panelTop", layout.panelTop);
+        put("narrow-layout", "panelBottom", layout.extBarTop);
+        // 原卡不要求窄屏必须换行；只记录实际列数，是否通过由更窄/面板/磁贴可见决定。
+        put("narrow-layout", "wrapped", layout.cols < 4);
+        put("narrow-layout", "tileInsideVisiblePanel", tileOk);
+        put("narrow-layout", "inputAbovePanel", layout.panelTop > 0);
+        put("narrow-layout", "narrowerThanNormal", narrower);
+        put("narrow-layout", "narrowLayoutOk", tileOk);
+        requestShot("07-attachment-narrow", "narrow-layout");
+        phase = 19;
+    }
+
+    private static void waitVideoAccepted(Minecraft mc) {
+        if (!shotDone) {
+            return;
+        }
+        if (!requireTrackedChat(mc, "narrow-layout", "video_click_stale_page",
+                "waitVideoAccepted")) {
+            return;
+        }
+        ToolLayout layout = readToolLayout(chatA, "narrow-layout", "videoTileNarrowClick");
+        if (layout != null) {
+            clickTool("narrow-layout", layout, 3, "videoTileNarrowClick");
+        }
+        ticks = 0;
+        phase = 20;
+    }
+
+    private static void backFromVideo(Minecraft mc) {
+        ticks++;
+        if (ticks < 2) {
+            return;
+        }
+        if (!(PhoneOverlay.getCurrentPage() instanceof VideoCallPage page)) {
+            if (ticks < 20) {
+                return;
+            }
+            mark("attachment-video", false, "video tile did not push VideoCallPage");
+            abortRemaining(mc, "video_call_page_missing",
+                    "currentPage=" + PhoneOverlay.getCurrentPage());
+            return;
+        }
+        VoiceCallSmokeBackend.CallInfo info = serverCallInfo(mc);
+        boolean accepted = VoiceCallClient.isActive() && info != null
+                && info.phase() == VoiceCallState.Phase.LISTENING
+                && stableA.equals(info.maidStableId()) && page.hasActiveVideo();
+        if (!accepted) {
+            if (ticks < 200) {
+                return;
+            }
+            mark("attachment-video", false, "video call was not accepted before timeout");
+            recordState("attachment-video", "videoTimeout");
+            phase = 21;
+            ticks = 0;
+            return;
+        }
+        videoAccepted = true;
+        videoCallId = info.callId();
+        observedDialAcceptances++;
+        mark("attachment-video", true,
+                "video attachment click dialed once through the same tool grid; server LISTENING "
+                        + "callId=" + videoCallId);
+        put("attachment-video", "callId", videoCallId);
+        put("attachment-video", "serverCallCount",
+                VoiceCallSmokeBackend.serverCallCount(server));
+        put("attachment-video", "videoPageActiveVideo", page.hasActiveVideo());
+        put("attachment-video", "serverMaidStableId", info.maidStableId());
+        put("attachment-video", "narrow", true);
+        recordState("attachment-video", "videoAccepted");
+        requestShot("08-video-narrow", "attachment-video");
+        phase = 21;
+    }
+
+    private static void verifyNarrowBack(Minecraft mc) {
+        if (!shotDone) {
+            return;
+        }
+        clickBack("narrow-layout", "backFromVideo");
+        ticks = 0;
+        phase = 22;
+    }
+
+    private static void hangupVideo(Minecraft mc) {
+        ticks++;
+        if (ticks < 6) {
+            return;
+        }
+        boolean onChat = PhoneOverlay.getCurrentPage() == chatA;
+        boolean active = VoiceCallClient.isActive();
+        boolean layoutOk = Boolean.TRUE.equals(
+                scenario("narrow-layout").get("narrowLayoutOk"));
+        boolean narrower = Boolean.TRUE.equals(
+                scenario("narrow-layout").get("narrowerThanNormal"));
+        put("narrow-layout", "backToChatPage", onChat);
+        put("narrow-layout", "callStillActiveAfterBack", active);
+        recordState("narrow-layout", "narrowBack");
+        mark("narrow-layout", layoutOk && narrower && onChat && active,
+                "narrow width " + narrowPhoneWidth + " < normal " + normalPhoneWidth
+                        + " (20:9, size " + HuhuTalkClientSettings.getPhoneSize()
+                        + "); the toolbar opened and video tile index 3 was inside the visible "
+                        + "panel; back returned to the same ChatPage instance and kept the call "
+                        + "active");
+        VoiceCallClient.hangup();
+        put("narrow-layout", "hangupIssued", true);
+        ticks = 0;
+        phase = 23;
+    }
+
+    private static void removePhoneForFault(Minecraft mc) {
+        ticks++;
+        boolean inactive = !VoiceCallClient.isActive();
+        int count = VoiceCallSmokeBackend.serverCallCount(server);
+        if ((!inactive || count != 0) && ticks < 120) {
+            return;
+        }
+        put("narrow-layout", "serverCallCountAfterHangup", count);
+        put("narrow-layout", "clientInactiveAfterHangup", inactive);
+        recordState("narrow-layout", "narrowHangup");
+        phoneRemovedByServer = false;
+        VoiceCallSmokeBackend.requestServer(ignored -> {
+            EntityMaid maid = MaidStableIdHelper.findMaid(ignored, stableA);
+            if (maid != null) {
+                maid.getMaidBauble().setStackInSlot(0, ItemStack.EMPTY);
+            }
+            phoneRemovedByServer = maid != null && !PhoneHelper.hasPhone(maid);
+        });
+        ticks = 0;
+        phase = 24;
+    }
+
+    private static void openFaultPanel(Minecraft mc) {
+        ticks++;
+        if (ticks < 8) {
+            return;
+        }
+        if (!phoneRemovedByServer) {
+            if (ticks < 120) {
+                return;
+            }
+            mark("failure-retry", false, "server did not remove the phone");
+            abortRemaining(mc, "phone_removal_failed", "phoneRemovedByServer=false");
+            return;
+        }
+        if (!(PhoneOverlay.getCurrentPage() instanceof ChatPage)) {
+            PhoneOverlay.popPage();
+        }
+        put("failure-retry", "phoneRemovedBeforeFault", true);
+        openAttachmentPanel("failure-retry", "openPanelFault");
+        ticks = 0;
+        phase = 25;
+    }
+
+    private static void clickAudioFault(Minecraft mc) {
+        ticks++;
+        if (ticks < 4) {
+            return;
+        }
+        if (!requireTrackedChat(mc, "failure-retry", "fault_layout_stale_page",
+                "clickAudioFault")) {
+            return;
+        }
+        if (!panelOpen(chatA)) {
+            mark("failure-retry", false, "fault attachment panel did not open");
+            abortRemaining(mc, "fault_panel_not_open",
+                    "tools panel missing after phone removal");
+            return;
+        }
+        ToolLayout layout = readToolLayout(chatA, "failure-retry", "audioTileFault");
+        if (layout != null) {
+            clickTool("failure-retry", layout, 2, "audioTileFault");
+        }
+        ticks = 0;
+        phase = 26;
+    }
+
+    private static void waitFault(Minecraft mc) {
+        ticks++;
+        if (ticks < 2) {
+            return;
+        }
+        int count = VoiceCallSmokeBackend.serverCallCount(server);
+        if (!VoiceCallClient.isActive() && VoiceCallClient.errorKey() != null) {
+            faultObserved = true;
+            failedErrorKey = VoiceCallClient.errorKey();
+            put("failure-retry", "firstDialErrorKey", failedErrorKey);
+            put("failure-retry", "firstDialServerCallCount", count);
+            put("failure-retry", "firstDialRejected", !VoiceCallClient.isActive());
+            recordState("failure-retry", "faultRejected");
+            if (!(PhoneOverlay.getCurrentPage() instanceof ChatPage)) {
+                PhoneOverlay.popPage();
+            }
+            phoneRestoredByServer = false;
+            VoiceCallSmokeBackend.requestServer(ignored -> {
+                EntityMaid maid = MaidStableIdHelper.findMaid(ignored, stableA);
+                if (maid != null && !PhoneHelper.hasPhone(maid)) {
+                    maid.getMaidBauble().setStackInSlot(0,
+                            new ItemStack(HuhuTalkItems.PHONE_SMART.get()));
+                }
+                phoneRestoredByServer = maid != null && PhoneHelper.hasPhone(maid);
+            });
+            ticks = 0;
+            phase = 27;
+            return;
+        }
+        if (ticks > 140) {
+            mark("failure-retry", false, "fault dial did not produce a client-side error");
+            put("failure-retry", "firstDialErrorKey", VoiceCallClient.errorKey());
+            put("failure-retry", "firstDialServerCallCount", count);
+            if (!(PhoneOverlay.getCurrentPage() instanceof ChatPage)) {
+                PhoneOverlay.popPage();
+            }
+            phoneRestoredByServer = false;
+            VoiceCallSmokeBackend.requestServer(ignored -> {
+                EntityMaid maid = MaidStableIdHelper.findMaid(ignored, stableA);
+                if (maid != null && !PhoneHelper.hasPhone(maid)) {
+                    maid.getMaidBauble().setStackInSlot(0,
+                            new ItemStack(HuhuTalkItems.PHONE_SMART.get()));
+                }
+                phoneRestoredByServer = maid != null && PhoneHelper.hasPhone(maid);
+            });
+            ticks = 0;
+            phase = 27;
+        }
+    }
+
+    private static void restorePhoneForRetry(Minecraft mc) {
+        ticks++;
+        // waitFault 的 popPage 会开启页面转场，PhoneOverlay.handleMouseClicked 在转场期间
+        // 吞掉普通左键点击；手机恢复、当前页回到 chatA 与 uiSettled() 都满足后才能点击。
+        if (!phoneRestoredByServer || currentChat() != chatA || !uiSettled()) {
+            if (ticks < 120) {
+                return;
+            }
+            put("failure-retry", "retryOpenBeforePage",
+                    String.valueOf(PhoneOverlay.getCurrentPage()));
+            put("failure-retry", "retryOpenBeforeSettled", uiSettled());
+            put("failure-retry", "retryOpenBeforePhoneRestored", phoneRestoredByServer);
+            failRetryThenContactList(mc, "retry_chat_not_ready",
+                    "phoneRestored=" + phoneRestoredByServer
+                            + "; currentPage=" + PhoneOverlay.getCurrentPage()
+                            + "; trackedChat=" + (currentChat() == chatA)
+                            + "; settled=" + uiSettled());
+            return;
+        }
+        put("failure-retry", "phoneRestoredBeforeRetry", true);
+        put("failure-retry", "retryOpenBeforePage",
+                String.valueOf(PhoneOverlay.getCurrentPage()));
+        put("failure-retry", "retryOpenBeforeActiveIsTrackedChat", true);
+        put("failure-retry", "retryOpenBeforeSettled", true);
+        put("failure-retry", "retryOpenBeforePhase", phase);
+        boolean alreadyOpen = panelOpen(chatA);
+        put("failure-retry", "retryPanelOpenBeforeClick", alreadyOpen);
+        int clicksBefore = clickCount("failure-retry");
+        boolean opened = openAttachmentPanel("failure-retry", "openPanelRetry");
+        put("failure-retry", "retryOpenClickIssued",
+                clickCount("failure-retry") > clicksBefore);
+        put("failure-retry", "retryPanelOpenAfterClick", panelOpen(chatA));
+        if (!opened) {
+            failRetryThenContactList(mc, "retry_panel_open_failed",
+                    "openAttachmentPanel could not reach the tracked ChatPage");
+            return;
+        }
+        ticks = 0;
+        phase = 28;
+    }
+
+    private static void openRetryPanel(Minecraft mc) {
+        ticks++;
+        if (ticks < 4) {
+            return;
+        }
+        ChatPage active = currentChat();
+        if (active == null || active != chatA) {
+            failRetryThenContactList(mc, "retry_layout_stale_page",
+                    "expected active page == tracked chatA instance; currentPage="
+                            + PhoneOverlay.getCurrentPage());
+            return;
+        }
+        put("failure-retry", "retryOpenCheckedPageIsTracked", true);
+        put("failure-retry", "retryPanelOpenAfterWait", panelOpen(chatA));
+        if (!panelOpen(chatA)) {
+            failRetryThenContactList(mc, "retry_panel_not_open",
+                    "tools panel missing after openAttachmentPanel; currentPage="
+                            + PhoneOverlay.getCurrentPage());
+            return;
+        }
+        ToolLayout layout = readToolLayout(chatA, "failure-retry", "audioTileRetry");
+        if (layout == null) {
+            failRetryThenContactList(mc, "retry_layout_unreadable",
+                    "extraToolLayout reflection failed");
+            return;
+        }
+        int clicksBefore = clickCount("failure-retry");
+        clickTool("failure-retry", layout, 2, "audioTileRetry");
+        put("failure-retry", "retryAudioClickIssued",
+                clickCount("failure-retry") > clicksBefore);
+        ticks = 0;
+        phase = 29;
+    }
+
+    /**
+     * 重试阶段失败时只关闭 failure-retry，不调用 abortRemaining：联系人列表阶段仍要独立
+     * 核对姓名，不能因为重试失败被连带标成 blocked。清理通话后继续 phase 32。
+     */
+    private static void failRetryThenContactList(Minecraft mc, String reason, String detail) {
+        Map<String, Object> retry = scenario("failure-retry");
+        retry.put("ok", false);
+        retry.put("blocked", true);
+        retry.put("note", "failure-retry could not complete: " + reason + ": " + detail);
+        put("failure-retry", "retryFailureReason", reason);
+        put("failure-retry", "retryFailureDetail", detail);
+        recordState("failure-retry", "retryFailure");
+        try {
+            VoiceCallClient.hangup();
+        } catch (Throwable ignored) {
+            // 清理动作不改变 failure-retry 的失败记录。
+        }
+        ticks = 0;
+        phase = 32;
+    }
+
+    private static void clickAudioRetry(Minecraft mc) {
+        ticks++;
+        if (ticks < 2) {
+            return;
+        }
+        VoiceCallSmokeBackend.CallInfo info = serverCallInfo(mc);
+        boolean accepted = VoiceCallClient.isActive() && info != null
+                && info.phase() == VoiceCallState.Phase.LISTENING
+                && stableA.equals(info.maidStableId());
+        if (!accepted) {
+            if (ticks < 200) {
+                return;
+            }
+            failRetryThenContactList(mc, "retry_dial_not_accepted",
+                    "second attachment click did not reach LISTENING within timeout");
+            return;
+        }
+        retryAccepted = true;
+        retryCallId = info.callId();
+        observedDialAcceptances++;
+        mark("failure-retry", faultObserved,
+                "NO_PHONE fault rejected the first dial; after restoring the phone a second real "
+                        + "attachment click dialed once; callId=" + retryCallId);
+        put("failure-retry", "retryCallId", retryCallId);
+        put("failure-retry", "retryServerCallCount",
+                VoiceCallSmokeBackend.serverCallCount(server));
+        put("failure-retry", "retryClientStatus", VoiceCallClient.statusKey());
+        put("failure-retry", "retryServerPhase", String.valueOf(info.phase()));
+        recordState("failure-retry", "retryAccepted");
+        requestShot("09-retry-call", "failure-retry");
+        phase = 30;
+    }
+
+    private static void waitRetryAccepted(Minecraft mc) {
+        if (!shotDone) {
+            return;
+        }
+        // 等待截图阶段已在上一个方法请求；这里只推进。
+        phase = 31;
+    }
+
+    private static void afterRetryShot(Minecraft mc) {
+        VoiceCallClient.hangup();
+        ticks = 0;
+        phase = 32;
+    }
+
+    private static void openContactList(Minecraft mc) {
+        ticks++;
+        boolean inactive = !VoiceCallClient.isActive();
+        int count = VoiceCallSmokeBackend.serverCallCount(server);
+        if ((!inactive || count != 0) && ticks < 120) {
+            return;
+        }
+        put("failure-retry", "serverCallCountAfterRetryHangup", count);
+        put("failure-retry", "clientInactiveAfterRetryHangup", inactive);
+        recordState("failure-retry", "retryHangup");
+        boolean retryHangupClean = inactive && count == 0;
+        put("failure-retry", "retryHangupClean", retryHangupClean);
+        if (retryAccepted && faultObserved
+                && !Boolean.TRUE.equals(scenario("failure-retry").get("blocked"))) {
+            put("failure-retry", "retryLoopNote",
+                    scenario("failure-retry").get("note"));
+            mark("failure-retry", retryHangupClean,
+                    "restored phone + second real attachment click established the loop "
+                            + "(callId=" + retryCallId + "); explicit hangup released client "
+                            + "and server; serverCallCount=" + count);
+        }
+        PhoneOverlay.pushPage(new ContactListPage());
+        ticks = 0;
+        phase = 33;
+    }
+
+    private static void captureContactList(Minecraft mc) {
+        ticks++;
+        if (ticks < 40) {
+            return;
+        }
+        S2CMaidListPacket.MaidDisplayInfo custom = listEntry(stableA);
+        S2CMaidListPacket.MaidDisplayInfo offline = listEntry(stableB);
+        boolean customOk = custom != null && NAME_A.equals(custom.name())
+                && stableA.equals(custom.stableId());
+        boolean offlineOk = offline != null && NAME_B.equals(offline.name())
+                && stableB.equals(offline.stableId())
+                && offline.status() != null
+                && "OFFLINE".equals(offline.status().name())
+                && !NAME_B.equals(offline.stableId());
+        put("contact-names", "contactListCustom", entryMap(custom));
+        put("contact-names", "contactListOffline", entryMap(offline));
+        put("contact-names", "contactListCustomMatches", customOk);
+        put("contact-names", "contactListOfflineFallbackMatches", offlineOk);
+        mark("contact-names", customOk && offlineOk,
+                "contact list keeps the custom name for the live contact and the long name for "
+                        + "the offline fallback; stableId is only the identity key");
+        requestShot("10-contact-list", "contact-names");
+        phase = 34;
+    }
+
+    private static void openLongNameChat(Minecraft mc) {
+        if (!shotDone) {
+            return;
+        }
+        chatB = new ChatPage(stableB, NAME_B);
+        PhoneOverlay.pushPage(chatB);
+        ticks = 0;
+        phase = 35;
+    }
+
+    private static void captureLongName(Minecraft mc) {
+        ticks++;
+        if (ticks < 20 || !uiSettled()) {
+            return;
+        }
+        String shown = chatName(chatB);
+        put("contact-names", "chatTitleLongName", shown);
+        put("contact-names", "chatLongNameMatches", NAME_B.equals(shown));
+        put("contact-names", "chatLongNameUsesStableIdOnlyAsIdentity",
+                stableB.equals(chatB.getStableId()) && !stableB.equals(shown));
+        mark("contact-names", NAME_B.equals(shown) && stableB.equals(chatB.getStableId()),
+                "long contact name is preserved in the chat title; the stableId remains identity");
+        requestShot("11-chat-long-name", "contact-names");
+        phase = 36;
+    }
+
+    private static void reopenCustomChat(Minecraft mc) {
+        if (!shotDone) {
+            return;
+        }
+        ChatPage reopened = new ChatPage(stableA, NAME_A);
+        chatA = reopened;
+        PhoneOverlay.pushPage(reopened);
+        ticks = 0;
+        phase = 37;
+    }
+
+    // ------------------------------------------------------------------
+    // DIALING 阶段取消（真实 DIAL + 同一 tick 的真实取消点击）
+    // ------------------------------------------------------------------
+
+    /**
+     * 等页面转场完成后关闭界面动画，让音频磁贴的按下与通话页取消按钮的按下能在同一
+     * 客户端 tick 内连续送达；不改动通话网络处理，收尾时恢复原开关。
+     */
+    private static void prepareDialingCancel(Minecraft mc) {
+        ticks++;
+        if (ticks < 10 || !uiSettled()) {
+            return;
+        }
+        if (!requireTrackedChat(mc, "dialing-cancel", "dialing_cancel_stale_chat",
+                "prepareDialingCancel")) {
+            return;
+        }
+        dialingCancelOriginalUiAnimation = HuhuTalkClientSettings.isUiAnimationEnabled();
+        HuhuTalkClientSettings.setUiAnimation(false);
+        dialingCancelAnimationDisabled = true;
+        put("dialing-cancel", "originalUiAnimation", dialingCancelOriginalUiAnimation);
+        put("dialing-cancel", "uiAnimationDisabledForSameTickInput", true);
+        openAttachmentPanel("dialing-cancel", "openPanelDialingCancel");
+        ticks = 0;
+        phase = 38;
+    }
+
+    private static void openDialingCancelPanel(Minecraft mc) {
+        ticks++;
+        if (ticks < 4) {
+            return;
+        }
+        if (!requireTrackedChat(mc, "dialing-cancel", "dialing_cancel_layout_stale_page",
+                "openDialingCancelPanel")) {
+            return;
+        }
+        if (!panelOpen(chatA)) {
+            failDialingCancel(mc, "dialing_cancel_panel_not_open",
+                    "tools panel did not open for the DIALING cancel scenario");
+            return;
+        }
+        put("dialing-cancel", "panelOpenBeforeAudioClick", true);
+        ticks = 0;
+        phase = 39;
+    }
+
+    /**
+     * 同一客户端 tick：第一次真实左键点击音频磁贴，ChatPage 通过正常工具分支同步
+     * {@code dial()} 并使客户端进入 DIALING；紧接着第二次真实左键点击当前 VoiceCallPage
+     * 的首个按钮（断言其动作为 HANGUP），在服务端回包被主线程处理之前取消。
+     */
+    private static void clickAudioThenCancel(Minecraft mc) {
+        ToolLayout layout = readToolLayout(chatA, "dialing-cancel", "audioTileDialingCancel");
+        if (layout == null) {
+            failDialingCancel(mc, "dialing_cancel_layout_unreadable",
+                    "extraToolLayout reflection failed");
+            return;
+        }
+        dialingCancelDialBefore = dialCount();
+        put("dialing-cancel", "dialBefore", dialingCancelDialBefore);
+        clickTool("dialing-cancel", layout, 2, "audioTileDialingCancelClick");
+        boolean dialing = VoiceCallClient.isActive()
+                && VoiceCallClient.substatus() == VoiceCallClient.Substatus.DIALING;
+        dialingCancelPhaseCaptured = dialing;
+        put("dialing-cancel", "clientStatusBeforeCancel",
+                String.valueOf(VoiceCallClient.status()));
+        put("dialing-cancel", "clientSubstatusBeforeCancel",
+                String.valueOf(VoiceCallClient.substatus()));
+        put("dialing-cancel", "dialingPhaseObserved", dialing);
+        recordState("dialing-cancel", "dialingBeforeCancel");
+        recordDialingCancelServer(mc, "afterDialBeforeCancel");
+        if (!(PhoneOverlay.getCurrentPage() instanceof VoiceCallPage callPage)) {
+            failDialingCancel(mc, "dialing_cancel_call_page_missing",
+                    "currentPage=" + PhoneOverlay.getCurrentPage());
+            return;
+        }
+        boolean clicked = clickCallPageButton(callPage, "HANGUP", "dialing-cancel",
+                "cancelButton");
+        dialingCancelCancelled = clicked && !VoiceCallClient.isActive()
+                && VoiceCallClient.substatus() == VoiceCallClient.Substatus.ENDED;
+        put("dialing-cancel", "cancelClicked", clicked);
+        put("dialing-cancel", "clientInactiveAfterCancel", !VoiceCallClient.isActive());
+        put("dialing-cancel", "clientSubstatusAfterCancel",
+                String.valueOf(VoiceCallClient.substatus()));
+        recordState("dialing-cancel", "afterCancelClick");
+        recordDialingCancelServer(mc, "afterCancelClick");
+        if (!dialing) {
+            failDialingCancel(mc, "dialing_phase_not_captured",
+                    "audio click did not leave the client in DIALING before the cancel click; "
+                            + "status=" + VoiceCallClient.status());
+            return;
+        }
+        if (!clicked || !dialingCancelCancelled) {
+            failDialingCancel(mc, "dialing_cancel_click_failed",
+                    "cancel button click did not end the DIALING client");
+            return;
+        }
+        ticks = 0;
+        phase = 40;
+    }
+
+    /**
+     * 只从客户端真实通道读取服务端 S2C 回包，不靠 tick 轮询猜测瞬时服务端会话。
+     * 取消 nonce 要等 DIAL 出站后才知道，因此观察器先记下全部 STATE/ERROR，
+     * 这里再按取消 nonce 找出真实 ACCEPTED，并对应客户端补发的 HANGUP。
+     */
+    private static void collectDialingCancelWire() {
+        if (dialingCancelNonce == null) {
+            return;
+        }
+        if (!dialingCancelWireAccepted && dialingCancelWireErrorCode == null) {
+            for (InboundObservation observation : inboundObservations()) {
+                if (!dialingCancelNonce.equals(observation.dialNonce())) {
+                    continue;
+                }
+                if (observation.errorCode() != null) {
+                    dialingCancelWireErrorCode = observation.errorCode();
+                    put("dialing-cancel", "wireRejectedErrorCode", dialingCancelWireErrorCode);
+                    put("dialing-cancel", "wireRejectedCallId", observation.callId());
+                    recordState("dialing-cancel", "wireRejected");
+                    break;
+                }
+                if (observation.callId() != null) {
+                    dialingCancelWireAccepted = true;
+                    dialingCancelWireCallId = observation.callId();
+                    dialingCancelWirePhase = observation.phase();
+                    put("dialing-cancel", "wireAccepted", true);
+                    put("dialing-cancel", "wireAcceptedCallId", dialingCancelWireCallId);
+                    put("dialing-cancel", "wireAcceptedPhase", dialingCancelWirePhase);
+                    put("dialing-cancel", "wireAcceptedDialNonce", observation.dialNonce());
+                    recordState("dialing-cancel", "wireAccepted");
+                    break;
+                }
+            }
+        }
+        if (dialingCancelWireCallId == null) {
+            return;
+        }
+        int count = 0;
+        String lastCallId = null;
+        long lastAtMillis = -1L;
+        for (HangupObservation observation : hangupObservations()) {
+            if (!dialingCancelNonce.equals(observation.dialNonce())
+                    || !dialingCancelWireCallId.equals(observation.callId())) {
+                continue;
+            }
+            count++;
+            lastCallId = observation.callId();
+            lastAtMillis = observation.atMillis();
+        }
+        dialingCancelWireHangupCount = count;
+        if (count > 0 && !dialingCancelWireHangupObserved) {
+            dialingCancelWireHangupObserved = true;
+            dialingCancelWireHangupCallId = lastCallId;
+            dialingCancelWireCallIdMatches = dialingCancelWireCallId.equals(lastCallId);
+            put("dialing-cancel", "wireHangupObserved", true);
+            put("dialing-cancel", "wireHangupCallId", dialingCancelWireHangupCallId);
+            put("dialing-cancel", "wireHangupMatchesAcceptedCallId",
+                    dialingCancelWireCallIdMatches);
+            put("dialing-cancel", "wireHangupObservedAtMillis", lastAtMillis);
+            recordState("dialing-cancel", "wireHangupResent");
+        }
+    }
+
+    private static void waitDialingCancelCleanup(Minecraft mc) {
+        ticks++;
+        if (VoiceCallClient.isActive()) {
+            dialingCancelClientStayedInactive = false;
+        }
+        if (dialingCancelNonce == null && dialingCancelDialBefore >= 0) {
+            List<DialObservation> window = dialsBetween(dialingCancelDialBefore, dialCount());
+            if (!window.isEmpty()) {
+                dialingCancelDialDelta = window.size();
+                dialingCancelDialTargetMatches = window.size() == 1
+                        && stableA.equals(window.get(0).maidStableId());
+                dialingCancelNonce = window.get(0).dialNonce();
+                put("dialing-cancel", "dialCountAfterAudioClick", dialCount());
+                put("dialing-cancel", "dialDeltaAfterAudioClick", dialingCancelDialDelta);
+                put("dialing-cancel", "dialNonce", dialingCancelNonce);
+                put("dialing-cancel", "dialMaidStableId", window.get(0).maidStableId());
+            }
+        }
+        int count = VoiceCallSmokeBackend.serverCallCount(server);
+        if (count > dialingCancelServerPeakCount) {
+            dialingCancelServerPeakCount = count;
+        }
+        VoiceCallSmokeBackend.CallInfo info = serverCallInfo(mc);
+        if (info != null && dialingCancelServerCallId == null) {
+            dialingCancelServerCallId = info.callId();
+            dialingCancelServerPhase = String.valueOf(info.phase());
+            put("dialing-cancel", "serverCallIdAfterAccept", dialingCancelServerCallId);
+            put("dialing-cancel", "serverPhaseAfterAccept", dialingCancelServerPhase);
+        }
+        collectDialingCancelWire();
+        boolean clean = count == 0 && !VoiceCallClient.isActive();
+        boolean rejected = dialingCancelWireErrorCode != null;
+        boolean accepted = dialingCancelWireAccepted;
+        boolean hangupObserved = dialingCancelWireHangupObserved;
+        // 迟到的 ACCEPTED 可能短于一次 tick 轮询；以通道回包和补发 HANGUP 为准，
+        // 但仍要求轮询到的服务端计数归零，再运行原有真实重拨。
+        boolean settled = rejected ? clean : (accepted && hangupObserved && clean);
+        if (settled) {
+            dialingCancelServerZeroTicks++;
+        } else {
+            dialingCancelServerZeroTicks = 0;
+        }
+        if (ticks < 200 && !(rejected && clean)
+                && !(accepted && hangupObserved && dialingCancelServerZeroTicks >= 4)) {
+            return;
+        }
+        dialingCancelServerFinalCount = count;
+        put("dialing-cancel", "serverPeakCallCount", dialingCancelServerPeakCount);
+        put("dialing-cancel", "polledServerPeakCallCount", dialingCancelServerPeakCount);
+        put("dialing-cancel", "serverFinalCallCount", dialingCancelServerFinalCount);
+        put("dialing-cancel", "clientActiveAfterCleanup", VoiceCallClient.isActive());
+        put("dialing-cancel", "clientStayedInactiveAfterCancel",
+                dialingCancelClientStayedInactive);
+        put("dialing-cancel", "wireHangupCount", dialingCancelWireHangupCount);
+        recordState("dialing-cancel", "afterServerCleanup");
+        recordDialingCancelServer(mc, "afterServerCleanup");
+        if (dialingCancelNonce == null) {
+            failDialingCancel(mc, "dial_nonce_missing",
+                    "outbound DIAL observer did not record the cancel-scenario DIAL");
+            return;
+        }
+        if (dialingCancelWireErrorCode != null) {
+            failDialingCancel(mc, "server_rejected_dial",
+                    "server returned real ERROR " + dialingCancelWireErrorCode
+                            + " for the canceled nonce; client stayed inactive="
+                            + !VoiceCallClient.isActive() + "; serverCallCount=" + count);
+            return;
+        }
+        if (!dialingCancelWireAccepted) {
+            failDialingCancel(mc, "server_accepted_not_observed",
+                    "client channel observed no real server STATE for the canceled nonce "
+                            + "before timeout; polled peak call count="
+                            + dialingCancelServerPeakCount);
+            return;
+        }
+        if (!dialingCancelWireHangupObserved) {
+            failDialingCancel(mc, "late_accepted_hangup_not_observed",
+                    "server ACCEPTED callId=" + dialingCancelWireCallId
+                            + " was observed but the client did not re-send a matching HANGUP");
+            return;
+        }
+        if (!dialingCancelClientStayedInactive || VoiceCallClient.isActive()) {
+            failDialingCancel(mc, "client_revived_canceled_call",
+                    "client became active again after the DIALING cancel");
+            return;
+        }
+        if (dialingCancelServerFinalCount != 0) {
+            failDialingCancel(mc, "server_call_not_cleared",
+                    "server still had " + dialingCancelServerFinalCount + " call(s) after cleanup");
+            return;
+        }
+        ticks = 0;
+        phase = 41;
+    }
+
+    private static void redialAfterCancel(Minecraft mc) {
+        ticks++;
+        if (ticks < 4) {
+            return;
+        }
+        if (VoiceCallClient.isActive()) {
+            failDialingCancel(mc, "client_active_before_redial",
+                    "canceled call did not stay inactive before the redial click");
+            return;
+        }
+        if (!(PhoneOverlay.getCurrentPage() instanceof VoiceCallPage callPage)) {
+            failDialingCancel(mc, "redial_call_page_missing",
+                    "currentPage=" + PhoneOverlay.getCurrentPage());
+            return;
+        }
+        dialingCancelRedialDialBefore = dialCount();
+        put("dialing-cancel", "redialDialCountBefore", dialingCancelRedialDialBefore);
+        boolean clicked = clickCallPageButton(callPage, "DIAL", "dialing-cancel",
+                "redialButton");
+        put("dialing-cancel", "redialClicked", clicked);
+        put("dialing-cancel", "redialClientSubstatus",
+                String.valueOf(VoiceCallClient.substatus()));
+        recordState("dialing-cancel", "afterRedialClick");
+        if (!clicked || !VoiceCallClient.isActive()) {
+            failDialingCancel(mc, "redial_click_failed",
+                    "the real DIAL button click did not start a new dial");
+            return;
+        }
+        ticks = 0;
+        phase = 42;
+    }
+
+    private static void waitRedialAccepted(Minecraft mc) {
+        ticks++;
+        if (dialingCancelRedialNonce == null && dialingCancelRedialDialBefore >= 0) {
+            List<DialObservation> window =
+                    dialsBetween(dialingCancelRedialDialBefore, dialCount());
+            if (!window.isEmpty()) {
+                dialingCancelRedialDialDelta = window.size();
+                dialingCancelRedialTargetMatches = window.size() == 1
+                        && stableA.equals(window.get(0).maidStableId());
+                dialingCancelRedialNonce = window.get(0).dialNonce();
+                put("dialing-cancel", "redialDialDelta", dialingCancelRedialDialDelta);
+                put("dialing-cancel", "redialDialNonce", dialingCancelRedialNonce);
+                put("dialing-cancel", "redialDialMaidStableId",
+                        window.get(0).maidStableId());
+            }
+        }
+        VoiceCallSmokeBackend.CallInfo info = serverCallInfo(mc);
+        boolean accepted = VoiceCallClient.isActive() && info != null
+                && info.phase() == VoiceCallState.Phase.LISTENING
+                && stableA.equals(info.maidStableId());
+        if (accepted) {
+            dialingCancelRedialAccepted = true;
+            dialingCancelRedialCallId = info.callId();
+            put("dialing-cancel", "redialCallId", dialingCancelRedialCallId);
+            put("dialing-cancel", "redialServerCallCount",
+                    VoiceCallSmokeBackend.serverCallCount(server));
+            put("dialing-cancel", "redialServerPhase", String.valueOf(info.phase()));
+            recordState("dialing-cancel", "redialAccepted");
+            ticks = 0;
+            phase = 43;
+            return;
+        }
+        if (ticks > 200) {
+            failDialingCancel(mc, "redial_not_accepted",
+                    "the real DIAL button click did not reach LISTENING before timeout");
+        }
+    }
+
+    private static void hangupRedial(Minecraft mc) {
+        ticks++;
+        if (ticks < 4) {
+            return;
+        }
+        if (!(PhoneOverlay.getCurrentPage() instanceof VoiceCallPage callPage)) {
+            failDialingCancel(mc, "redial_hangup_page_missing",
+                    "currentPage=" + PhoneOverlay.getCurrentPage());
+            return;
+        }
+        boolean clicked = clickCallPageButton(callPage, "HANGUP", "dialing-cancel",
+                "redialHangupButton");
+        put("dialing-cancel", "redialHangupClicked", clicked);
+        ticks = 0;
+        phase = 44;
+    }
+
+    private static void waitRedialHangup(Minecraft mc) {
+        ticks++;
+        boolean inactive = !VoiceCallClient.isActive();
+        int count = VoiceCallSmokeBackend.serverCallCount(server);
+        if ((!inactive || count != 0) && ticks < 120) {
+            return;
+        }
+        dialingCancelRedialClean = inactive && count == 0;
+        put("dialing-cancel", "redialServerCallCountAfterHangup", count);
+        put("dialing-cancel", "redialClientInactiveAfterHangup", inactive);
+        recordState("dialing-cancel", "redialHangup");
+        boolean nonceDiffers = dialingCancelNonce != null
+                && dialingCancelRedialNonce != null
+                && !dialingCancelNonce.equals(dialingCancelRedialNonce);
+        boolean callIdsDiffer = dialingCancelWireCallId != null
+                && dialingCancelRedialCallId != null
+                && !dialingCancelWireCallId.equals(dialingCancelRedialCallId);
+        boolean firstDialObserved = dialingCancelDialDelta == 1
+                && dialingCancelDialTargetMatches;
+        boolean redialDialObserved = dialingCancelRedialDialDelta == 1
+                && dialingCancelRedialTargetMatches;
+        boolean wireHangupExactlyOnce = dialingCancelWireHangupCount == 1;
+        boolean ok = dialingCancelPhaseCaptured && firstDialObserved
+                && dialingCancelWireAccepted && dialingCancelWireCallId != null
+                && dialingCancelWireHangupObserved && dialingCancelWireCallIdMatches
+                && wireHangupExactlyOnce
+                && dialingCancelServerFinalCount == 0
+                && dialingCancelClientStayedInactive
+                && nonceDiffers && callIdsDiffer && redialDialObserved
+                && dialingCancelRedialAccepted && dialingCancelRedialCallId != null
+                && dialingCancelRedialClean;
+        put("dialing-cancel", "canceledAndRedialNoncesDiffer", nonceDiffers);
+        put("dialing-cancel", "canceledAndRedialCallIdsDiffer", callIdsDiffer);
+        put("dialing-cancel", "wireHangupExactlyOnce", wireHangupExactlyOnce);
+        put("dialing-cancel", "firstDialObserved", firstDialObserved);
+        put("dialing-cancel", "redialDialObserved", redialDialObserved);
+        mark("dialing-cancel", ok,
+                "same-tick real audio-tile click sent DIAL nonce=" + dialingCancelNonce
+                        + " and entered DIALING; the real cancel button ended it before the "
+                        + "reply; the real client channel observed server ACCEPTED callId="
+                        + dialingCancelWireCallId + " (phase=" + dialingCancelWirePhase
+                        + ") and the client re-sent exactly one HANGUP for that callId="
+                        + dialingCancelWireHangupCallId + " (count="
+                        + dialingCancelWireHangupCount + "); server final calls="
+                        + dialingCancelServerFinalCount
+                        + "; client stayed inactive=" + dialingCancelClientStayedInactive
+                        + "; a second real DIAL button click (nonce="
+                        + dialingCancelRedialNonce + ") reached LISTENING with independent "
+                        + "callId=" + dialingCancelRedialCallId + " and was hung up cleanly="
+                        + dialingCancelRedialClean);
+        if (!ok) {
+            scenario("dialing-cancel").put("blocked", true);
+        }
+        clickBack("dialing-cancel", "backToChatAfterDialingCancel");
+        ticks = 0;
+        phase = 45;
+    }
+
+    private static void returnToChatAfterCancel(Minecraft mc) {
+        ticks++;
+        if (!(PhoneOverlay.getCurrentPage() instanceof ChatPage)) {
+            if (ticks < 40) {
+                return;
+            }
+            ChatPage fallback = new ChatPage(stableA, NAME_A);
+            chatA = fallback;
+            PhoneOverlay.pushPage(fallback);
+        } else {
+            chatA = currentChat();
+        }
+        restoreDialingCancelAnimation();
+        put("dialing-cancel", "returnedToChat", PhoneOverlay.getCurrentPage() instanceof ChatPage);
+        ticks = 0;
+        phase = 46;
+    }
+
+    /**
+     * 取当前 VoiceCallPage 的首个按钮，断言其动作后按真实鼠标路径点击。按钮位置来自
+     * 页面自身布局，避免硬编码分辨率/GUI 缩放下的坐标。
+     */
+    private static boolean clickCallPageButton(VoiceCallPage page, String expectedAction,
+                                               String scenarioId, String label) {
+        try {
+            Method layoutMethod = findMethod(VoiceCallPage.class, "layout",
+                    VoiceCallClient.Snapshot.class);
+            layoutMethod.setAccessible(true);
+            Object layout = layoutMethod.invoke(page, VoiceCallClient.snapshot());
+            Object buttons = fieldValue(layout, "buttons");
+            if (!(buttons instanceof List<?> list) || list.isEmpty()) {
+                put(scenarioId, label + "Missing", true);
+                return false;
+            }
+            Object button = list.get(0);
+            String action = String.valueOf(fieldValue(button, "action"));
+            put(scenarioId, label + "Action", action);
+            if (!expectedAction.equals(action)) {
+                put(scenarioId, label + "ExpectedAction", expectedAction);
+                return false;
+            }
+            int x = ((Number) fieldValue(button, "x")).intValue();
+            int y = ((Number) fieldValue(button, "y")).intValue();
+            int w = ((Number) fieldValue(button, "w")).intValue();
+            int h = ((Number) fieldValue(button, "h")).intValue();
+            int scroll = invokeInt(page, "scrollOffset");
+            // Button coordinates are content coordinates (already scrolled for rendering).
+            // PhonePage.mouseClicked subtracts contentTop from the phone-content y, so the
+            // real input must add it back; otherwise the press lands inside the top bar.
+            int contentTop = invokeInt(page, "contentTop");
+            double contentX = x + w / 2.0;
+            double contentY = y + h / 2.0 - scroll;
+            double pageY = contentY + contentTop;
+            recordClick(scenarioId, label, contentX, pageY);
+            double localY = pageY + PhoneOverlay.getStatusBarHeight();
+            boolean pressConsumed = PhoneOverlay.handlePhoneLocalMouse(contentX, localY,
+                    GLFW.GLFW_MOUSE_BUTTON_LEFT, GLFW.GLFW_PRESS);
+            PhoneOverlay.handlePhoneLocalMouse(contentX, localY,
+                    GLFW.GLFW_MOUSE_BUTTON_LEFT, GLFW.GLFW_RELEASE);
+            put(scenarioId, label + "PressConsumed", pressConsumed);
+            put(scenarioId, label + "Clicked", pressConsumed);
+            Map<String, Object> geometry = new LinkedHashMap<>();
+            geometry.put("action", action);
+            geometry.put("x", x);
+            geometry.put("y", y);
+            geometry.put("w", w);
+            geometry.put("h", h);
+            geometry.put("scrollOffset", scroll);
+            geometry.put("contentTop", contentTop);
+            geometry.put("contentY", contentY);
+            geometry.put("pageY", pageY);
+            put(scenarioId, label + "Geometry", geometry);
+            return pressConsumed;
+        } catch (Throwable throwable) {
+            error("clickCallPageButton:" + label, throwable);
+            put(scenarioId, label + "Error", throwable.getClass().getName());
+            return false;
+        }
+    }
+
+    private static void failDialingCancel(Minecraft mc, String reason, String detail) {
+        Map<String, Object> scenario = scenario("dialing-cancel");
+        scenario.put("ok", false);
+        scenario.put("blocked", true);
+        scenario.put("note", "dialing-cancel could not complete: " + reason + ": " + detail);
+        put("dialing-cancel", "failureReason", reason);
+        put("dialing-cancel", "failureDetail", detail);
+        recordState("dialing-cancel", "failure");
+        try {
+            VoiceCallClient.hangup();
+        } catch (Throwable ignored) {
+            // 清理动作不改变 dialing-cancel 的失败记录。
+        }
+        restoreDialingCancelAnimation();
+        ChatPage active = currentChat();
+        if (active == null) {
+            ChatPage fallback = new ChatPage(stableA, NAME_A);
+            chatA = fallback;
+            PhoneOverlay.pushPage(fallback);
+        } else {
+            chatA = active;
+        }
+        ticks = 0;
+        phase = 46;
+    }
+
+    private static void restoreDialingCancelAnimation() {
+        if (!dialingCancelAnimationDisabled) {
+            return;
+        }
+        dialingCancelAnimationDisabled = false;
+        try {
+            HuhuTalkClientSettings.setUiAnimation(dialingCancelOriginalUiAnimation);
+        } catch (Throwable throwable) {
+            error("restoreDialingCancelAnimation", throwable);
+        }
+    }
+
+    private static void finalizeScenarios(Minecraft mc) {
+        ticks++;
+        if (ticks < 5) {
+            return;
+        }
+        ChatPage current = currentChat();
+        String reopenedName = current == null ? "" : chatName(current);
+        put("contact-names", "crossSessionCustomName", reopenedName);
+        put("contact-names", "crossSessionMatches", NAME_A.equals(reopenedName));
+        put("contact-names", "crossSessionStableId",
+                current == null ? null : current.getStableId());
+        boolean namesOk = Boolean.TRUE.equals(scenario("contact-names").get("contactListCustomMatches"))
+                && Boolean.TRUE.equals(scenario("contact-names")
+                .get("contactListOfflineFallbackMatches"))
+                && Boolean.TRUE.equals(scenario("contact-names").get("chatLongNameMatches"))
+                && Boolean.TRUE.equals(scenario("contact-names").get("hudNameMatchesCustom"))
+                && NAME_A.equals(reopenedName);
+        mark("contact-names", namesOk,
+                "contact list, chat title and HUD agree on the display name; reopening the "
+                        + "custom contact still shows " + reopenedName);
+        // 只保留已完成的最终判定；截图和状态转换已逐项落盘。
+        finish(mc);
+    }
+
+    // ------------------------------------------------------------------
+    // 场景动作
+    // ------------------------------------------------------------------
+
+    /**
+     * 打开当前聊天页的附件栏；返回 false 仅表示没有可点击的被跟踪 ChatPage。
+     * 是否真的打开由调用方在等待后通过 {@link #panelOpen(ChatPage)} 核对。
+     */
+    private static boolean openAttachmentPanel(String scenarioId, String label) {
+        ChatPage page = currentChat();
+        if (page == null) {
+            mark(scenarioId, false, "openAttachmentPanel called without a ChatPage");
+            return false;
+        }
+        if (panelOpen(page)) {
+            return true;
+        }
+        int width = PhoneOverlay.getPhoneWidth();
+        int slot = Math.max(1, width / 5);
+        double x = 4 * slot + slot / 2.0;
+        double y = PhoneOverlay.getPhoneHeight() - 3.0;
+        recordClick(scenarioId, label, x, y);
+        clickContent(x, y);
+        return true;
+    }
+
+    private static void recordPanelLayout(String scenarioId, String label) {
+        try {
+            Object layout = invokeDeclared(chatA, "extraToolLayout");
+            put(scenarioId, label, Map.of(
+                    "cols", ((Number) fieldValue(layout, "cols")).intValue(),
+                    "rows", ((Number) fieldValue(layout, "rows")).intValue(),
+                    "tileS", ((Number) fieldValue(layout, "tileS")).intValue(),
+                    "panelTop", invokeInt(chatA, "panelTop", new Class<?>[]{int.class}, 0),
+                    "panelBottom", invokeInt(chatA, "extBarTop", new Class<?>[]{int.class}, 0)));
+        } catch (Throwable throwable) {
+            error("recordPanelLayout", throwable);
+        }
+    }
+
+    private static void clickTool(String scenarioId, ToolLayout layout, int index, String label) {
+        double x = layout.tileCenterX(index);
+        double y = layout.tileCenterY(index);
+        recordClick(scenarioId, label, x, y);
+        clickContent(x, y);
+    }
+
+    private static void clickCallEntry(String scenarioId, String label) {
+        ChatPage page = currentChat();
+        if (page == null) {
+            return;
+        }
+        int width = PhoneOverlay.getPhoneWidth();
+        int navH = invokeInt(page, "navH");
+        int left = invokeInt(page, "callBoxLeft", new Class<?>[]{int.class}, width);
+        int right = invokeInt(page, "callBoxRight", new Class<?>[]{int.class}, width);
+        double x = (left + right) / 2.0;
+        double y = navH / 2.0;
+        recordClick(scenarioId, label, x, y);
+        clickContent(x, y);
+    }
+
+    private static void clickBack(String scenarioId, String label) {
+        double x = 30.0;
+        double y = 40.0;
+        recordClick(scenarioId, label, x, y);
+        double localY = y + PhoneOverlay.getStatusBarHeight();
+        PhoneOverlay.handlePhoneLocalMouse(x, localY, GLFW.GLFW_MOUSE_BUTTON_RIGHT,
+                GLFW.GLFW_PRESS);
+        PhoneOverlay.handlePhoneLocalMouse(x, localY, GLFW.GLFW_MOUSE_BUTTON_RIGHT,
+                GLFW.GLFW_RELEASE);
+    }
+
+    private static void clickContent(double contentX, double contentY) {
+        double localY = contentY + PhoneOverlay.getStatusBarHeight();
+        PhoneOverlay.handlePhoneLocalMouse(contentX, localY, GLFW.GLFW_MOUSE_BUTTON_LEFT,
+                GLFW.GLFW_PRESS);
+        PhoneOverlay.handlePhoneLocalMouse(contentX, localY, GLFW.GLFW_MOUSE_BUTTON_LEFT,
+                GLFW.GLFW_RELEASE);
+    }
+
+    private static boolean panelOpen(ChatPage page) {
+        if (page == null) {
+            return false;
+        }
+        try {
+            return Boolean.TRUE.equals(fieldValue(page, "bottomPanelOpen"))
+                    && Integer.valueOf(4).equals(fieldValue(page, "extPanelIcon"));
+        } catch (Throwable throwable) {
+            error("panelOpen", throwable);
+            return false;
+        }
+    }
+
+    private static ChatPage currentChat() {
+        return PhoneOverlay.getCurrentPage() instanceof ChatPage page ? page : null;
+    }
+
+    /**
+     * 布局读取、点击和状态断言前核对当前活动页就是被跟踪的 {@link #chatA} 实例。
+     * 仅检查 instanceof 会把已出栈或旧页面也算通过，首轮窄屏正是因此误读旧页面。
+     */
+    private static boolean requireTrackedChat(Minecraft mc, String scenarioId, String reason,
+                                              String label) {
+        ChatPage active = currentChat();
+        boolean tracked = active != null && active == chatA;
+        put(scenarioId, label + "ActivePageIsTracked", tracked);
+        if (tracked) {
+            return true;
+        }
+        abortRemaining(mc, reason, label + ": expected active page == tracked chatA instance; "
+                + "currentPage=" + PhoneOverlay.getCurrentPage() + "; sameInstance=" + tracked);
+        return false;
+    }
+
+    // ------------------------------------------------------------------
+    // 布局读取（只定位鼠标，不调用私有命中）
+    // ------------------------------------------------------------------
+
+    private static final class ToolLayout {
+        final int padX;
+        final int padY;
+        final int gap;
+        final int tileS;
+        final int cols;
+        final int rows;
+        final int rowStep;
+        final int panelTop;
+        final int extBarTop;
+        final int phoneWidth;
+
+        private ToolLayout(int padX, int padY, int gap, int tileS, int cols, int rows,
+                           int rowStep, int panelTop, int extBarTop, int phoneWidth) {
+            this.padX = padX;
+            this.padY = padY;
+            this.gap = gap;
+            this.tileS = tileS;
+            this.cols = cols;
+            this.rows = rows;
+            this.rowStep = rowStep;
+            this.panelTop = panelTop;
+            this.extBarTop = extBarTop;
+            this.phoneWidth = phoneWidth;
+        }
+
+        double tileCenterX(int index) {
+            return padX + (index % cols) * (tileS + gap) + tileS / 2.0;
+        }
+
+        double tileCenterY(int index) {
+            return panelTop + padY + (index / cols) * rowStep + tileS / 2.0;
+        }
+
+        boolean tileInside(int index) {
+            double cx = tileCenterX(index);
+            double cy = tileCenterY(index);
+            return cx - tileS / 2.0 >= 0
+                    && cx + tileS / 2.0 <= phoneWidth
+                    && cy - tileS / 2.0 >= panelTop
+                    && cy + tileS / 2.0 <= extBarTop;
+        }
+    }
+
+    private static ToolLayout readToolLayout(ChatPage page, String scenarioId, String label) {
+        try {
+            Object layout = invokeDeclared(page, "extraToolLayout");
+            int padX = ((Number) fieldValue(layout, "padX")).intValue();
+            int padY = ((Number) fieldValue(layout, "padY")).intValue();
+            int gap = ((Number) fieldValue(layout, "gap")).intValue();
+            int tileS = ((Number) fieldValue(layout, "tileS")).intValue();
+            int cols = ((Number) fieldValue(layout, "cols")).intValue();
+            int rows = ((Number) fieldValue(layout, "rows")).intValue();
+            int rowStep = invokeInt(layout, "rowStep");
+            int panelTop = invokeInt(page, "panelTop", new Class<?>[]{int.class}, 0);
+            int extBarTop = invokeInt(page, "extBarTop", new Class<?>[]{int.class}, 0);
+            int phoneWidth = PhoneOverlay.getPhoneWidth();
+            ToolLayout result = new ToolLayout(padX, padY, gap, tileS, cols, rows, rowStep,
+                    panelTop, extBarTop, phoneWidth);
+            put(scenarioId, label + "Layout", Map.of(
+                    "padX", padX, "padY", padY, "gap", gap, "tileS", tileS,
+                    "cols", cols, "rows", rows, "rowStep", rowStep,
+                    "panelTop", panelTop, "panelBottom", extBarTop, "phoneWidth", phoneWidth));
+            return result;
+        } catch (Throwable throwable) {
+            error("readToolLayout", throwable);
+            put(scenarioId, label + "LayoutError", throwable.getClass().getName());
+            return null;
+        }
+    }
+
+    private static void recordExtraToolTable() {
+        try {
+            Field field = ChatPage.class.getDeclaredField("EXTRA_TOOLS");
+            field.setAccessible(true);
+            Object value = field.get(null);
+            if (value instanceof String[][] tools) {
+                List<Map<String, Object>> list = new ArrayList<>();
+                for (int i = 0; i < tools.length; i++) {
+                    Map<String, Object> entry = new LinkedHashMap<>();
+                    entry.put("index", i);
+                    entry.put("icon", tools[i][0]);
+                    entry.put("nameKey", tools[i][1]);
+                    list.add(entry);
+                }
+                boolean sameLevel = tools.length >= 4
+                        && FILE_TRANSFER_KEY.equals(tools[0][1])
+                        && AUDIO_CALL_KEY.equals(tools[2][1])
+                        && VIDEO_CALL_KEY.equals(tools[3][1]);
+                put("attachment-audio", "extraTools", list);
+                put("attachment-audio", "audioUsesSameToolGrid", sameLevel);
+                put("attachment-video", "extraTools", list);
+                put("attachment-video", "videoUsesSameToolGrid", sameLevel);
+            }
+        } catch (Throwable throwable) {
+            error("recordExtraToolTable", throwable);
+        }
+    }
+
+    private static void recordClick(String scenarioId, String label, double contentX,
+                                    double contentY) {
+        Map<String, Object> click = new LinkedHashMap<>();
+        click.put("label", label);
+        click.put("contentX", contentX);
+        click.put("contentY", contentY);
+        click.put("statusBarHeight", PhoneOverlay.getStatusBarHeight());
+        click.put("localX", contentX);
+        click.put("localY", contentY + PhoneOverlay.getStatusBarHeight());
+        click.put("phoneX", PhoneOverlay.getPhoneX());
+        click.put("phoneY", PhoneOverlay.getPhoneY());
+        click.put("renderedPhoneY", staticInt(PhoneOverlay.class, "renderedPhoneY"));
+        click.put("screenX", contentX + PhoneOverlay.getPhoneX());
+        click.put("screenY", contentY + PhoneOverlay.getStatusBarHeight()
+                + staticInt(PhoneOverlay.class, "renderedPhoneY"));
+        click.put("button", "left");
+        click.put("events", List.of("press", "release"));
+        clicks(scenarioId).add(click);
+    }
+
+    private static int clickCount(String scenarioId) {
+        Object value = scenario(scenarioId).get("clicks");
+        return value instanceof List<?> list ? list.size() : 0;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<Map<String, Object>> clicks(String scenarioId) {
+        Map<String, Object> scenario = scenario(scenarioId);
+        Object value = scenario.get("clicks");
+        if (value instanceof List<?>) {
+            return (List<Map<String, Object>>) value;
+        }
+        List<Map<String, Object>> list = new ArrayList<>();
+        scenario.put("clicks", list);
+        return list;
+    }
+
+    // ------------------------------------------------------------------
+    // 服务端准备 / 回环探针
+    // ------------------------------------------------------------------
+
+    private static void setupServer(MinecraftServer current, ServerPlayer player) {
+        VoiceCallSmokeBackend.installFakeCredentials();
+        serverCredentialReady = VoiceCallSmokeBackend.trueCheck("fakeCredentialInjected");
+        ServerLevel level = player.serverLevel();
+        long gameTime = level.getGameTime();
+        String dimension = level.dimension().location().toString();
+        String owner = player.getUUID().toString();
+
+        EntityMaid maid = new EntityMaid(level);
+        maid.setPos(player.getX() + 2.0D, player.getY(), player.getZ() + 1.0D);
+        maid.setTame(true, true);
+        maid.setOwnerUUID(player.getUUID());
+        maid.setPersistenceRequired();
+        maid.setCustomName(Component.literal(NAME_A));
+        maid.setCustomNameVisible(false);
+        level.addFreshEntity(maid);
+        maid.getMaidBauble().setStackInSlot(0, new ItemStack(HuhuTalkItems.PHONE_SMART.get()));
+        maid.getAiChatManager().llmSite = "aliyun";
+        stableA = MaidStableIdHelper.getOrCreateStableId(maid);
+        if (stableA == null || stableA.isBlank()) {
+            throw new IllegalStateException("isolated contact stableId is blank");
+        }
+
+        MaidContactBook book = MaidContactBook.get(current);
+        book.markOnline(stableA, NAME_A, dimension, gameTime, owner);
+
+        // 第二个联系人不生成实体：联系人簿中的离线条目即可覆盖离线回退与长名显示。
+        stableB = MaidStableIdHelper.generate();
+        book.getOrCreateEntry(stableB, NAME_B, owner);
+        book.markOffline(stableB, gameTime);
+
+        put("attachment-audio", "isolatedContact", NAME_A);
+        put("attachment-audio", "isolatedStableId", stableA);
+        put("contact-names", "offlineContact", NAME_B);
+        put("contact-names", "offlineStableId", stableB);
+        put("contact-names", "credentialAdapterReady", serverCredentialReady);
+    }
+
+    private static VoiceCallSmokeBackend.CallInfo serverCallInfo(Minecraft mc) {
+        if (server == null || mc.player == null) {
+            return null;
+        }
+        return VoiceCallSmokeBackend.callInfo(server, mc.player.getUUID());
+    }
+
+    private static void recordDial(String scenarioId, String label, String callId, int count) {
+        Map<String, Object> entry = new LinkedHashMap<>();
+        entry.put("label", label);
+        entry.put("callId", callId);
+        entry.put("serverCallCount", count);
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> list = (List<Map<String, Object>>) scenario(scenarioId)
+                .computeIfAbsent("dialRecords", ignored -> new ArrayList<Map<String, Object>>());
+        list.add(entry);
+    }
+
+    private static void recordState(String scenarioId, String label) {
+        Map<String, Object> state = new LinkedHashMap<>();
+        state.put("label", label);
+        state.put("clientActive", VoiceCallClient.isActive());
+        state.put("clientStatusKey", VoiceCallClient.statusKey());
+        state.put("clientSubstatus", String.valueOf(VoiceCallClient.substatus()));
+        state.put("clientErrorKey", VoiceCallClient.errorKey());
+        state.put("clientMaidId", VoiceCallClient.snapshot().maidId());
+        state.put("clientDisplayName", VoiceCallClient.snapshot().displayName());
+        state.put("serverCallCount", server == null ? -1
+                : VoiceCallSmokeBackend.serverCallCount(server));
+        state.put("elapsedMillis", elapsedMs());
+        TRANSITIONS.add(state);
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> list = (List<Map<String, Object>>) scenario(scenarioId)
+                .computeIfAbsent("transitions", ignored -> new ArrayList<Map<String, Object>>());
+        list.add(state);
+    }
+
+    /** DIALING 取消前后各记录一次真实服务端会话，而不只记录调用数量。 */
+    private static void recordDialingCancelServer(Minecraft mc, String label) {
+        Map<String, Object> session = new LinkedHashMap<>();
+        session.put("label", label);
+        session.put("serverCallCount", server == null ? -1
+                : VoiceCallSmokeBackend.serverCallCount(server));
+        VoiceCallSmokeBackend.CallInfo info = serverCallInfo(mc);
+        session.put("serverCallId", info == null ? null : info.callId());
+        session.put("serverMaidStableId", info == null ? null : info.maidStableId());
+        session.put("serverPhase", info == null ? null : String.valueOf(info.phase()));
+        session.put("elapsedMillis", elapsedMs());
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> list = (List<Map<String, Object>>) scenario("dialing-cancel")
+                .computeIfAbsent("serverSessions",
+                        ignored -> new ArrayList<Map<String, Object>>());
+        list.add(session);
+    }
+
+    private static Map<String, Object> display(Minecraft mc) {
+        Map<String, Object> display = new LinkedHashMap<>();
+        display.put("windowWidth", mc.getWindow().getWidth());
+        display.put("windowHeight", mc.getWindow().getHeight());
+        display.put("guiScaledWidth", mc.getWindow().getGuiScaledWidth());
+        display.put("guiScaledHeight", mc.getWindow().getGuiScaledHeight());
+        display.put("guiScale", mc.options.guiScale().get());
+        display.put("fov", mc.options.fov().get());
+        display.put("pitch", mc.player == null ? null : mc.player.getXRot());
+        return display;
+    }
+
+    private static S2CMaidListPacket.MaidDisplayInfo listEntry(String stableId) {
+        for (S2CMaidListPacket.MaidDisplayInfo info : MaidListCache.getList()) {
+            if (info != null && stableId.equals(info.stableId())) {
+                return info;
+            }
+        }
+        return null;
+    }
+
+    private static Map<String, Object> entryMap(S2CMaidListPacket.MaidDisplayInfo info) {
+        if (info == null) {
+            return Map.of("present", false);
+        }
+        Map<String, Object> map = new LinkedHashMap<>();
+        map.put("present", true);
+        map.put("stableId", info.stableId());
+        map.put("name", info.name());
+        map.put("status", info.status() == null ? null : info.status().name());
+        map.put("modelId", info.modelId());
+        return map;
+    }
+
+    // ------------------------------------------------------------------
+    // 截图
+    // ------------------------------------------------------------------
+
+    private static void requestShot(String name, String scenarioId) {
+        shotName = name;
+        shotScenario = scenarioId;
+        shotPending = true;
+        shotDone = false;
+    }
+
+    // ------------------------------------------------------------------
+    // 结果落盘
+    // ------------------------------------------------------------------
+
+    private static void finish(Minecraft mc) {
+        if (finished) {
+            return;
+        }
+        finished = true;
+        try {
+            cleanup();
+            writeAcceptance();
+        } catch (Throwable throwable) {
+            error("writeAcceptance", throwable);
+        } finally {
+            if (mc != null) {
+                mc.stop();
+            }
+        }
+    }
+
+    private static void cleanup() {
+        if (cleanupsDone) {
+            return;
+        }
+        cleanupsDone = true;
+        restoreDialingCancelAnimation();
+        boolean observerRemoved = removeDialObserver();
+        put("single-request", "observerEverInstalled", dialObserverEverInstalled);
+        put("single-request", "observerRemoved", observerRemoved);
+        put("single-request", "observerTotalDials", dialCount());
+        put("single-request", "observerAllTargets",
+                dialTargets(dialsBetween(0, dialCount())));
+        put("dialing-cancel", "wireInboundObservationCount",
+                inboundObservations().size());
+        put("dialing-cancel", "wireHangupObservationCount",
+                hangupObservations().size());
+        try {
+            VoiceCallClient.hangup();
+        } catch (Throwable ignored) {
+            // 收尾动作不改变场景结论。
+        }
+        try {
+            VoiceCallSmokeBackend.restoreFakeCredentials();
+        } catch (Throwable ignored) {
+            // 收尾动作不改变场景结论。
+        }
+        try {
+            HuhuTalkClientSettings.setPhoneAspect(originalAspect);
+            HuhuTalkClientSettings.setPhoneSize(originalSize);
+        } catch (Throwable ignored) {
+            // 收尾动作不改变场景结论。
+        }
+        if (leaseOne != null) {
+            leaseOne.close();
+        }
+        if (leaseTwo != null) {
+            leaseTwo.close();
+        }
+    }
+
+    private static void writeAcceptance() throws Exception {
+        Path output = outputDirectory();
+        Files.createDirectories(output);
+
+        for (String id : REQUIRED) {
+            Map<String, Object> scenario = SCENARIOS.get(id);
+            if (scenario == null) {
+                scenario = scenario(id);
+                scenario.put("blocked", true);
+                scenario.put("note", "not reached");
+            }
+            writeJson(output.resolve(id + ".json"), scenario);
+        }
+
+        Map<String, Object> checks = new LinkedHashMap<>();
+        for (String id : REQUIRED) {
+            Map<String, Object> scenario = scenario(id);
+            List<String> evidence = new ArrayList<>();
+            evidence.add(id + ".json");
+            if (scenario.get("evidence") instanceof List<?> list) {
+                for (Object item : list) {
+                    if (item instanceof String name && !evidence.contains(name)
+                            && nonEmptyFile(output.resolve(name))) {
+                        evidence.add(name);
+                    }
+                }
+            }
+            boolean ok = Boolean.TRUE.equals(scenario.get("ok"));
+            String status = ok ? "passed"
+                    : (Boolean.TRUE.equals(scenario.get("blocked")) ? "blocked" : "failed");
+            checks.put(id, check(status, evidence));
+        }
+
+        Map<String, Object> acceptance = new LinkedHashMap<>();
+        acceptance.put("schema", 1);
+        acceptance.put("profile", PROFILE);
+        acceptance.put("completed", true);
+        acceptance.put("checks", checks);
+        acceptance.put("transitions", TRANSITIONS);
+        acceptance.put("observedDialAcceptances", observedDialAcceptances);
+        Map<String, Object> dialEvidence = new LinkedHashMap<>();
+        dialEvidence.put("observerEverInstalled", dialObserverEverInstalled);
+        dialEvidence.put("observerRemoved", dialObserverRemoved);
+        dialEvidence.put("observerError", dialObserverState());
+        dialEvidence.put("totalDials", dialCount());
+        dialEvidence.put("targets", dialTargets(dialsBetween(0, dialCount())));
+        dialEvidence.put("dedupedCallIds",
+                scenario("single-request").get("dedupedCallIds"));
+        acceptance.put("dialEvidence", dialEvidence);
+        Map<String, Object> cancelWireEvidence = new LinkedHashMap<>();
+        cancelWireEvidence.put("accepted", dialingCancelWireAccepted);
+        cancelWireEvidence.put("acceptedCallId", dialingCancelWireCallId);
+        cancelWireEvidence.put("acceptedPhase", dialingCancelWirePhase);
+        cancelWireEvidence.put("rejectedErrorCode", dialingCancelWireErrorCode);
+        cancelWireEvidence.put("hangupObserved", dialingCancelWireHangupObserved);
+        cancelWireEvidence.put("hangupCallId", dialingCancelWireHangupCallId);
+        cancelWireEvidence.put("hangupCallIdMatches", dialingCancelWireCallIdMatches);
+        cancelWireEvidence.put("hangupCount", dialingCancelWireHangupCount);
+        cancelWireEvidence.put("redialCallId", dialingCancelRedialCallId);
+        cancelWireEvidence.put("inboundObservationCount",
+                inboundObservations().size());
+        cancelWireEvidence.put("hangupObservationCount",
+                hangupObservations().size());
+        acceptance.put("dialingCancelWireEvidence", cancelWireEvidence);
+        acceptance.put("firstAudioCallId", firstAudioCallId);
+        acceptance.put("repeatCallId", repeatCallId);
+        acceptance.put("videoCallId", videoCallId);
+        acceptance.put("retryCallId", retryCallId);
+        acceptance.put("failedErrorKey", failedErrorKey);
+        acceptance.put("audioAccepted", audioAccepted);
+        acceptance.put("videoAccepted", videoAccepted);
+        acceptance.put("retryAccepted", retryAccepted);
+        acceptance.put("elapsedMs", elapsedMs());
+        writeJson(output.resolve("acceptance.json"), acceptance);
+    }
+
+    private static Map<String, Object> check(String status, List<String> evidence) {
+        Map<String, Object> check = new LinkedHashMap<>();
+        check.put("status", status);
+        check.put("evidence", evidence);
+        return check;
+    }
+
+    private static boolean nonEmptyFile(Path path) {
+        try {
+            return Files.isRegularFile(path) && Files.size(path) > 0L;
+        } catch (Throwable throwable) {
+            return false;
+        }
+    }
+
+    private static void writeJson(Path path, Map<String, Object> value) throws Exception {
+        Files.createDirectories(path.getParent());
+        Files.writeString(path, GSON.toJson(value), StandardCharsets.UTF_8);
+    }
+
+    private static void abortRemaining(Minecraft mc, String reason, String detail) {
+        for (String id : REQUIRED) {
+            Map<String, Object> scenario = scenario(id);
+            if (!Boolean.TRUE.equals(scenario.get("ok"))) {
+                scenario.put("blocked", true);
+                if (!scenario.containsKey("note")) {
+                    scenario.put("note", reason + ": " + detail);
+                }
+            }
+        }
+        finish(mc);
+    }
+
+    private static void markAllPending(String reason) {
+        for (String id : REQUIRED) {
+            Map<String, Object> scenario = scenario(id);
+            if (!scenario.containsKey("note")) {
+                scenario.put("blocked", true);
+                scenario.put("note", reason);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 场景数据
+    // ------------------------------------------------------------------
+
+    private static Map<String, Object> scenario(String id) {
+        return SCENARIOS.computeIfAbsent(id, key -> {
+            Map<String, Object> value = new LinkedHashMap<>();
+            value.put("check", key);
+            value.put("ok", false);
+            value.put("evidence", new ArrayList<String>());
+            return value;
+        });
+    }
+
+    private static void mark(String id, boolean ok, String note) {
+        Map<String, Object> scenario = scenario(id);
+        scenario.put("ok", ok);
+        scenario.put("note", note);
+        if (ok) {
+            scenario.remove("blocked");
+        }
+    }
+
+    private static void put(String id, String key, Object value) {
+        scenario(id).put(key, value);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void addEvidence(String id, String file) {
+        Map<String, Object> scenario = scenario(id);
+        Object value = scenario.get("evidence");
+        List<String> list;
+        if (value instanceof List<?>) {
+            list = (List<String>) value;
+        } else {
+            list = new ArrayList<>();
+            scenario.put("evidence", list);
+        }
+        if (!list.contains(file)) {
+            list.add(file);
+        }
+    }
+
+    private static void error(String where, Throwable throwable) {
+        Map<String, Object> entry = new LinkedHashMap<>();
+        entry.put("where", where);
+        entry.put("error", throwable.getClass().getName());
+        entry.put("message", String.valueOf(throwable.getMessage()));
+        put("attachment-audio", "error:" + where, entry);
+    }
+
+    // ------------------------------------------------------------------
+    // 反射与通用工具
+    // ------------------------------------------------------------------
+
+    private static boolean uiSettled() {
+        try {
+            Object transTween = staticField(PhoneOverlay.class, "transTween");
+            Object launchActive = staticField(PhoneOverlay.class, "launchActive");
+            Object dragging = staticField(PhoneOverlay.class, "dragging");
+            Object containerAnim = staticField(PhoneOverlay.class, "containerAnim");
+            boolean launching = launchActive instanceof Boolean value && value;
+            boolean isDragging = dragging instanceof Boolean value && value;
+            String anim = containerAnim == null ? "IDLE" : containerAnim.toString();
+            return transTween == null && !launching && !isDragging && "IDLE".equals(anim);
+        } catch (Throwable throwable) {
+            return true;
+        }
+    }
+
+    private static Object invokeDeclared(Object target, String name, Class<?>... types)
+            throws Exception {
+        Method method = findMethod(target.getClass(), name, types);
+        method.setAccessible(true);
+        return method.invoke(target);
+    }
+
+    private static int invokeInt(Object target, String name, Class<?>... types) {
+        try {
+            Object value = invokeDeclared(target, name, types);
+            return value instanceof Number number ? number.intValue() : 0;
+        } catch (Throwable throwable) {
+            error("invokeInt:" + name, throwable);
+            return 0;
+        }
+    }
+
+    /** 带实参的 int 方法调用；仅补齐无参版本无法转发参数的编译缺口。 */
+    private static int invokeInt(Object target, String name, Class<?>[] types, Object... args) {
+        try {
+            Method method = findMethod(target.getClass(), name, types);
+            method.setAccessible(true);
+            Object value = method.invoke(target, args);
+            return value instanceof Number number ? number.intValue() : 0;
+        } catch (Throwable throwable) {
+            error("invokeInt:" + name, throwable);
+            return 0;
+        }
+    }
+
+    private static Method findMethod(Class<?> type, String name, Class<?>... types)
+            throws NoSuchMethodException {
+        for (Class<?> current = type; current != null; current = current.getSuperclass()) {
+            try {
+                return current.getDeclaredMethod(name, types);
+            } catch (NoSuchMethodException ignored) {
+                // 继续向父类查找。
+            }
+        }
+        throw new NoSuchMethodException(type.getName() + "#" + name);
+    }
+
+    private static Object fieldValue(Object target, String name) throws Exception {
+        for (Class<?> current = target.getClass(); current != null; current = current.getSuperclass()) {
+            try {
+                Field field = current.getDeclaredField(name);
+                field.setAccessible(true);
+                return field.get(target);
+            } catch (NoSuchFieldException ignored) {
+                // 继续向父类查找。
+            }
+        }
+        throw new NoSuchFieldException(target.getClass().getName() + "#" + name);
+    }
+
+    private static Object staticField(Class<?> type, String name) throws Exception {
+        Field field = type.getDeclaredField(name);
+        field.setAccessible(true);
+        return field.get(null);
+    }
+
+    private static int staticInt(Class<?> type, String name) {
+        try {
+            Object value = staticField(type, name);
+            return value instanceof Number number ? number.intValue() : 0;
+        } catch (Throwable throwable) {
+            return 0;
+        }
+    }
+
+    private static String chatName(ChatPage page) {
+        try {
+            Object value = fieldValue(page, "maidName");
+            return value == null ? "" : value.toString();
+        } catch (Throwable throwable) {
+            error("chatName", throwable);
+            return "";
+        }
+    }
+
+    private static boolean enabled() {
+        String profile = System.getProperty(PROP_PROFILE, "");
+        String output = System.getProperty(PROP_OUTPUT, "");
+        return PROFILE.equals(profile) && output != null && !output.isBlank();
+    }
+
+    private static Path outputDirectory() {
+        return Path.of(System.getProperty(PROP_OUTPUT));
+    }
+
+    private static long elapsedMs() {
+        return startedNanos < 0L ? 0L : (System.nanoTime() - startedNanos) / 1_000_000L;
+    }
+}

@@ -72,7 +72,9 @@ public final class VoiceCallHud {
         int textX = avatarX + avatarSize + PhoneText.px(6);
         int textW = Math.max(1, x + boxW - PhoneText.px(4) - textX);
         float s = PhoneText.scale(0.75f);
-        String name = snapshot.displayName().isBlank() ? snapshot.maidId() : snapshot.displayName();
+        String name = snapshot.displayName().isBlank()
+                ? PhoneText.tr("gui.huhutalk.call.unknown_name")
+                : snapshot.displayName();
         name = PhoneText.truncate(font, name, textW, s);
         int lineH = Math.max(1, PhoneText.height(font, s));
         PhoneText.draw(g, font, name, textX, y + PhoneText.px(4), 0xFFFFFFFF, s);
