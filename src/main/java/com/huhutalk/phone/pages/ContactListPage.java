@@ -307,13 +307,17 @@ public class ContactListPage extends PhonePage {
         PhoneText.drawCenteredIn(g, font, String.valueOf(info.favorabilityLevel()),
                 favX, favY, favSize, favSize, 0xFFFFFFFF, PhoneText.scale(FAV_SCALE));
 
-        PhoneText.draw(g, font, info.name(), nameX, nameY, TEXT_COLOR, nameScale);
+        // 名称与下行共用好感度左侧的可用宽度；名称过长必须截断，否则会盖住心形。
+        // 沿用聊天标题的 PhoneText.truncate：零/负宽度返回空串，不画溢出的省略号。
+        int rightReserve = favSize + PhoneText.px(10) + PhoneText.px(6);
+        int nameMaxW = Math.max(0, w - (nameX - x) - rightReserve);
+        PhoneText.draw(g, font, PhoneText.truncate(font, info.name(), nameMaxW, nameScale),
+                nameX, nameY, TEXT_COLOR, nameScale);
 
         // 下行：在线状态 + 工作状态，过长截断
         String statusText = statusText(info.status());
         String work = MaidStatusCache.get(info.stableId());
         String line2 = work.isEmpty() ? statusText : statusText + " · " + work;
-        int rightReserve = favSize + PhoneText.px(10) + PhoneText.px(6);
         int line2MaxW = Math.max(1, w - (nameX - x) - rightReserve);
         PhoneText.draw(g, font, PhoneText.truncate(font, line2, line2MaxW, statusScale),
                 nameX, statusY, TEXT_SUB, statusScale);

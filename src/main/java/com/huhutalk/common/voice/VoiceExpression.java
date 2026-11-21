@@ -27,6 +27,48 @@ public final class VoiceExpression {
     public static final String TURN_INSTRUCTION_SEPARATOR = "本轮表达：";
 
     /**
+     * 通话当前回复可选的显式视觉表情。wire 值只有这四种，大小写敏感；
+     * 缺失或无法识别的值一律回退为无表情，不会改变台词、声音指令或存档。
+     */
+    public enum Visual {
+        CURIOUS("curious"),
+        LOOK_AROUND("look_around"),
+        SMILE2("smile2"),
+        THINKING("thinking");
+
+        private final String wireName;
+
+        Visual(String wireName) {
+            this.wireName = wireName;
+        }
+
+        public String wireName() {
+            return wireName;
+        }
+
+        /** 未知/缺失返回 null；调用方据此按无表情处理。 */
+        public static Visual fromWire(String value) {
+            if (value == null) {
+                return null;
+            }
+            String trimmed = value.trim();
+            for (Visual visual : values()) {
+                if (visual.wireName.equals(trimmed)) {
+                    return visual;
+                }
+            }
+            return null;
+        }
+    }
+
+    /** 工具说明共用的视觉表情列表：只描述当前回复的视觉选择，不涉及朗读内容。 */
+    public static final String VISUAL_GUIDE = "Optional visual expression for THIS spoken reply only "
+            + "(curious = puzzled head tilt; look_around = glances around; smile2 = soft squinting "
+            + "smile; thinking = slight frown and free hand near the mouth). Use it only when the words "
+            + "clearly fit; omit it or leave it unknown for no expression. It never changes the spoken "
+            + "text, voice instruction, archive text, or an ordinary voice message.";
+
+    /**
      * control 标签的轻量有序元数据：精确方括号文本 + 一句选用情境。
      * 标签清单与共享说明都从这里生成，避免两处漂移。
      */

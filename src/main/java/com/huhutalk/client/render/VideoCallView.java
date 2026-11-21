@@ -74,18 +74,15 @@ public final class VideoCallView {
 
         boolean realistic = page.usesRealisticVideoLayout();
         int fps = HuhuTalkClientSettings.getVideoCallFps();
-        // 模式/档位切换必须发生在限速早退之前：立即释放已禁用画路并清掉旧调度，
-        // 否则从真实切到性能后玩家主画面还要等旧女仆窗口的下一个限速周期。
+        // 模式/档位切换必须发生在限速早退之前：立即释放已禁用画路并清掉旧调度。
+        // 真实档需要女仆主画面 + 玩家小窗，性能档只需要女仆主画面；
+        // 因此真实转性能时要先释放玩家靶，女仆靶和目标实体都保留，避免女仆画面重新等待。
         if (!frameProfileInitialized || realistic != lastRealistic || fps != lastFps) {
             frameProfileInitialized = true;
             lastRealistic = realistic;
             lastFps = fps;
             nextFrame = 0L;
-        }
-        if (!realistic) {
-            // 性能档：不探针、不查找女仆、不分配/更新女仆 FBO，也不保留女仆空位。
-            subject = null;
-            if (MAID.close(mc)) {
+            if (!realistic && PLAYER.close(mc)) {
                 PhoneOverlay.requestRedraw();
             }
         }
@@ -109,50 +106,59 @@ public final class VideoCallView {
         }
         // 按帧起始预算调度：慢帧不补跑，避免耗时被再次加在固定周期后形成帧率上限。
         boolean failed = false;
-        // 真实档女仆缺位时，玩家路是当帧唯一实际出图分支；noMaid 必须记进该分支打开的窗口。
+        // 真实档女仆缺位时，玩家小窗是当帧唯一实际出图分支；noMaid 必须记进该分支打开的窗口。
         boolean missingMaid = false;
         try {
+            // 两档都以女仆为主画面：性能档只做这一路，真实档再加玩家小窗。
+            String stableId = page.callMaidId();
+            if (subject == null || !matches(subject, stableId, mc)) {
+                subject = null;
+                for (Entity entity : mc.level.entitiesForRendering()) {
+                    if (entity instanceof EntityMaid maid && matches(maid, stableId, mc)) {
+                        subject = maid;
+                        break;
+                    }
+                }
+            }
+            if (subject == null) {
+                // 女仆未加载/不在本维度时释放旧画面，页面显示既有“画面不可用”占位；
+                // 绝不用玩家画面冒充女仆主画面。返回后下一帧重新查找并恢复出图。
+                MAID.close(mc);
+                missingMaid = true;
+            } else {
+                // 前置挂点探针在计时之外；maidRenderMs 只包住本 Feed 的实际离屏出图。
+                MaidVideoCamera.probe(mc, subject, deltaTracker);
+                renderingMaid = true;
+                long maidStart = VideoCallMetrics.beginMaidFrame();
+                boolean maidRendered = false;
+                try {
+                    // playerPreview 只用于诊断标签：性能档为 false，真实档才为 true。
+                    maidRendered = MAID.render(mc, subject, deltaTracker, uiSegment, realistic);
+                } finally {
+                    renderingMaid = false;
+                    VideoCallMetrics.endMaidFrame(maidStart, maidRendered);
+                }
+            }
             if (realistic) {
-                String stableId = page.callMaidId();
-                if (subject == null || !matches(subject, stableId, mc)) {
-                    subject = null;
-                    for (Entity entity : mc.level.entitiesForRendering()) {
-                        if (entity instanceof EntityMaid maid && matches(maid, stableId, mc)) {
-                            subject = maid;
-                            break;
-                        }
-                    }
-                }
-                if (subject == null) {
-                    MAID.close(mc);
-                    missingMaid = true;
-                } else {
-                    // 前置挂点探针在计时之外；maidRenderMs 只包住本 Feed 的实际离屏出图。
-                    MaidVideoCamera.probe(mc, subject, deltaTracker);
-                    renderingMaid = true;
-                    long maidStart = VideoCallMetrics.beginMaidFrame();
-                    boolean maidRendered = false;
-                    try {
-                        maidRendered = MAID.render(mc, subject, deltaTracker, uiSegment, true);
-                    } finally {
-                        renderingMaid = false;
-                        VideoCallMetrics.endMaidFrame(maidStart, maidRendered);
-                    }
+                // 真实档：玩家路始终是女仆主画面上的小窗。女仆已开启视频窗口时玩家不重复计段
+                // （避免同一窗口来回切换），但仍以固定 Feed 标识记录小窗自己的实际分支与尺寸。
+                String playerSegment = subject != null ? null : uiSegment;
+                long playerStart = VideoCallMetrics.beginPlayerFrame();
+                boolean playerRendered = false;
+                try {
+                    playerRendered = PLAYER.render(mc, mc.player, deltaTracker, playerSegment, true);
+                } finally {
+                    VideoCallMetrics.endPlayerFrame(playerStart, playerRendered);
                 }
             }
-            // 玩家路始终存在：真实档是女仆主画面上的小窗，性能档就是主画面。
-            // 真实档女仆已开启视频窗口时玩家不重复计段（避免同一窗口来回切换），
-            // 但仍以固定 Feed 标识记录玩家小窗自己的实际分支与尺寸。
-            String playerSegment = realistic && subject != null ? null : uiSegment;
-            long playerStart = VideoCallMetrics.beginPlayerFrame();
-            boolean playerRendered = false;
-            try {
-                playerRendered = PLAYER.render(mc, mc.player, deltaTracker, playerSegment, realistic);
-            } finally {
-                VideoCallMetrics.endPlayerFrame(playerStart, playerRendered);
-            }
-            // PLAYER.render 已按本帧实际分支打开/延续窗口，再计缺女仆次数，避免每帧重开分段。
+            // PLAYER.render / MAID.render 已按本帧实际分支打开/延续窗口，再计缺女仆次数，
+            // 避免每帧重开分段。
             if (missingMaid) {
+                // 性能档没有任何出图分支，首次缺位不会自然打开窗口；补一个独立 noMaid 段，
+                // 让 noMaidUpdates 有窗口承载。真实档已由玩家小窗建立同一段，不重复开窗。
+                if (uiSegment != null && !VideoCallMetrics.hasVideoWindow()) {
+                    VideoCallMetrics.enterVideoWindow(uiSegment, realistic, "noMaid");
+                }
                 VideoCallMetrics.recordNoMaid();
             }
         } catch (RuntimeException exception) {
@@ -201,7 +207,10 @@ public final class VideoCallView {
         return page == currentPage && PLAYER.draw(graphics, x, y, w, h, true, false);
     }
 
-    /** 性能档的玩家主画面：与女仆主画面一样铺满取景框，不画女仆空位。 */
+    /**
+     * 保留的玩家主画面绘制入口，仅供旧附属模组兼容；新的 {@link VideoCallPage} 两档画面
+     * 均以女仆为主画面，不再调用本方法。调用方仍需自行保证玩家路已启用。
+     */
     public static boolean drawPlayerMain(VideoCallPage page, GuiGraphics graphics, int x, int y, int w, int h) {
         return page == currentPage && PLAYER.draw(graphics, x, y, w, h, true, true);
     }

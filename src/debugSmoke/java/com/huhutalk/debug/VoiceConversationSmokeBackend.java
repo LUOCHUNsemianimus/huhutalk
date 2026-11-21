@@ -26,10 +26,13 @@ import com.huhutalk.core.archive.ArchiveRole;
 import com.huhutalk.core.archive.ArchiveService;
 import com.huhutalk.core.archive.ArchiveTurnContext;
 import com.huhutalk.core.chat.HuhuTalkChatCallback;
+import com.huhutalk.core.chat.VoiceCallChatCallback;
 import com.huhutalk.core.voice.SendVoiceTool;
 import com.huhutalk.core.voice.VoiceAudioInfo;
 import com.huhutalk.core.voice.VoiceAssetStore;
 import com.huhutalk.core.voice.VoiceException;
+import com.huhutalk.core.voice.VoiceSendIntent;
+import com.huhutalk.common.voice.VoiceExpression;
 import com.huhutalk.common.voice.VoiceMessage;
 import com.huhutalk.common.voice.VoiceProtocol;
 import com.huhutalk.common.voice.VoiceUploadProtocol;
@@ -63,6 +66,10 @@ import java.util.function.Consumer;
 public final class VoiceConversationSmokeBackend {
     public static final String PROP_ENABLED = "huhutalk.voiceConversationSmoke";
     public static final String PROP_MODE = "huhutalk.voiceConversationMode";
+    /** 固定验收 profile；只有该 profile 的唯一前缀转写允许 MockLlmClient 附加视觉语义。 */
+    public static final String ACCEPTANCE_PROFILE_PROP = "huhutalk.acceptanceProfile";
+    public static final String MAID_CALL_PROFILE = "maid-call-animation";
+    public static final String VISUAL_TRANSCRIPT_PREFIX = "MAIDCALL-VISUAL:";
     public static final String STT_SITE_ID = STTApiType.SILICONFLOW.getName();
     public static final String TOOL_ID = SendVoiceTool.TOOL_ID;
     public static final String PLAYER_TRANSCRIPT = "主人，这是模拟语音识别文本。";
@@ -100,6 +107,11 @@ public final class VoiceConversationSmokeBackend {
     private static volatile String toolSecondMessageId;
     private static volatile String toolVoiceText;
     private static volatile String toolSecondText;
+
+    private static volatile int visualAttachAttempts;
+    private static volatile int visualAttachApplied;
+    private static volatile int visualAttachRejected;
+    private static volatile String lastVisualExpression = "";
 
     private VoiceConversationSmokeBackend() {
     }
@@ -164,6 +176,36 @@ public final class VoiceConversationSmokeBackend {
         llmInstalled = true;
         VoiceBubbleSmokeBackend.check("llmSiteMocked", true,
                 "in-memory replacement id=" + originalLlmSiteId);
+    }
+
+    /**
+     * 供 maid-call-animation 固定夹具使用：调用方持有隔离女仆与玩家，不依赖
+     * VoiceBubbleSmokeBackend 的静态身份。其余安装/替换逻辑与旧入口相同。
+     */
+    public static void installMockLlm(MinecraftServer server, EntityMaid targetMaid,
+                                      ServerPlayer ownerPlayer, String stableIdValue) {
+        maid = targetMaid;
+        owner = ownerPlayer;
+        stableId = stableIdValue;
+        worldId = targetMaid == null ? null
+                : targetMaid.level().dimension().location().toString();
+        installMockLlm(server);
+    }
+
+    public static int visualAttachAttempts() {
+        return visualAttachAttempts;
+    }
+
+    public static int visualAttachApplied() {
+        return visualAttachApplied;
+    }
+
+    public static int visualAttachRejected() {
+        return visualAttachRejected;
+    }
+
+    public static String lastVisualExpression() {
+        return lastVisualExpression;
     }
 
     public static void restoreMockLlm(MinecraftServer server) {
@@ -830,7 +872,50 @@ public final class VoiceConversationSmokeBackend {
             VoiceBubbleSmokeBackend.check("llmOnServerThread", true,
                     "mock LLM invoked from real MaidChatHandler on server thread");
             String reply = "Mock phone reply " + chatCalls + ".";
+            attachMaidCallVisual(callback, lastUser);
             callback.onSuccess(new ResponseChat(reply, reply));
+        }
+
+        /**
+         * 只在 maid-call-animation profile 且 USER 文本带唯一前缀时，向真实的
+         * VoiceCallChatCallback 附加视觉枚举；随后仍由原 onSuccess/deliverReply 完成。
+         * 其他夹具或其他前缀完全不进入此分支。
+         */
+        private static void attachMaidCallVisual(
+                com.github.tartaricacid.touhoulittlemaid.ai.manager.entity.LLMCallback callback,
+                String userText) {
+            VoiceExpression.Visual visual = maidCallVisual(userText);
+            if (visual == null || !(callback instanceof VoiceCallChatCallback voiceCall)) {
+                return;
+            }
+            visualAttachAttempts++;
+            try {
+                VoiceSendIntent.AttachResult result =
+                        voiceCall.attachCallInstruction("", visual.wireName());
+                if (result == VoiceSendIntent.AttachResult.ATTACHED) {
+                    visualAttachApplied++;
+                    lastVisualExpression = visual.wireName();
+                } else {
+                    visualAttachRejected++;
+                    VoiceBubbleSmokeBackend.check("maidCallVisualAttach", false,
+                            "attach result=" + result + " visual=" + visual.wireName());
+                }
+            } catch (Throwable throwable) {
+                visualAttachRejected++;
+                VoiceBubbleSmokeBackend.error("maidCallVisualAttach", throwable);
+            }
+        }
+
+        private static VoiceExpression.Visual maidCallVisual(String userText) {
+            if (!MAID_CALL_PROFILE.equals(System.getProperty(ACCEPTANCE_PROFILE_PROP))
+                    || userText == null
+                    || !userText.startsWith(VISUAL_TRANSCRIPT_PREFIX)) {
+                return null;
+            }
+            String rest = userText.substring(VISUAL_TRANSCRIPT_PREFIX.length());
+            int separator = rest.indexOf(':');
+            String wire = separator >= 0 ? rest.substring(0, separator) : rest;
+            return VoiceExpression.Visual.fromWire(wire);
         }
 
         private static String lastUser(List<LLMMessage> messages) {

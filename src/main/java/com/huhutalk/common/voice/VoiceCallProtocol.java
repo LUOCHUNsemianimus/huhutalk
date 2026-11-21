@@ -46,7 +46,7 @@ public final class VoiceCallProtocol {
             "turn", "part", "muted", "text");
     private static final Set<String> STATE_FIELDS = Set.of(
             "schemaVersion", "type", "dialNonce", "callId", "maidStableId",
-            "turn", "part", "phase", "muted", "text", "ref");
+            "turn", "part", "phase", "muted", "text", "ref", "expression");
     private static final Set<String> AUDIO_FIELDS = Set.of(
             "schemaVersion", "type", "dialNonce", "callId", "maidStableId",
             "turn", "part", "ref", "index", "count", "dataLength");
@@ -243,7 +243,8 @@ public final class VoiceCallProtocol {
     public record Response(Type type, String dialNonce, String callId, String maidStableId,
                            int turn, int part, VoiceCallState.Phase phase, boolean muted,
                            ErrorCode errorCode, String text, VoiceMessageRef ref,
-                           int index, int count, byte[] data) {
+                           int index, int count, byte[] data,
+                           VoiceExpression.Visual expression) {
 
         public Response {
             Objects.requireNonNull(type, "type");
@@ -266,12 +267,16 @@ public final class VoiceCallProtocol {
                     if (ref != null && phase != VoiceCallState.Phase.SPEAKING) {
                         throw invalid("STATE may carry a ref only while SPEAKING");
                     }
+                    if (expression != null
+                            && (phase != VoiceCallState.Phase.SPEAKING || ref == null)) {
+                        throw invalid("STATE may carry an expression only while SPEAKING with a ref");
+                    }
                 }
                 case AUDIO_CHUNK -> {
                     if (callId == null || maidStableId == null || ref == null
                             || phase != null || errorCode != null || text != null
                             || muted || turn < 1 || turn > MAX_TURN
-                            || part < 0 || part > MAX_PART) {
+                            || part < 0 || part > MAX_PART || expression != null) {
                         throw invalid("AUDIO_CHUNK shape");
                     }
                     if (!callId.equals(ref.serverWorldId())) {
@@ -289,7 +294,7 @@ public final class VoiceCallProtocol {
                     if (errorCode == null
                             || phase != null || ref != null || text != null
                             || index != -1 || count != 0 || payload.length != 0
-                            || muted || turn != -1 || part != -1) {
+                            || muted || turn != -1 || part != -1 || expression != null) {
                         throw invalid("ERROR shape");
                     }
                 }
@@ -297,24 +302,34 @@ public final class VoiceCallProtocol {
             data = payload;
         }
 
+        /** 兼容旧调用：STATE 不带视觉表情。 */
         public static Response state(String dialNonce, String callId, String maidStableId,
                                      VoiceCallState.Phase phase, boolean muted,
                                      int turn, int part, String text, VoiceMessageRef ref) {
+            return state(dialNonce, callId, maidStableId, phase, muted, turn, part, text, ref,
+                    null);
+        }
+
+        /** STATE 可携带可选的当前回复视觉表情；仅允许 SPEAKING 且带 ref 时使用。 */
+        public static Response state(String dialNonce, String callId, String maidStableId,
+                                     VoiceCallState.Phase phase, boolean muted,
+                                     int turn, int part, String text, VoiceMessageRef ref,
+                                     VoiceExpression.Visual expression) {
             return new Response(Type.STATE, dialNonce, callId, maidStableId, turn, part,
-                    phase, muted, null, text, ref, -1, 0, null);
+                    phase, muted, null, text, ref, -1, 0, null, expression);
         }
 
         public static Response audioChunk(String dialNonce, String callId, String maidStableId,
                                           VoiceMessageRef ref, int turn, int part,
                                           int index, int count, byte[] data) {
             return new Response(Type.AUDIO_CHUNK, dialNonce, callId, maidStableId, turn,
-                    part, null, false, null, null, ref, index, count, data);
+                    part, null, false, null, null, ref, index, count, data, null);
         }
 
         public static Response error(String dialNonce, String callId, String maidStableId,
                                      ErrorCode errorCode) {
             return new Response(Type.ERROR, dialNonce, callId, maidStableId, -1, -1,
-                    null, false, errorCode, null, null, -1, 0, null);
+                    null, false, errorCode, null, null, -1, 0, null, null);
         }
 
         @Override
@@ -344,6 +359,9 @@ public final class VoiceCallProtocol {
                     }
                     if (ref != null) {
                         object.add("ref", encodeRef(ref));
+                    }
+                    if (expression != null) {
+                        object.addProperty("expression", expression.wireName());
                     }
                 }
                 case AUDIO_CHUNK -> {
@@ -388,9 +406,10 @@ public final class VoiceCallProtocol {
                     boolean muted = requireBoolean(object, "muted");
                     String text = optionalString(object, "text", MAX_TEXT_CHARS);
                     VoiceMessageRef ref = optionalRef(object);
+                    VoiceExpression.Visual expression = optionalVisual(object);
                     // state 不接受 binary；交给构造器统一拒绝，避免静默丢弃。
                     yield new Response(type, dialNonce, callId, maidStableId, turn, part,
-                            phase, muted, null, text, ref, -1, 0, payload);
+                            phase, muted, null, text, ref, -1, 0, payload, expression);
                 }
                 case AUDIO_CHUNK -> {
                     int turn = requireInt(object, "turn");
@@ -403,12 +422,12 @@ public final class VoiceCallProtocol {
                         throw invalid("declared dataLength does not match packet audio");
                     }
                     yield new Response(type, dialNonce, callId, maidStableId, turn, part,
-                            null, false, null, null, ref, index, count, payload);
+                            null, false, null, null, ref, index, count, payload, null);
                 }
                 case ERROR -> {
                     ErrorCode code = parseError(requireString(object, "errorCode", 64));
                     yield new Response(type, dialNonce, callId, maidStableId, -1, -1,
-                            null, false, code, null, null, -1, 0, payload);
+                            null, false, code, null, null, -1, 0, payload, null);
                 }
             };
         }
@@ -419,7 +438,8 @@ public final class VoiceCallProtocol {
                     + ", callId=" + callId + ", maidStableId=" + maidStableId
                     + ", turn=" + turn + ", part=" + part + ", phase=" + phase
                     + ", muted=" + muted + ", errorCode=" + errorCode
-                    + ", index=" + index + ", count=" + count + "]";
+                    + ", index=" + index + ", count=" + count
+                    + ", expression=" + expression + "]";
         }
     }
 
@@ -488,6 +508,11 @@ public final class VoiceCallProtocol {
         } catch (IllegalArgumentException | NullPointerException exception) {
             throw invalid("voice call ref has invalid field values");
         }
+    }
+
+    private static VoiceExpression.Visual optionalVisual(JsonObject object) {
+        // 缺失或未知 wire 值都回退无表情；类型错误仍由 optionalString 拒绝。
+        return VoiceExpression.Visual.fromWire(optionalString(object, "expression", 32));
     }
 
     private static void requireSchema(JsonObject object) {

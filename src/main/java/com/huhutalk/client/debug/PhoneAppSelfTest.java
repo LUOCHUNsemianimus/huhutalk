@@ -338,19 +338,24 @@ public final class PhoneAppSelfTest {
                 .onChange(t -> status = "拖动中 " + Math.round(t * 100) + "%")
                 .onCommit(t -> status = "滑块落定 → " + Math.round(t * 100) + "%");
 
+        /** 提升为字段：下面的状态行要实时显示共用开合动画的中间态与可见高度。 */
+        private final PhoneDropdown dropdown = new PhoneDropdown()
+                .options("选项 A", "选项 B", "选项 C", "选项 D", "选项 E", "选项 F")
+                .selected(0)
+                .onChange(i -> status = "下拉 → " + i);
+
         WidgetTestPage() {
             PhoneSwitch switchWidget = new PhoneSwitch()
                     .on(true)
                     .onChange(v -> status = "开关 → " + (v ? "开" : "关"));
-            PhoneDropdown dropdown = new PhoneDropdown()
-                    .options("选项 A", "选项 B", "选项 C", "选项 D", "选项 E", "选项 F")
-                    .selected(0)
-                    .onChange(i -> status = "下拉 → " + i);
 
             rows.add(PhoneRow.of("开关", switchWidget));
             rows.add(PhoneRow.of(() -> "增减：" + stepper.display(), stepper));
             rows.add(PhoneRow.of(() -> "滑块：" + Math.round(slider.value() * 100) + "%", slider));
             rows.add(PhoneRow.of("下拉选择", dropdown));
+            rows.add(PhoneRow.of(() -> "开合：" + Math.round(dropdown.expansionProgress() * 100)
+                    + "% / 可见高 " + dropdown.expandedHeight()
+                    + " / " + (dropdown.animating() ? "动画中" : dropdown.expanded() ? "开" : "关")));
             rows.add(PhoneRow.of(() -> status));
         }
 

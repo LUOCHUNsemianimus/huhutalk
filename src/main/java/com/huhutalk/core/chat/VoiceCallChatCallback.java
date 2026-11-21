@@ -44,7 +44,10 @@ public class VoiceCallChatCallback extends HuhuTalkChatCallback {
             你的普通回复会被自动转成语音读出来，主人会直接听到。
             - 请用简短、自然、适合口语的语句回答，像真的在打电话。
             - 不要要求主人点击气泡、查看消息或“点开语音”。
-            - 不要调用 send_voice；本轮普通回复已经会自动发声，额外语音消息不会播放。
+            - 本轮普通回复已经会自动发声，不要发送独立语音消息。若当前台词确实需要，可调用
+              send_voice 为本轮设置可选的说话风格和视觉表情；它不会生成第二条消息。
+            - 视觉表情只可选 curious（疑惑歪头）、look_around（东张西望）、smile2（眯眼笑）、
+              thinking（思考）；只在台词确实符合时选择，不确定或没有需要就留空。
             - 不要输出舞台说明、括号旁白或大段书面排版。
             """.trim() + "\n" + VoiceExpression.TOOL_TAG_GUIDE;
 
@@ -52,6 +55,7 @@ public class VoiceCallChatCallback extends HuhuTalkChatCallback {
     private final String replyArchiveMessageId;
     private final AtomicBoolean finished = new AtomicBoolean(false);
     private volatile String callInstruction = "";
+    private VoiceExpression.Visual callExpression;
     private boolean instructionAttached;
 
     public VoiceCallChatCallback(MaidAIChatManager chatManager, List<LLMMessage> messages,
@@ -75,31 +79,47 @@ public class VoiceCallChatCallback extends HuhuTalkChatCallback {
 
     /**
      * 通话中 send_voice 只借用其可选的风格 instruction，不生成第二条语音消息；
-     * 普通回复本身仍自动发声。
+     * 普通回复本身仍自动发声。旧调用没有视觉表情时保持无表情。
      */
     public synchronized VoiceSendIntent.AttachResult attachCallInstruction(
             String requestedInstruction) {
+        return attachCallInstruction(requestedInstruction, null);
+    }
+
+    /**
+     * 同时附加可选的风格 instruction 与视觉表情。视觉表情缺失或无法识别时回退无表情，
+     * 不因此拒绝本次风格；两者任一与已附加内容不同都按冲突处理，避免中途换脸。
+     */
+    public synchronized VoiceSendIntent.AttachResult attachCallInstruction(
+            String requestedInstruction, String requestedExpression) {
         String normalized;
         try {
             normalized = VoiceExpression.normalizeInstruction(requestedInstruction);
         } catch (VoiceException exception) {
             return VoiceSendIntent.AttachResult.REJECTED;
         }
+        VoiceExpression.Visual expression = VoiceExpression.Visual.fromWire(requestedExpression);
         if (instructionAttached) {
-            return callInstruction.equals(normalized)
+            return callInstruction.equals(normalized) && callExpression == expression
                     ? VoiceSendIntent.AttachResult.DUPLICATE
                     : VoiceSendIntent.AttachResult.CONFLICT;
         }
         instructionAttached = true;
         callInstruction = normalized;
+        callExpression = expression;
         return VoiceSendIntent.AttachResult.ATTACHED;
     }
 
-    private synchronized String consumeCallInstruction() {
+    private synchronized CallOptions consumeCallOptions() {
         String value = callInstruction;
+        VoiceExpression.Visual expression = callExpression;
         callInstruction = "";
+        callExpression = null;
         instructionAttached = false;
-        return value;
+        return new CallOptions(value, expression);
+    }
+
+    private record CallOptions(String instruction, VoiceExpression.Visual expression) {
     }
 
     @Override
@@ -136,7 +156,9 @@ public class VoiceCallChatCallback extends HuhuTalkChatCallback {
         }
         getChatManager().addAssistantHistory(response.toString());
         archive(server, chatText);
-        VoiceCallService.deliverReply(token, ttsText, consumeCallInstruction());
+        CallOptions options = consumeCallOptions();
+        VoiceCallService.deliverReply(token, ttsText, options.instruction(),
+                options.expression());
     }
 
     private void archive(MinecraftServer server, String replyText) {

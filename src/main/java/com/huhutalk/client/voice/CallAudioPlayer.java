@@ -2,6 +2,7 @@ package com.huhutalk.client.voice;
 
 import com.huhutalk.client.voice.MaidLipSyncManager;
 import com.huhutalk.common.voice.VoiceChunkAssembler;
+import com.huhutalk.common.voice.VoiceExpression;
 import com.huhutalk.common.voice.VoiceMessageRef;
 import com.huhutalk.common.voice.VoicePlaybackSession;
 import net.minecraft.client.Minecraft;
@@ -35,9 +36,11 @@ public final class CallAudioPlayer {
     private String maidId;
     private int turn;
     private int part;
+    private VoiceExpression.Visual expression;
     private long chunkDeadlineNanos;
     private boolean activePiece;
     private boolean wasPlaying;
+    private boolean playing;
 
     public CallAudioPlayer(Listener listener) {
         this.listener = listener;
@@ -48,6 +51,15 @@ public final class CallAudioPlayer {
     /** 收到 SPEAKING STATE 的 ref；同一 turn/part/ref 重复 STATE 不会重开组装/播放。 */
     public boolean beginPiece(String maidId, int turn, int part, VoiceMessageRef ref,
                               long nowNanos) {
+        return beginPiece(maidId, turn, part, ref, null, nowNanos);
+    }
+
+    /**
+     * 同 {@link #beginPiece(String, int, int, VoiceMessageRef, long)}，并把本轮可选的视觉
+     * 表情绑定到该实际片段；表情随 reset/播完/失败一起清除。
+     */
+    public boolean beginPiece(String maidId, int turn, int part, VoiceMessageRef ref,
+                              VoiceExpression.Visual expression, long nowNanos) {
         if (ref == null || maidId == null || maidId.isBlank() || turn < 1 || part < 0) {
             return false;
         }
@@ -60,6 +72,7 @@ public final class CallAudioPlayer {
         this.turn = turn;
         this.part = part;
         this.ref = ref;
+        this.expression = expression;
         this.assembler = new VoiceChunkAssembler(ref);
         this.chunkDeadlineNanos = nowNanos + TimeUnit.MILLISECONDS.toNanos(CHUNK_TIMEOUT_MILLIS);
         this.activePiece = true;
@@ -104,10 +117,12 @@ public final class CallAudioPlayer {
         VoicePlaybackSession.State state = session.tick();
         if (state == VoicePlaybackSession.State.PLAYING) {
             wasPlaying = true;
+            playing = true;
             MaidLipSyncManager.publish(this, maidId, session.levelDbfs(),
                     session.positionMillis());
             return;
         }
+        playing = false;
         MaidLipSyncManager.clear(this);
         if (state == VoicePlaybackSession.State.FAILED) {
             failPiece();
@@ -133,6 +148,16 @@ public final class CallAudioPlayer {
         return part;
     }
 
+    /** 当前片段绑定的女仆 stableId；无活动片段返回 null。 */
+    public String maidId() {
+        return activePiece ? maidId : null;
+    }
+
+    /** 仅实际本地播放中的活动片段可见的视觉表情；未开始/已播完/已清音返回 null。 */
+    public VoiceExpression.Visual currentExpression() {
+        return activePiece && playing ? expression : null;
+    }
+
     /** 中断/挂断/新 turn：立即释放音频并撤销口型，不发送 PLAYED。 */
     public void reset() {
         MaidLipSyncManager.clear(this);
@@ -142,9 +167,11 @@ public final class CallAudioPlayer {
         maidId = null;
         turn = 0;
         part = 0;
+        expression = null;
         chunkDeadlineNanos = 0L;
         activePiece = false;
         wasPlaying = false;
+        playing = false;
     }
 
     private void failPiece() {

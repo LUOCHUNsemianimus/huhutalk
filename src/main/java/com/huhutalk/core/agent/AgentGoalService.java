@@ -20,6 +20,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -64,6 +65,17 @@ public final class AgentGoalService {
                              ServerPlayer owner, EntityMaid maid, HuhuTalkChatCallback callback) {
         private static Validation fail(String reason) {
             return new Validation(false, reason, null, null, null, null);
+        }
+    }
+
+    /** 玩家显式领取的稳定结果；{@code ok()} 只表示确有物品进入玩家背包。 */
+    public record ClaimResult(boolean ok, String reason, int totalCount, int itemTypes) {
+        public ClaimResult {
+            reason = reason == null ? "" : reason;
+        }
+
+        private static ClaimResult fail(String reason) {
+            return new ClaimResult(false, reason, 0, 0);
         }
     }
 
@@ -305,6 +317,94 @@ public final class AgentGoalService {
                     AgentGoal.Status.CANCELLED, "goal_cancelled", maid, now);
             return "{\"ok\":true,\"status\":\"cancelled\",\"goal_id\":\""
                     + AgentGoalJson.escape(terminal.id()) + "\"}";
+        }
+    }
+
+    /**
+     * 显式领取当前目标已取得的契约物资。目标 ID 直接绑定目标记录，避免从附近女仆中
+     * 猜测；只有实时在线所有者、同维度且靠近该目标女仆、stableId/归属/存活/手机全部
+     * 匹配，且目标仍为 ACTIVE 或 COMPLETED 时才允许进入真实库存转交。
+     *
+     * <p>取消、过期、失效或被换掉的旧目标 ID 在活动表中已无对应记录，因此不会命中。
+     * 所有校验和库存/收据提交都在同一条服务端线程与同一状态锁内完成。</p>
+     */
+    public static ClaimResult claimGoalItems(ServerPlayer player, String goalId) {
+        if (player == null || player.getServer() == null) {
+            return ClaimResult.fail("sender_offline");
+        }
+        MinecraftServer server = player.getServer();
+        if (!server.isSameThread()) {
+            return ClaimResult.fail("not_server_thread");
+        }
+        if (server.getPlayerList().getPlayer(player.getUUID()) != player || !player.isAlive()) {
+            return ClaimResult.fail("sender_offline");
+        }
+        if (goalId == null || goalId.isBlank()) {
+            return ClaimResult.fail("goal_id_required");
+        }
+        PerServer state = state(server);
+        synchronized (state) {
+            purgeExpired(server, state);
+            AgentGoal goal = null;
+            for (AgentGoal candidate : state.goals.values()) {
+                if (candidate.id().equals(goalId)) {
+                    goal = candidate;
+                    break;
+                }
+            }
+            if (goal == null) {
+                return ClaimResult.fail("goal_id_mismatch");
+            }
+            // 完成终态仍保留领取资格；取消/过期/失效的目标已不是当前可领取目标。
+            if (goal.status() != AgentGoal.Status.ACTIVE
+                    && goal.status() != AgentGoal.Status.COMPLETED) {
+                return ClaimResult.fail("goal_not_active");
+            }
+            if (goal.ownerUuid() == null || !goal.ownerUuid().equals(player.getUUID())) {
+                return ClaimResult.fail("owner_changed");
+            }
+            EntityMaid maid = findMaidForGoal(server, goal);
+            if (maid == null) {
+                return ClaimResult.fail("maid_unavailable");
+            }
+            if (!(maid instanceof StableIdProvider provider)
+                    || goal.stableId() == null || !goal.stableId().equals(provider.getStableId())) {
+                return ClaimResult.fail("stable_id_mismatch");
+            }
+            if (goal.dimension() == null
+                    || !goal.dimension().equals(player.level().dimension())
+                    || !goal.dimension().equals(maid.level().dimension())) {
+                return ClaimResult.fail("dimension_mismatch");
+            }
+            if (!maid.isOwnedBy(player)) {
+                return ClaimResult.fail("owner_changed");
+            }
+            if (!PhoneHelper.hasPhone(maid)) {
+                return ClaimResult.fail("phone_unavailable");
+            }
+            // 玩家必须实际靠近目标女仆；目标 ID 已唯一绑定女仆，不再猜最近的女仆。
+            // 用纯坐标重载计算距离，避免把 EntityMaid→Entity 的跨层级实参转换带入
+            // 离屏 JVM 的类验证；距离口径与 Entity#distanceToSqr(Entity) 一致。
+            if (player.distanceToSqr(maid.getX(), maid.getY(), maid.getZ())
+                    > AgentGoalDelivery.MAX_CLAIM_DISTANCE_SQ) {
+                return ClaimResult.fail("player_too_far");
+            }
+            AgentGoalProgress.Baseline current = inventorySnapshot(maid);
+            if (!current.valid()) {
+                return ClaimResult.fail(current.reason());
+            }
+            AgentGoalProgress.Report report = AgentGoalProgress.evaluate(goal.contract(),
+                    goal.baseline(), goal.ownerUuid(), goal.maidUuid(), goal.id(),
+                    current.counts(), goal.deliveries());
+            AgentGoalDelivery.Result claim = AgentGoalDelivery.claim(maid, player, goal, report);
+            if (!claim.ok()) {
+                return ClaimResult.fail(claim.reason());
+            }
+            // 收据与库存扣除一一对应后才写回目标并 setDirty；完成目标的冻结证据保持不变。
+            AgentGoal updated = goal.withDeliveries(claim.receipts());
+            state.goals.put(maid.getUUID(), updated);
+            persist(server, updated);
+            return new ClaimResult(true, claim.reason(), claim.totalCount(), claim.itemTypes());
         }
     }
 

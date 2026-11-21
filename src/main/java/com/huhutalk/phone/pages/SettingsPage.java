@@ -1,5 +1,6 @@
 package com.huhutalk.phone.pages;
 
+import com.huhutalk.api.phone.ui.PhoneDropdown;
 import com.huhutalk.api.phone.ui.PhonePage;
 import com.huhutalk.api.phone.ui.PhoneRow;
 import com.huhutalk.api.phone.ui.PhoneShapes;
@@ -138,6 +139,12 @@ public class SettingsPage extends PhonePage {
     private final PhoneStepper charTypingStepper = new PhoneStepper();
     private final PhoneStepper maxTypingStepper = new PhoneStepper();
 
+    /**
+     * 视频帧率下拉：选项顺序与 {@link #VIDEO_FPS_STEPS} 一致（无限制 / 60 / 30 / 15）。
+     * 控件只建一次以保住开合动画状态，选项文案每帧按当前语言刷新。
+     */
+    private final PhoneDropdown videoFpsDropdown = new PhoneDropdown();
+
     /** 分组（标题 + 行）。构造时建好，之后每帧只重新 layout。 */
     private final List<Section> sections;
 
@@ -247,6 +254,11 @@ public class SettingsPage extends PhonePage {
         maxTypingStepper.steps(MAX_TYPING_STEPS)
                 .setValue(HuhuTalkClientSettings.getMaxTypingMs())
                 .onChange(v -> HuhuTalkClientSettings.setMaxTypingMs(v.longValue()));
+
+        // 视频帧率：直接选中即落盘；值与档位表一一对应，非法存量值由设置层回退到 15
+        videoFpsDropdown.options(videoFpsOptions())
+                .selected(videoFpsIndex(HuhuTalkClientSettings.getVideoCallFps()))
+                .onChange(i -> HuhuTalkClientSettings.setVideoCallFps(VIDEO_FPS_STEPS[i]));
     }
 
     private List<Section> buildSections() {
@@ -263,9 +275,9 @@ public class SettingsPage extends PhonePage {
                         new CapsuleButton("gui.huhutalk.phone_settings.button.switch",
                                 () -> HuhuTalkClientSettings.setRealisticVideoCall(
                                         !HuhuTalkClientSettings.isRealisticVideoCall()))),
-                row(() -> PhoneText.tr("gui.huhutalk.call.video.fps", videoFpsLabel()),
-                        new CapsuleButton("gui.huhutalk.phone_settings.button.switch",
-                                this::cycleVideoFps)))));
+                // 帧率下拉是 STACKED 行，固定 ROW_H 时控件贴底会压住标签下半部；
+                // 这行恢复自动行高，复用 PhoneRow 原生的「标签 + GAP + 控件」间距。
+                row("gui.huhutalk.call.video.fps", videoFpsDropdown).rowHeight(0))));
 
         out.add(new Section("gui.huhutalk.phone_settings.section.rescue", List.of(
                 row("gui.huhutalk.phone_settings.row.potion_rescue", potionRescueSwitch),
@@ -463,6 +475,11 @@ public class SettingsPage extends PhonePage {
 
         charTypingStepper.setValue(HuhuTalkClientSettings.getCharTypingMs());
         maxTypingStepper.setValue(HuhuTalkClientSettings.getMaxTypingMs());
+
+        // 选项文案按当前语言刷新（切语言下一帧生效）；selected() 不触发 onChange，
+        // 因此外部改了配置也能正确回显，不会反过来再写一次配置。
+        videoFpsDropdown.options(videoFpsOptions())
+                .selected(videoFpsIndex(HuhuTalkClientSettings.getVideoCallFps()));
     }
 
     // ==================== 交互 ====================
@@ -534,9 +551,18 @@ public class SettingsPage extends PhonePage {
         HuhuTalkClientSettings.setHuhutalkIconStyle(next);
     }
 
-    /** 视频帧率显示文案：无限制 / 60 / 30 / 15；非法存量值已由设置层回退到 15。 */
-    private static String videoFpsLabel() {
-        return switch (HuhuTalkClientSettings.getVideoCallFps()) {
+    /** 下拉选项文案：顺序与 {@link #VIDEO_FPS_STEPS} 一致（无限制 / 60 / 30 / 15）。 */
+    private static String[] videoFpsOptions() {
+        String[] out = new String[VIDEO_FPS_STEPS.length];
+        for (int i = 0; i < VIDEO_FPS_STEPS.length; i++) {
+            out[i] = videoFpsOptionLabel(VIDEO_FPS_STEPS[i]);
+        }
+        return out;
+    }
+
+    /** 单档文案；非法存量值已由设置层回退到 15，这里的 default 只是同一回退。 */
+    private static String videoFpsOptionLabel(int fps) {
+        return switch (fps) {
             case 0 -> PhoneText.tr("gui.huhutalk.call.video.fps.unlimited");
             case 60 -> PhoneText.tr("gui.huhutalk.call.video.fps.60");
             case 30 -> PhoneText.tr("gui.huhutalk.call.video.fps.30");
@@ -544,17 +570,14 @@ public class SettingsPage extends PhonePage {
         };
     }
 
-    /** 在 无限制 / 60 / 30 / 15 档间循环；显式档位表避免与设置层校验分叉。 */
-    private void cycleVideoFps() {
-        int cur = HuhuTalkClientSettings.getVideoCallFps();
+    /** 当前配置值在档位表里的下标；查不到时落到 15（与设置层回退一致）。 */
+    private static int videoFpsIndex(int fps) {
         for (int i = 0; i < VIDEO_FPS_STEPS.length; i++) {
-            if (VIDEO_FPS_STEPS[i] == cur) {
-                HuhuTalkClientSettings.setVideoCallFps(
-                        VIDEO_FPS_STEPS[(i + 1) % VIDEO_FPS_STEPS.length]);
-                return;
+            if (VIDEO_FPS_STEPS[i] == fps) {
+                return i;
             }
         }
-        HuhuTalkClientSettings.setVideoCallFps(HuhuTalkClientSettings.DEFAULT_VIDEO_CALL_FPS);
+        return VIDEO_FPS_STEPS.length - 1;
     }
 
     // ==================== 行内小胶囊按钮 ====================

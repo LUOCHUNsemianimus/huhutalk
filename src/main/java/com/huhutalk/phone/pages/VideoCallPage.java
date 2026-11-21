@@ -29,7 +29,7 @@ public final class VideoCallPage extends PhonePage {
     }
 
     /**
-     * 真实布局：女仆主画面 + 玩家小窗；性能布局：玩家主画面。
+     * 真实布局：女仆主画面 + 玩家小窗；性能布局：只有女仆主画面。
      * <p>绘制与离屏渲染都只读这一处判定，避免出现两套分歧配置。
      */
     public boolean usesRealisticVideoLayout() {
@@ -80,9 +80,10 @@ public final class VideoCallPage extends PhonePage {
                 ? error : VoiceCallClient.statusKey());
         graphics.fill(left, top, left + viewW, top + viewH, 0xFF050506);
         // 断开时连旧预览 blit 都不调用，避免挂断当帧残留上一通电话的画面。
-        boolean mainDrawn = connected && (realistic
-                ? VideoCallView.drawMaid(this, graphics, left, top, viewW, viewH)
-                : VideoCallView.drawPlayerMain(this, graphics, left, top, viewW, viewH));
+        // 两档主画面都是女仆；性能档不额外绘制玩家小窗，也不保留玩家空位。
+        // 女仆未加载/出图失败时沿用既有占位文字，绝不用玩家画面补主画面。
+        boolean mainDrawn = connected
+                && VideoCallView.drawMaid(this, graphics, left, top, viewW, viewH);
         if (!connected || !mainDrawn) {
             centerText(graphics, connected ? PhoneText.tr("gui.huhutalk.call.video.unavailable") : state,
                     left, top, viewW, viewH, 1.0F);

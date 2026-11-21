@@ -7,20 +7,32 @@ import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
 import com.huhutalk.common.MaidStableIdHelper;
 import com.huhutalk.common.PhoneHelper;
 import com.huhutalk.common.voice.VoiceCallState;
+import com.huhutalk.common.voice.VoiceExpression;
 import com.huhutalk.common.voice.VoiceMessageRef;
+import com.huhutalk.core.voice.BailianVoiceCredentials;
 import com.huhutalk.core.voice.QwenTtsClient;
 import com.huhutalk.core.voice.VoiceCallService;
 import com.huhutalk.core.voice.VoiceSettingsService;
 import com.huhutalk.init.HuhuTalkItems;
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.world.item.ItemStack;
 
+import java.io.IOException;
+import java.io.OutputStream;
 import java.lang.reflect.Field;
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.function.Consumer;
 
 /**
@@ -223,6 +235,120 @@ public final class VoiceCallSmokeBackend {
     }
 
     // ------------------------------------------------------------------
+    // 本地回环 HTTP TTS 夹具（供 maid-call-animation 驱动复用）
+    // ------------------------------------------------------------------
+
+    /**
+     * 只监听 127.0.0.1 的最小 Qwen TTS HTTP 夹具；音频内容来自调用方提供的
+     * probe.mp3 字节。与 VoiceCallSmokeDriver 中的实现保持同一协议形状。
+     */
+    public static LocalTtsFixture startLocalTtsFixture(byte[] mp3) throws IOException {
+        if (mp3 == null || mp3.length == 0) {
+            throw new IOException("probe MP3 is empty");
+        }
+        return LocalTtsFixture.start(mp3);
+    }
+
+    /** 构造指向本地夹具的正式 QwenTtsClient；下载策略只允许 127.0.0.1。 */
+    public static QwenTtsClient newLoopbackTtsClient(LocalTtsFixture fixture) {
+        if (fixture == null) {
+            throw new IllegalArgumentException("local TTS fixture is missing");
+        }
+        HttpClient http = HttpClient.newBuilder()
+                .connectTimeout(java.time.Duration.ofSeconds(2))
+                .followRedirects(HttpClient.Redirect.NEVER)
+                .build();
+        return new QwenTtsClient(http,
+                URI.create(fixture.baseUrl() + "/api/v1/services/audio/tts/SpeechSynthesizer"),
+                new QwenTtsClient.VoiceDownloadPolicy() {
+                    @Override
+                    public void check(URI uri) {
+                        if (uri == null || !"127.0.0.1".equals(uri.getHost())) {
+                            throw new IllegalArgumentException(
+                                    "maid call acceptance only allows 127.0.0.1 audio downloads");
+                        }
+                    }
+                }, BailianVoiceCredentials::load);
+    }
+
+    public static final class LocalTtsFixture {
+        private final HttpServer server;
+        private final ExecutorService executor;
+        private final byte[] mp3;
+        private final String baseUrl;
+        private volatile int synthesisRequests;
+        private volatile int audioDownloads;
+
+        private LocalTtsFixture(HttpServer server, ExecutorService executor, byte[] mp3) {
+            this.server = server;
+            this.executor = executor;
+            this.mp3 = mp3;
+            this.baseUrl = "http://127.0.0.1:" + server.getAddress().getPort();
+        }
+
+        private static LocalTtsFixture start(byte[] mp3) throws IOException {
+            HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            ExecutorService executor = Executors.newFixedThreadPool(2, runnable -> {
+                Thread thread = new Thread(runnable, "huhutalk-maid-call-acceptance-tts-http");
+                thread.setDaemon(true);
+                return thread;
+            });
+            server.setExecutor(executor);
+            LocalTtsFixture local = new LocalTtsFixture(server, executor, mp3);
+            server.createContext("/api/v1/services/audio/tts/SpeechSynthesizer",
+                    local::handleSynthesis);
+            server.createContext("/audio", local::handleAudio);
+            server.start();
+            return local;
+        }
+
+        public String baseUrl() {
+            return baseUrl;
+        }
+
+        public int synthesisRequests() {
+            return synthesisRequests;
+        }
+
+        public int audioDownloads() {
+            return audioDownloads;
+        }
+
+        public void close() {
+            try {
+                server.stop(0);
+            } catch (Throwable ignored) {
+                // already stopped
+            }
+            executor.shutdownNow();
+        }
+
+        private void handleSynthesis(HttpExchange exchange) throws IOException {
+            synthesisRequests++;
+            exchange.getRequestBody().readAllBytes();
+            String json = "{\"output\":{\"audio\":{\"url\":\"" + baseUrl + "/audio\"}}}";
+            respond(exchange, 200, json.getBytes(StandardCharsets.UTF_8), "application/json");
+        }
+
+        private void handleAudio(HttpExchange exchange) throws IOException {
+            audioDownloads++;
+            respond(exchange, 200, mp3, "audio/mpeg");
+        }
+
+        private static void respond(HttpExchange exchange, int status, byte[] body,
+                                    String contentType) throws IOException {
+            exchange.getResponseHeaders().set("Content-Type", contentType);
+            exchange.sendResponseHeaders(status, body.length == 0 ? -1 : body.length);
+            if (body.length > 0) {
+                try (OutputStream output = exchange.getResponseBody()) {
+                    output.write(body);
+                }
+            }
+            exchange.close();
+        }
+    }
+
+    // ------------------------------------------------------------------
     // 真实服务端 call 状态只读探针
     // ------------------------------------------------------------------
 
@@ -230,7 +356,8 @@ public final class VoiceCallSmokeBackend {
                            VoiceCallState.Phase phase, boolean muted,
                            int completedTurn, int completedPart, int pieceCount,
                            String refMessageId, String refContentHash,
-                           int refByteSize, long refDurationMillis) {
+                           int refByteSize, long refDurationMillis,
+                           String visualExpression) {
     }
 
     public static CallInfo callInfo(MinecraftServer server, UUID playerId) {
@@ -256,12 +383,15 @@ public final class VoiceCallSmokeBackend {
                 refBytes = messageRef.byteSize();
                 refDuration = messageRef.durationMillis();
             }
+            Object visual = field(call, "visualExpression");
+            String expression = visual instanceof VoiceExpression.Visual value
+                    ? value.wireName() : null;
             return new CallInfo(String.valueOf(field(call, "callId")),
                     String.valueOf(field(call, "maidStableId")), turn, part,
                     phase instanceof VoiceCallState.Phase value ? value : null,
                     Boolean.TRUE.equals(field(call, "muted")),
                     intField(call, "completedTurn"), intField(call, "completedPart"),
-                    pieceCount, refMessageId, refHash, refBytes, refDuration);
+                    pieceCount, refMessageId, refHash, refBytes, refDuration, expression);
         } catch (Throwable throwable) {
             error("callInfo", throwable);
             return null;

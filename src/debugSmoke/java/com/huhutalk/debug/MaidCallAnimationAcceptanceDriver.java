@@ -15,17 +15,28 @@ import com.google.gson.GsonBuilder;
 import com.huhutalk.client.render.MaidCallExpression;
 import com.huhutalk.client.render.MaidVideoPose;
 import com.huhutalk.client.render.PhoneInHandLayer;
+import com.huhutalk.client.render.VideoCallView;
+import com.huhutalk.client.settings.HuhuTalkClientSettings;
+import com.huhutalk.client.voice.CallAudioPlayer;
+import com.huhutalk.client.voice.MaidLipSyncManager;
 import com.huhutalk.client.voice.MaidMouthRenderer;
 import com.huhutalk.client.voice.VoiceCallClient;
 import com.huhutalk.common.MaidStableIdHelper;
 import com.huhutalk.common.PhoneHelper;
 import com.huhutalk.common.StableIdProvider;
+import com.huhutalk.common.voice.LipSyncController;
+import com.huhutalk.common.voice.MouthPoseSelector;
 import com.huhutalk.common.voice.VoiceCallClientState;
+import com.huhutalk.common.voice.VoiceCallProtocol;
 import com.huhutalk.common.voice.VoiceCallState;
 import com.huhutalk.common.voice.VoiceDeviceSlots;
+import com.huhutalk.common.voice.VoiceExpression;
+import com.huhutalk.common.voice.VoiceUploadProtocol;
 import com.huhutalk.core.contact.MaidContactBook;
+import com.huhutalk.core.voice.QwenTtsClient;
 import com.huhutalk.init.HuhuTalkItems;
 import com.huhutalk.mixin.EntityMaidVideoRendererAccessor;
+import com.huhutalk.network.C2SVoiceCallPacket;
 import com.huhutalk.phone.PhoneOverlay;
 import com.huhutalk.phone.pages.VideoCallPage;
 import com.huhutalk.phone.pages.VoiceCallPage;
@@ -35,15 +46,22 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.Screenshot;
 import net.minecraft.client.gui.screens.GenericMessageScreen;
 import net.minecraft.client.gui.screens.TitleScreen;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.network.Connection;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.util.Mth;
 import net.minecraft.world.Difficulty;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.Mob;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 import net.minecraft.world.level.GameType;
+import net.minecraft.world.level.storage.LevelResource;
 import net.minecraft.world.phys.Vec3;
 import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.SubscribeEvent;
@@ -52,18 +70,25 @@ import net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent;
 import net.neoforged.neoforge.client.event.ClientTickEvent;
 import net.neoforged.neoforge.client.event.RenderFrameEvent;
 import net.neoforged.neoforge.event.tick.ServerTickEvent;
+import net.neoforged.neoforge.event.server.ServerStoppingEvent;
 import net.neoforged.neoforge.network.PacketDistributor;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
 
+import javax.sound.sampled.Clip;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.net.SocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
 
 /**
  * 女仆通话动作固定第三人称验收驱动（profile=maid-call-animation）。
@@ -83,26 +108,58 @@ import java.util.Map;
  * 不写成渲染回调捕获；截图仍由真实 {@link RenderFrameEvent.Post} 世界渲染帧取得，
  * 正式源码和旧烟测均不修改。</p>
  *
- * <p>本步只验证基础采样：真实通话进入 LISTENING 后按产品路径静音并由服务端回显确认，
- * 完成语音/视频第三人称截图和真实挂断恢复。伪断线序列已移除，组合项
- * hangup-disconnect-reset 保持 blocked；conflict-recovery、mouth-priority、
- * real-video-framing 同样 blocked 留待后续卡。</p>
+ * <p>本步在原有基础采样上补实际验收证据：一是按女仆 body yaw 计算的真正右前斜侧
+ * 第三人称机位（旧全局 +X/+Z 对面向 -Z 的女仆实际是右后方），镜头光心围绕实际头部高度，
+ * 语音/视频/挂断截图同时记录手机相对耳和脸的诊断值，遮脸或未贴耳只标记画面偏差并保留
+ * 截图；二是真实可见视频页的整帧截图，保留女仆主画面口部/袖口现状、玩家小窗、真实/性能档、
+ * Iris 光影和世界光照状态，不拿第三人称截图替代页内构图，也不改正式外观参数。主手另放
+ * 一件可辨道具：服务端真实装备，等客户端装备同步后取通话前/持机中/挂断后三段实际截图，
+ * 核对同一主手槽在持机时只画手机、挂断后原物品和数量恢复。原四轮通过后再追加独立副手
+ * 盾用例：服务端真实 {@code OFFHAND} 装备，等客户端同步后用同一 transcript 语义通路触发
+ * thinking，核对头表情、口型、副手道具仍在以及左臂/左前臂未被表情改写。</p>
  */
 @EventBusSubscriber(modid = "huhutalk", value = Dist.CLIENT)
 public final class MaidCallAnimationAcceptanceDriver {
     private static final String PROP_PROFILE = "huhutalk.acceptanceProfile";
     private static final String PROP_OUTPUT = "huhutalk.acceptanceOutput";
+    private static final String PROP_WORLD = "huhutalk.voiceBubbleSmokeWorld";
     private static final String PROFILE = "maid-call-animation";
     private static final String NAME = "验收小雨";
     private static final String MODEL_ID = "geckolib:winefox_mini";
 
     private static final List<String> REQUIRED = List.of(
             "voice-ear-pose", "video-front-pose", "mode-switch", "conflict-recovery",
-            "hangup-disconnect-reset", "mouth-priority", "real-video-framing");
-    private static final List<String> BLOCKED = List.of(
-            "conflict-recovery", "mouth-priority", "real-video-framing");
+            "hangup-disconnect-reset", "mouth-priority", "real-video-framing",
+            "tts-visual-smile2", "tts-visual-curious", "tts-visual-look-around",
+            "tts-visual-thinking", "expression-reset", "offhand-thinking-item");
+    private static final List<String> BLOCKED = List.of();
     private static final String BLOCKED_EVIDENCE = "blocked-checks.json";
 
+    // 固定验收用实际右前斜侧第三人称机位：偏移按女仆 body yaw 的右向/正向旋转。
+    private static final double OBLIQUE_SIDE_OFFSET = 2.6D;
+    private static final double OBLIQUE_FORWARD_OFFSET = 1.8D;
+    // 女仆约 1 格高；以包围盒 85% 作为脸/头中心，镜头光心略高于该中心。
+    private static final double HEAD_HEIGHT_FACTOR = 0.85D;
+    private static final double CAMERA_EYE_ABOVE_HEAD_FACTOR = 0.08D;
+    // 贴耳画面偏差判据：只用于标记并保留截图，不改变正式姿势或正式默认机位。
+    private static final double VOICE_AT_EAR_MAX_DISTANCE = 0.80D;
+    private static final double VOICE_AT_EAR_MIN_LATERAL = 0.08D;
+    private static final double VOICE_COVER_FACE_MAX_FRONT = 0.18D;
+    private static final double VOICE_AT_EAR_MAX_VERTICAL = 0.55D;
+    private static final Item DISTINCT_MAIN_HAND_ITEM = Items.DIAMOND_SWORD;
+    private static final Item DISTINCT_OFF_HAND_ITEM = Items.SHIELD;
+    private static final int OFFHAND_SYNC_TIMEOUT_TICKS = 120;
+    private static final int VIDEO_FRAMING_MIN_TICKS = 30;
+    private static final int VIDEO_FRAMING_FEED_WAIT_TICKS = 80;
+
+    private static final List<VoiceExpression.Visual> TTS_VISUALS = List.of(
+            VoiceExpression.Visual.SMILE2,
+            VoiceExpression.Visual.CURIOUS,
+            VoiceExpression.Visual.LOOK_AROUND,
+            VoiceExpression.Visual.THINKING);
+    private static final String TTS_TRANSCRIPT_PREFIX =
+            VoiceConversationSmokeBackend.VISUAL_TRANSCRIPT_PREFIX;
+    private static final int TTS_STEP_TIMEOUT_TICKS = 400;
     private static final long MAX_RUN_NANOS = 300_000_000_000L;
     private static final int CALL_TIMEOUT_TICKS = 250;
     private static final int PHASE_TIMEOUT_TICKS = 180;
@@ -111,6 +168,9 @@ public final class MaidCallAnimationAcceptanceDriver {
     private static final int PHONE_SYNC_TIMEOUT_TICKS = 100;
     // 退出世界后的有限观察窗口：足够看到 LoggingOut、连接关闭与服务端清理，不允许无限等重进。
     private static final int POST_EXIT_WAIT_TICKS = 80;
+    // 重进世界的有限等待：只用于真实 openWorld 后的存档加载和 LoggingIn，不合成重进状态。
+    private static final int REENTRY_OPEN_WAIT_TICKS = 600;
+    private static final int REENTRY_SERVER_SETUP_WAIT_TICKS = 200;
 
     // 与 MaidVideoPose 中公开可见的正式姿势常量一致，用于核对实际骨骼值。
     private static final double VOICE_ARM_X_DEG = 25.0D;
@@ -128,7 +188,9 @@ public final class MaidCallAnimationAcceptanceDriver {
     private static final Map<String, Map<String, Object>> SHOTS = new LinkedHashMap<>();
     private static final List<Map<String, Object>> TRANSITIONS = new ArrayList<>();
     private static final List<Map<String, Object>> ERRORS = new ArrayList<>();
+    private static final List<Map<String, Object>> LOGGING_IN_EVENTS = new ArrayList<>();
     private static final Map<String, Object> SCENE = new LinkedHashMap<>();
+    private static final Map<String, Object> REENTRY = Collections.synchronizedMap(new LinkedHashMap<>());
 
     private static volatile boolean finished;
     private static volatile long startedNanos = -1L;
@@ -150,6 +212,18 @@ public final class MaidCallAnimationAcceptanceDriver {
     private static int originalGuiScale;
     private static int originalFov;
     private static boolean originalHideGui;
+    private static boolean originalRealisticVideo;
+    private static VoiceCallSmokeBackend.LocalTtsFixture localTtsFixture;
+    private static QwenTtsClient localTtsClient;
+    private static byte[] probeMp3;
+    private static String probeHash;
+    private static final List<TtsRound> TTS_ROUNDS = new ArrayList<>();
+    private static int ttsRoundIndex;
+    private static int ttsStep;
+    private static int ttsStepTicks;
+    private static TtsRound ttsRound;
+    private static int ttsMicNoiseCount;
+    private static int ttsLastRecognitionFailures;
 
     private static VoiceCallPage voicePage;
     private static VideoCallPage videoPage;
@@ -172,6 +246,22 @@ public final class MaidCallAnimationAcceptanceDriver {
     private static String redialAfterReentryStatus = "not_attempted";
     private static String redialAfterReentryReason = "same-process re-entry was not observed";
 
+    // 真实断线后的同 JVM 重进：只通过原版 openWorld 打开夹具已绑定的隔离存档。
+    private static boolean reentryOpenRequested;
+    private static boolean reentryOpenIssued;
+    private static volatile boolean reentryOpenFailed;
+    private static int reentryWaitTicks;
+    private static volatile boolean reentryLoggingInObserved;
+    private static long reentryLoggingInAtMs = -1L;
+    private static String originalConnectionIdentity;
+    private static String originalServerIdentity;
+    private static String originalWorldPath;
+    private static UUID originalMaidUuid;
+    private static long originalJvmPid = -1L;
+    private static volatile boolean reentryServerSetupDone;
+    private static volatile String reentryServerSetupError;
+    private static boolean reentryHangupIssued;
+
     private static boolean callMuteRequested;
     private static int callMuteRequests;
     private static long callMuteRequestedAtMs = -1L;
@@ -181,6 +271,26 @@ public final class MaidCallAnimationAcceptanceDriver {
     private static Map<String, Object> voiceProbe;
     private static Map<String, Object> videoProbe;
     private static Map<String, Object> hangupProbe;
+    private static Map<String, Object> videoFramingProbe;
+    private static Map<String, Object> itemBeforeCall;
+    private static Map<String, Object> itemDuringVoice;
+    private static Map<String, Object> itemDuringVideo;
+    private static Map<String, Object> itemAfterHangup;
+    private static boolean clientMainHandSynced;
+
+    // 独立副手道具用例：原四轮通过后，服务端真实装盾，等客户端同步再走同一 thinking 语义通路。
+    private static boolean offHandEquipAttempted;
+    private static boolean offHandClientSynced;
+    private static int offHandSyncTicks;
+    private static TtsRound offHandRound;
+    private static boolean offHandRoundFinished;
+    private static String offHandBlockedReason;
+    private static volatile Map<String, Object> offHandEquipServerAction;
+    private static volatile String offHandEquipDispatchError;
+    private static boolean offHandEquipActionRecorded;
+    private static Map<String, Object> offHandPre;
+    private static Map<String, Object> offHandActive;
+    private static Map<String, Object> offHandAfter;
 
     private static boolean shotPending;
     private static boolean shotDone;
@@ -205,6 +315,19 @@ public final class MaidCallAnimationAcceptanceDriver {
         if (disconnectRequested) {
             recordServerDisconnectState(current);
         }
+        if (disconnectRequested && reentryOpenRequested && !reentryServerSetupDone
+                && !current.getPlayerList().getPlayers().isEmpty()) {
+            try {
+                if (setupReentryServer(current, current.getPlayerList().getPlayers().get(0))) {
+                    reentryServerSetupDone = true;
+                }
+            } catch (Throwable throwable) {
+                reentryServerSetupError = throwable.getClass().getName() + ": "
+                        + throwable.getMessage();
+                error("reentryServerSetup", throwable);
+                reentryServerSetupDone = true;
+            }
+        }
         if (serverSetupDone || current.getPlayerList().getPlayers().isEmpty()) {
             return;
         }
@@ -218,24 +341,80 @@ public final class MaidCallAnimationAcceptanceDriver {
         }
     }
 
+    /** 世界停止时兜底恢复本地 mock/TTS 常量；正式源码不感知这些夹具。 */
+    @SubscribeEvent
+    public static void onServerStopping(ServerStoppingEvent event) {
+        if (!enabled()) {
+            return;
+        }
+        restoreServerAdapters(event.getServer());
+    }
+
     /** 真实客户端登出事件：只记录事件本身和当时状态，不在此处替代产品做任何清理。 */
     @SubscribeEvent
     public static void onClientLoggingOut(ClientPlayerNetworkEvent.LoggingOut event) {
         if (!enabled()) {
             return;
         }
-        loggingOutObserved = true;
-        loggingOutAtMs = elapsedMs();
         Map<String, Object> entry = new LinkedHashMap<>();
         entry.put("event", "ClientPlayerNetworkEvent.LoggingOut");
-        entry.put("atMs", loggingOutAtMs);
+        entry.put("atMs", elapsedMs());
+        entry.put("jvmPid", currentPid());
+        entry.put("connectionIdentity", identity(event.getConnection()));
         entry.put("levelPresentAtEvent", Minecraft.getInstance().level != null);
         entry.put("connectionPresentAtEvent", Minecraft.getInstance().getConnection() != null);
         entry.put("serverCallCountAtEvent", serverCallCount());
         entry.put("note", "the driver does not call VoiceCallClient.onConnectionReset; the real "
                 + "HuhuTalk LoggingOut handler performs the client cleanup");
+        if (!disconnectRequested) {
+            // 原版新建集成服务器时也可能触发 LoggingOut；不能把它当成驱动发起的断线。
+            SCENE.put("preDisconnectLoggingOutEvent", entry);
+            return;
+        }
+        if (loggingOutObserved) {
+            // 原版在新建集成服务器时也可能再次触发 LoggingOut；原始断线事件必须保留。
+            REENTRY.put("additionalLoggingOutEvent", entry);
+            return;
+        }
+        loggingOutObserved = true;
+        loggingOutAtMs = elapsedMs();
         SCENE.put("loggingOutEvent", entry);
         recordTransition("clientLoggingOut");
+    }
+
+    /** 真实客户端登录事件：记录首登和重进时的新连接身份，不修改连接。 */
+    @SubscribeEvent
+    public static void onClientLoggingIn(ClientPlayerNetworkEvent.LoggingIn event) {
+        if (!enabled()) {
+            return;
+        }
+        Map<String, Object> entry = new LinkedHashMap<>();
+        entry.put("event", "ClientPlayerNetworkEvent.LoggingIn");
+        entry.put("atMs", elapsedMs());
+        entry.put("jvmPid", currentPid());
+        entry.put("connectionIdentity", identity(event.getConnection()));
+        entry.put("remoteAddress", remoteAddress(event.getConnection()));
+        entry.put("connectionConnected", event.getConnection() != null
+                && event.getConnection().isConnected());
+        entry.put("playerUuid", event.getPlayer() == null
+                ? null : event.getPlayer().getUUID().toString());
+        entry.put("duringReentry", disconnectRequested);
+        entry.put("phase", phase);
+        LOGGING_IN_EVENTS.add(entry);
+        SCENE.put("loggingInEvents", LOGGING_IN_EVENTS);
+        if (!disconnectRequested) {
+            return;
+        }
+        reentryLoggingInObserved = true;
+        reentryLoggingInAtMs = elapsedMs();
+        String connectionIdentity = identity(event.getConnection());
+        REENTRY.put("loggingInObserved", true);
+        REENTRY.put("loggingInAtMs", reentryLoggingInAtMs);
+        REENTRY.put("newConnectionIdentity", connectionIdentity);
+        REENTRY.put("differentConnectionIdentity", originalConnectionIdentity != null
+                && !originalConnectionIdentity.equals(connectionIdentity));
+        REENTRY.put("newConnectionRemoteAddress", remoteAddress(event.getConnection()));
+        recordTransition("reentryLoggingIn");
     }
 
     @SubscribeEvent
@@ -325,6 +504,11 @@ public final class MaidCallAnimationAcceptanceDriver {
             case 11 -> waitWorldExitCleanup(mc);
             case 12 -> redialAfterReentry(mc);
             case 13 -> finish(mc);
+            case 14 -> waitVideoPageFraming(mc);
+            case 15 -> afterVideoPageFramingShot(mc);
+            case 16 -> waitReentryHangupCleanup(mc);
+            case 20 -> tickTtsRounds(mc);
+            case 21 -> waitOffHandSyncAndRunThinking(mc);
             default -> {
                 errorNote("phase", "unknown phase " + phase);
                 finish(mc);
@@ -336,6 +520,7 @@ public final class MaidCallAnimationAcceptanceDriver {
         originalGuiScale = mc.options.guiScale().get();
         originalFov = mc.options.fov().get();
         originalHideGui = mc.options.hideGui;
+        originalRealisticVideo = HuhuTalkClientSettings.isRealisticVideoCall();
         // hideGui stays off: it also suppresses GUI layers; we only need the phone overlay hidden.
         mc.options.guiScale().set(2);
         mc.options.fov().set(70);
@@ -360,7 +545,26 @@ public final class MaidCallAnimationAcceptanceDriver {
         SCENE.put("profile", PROFILE);
         SCENE.put("maidName", NAME);
         SCENE.put("requestedModelId", MODEL_ID);
-        SCENE.put("controlledCamera", "spectator player behind the maid, fixed yaw/pitch/FOV");
+        SCENE.put("controlledCamera", "spectator player at the maid's actual right-front oblique "
+                + "position computed from body yaw; fixed yaw/pitch/FOV; same actual "
+                + "RenderFrameEvent.Post screenshot path");
+        SCENE.put("cameraOblique", true);
+        SCENE.put("cameraSideOffset", OBLIQUE_SIDE_OFFSET);
+        SCENE.put("cameraForwardOffset", OBLIQUE_FORWARD_OFFSET);
+        SCENE.put("cameraOffsetBasis", "body yaw: forward=[-sin(yaw),cos(yaw)], "
+                + "right=[-forwardZ,forwardX]; camera = maid + right*side + forward*forward");
+        SCENE.put("cameraAngleNote", "third-person actual right-front oblique so the right ear, "
+                + "face and right-hand item/phone are all visible; camera eye is placed at the "
+                + "maid's actual head height (bounding-box based), and the formal maid pose, "
+                + "product default camera, model and appearance parameters are not changed");
+        SCENE.put("distinctMainHandItem",
+                BuiltInRegistries.ITEM.getKey(DISTINCT_MAIN_HAND_ITEM).toString());
+        SCENE.put("offHandItem", BuiltInRegistries.ITEM.getKey(DISTINCT_OFF_HAND_ITEM).toString());
+        SCENE.put("offHandItemCoverage", "separate_case_after_original_tts_rounds");
+        SCENE.put("offHandItemNote", "a distinguishable off-hand item is equipped by the real "
+                + "server after the original four visual rounds, the client sync is awaited, then "
+                + "the same real transcript semantic path triggers thinking and the item must stay "
+                + "in the off-hand while left arm bones remain unwritten");
         SCENE.put("deviceSlotsHeld", leaseOne != null && leaseTwo != null
                 && !leaseOne.isClosed() && !leaseTwo.isClosed());
         SCENE.put("hideGui", originalHideGui);
@@ -414,6 +618,17 @@ public final class MaidCallAnimationAcceptanceDriver {
         SCENE.put("phoneSyncFallbackRequested", phoneSyncFallbackRequested);
         SCENE.put("phoneSyncTicks", phoneSyncTicks);
         SCENE.put("serverPhoneEquipped", serverMaid != null && PhoneHelper.hasPhone(serverMaid));
+        // 主手道具必须由真实服务端装备并等客户端装备同步，后续截图才代表实际手持物。
+        clientMainHandSynced = clientMainHandMatchesServer();
+        SCENE.put("clientMainHandSynced", clientMainHandSynced);
+        if (!clientMainHandSynced && ticks < PHONE_SYNC_TIMEOUT_TICKS) {
+            return;
+        }
+        if (!clientMainHandSynced) {
+            SCENE.put("clientMainHandSyncNote", "server main-hand item was not observed on the "
+                    + "client before the call; conflict-recovery is left blocked rather than "
+                    + "synthesizing a client item");
+        }
         if (ticks < 25) {
             return;
         }
@@ -440,6 +655,16 @@ public final class MaidCallAnimationAcceptanceDriver {
         SCENE.put("fakeCredentialReady", fakeCredentialReady);
         SCENE.put("idleCallActive", VoiceCallClient.isActive());
         SCENE.put("idleStatus", String.valueOf(VoiceCallClient.status()));
+        Map<String, Object> idleCamera = cameraState(mc, clientMaid);
+        SCENE.put("cameraState", idleCamera);
+        SCENE.put("maidBodyYaw", clientMaid.yBodyRot);
+        SCENE.put("maidBbHeight", clientMaid.getBbHeight());
+        SCENE.put("cameraRelativeForwardDot", idleCamera.get("cameraRelativeForwardDot"));
+        SCENE.put("cameraRelativeRightDot", idleCamera.get("cameraRelativeRightDot"));
+        SCENE.put("cameraOnForwardSide", idleCamera.get("cameraOnForwardSide"));
+        SCENE.put("cameraOnRightSide", idleCamera.get("cameraOnRightSide"));
+        itemBeforeCall = captureItemState(mc, "beforeCall", null);
+        SCENE.put("itemBeforeCall", itemBeforeCall);
         recordTransition("idle");
         requestShot("01-idle");
         phase = 2;
@@ -575,6 +800,9 @@ public final class MaidCallAnimationAcceptanceDriver {
         PROBES.put("voice", voiceProbe);
         SCENE.put("voiceProbe", voiceProbe);
         SCENE.put("voiceDisplay", display(mc));
+        SCENE.put("voiceCameraState", cameraState(mc, clientMaid));
+        itemDuringVoice = captureItemState(mc, "duringVoice", voiceProbe);
+        SCENE.put("itemDuringVoice", itemDuringVoice);
         recordTransition("voicePageHidden");
         requestShot("02-voice-ear");
         phase = 5;
@@ -627,9 +855,80 @@ public final class MaidCallAnimationAcceptanceDriver {
         SCENE.put("videoCallId", videoCallId);
         SCENE.put("videoPageActiveVideo", videoPage != null && videoPage.hasActiveVideo());
         SCENE.put("videoDisplay", display(mc));
+        SCENE.put("videoCameraState", cameraState(mc, clientMaid));
+        itemDuringVideo = captureItemState(mc, "duringVideo", videoProbe);
+        SCENE.put("itemDuringVideo", itemDuringVideo);
         recordTransition("videoPageHidden");
         requestShot("03-video-front");
-        phase = 7;
+        // 下一步重新打开真实视频页，单独留取主画面+玩家小窗的页内构图。
+        phase = 14;
+        ticks = 0;
+    }
+
+    /**
+     * 真实可见视频页的固定构图截图：强制真实档（女仆主画面+玩家小窗），
+     * 等两路离屏 feed 实际就绪后从 RenderFrameEvent.Post 取整帧。
+     */
+    private static void waitVideoPageFraming(Minecraft mc) {
+        // 03-video-front 必须先在手机界面隐藏时落盘，才能和页内构图截图区分开。
+        if (!shotDone) {
+            return;
+        }
+        ticks++;
+        if (!(PhoneOverlay.getCurrentPage() instanceof VideoCallPage page
+                && stableId.equals(page.callMaidId()))) {
+            if (ticks > PHASE_TIMEOUT_TICKS) {
+                blockAll("video_framing_page_missing",
+                        "currentPage=" + PhoneOverlay.getCurrentPage());
+                finish(mc);
+            }
+            return;
+        }
+        if (!PhoneOverlay.isVisible()) {
+            PhoneOverlay.toggle();
+            return;
+        }
+        if (!HuhuTalkClientSettings.isRealisticVideoCall()) {
+            HuhuTalkClientSettings.setRealisticVideoCall(true);
+            SCENE.put("framingForcedRealisticVideo", true);
+            recordTransition("videoFramingRealisticForced");
+            return;
+        }
+        if (!uiSettled()) {
+            if (ticks > PHASE_TIMEOUT_TICKS) {
+                blockAll("video_framing_not_settled", "ui did not settle");
+                finish(mc);
+            }
+            return;
+        }
+        if (ticks < VIDEO_FRAMING_MIN_TICKS) {
+            return;
+        }
+        boolean feedsReady = videoFeedsReady();
+        if (!feedsReady && ticks < VIDEO_FRAMING_FEED_WAIT_TICKS) {
+            return;
+        }
+        stabilizeCamera(mc, clientMaid);
+        videoFramingProbe = captureVideoFraming(mc, page, feedsReady);
+        SCENE.put("videoFramingProbe", videoFramingProbe);
+        SCENE.put("videoFramingCameraState", cameraState(mc, clientMaid));
+        recordTransition("videoPageFraming");
+        requestShot("08-video-page-framing");
+        phase = 15;
+        ticks = 0;
+    }
+
+    private static void afterVideoPageFramingShot(Minecraft mc) {
+        if (!shotDone) {
+            return;
+        }
+        ticks++;
+        if (ticks < 3) {
+            return;
+        }
+        recordTransition("videoFramingCaptured");
+        // 视频页仍保持当前通话；后续在可见视频页内验证 TTS 语义、口型和退场复位。
+        phase = 20;
         ticks = 0;
     }
 
@@ -672,6 +971,9 @@ public final class MaidCallAnimationAcceptanceDriver {
         hangupProbe = capturePose(mc, clientMaid, "idle");
         PROBES.put("afterHangup", hangupProbe);
         SCENE.put("hangupProbe", hangupProbe);
+        SCENE.put("hangupCameraState", cameraState(mc, clientMaid));
+        itemAfterHangup = captureItemState(mc, "afterHangup", hangupProbe);
+        SCENE.put("itemAfterHangup", itemAfterHangup);
         requestShot("04-after-hangup");
         phase = 9;
         ticks = 0;
@@ -780,7 +1082,10 @@ public final class MaidCallAnimationAcceptanceDriver {
         before.put("playerPresent", mc.player != null);
         before.put("connectionPresent", mc.getConnection() != null);
         before.put("connectionConnected", connectionConnected(mc));
+        before.put("connectionIdentity", identity(mc.getConnection()));
+        before.put("jvmPid", currentPid());
         before.put("driverCalledOnConnectionReset", false);
+        originalConnectionIdentity = identity(mc.getConnection());
         return before;
     }
 
@@ -838,25 +1143,144 @@ public final class MaidCallAnimationAcceptanceDriver {
         if (ticks < 10) {
             return;
         }
-        if (mc.player != null && mc.level != null && mc.getConnection() != null
-                && !redialAfterReentryAttempted) {
+        if (!disconnectObserved) {
+            if (ticks >= POST_EXIT_WAIT_TICKS) {
+                SCENE.put("sameProcessReentryObserved", false);
+                redialAfterReentryStatus = "unverified";
+                redialAfterReentryReason = "the original real disconnect cleanup was not observed "
+                        + "within " + POST_EXIT_WAIT_TICKS + " ticks; no openWorld was issued and no "
+                        + "manual state was synthesized";
+                REENTRY.put("failureBoundary", "original_disconnect_cleanup");
+                REENTRY.put("failureDetail", redialAfterReentryReason);
+                finalizeDisconnectEvidence();
+                phase = 13;
+                ticks = 0;
+            }
+            return;
+        }
+        if (!reentryOpenRequested) {
+            // 只有原单机连接关闭且原集成服务端确实停止后，才允许打开已知隔离存档。
+            if (!serverStoppedObserved || !connectionClosed || !levelClosed || !playerClosed) {
+                if (ticks >= POST_EXIT_WAIT_TICKS) {
+                    String detail = "openWorld was withheld because the original integrated "
+                            + "connection/server did not close: serverStopped="
+                            + serverStoppedObserved + " connectionClosed=" + connectionClosed
+                            + " levelClosed=" + levelClosed + " playerClosed=" + playerClosed;
+                    failReentry("original_connection_or_server_close", detail);
+                    phase = 13;
+                    ticks = 0;
+                }
+                return;
+            }
+            requestReentryOpen(mc);
+            return;
+        }
+        if (reentryOpenFailed) {
+            failReentry("world_open", "Minecraft.createWorldOpenFlows().openWorld reported a "
+                    + "failure for the known isolated save" + (REENTRY.containsKey("failureDetail")
+                    ? ": " + REENTRY.get("failureDetail") : ""));
+            phase = 13;
+            ticks = 0;
+            return;
+        }
+        boolean newWorld = mc.player != null && mc.level != null && mc.getConnection() != null;
+        if (newWorld && reentryLoggingInObserved) {
             SCENE.put("sameProcessReentryObserved", true);
             redialAfterReentryStatus = "attempting";
-            redialAfterReentryReason = "same-process re-entry observed; a real redial follows";
+            redialAfterReentryReason = "same-process LoggingIn and a new connection were observed "
+                    + "after openWorld; a real redial follows";
             recordTransition("sameProcessReentryObserved");
             phase = 12;
             ticks = 0;
             return;
         }
-        if (ticks >= POST_EXIT_WAIT_TICKS) {
-            SCENE.put("sameProcessReentryObserved", false);
-            redialAfterReentryStatus = "unverified";
-            redialAfterReentryReason = "no same-process re-entry into the isolated world was observed "
-                    + "within " + POST_EXIT_WAIT_TICKS + " ticks after the normal exit; no manual "
-                    + "state was synthesized";
-            finalizeDisconnectEvidence();
+        reentryWaitTicks++;
+        if (reentryWaitTicks > REENTRY_OPEN_WAIT_TICKS) {
+            String detail = "openWorld was issued for the known isolated save, but no new "
+                    + "LoggingIn/new connection/world appeared within " + REENTRY_OPEN_WAIT_TICKS
+                    + " ticks; world=" + (mc.level != null) + " player=" + (mc.player != null)
+                    + " connection=" + (mc.getConnection() != null)
+                    + " loggingIn=" + reentryLoggingInObserved;
+            failReentry("world_reentry_logging_in", detail);
             phase = 13;
             ticks = 0;
+        }
+    }
+
+    /** 记录并发出原版 openWorld；世界名来自夹具绑定存档，且必须仍是原集成服务端加载的路径。 */
+    private static void requestReentryOpen(Minecraft mc) {
+        reentryOpenRequested = true;
+        reentryWaitTicks = 0;
+        REENTRY.put("method", "Minecraft.createWorldOpenFlows().openWorld(worldName, onFail) "
+                + "after the original integrated connection and server closed");
+        REENTRY.put("requestedAtMs", elapsedMs());
+        REENTRY.put("jvmPid", currentPid());
+        REENTRY.put("originalJvmPid", originalJvmPid);
+        REENTRY.put("sameJvm", originalJvmPid > 0L && originalJvmPid == currentPid());
+        Path bound = boundWorldPath();
+        String worldName = bound != null
+                ? bound.getFileName().toString()
+                : (originalWorldPath == null ? null : Path.of(originalWorldPath).getFileName().toString());
+        REENTRY.put("worldName", worldName);
+        if (worldName == null || worldName.isBlank()) {
+            reentryOpenFailed = true;
+            REENTRY.put("openFailed", true);
+            REENTRY.put("failureBoundary", "world_name");
+            REENTRY.put("failureDetail", "no bound isolated save name was available");
+            return;
+        }
+        Path expected;
+        try {
+            expected = mc.getLevelSource().getLevelPath(worldName).toAbsolutePath().normalize();
+        } catch (Throwable throwable) {
+            reentryOpenFailed = true;
+            REENTRY.put("openFailed", true);
+            REENTRY.put("failureBoundary", "world_path");
+            REENTRY.put("failureDetail", throwable.getClass().getName() + ": "
+                    + throwable.getMessage());
+            return;
+        }
+        REENTRY.put("requestedWorldPath", expected.toString());
+        REENTRY.put("originalWorldPath", originalWorldPath);
+        boolean sameWorldPath = originalWorldPath != null && originalWorldPath.equals(expected.toString());
+        REENTRY.put("sameWorldPath", sameWorldPath);
+        if (!sameWorldPath) {
+            reentryOpenFailed = true;
+            REENTRY.put("openFailed", true);
+            REENTRY.put("failureBoundary", "same_world_path");
+            REENTRY.put("failureDetail", "the bound save path does not match the original integrated "
+                    + "server world path; openWorld was not issued to avoid opening a different world");
+            return;
+        }
+        try {
+            mc.createWorldOpenFlows().openWorld(worldName, () -> {
+                reentryOpenFailed = true;
+                REENTRY.put("openFailed", true);
+                REENTRY.put("openFailureAtMs", elapsedMs());
+                REENTRY.put("failureBoundary", "world_open_onFail");
+                REENTRY.put("failureDetail", "openWorld onFail callback for the known isolated save");
+            });
+            reentryOpenIssued = true;
+            REENTRY.put("openIssued", true);
+            recordTransition("reentryOpenWorldIssued");
+        } catch (Throwable throwable) {
+            error("reentryOpenWorld", throwable);
+            reentryOpenFailed = true;
+            REENTRY.put("openFailed", true);
+            REENTRY.put("failureBoundary", "world_open_exception");
+            REENTRY.put("failureDetail", throwable.getClass().getName() + ": "
+                    + throwable.getMessage());
+        }
+    }
+
+    private static Path boundWorldPath() {
+        try {
+            String property = System.getProperty(PROP_WORLD, "");
+            return property == null || property.isBlank()
+                    ? null : Path.of(property).toAbsolutePath().normalize();
+        } catch (Throwable throwable) {
+            error("boundWorldPath", throwable);
+            return null;
         }
     }
 
@@ -865,67 +1289,186 @@ public final class MaidCallAnimationAcceptanceDriver {
         ticks++;
         if (mc.player == null || mc.level == null) {
             if (ticks > PHASE_TIMEOUT_TICKS) {
-                redialAfterReentryStatus = "failed";
-                redialAfterReentryReason =
-                        "same-process re-entry disappeared before the real redial";
-                finalizeDisconnectEvidence();
+                failReentry("reentry_world_disappeared",
+                        "same-process re-entry disappeared before the real redial");
+                phase = 13;
+                ticks = 0;
+            }
+            return;
+        }
+        if (!reentryServerSetupDone) {
+            if (reentryServerSetupError != null) {
+                failReentry("new_server_setup", "the new integrated server failed to reinstall "
+                        + "the isolated voice credential or observe the saved maid: "
+                        + reentryServerSetupError);
+                phase = 13;
+                ticks = 0;
+                return;
+            }
+            if (ticks > REENTRY_SERVER_SETUP_WAIT_TICKS) {
+                failReentry("new_server_setup", "the new integrated server did not finish the "
+                        + "credential-only setup and saved-maid observation within "
+                        + REENTRY_SERVER_SETUP_WAIT_TICKS + " ticks");
                 phase = 13;
                 ticks = 0;
             }
             return;
         }
         if (!redialAfterReentryAttempted) {
-            redialAfterReentryAttempted = true;
             clientMaid = findClientMaid(mc);
+            captureReentryWorldAndMaid(mc);
             if (clientMaid == null) {
-                redialAfterReentryStatus = "failed";
-                redialAfterReentryReason =
-                        "persisted isolated maid with the recorded stableId was not found after re-entry";
-                finalizeDisconnectEvidence();
+                failReentry("saved_maid_not_observed",
+                        "persisted isolated maid with the recorded stableId was not found on the "
+                                + "client after re-entry");
                 phase = 13;
                 ticks = 0;
                 return;
             }
+            if (!reentryIdentityPassed()) {
+                failReentry("saved_world_or_maid_identity", "the re-entered world/maid identity did "
+                        + "not match the original save path, maid UUID and stableId (see reentry "
+                        + "evidence); no real dial was issued");
+                phase = 13;
+                ticks = 0;
+                return;
+            }
+            redialAfterReentryAttempted = true;
             boolean dialed = VoiceCallClient.dial(stableId, NAME);
+            REENTRY.put("dialRequested", dialed);
+            REENTRY.put("dialAtMs", elapsedMs());
             SCENE.put("reentryDialRequested", dialed);
             SCENE.put("reentryDialErrorKey", VoiceCallClient.errorKey());
             if (!dialed) {
-                redialAfterReentryStatus = "failed";
-                redialAfterReentryReason = "real redial after same-process re-entry was rejected: "
-                        + VoiceCallClient.errorKey();
-                finalizeDisconnectEvidence();
+                failReentry("reentry_dial_rejected", "real redial after same-process re-entry was "
+                        + "rejected: " + VoiceCallClient.errorKey());
                 phase = 13;
                 ticks = 0;
+                return;
             }
+            recordTransition("reentryDialRequested");
             return;
         }
         VoiceCallSmokeBackend.CallInfo info = serverCallInfo(mc);
         boolean listening = VoiceCallClient.isActive()
                 && VoiceCallClient.status() == VoiceCallClientState.Status.ACTIVE
                 && VoiceCallClient.phase() == VoiceCallState.Phase.LISTENING
-                && info != null && stableId.equals(info.maidStableId());
+                && info != null && stableId.equals(info.maidStableId())
+                && info.phase() == VoiceCallState.Phase.LISTENING;
         if (listening) {
+            if (!VoiceCallClient.muted()) {
+                VoiceCallClient.mute(true);
+                REENTRY.put("muteRequested", true);
+            }
             redialAfterReentryCallId = info.callId();
-            redialAfterReentryStatus = "verified";
-            redialAfterReentryReason =
-                    "real redial after same-process re-entry reached an active server call";
+            Object beforeCallId = disconnectBefore == null ? null : disconnectBefore.get("callId");
+            String comparedCallId = beforeCallId instanceof String value ? value : null;
+            boolean newCallId = comparedCallId != null
+                    && !comparedCallId.equals(redialAfterReentryCallId);
+            REENTRY.put("beforeDisconnectCallId", comparedCallId);
+            REENTRY.put("redialCallId", redialAfterReentryCallId);
+            REENTRY.put("newCallIdVsBeforeDisconnect", newCallId);
+            REENTRY.put("maidStableIdMatchesServer", stableId.equals(info.maidStableId()));
             SCENE.put("reentryRedialCallId", redialAfterReentryCallId);
-            SCENE.put("reentryRedialNewCallId", videoCallId == null
-                    || !videoCallId.equals(redialAfterReentryCallId));
+            SCENE.put("reentryRedialComparedCallId", comparedCallId);
+            SCENE.put("reentryRedialNewCallId", newCallId);
             recordTransition("reentryRedialListening");
-            finalizeDisconnectEvidence();
-            phase = 13;
+            reentryHangupIssued = true;
+            VoiceCallClient.hangup();
+            SCENE.put("reentryHangupIssued", true);
+            recordTransition("reentryHangupIssued");
+            phase = 16;
             ticks = 0;
             return;
         }
         if (ticks > CALL_TIMEOUT_TICKS) {
-            redialAfterReentryStatus = "failed";
-            redialAfterReentryReason =
-                    "real redial after same-process re-entry did not reach LISTENING";
-            finalizeDisconnectEvidence();
+            failReentry("reentry_dial_listening",
+                    "real redial after same-process re-entry did not reach an active server "
+                            + "LISTENING call: status=" + VoiceCallClient.status()
+                            + " active=" + VoiceCallClient.isActive()
+                            + " server=" + (info == null ? "none" : info.phase())
+                            + " error=" + VoiceCallClient.errorKey());
             phase = 13;
             ticks = 0;
         }
+    }
+
+    /** 记录客户端重进后的世界/女仆身份；服务端身份已在 setupReentryServer 记录。 */
+    private static void captureReentryWorldAndMaid(Minecraft mc) {
+        String clientUuid = clientMaid == null ? null : clientMaid.getUUID().toString();
+        String clientStable = clientMaid instanceof StableIdProvider provider
+                ? provider.getStableId() : null;
+        REENTRY.put("clientMaidUuid", clientUuid);
+        REENTRY.put("clientMaidStableId", clientStable);
+        REENTRY.put("sameClientMaidUuid", originalMaidUuid != null
+                && originalMaidUuid.toString().equals(clientUuid));
+        REENTRY.put("sameClientStableId", stableId != null && stableId.equals(clientStable));
+        REENTRY.put("clientMaidPosition", clientMaid == null ? null : position(clientMaid.position()));
+        REENTRY.put("clientPhonePresent", clientMaid != null && PhoneHelper.hasPhone(clientMaid));
+        REENTRY.put("clientWorldPath", originalWorldPath);
+        REENTRY.put("clientLevelPresent", mc.level != null);
+        REENTRY.put("clientConnectionPresent", mc.getConnection() != null);
+    }
+
+    /** 只有同 JVM、同存档路径、同女仆 UUID/stableId 且新服务端线程已重装凭据才允许重拨。 */
+    private static boolean reentryIdentityPassed() {
+        return Boolean.TRUE.equals(REENTRY.get("sameJvm"))
+                && Boolean.TRUE.equals(REENTRY.get("sameWorldPath"))
+                && Boolean.TRUE.equals(REENTRY.get("sameMaidUuid"))
+                && Boolean.TRUE.equals(REENTRY.get("sameStableId"))
+                && Boolean.TRUE.equals(REENTRY.get("differentServerIdentity"))
+                && Boolean.TRUE.equals(REENTRY.get("serverCredentialReinstalled"));
+    }
+
+    /** 重拨成功后的真实挂断与两端复位，结束新通话链。 */
+    private static void waitReentryHangupCleanup(Minecraft mc) {
+        ticks++;
+        boolean inactive = !VoiceCallClient.isActive();
+        int serverCount = serverCallCount();
+        boolean statusIdle = VoiceCallClient.status() == VoiceCallClientState.Status.IDLE;
+        if ((!inactive || serverCount != 0 || !statusIdle) && ticks < CALL_TIMEOUT_TICKS) {
+            return;
+        }
+        boolean reset = inactive && serverCount == 0 && statusIdle;
+        Map<String, Object> after = new LinkedHashMap<>();
+        after.put("source", "observed after the real VoiceCallClient.hangup on the re-entry call");
+        after.put("atMs", elapsedMs());
+        after.put("hangupIssued", reentryHangupIssued);
+        after.put("clientCallInactive", inactive);
+        after.put("clientStatus", String.valueOf(VoiceCallClient.status()));
+        after.put("clientPhase", VoiceCallClient.phase() == null
+                ? null : VoiceCallClient.phase().name());
+        after.put("clientMuted", VoiceCallClient.muted());
+        after.put("serverCallCount", serverCount);
+        after.put("serverCleanup", serverCount == 0);
+        after.put("serverPlayerCount", serverPlayerCount());
+        after.put("serverRunning", serverRunning());
+        after.put("maidStableId", stableId);
+        after.put("maidUuid", serverMaid == null ? null : serverMaid.getUUID().toString());
+        after.put("reset", reset);
+        REENTRY.put("afterHangup", after);
+        REENTRY.put("afterHangupReset", reset);
+        SCENE.put("reentryAfterHangup", after);
+        SCENE.put("reentryHangupObserved", reset);
+        redialAfterReentryStatus = reset ? "verified" : "failed";
+        redialAfterReentryReason = reset
+                ? "real redial after same-process re-entry reached a new server call ID, then a "
+                + "real hangup returned the client and the new integrated server to reset"
+                : "real redial after same-process re-entry was accepted, but the real hangup did "
+                + "not return both ends to reset within " + CALL_TIMEOUT_TICKS + " ticks";
+        recordTransition("reentryHangupObserved");
+        finalizeDisconnectEvidence();
+        phase = 13;
+        ticks = 0;
+    }
+
+    private static void failReentry(String boundary, String detail) {
+        redialAfterReentryStatus = "failed";
+        redialAfterReentryReason = detail;
+        REENTRY.put("failureBoundary", boundary);
+        REENTRY.put("failureDetail", detail);
+        recordTransition("reentryFailed:" + boundary);
+        finalizeDisconnectEvidence();
     }
 
     private static void recordServerDisconnectState(MinecraftServer current) {
@@ -938,7 +1481,10 @@ public final class MaidCallAnimationAcceptanceDriver {
             snapshot.put("serverPlayerCount", players);
             snapshot.put("serverCallCount", calls);
             snapshot.put("serverRunning", running);
-            SCENE.put("serverDisconnectLastTick", snapshot);
+            // 重进后新服务端仍会 tick；保留原服务端断线清理的最后一帧，不覆盖旧证据。
+            if (!reentryOpenRequested || !disconnectObserved) {
+                SCENE.put("serverDisconnectLastTick", snapshot);
+            }
             if (!running) {
                 serverStoppedObserved = true;
             }
@@ -990,19 +1536,44 @@ public final class MaidCallAnimationAcceptanceDriver {
             serverStoppedObserved = true;
         }
         Minecraft mc = Minecraft.getInstance();
-        disconnectAfter = disconnectAfterEvidence(mc, serverCallCount(), serverPlayerCount(),
-                serverRunning);
+        // 原断线清理快照必须保留：重进后新服务端/新玩家会让当前状态看起来不再是“已清理”。
+        if (disconnectAfter == null) {
+            disconnectAfter = disconnectAfterEvidence(mc, serverCallCount(), serverPlayerCount(),
+                    serverRunning);
+        }
         SCENE.put("disconnectAfter", disconnectAfter);
         SCENE.put("sameProcessReentryObserved", redialAfterReentryAttempted
                 || Boolean.TRUE.equals(SCENE.get("sameProcessReentryObserved")));
         SCENE.put("reentryRedialStatus", redialAfterReentryStatus);
         SCENE.put("reentryRedialCallId", redialAfterReentryCallId);
         SCENE.put("reentryRedialReason", redialAfterReentryReason);
+        boolean reentryPassed = reentryEvidencePassed();
+        SCENE.put("reentry", REENTRY);
+        SCENE.put("reentryPassed", reentryPassed);
+        SCENE.put("reentryCheckStatus", reentryPassed ? "passed"
+                : (reentryOpenRequested ? "failed" : "blocked"));
+        SCENE.put("reentryFailureBoundary", REENTRY.get("failureBoundary"));
+        SCENE.put("reentryFailureDetail", REENTRY.get("failureDetail"));
         boolean passed = disconnectEvidencePassed();
         SCENE.put("disconnectCheckStatus",
                 passed ? "passed" : (disconnectRequested ? "failed" : "blocked"));
         SCENE.put("disconnectNotRunReason", passed ? null : disconnectFailureReason());
         recordTransition("disconnectFinalized");
+    }
+
+    private static boolean reentryEvidencePassed() {
+        return Boolean.TRUE.equals(REENTRY.get("openIssued"))
+                && Boolean.TRUE.equals(REENTRY.get("loggingInObserved"))
+                && Boolean.TRUE.equals(REENTRY.get("differentConnectionIdentity"))
+                && Boolean.TRUE.equals(REENTRY.get("sameJvm"))
+                && Boolean.TRUE.equals(REENTRY.get("sameWorldPath"))
+                && Boolean.TRUE.equals(REENTRY.get("sameMaidUuid"))
+                && Boolean.TRUE.equals(REENTRY.get("sameStableId"))
+                && Boolean.TRUE.equals(REENTRY.get("serverCredentialReinstalled"))
+                && Boolean.TRUE.equals(REENTRY.get("dialRequested"))
+                && Boolean.TRUE.equals(REENTRY.get("newCallIdVsBeforeDisconnect"))
+                && Boolean.TRUE.equals(REENTRY.get("afterHangupReset"))
+                && "verified".equals(redialAfterReentryStatus);
     }
 
     private static boolean disconnectEvidencePassed() {
@@ -1051,6 +1622,7 @@ public final class MaidCallAnimationAcceptanceDriver {
     private static void setupServer(MinecraftServer current, ServerPlayer player) {
         VoiceCallSmokeBackend.installFakeCredentials();
         fakeCredentialReady = VoiceCallSmokeBackend.trueCheck("fakeCredentialInjected");
+        startLocalTtsAdapters(current);
         ServerLevel level = player.serverLevel();
         level.setDayTime(6000L);
         level.setWeatherParameters(6000, 0, false, false);
@@ -1075,6 +1647,8 @@ public final class MaidCallAnimationAcceptanceDriver {
         // 真实配饰槽必须在 addFreshEntity 之前写入：TLM 在开始追踪时用
         // MaidTrackEvent 全量同步 getSyncClientBauble，晚写会赶不上这次快照。
         maid.getMaidBauble().setStackInSlot(0, new ItemStack(HuhuTalkItems.PHONE_SMART.get()));
+        // 真实服务端主手装备：同一女仆、同一库存条目，用于验证持机时只画手机、挂断后恢复。
+        maid.setItemSlot(EquipmentSlot.MAINHAND, new ItemStack(DISTINCT_MAIN_HAND_ITEM));
         level.addFreshEntity(maid);
         maid.setYRot(180.0F);
         maid.setYHeadRot(180.0F);
@@ -1086,6 +1660,20 @@ public final class MaidCallAnimationAcceptanceDriver {
         if (stableId == null || stableId.isBlank()) {
             throw new IllegalStateException("isolated maid stableId is blank");
         }
+        originalMaidUuid = maid.getUUID();
+        originalServerIdentity = identity(current);
+        originalWorldPath = current.getWorldPath(LevelResource.ROOT)
+                .toAbsolutePath().normalize().toString();
+        originalJvmPid = currentPid();
+        SCENE.put("originalMaidEntityUuid", originalMaidUuid.toString());
+        SCENE.put("originalServerIdentity", originalServerIdentity);
+        SCENE.put("originalWorldPath", originalWorldPath);
+        SCENE.put("jvmPid", originalJvmPid);
+        VoiceConversationSmokeBackend.installMockLlm(current, maid, player, stableId);
+        SCENE.put("mockLlmInstalled", VoiceConversationSmokeBackend.llmInstalled());
+        SCENE.put("localTtsInjected", VoiceCallSmokeBackend.localTtsInjected());
+        SCENE.put("probeMp3Bytes", probeMp3 == null ? 0 : probeMp3.length);
+        SCENE.put("probeMp3Sha256", probeHash);
 
         String dimension = level.dimension().location().toString();
         MaidContactBook.get(current).markOnline(stableId, NAME, dimension,
@@ -1107,6 +1695,125 @@ public final class MaidCallAnimationAcceptanceDriver {
         player.setXRot(10.0F);
         player.setYHeadRot(0.0F);
         player.setDeltaMovement(Vec3.ZERO);
+    }
+
+    /**
+     * 新集成服务器的最小装配：只重装隔离假语音凭据，并只读观察存档里原有的女仆。
+     *
+     * <p>不创建女仆、不改 UUID/stableId、不调用正式登录逻辑，也不接管 TTS 或正式网络。</p>
+     */
+    private static boolean setupReentryServer(MinecraftServer current, ServerPlayer player) {
+        VoiceCallSmokeBackend.installFakeCredentials();
+        fakeCredentialReady = VoiceCallSmokeBackend.trueCheck("fakeCredentialInjected");
+        boolean credentials = fakeCredentialReady
+                && VoiceCallSmokeBackend.fakeCredentialInjected();
+        String serverWorldPath = current.getWorldPath(LevelResource.ROOT)
+                .toAbsolutePath().normalize().toString();
+        String serverIdentity = identity(current);
+        REENTRY.put("newServerIdentity", serverIdentity);
+        REENTRY.put("originalServerIdentity", originalServerIdentity);
+        REENTRY.put("differentServerIdentity", originalServerIdentity != null
+                && !originalServerIdentity.equals(serverIdentity));
+        REENTRY.put("newServerWorldPath", serverWorldPath);
+        REENTRY.put("originalWorldPath", originalWorldPath);
+        REENTRY.put("sameWorldPath", originalWorldPath != null
+                && originalWorldPath.equals(serverWorldPath));
+        REENTRY.put("newServerLevelName", current.getWorldData().getLevelName());
+        REENTRY.put("jvmPid", currentPid());
+        REENTRY.put("originalJvmPid", originalJvmPid);
+        REENTRY.put("sameJvm", originalJvmPid > 0L && originalJvmPid == currentPid());
+        REENTRY.put("serverCredentialReinstalled", credentials);
+
+        EntityMaid savedMaid = null;
+        for (ServerLevel level : current.getAllLevels()) {
+            if (originalMaidUuid != null) {
+                Entity entity = level.getEntity(originalMaidUuid);
+                if (entity instanceof EntityMaid maid) {
+                    savedMaid = maid;
+                    break;
+                }
+            }
+            for (Entity entity : level.getAllEntities()) {
+                if (entity instanceof EntityMaid maid && maid instanceof StableIdProvider provider
+                        && stableId != null && stableId.equals(provider.getStableId())) {
+                    savedMaid = maid;
+                    break;
+                }
+            }
+            if (savedMaid != null) {
+                break;
+            }
+        }
+        REENTRY.put("savedMaidFound", savedMaid != null);
+        if (savedMaid == null) {
+            // 玩家刚登录时实体表可能还没装好；由有界客户端等待继续重试，不在这里伪造女仆。
+            return false;
+        }
+        serverMaid = savedMaid;
+        String savedStableId = savedMaid instanceof StableIdProvider provider
+                ? provider.getStableId() : null;
+        REENTRY.put("savedMaidUuid", savedMaid.getUUID().toString());
+        REENTRY.put("savedMaidStableId", savedStableId);
+        REENTRY.put("sameMaidUuid", originalMaidUuid != null
+                && originalMaidUuid.equals(savedMaid.getUUID()));
+        REENTRY.put("sameStableId", stableId != null && stableId.equals(savedStableId));
+        REENTRY.put("savedMaidPhonePresent", PhoneHelper.hasPhone(savedMaid));
+        REENTRY.put("savedMaidPosition", position(savedMaid.position()));
+        REENTRY.put("note", "the new integrated server only reinstalls the isolated fake voice "
+                + "credential and observes the saved maid; no maid is created and no UUID/stableId "
+                + "is reassigned");
+        return true;
+    }
+
+    /** 从输出目录或同批 voice-v1-cloud-probe 读取既有 probe.mp3，并启动 127.0.0.1 TTS。 */
+    private static void startLocalTtsAdapters(MinecraftServer server) {
+        try {
+            Path path = probePath();
+            if (path == null || !Files.isRegularFile(path)) {
+                throw new IllegalStateException("probe.mp3 missing");
+            }
+            probeMp3 = Files.readAllBytes(path);
+            probeHash = VoiceUploadProtocol.sha256Hex(probeMp3);
+            localTtsFixture = VoiceCallSmokeBackend.startLocalTtsFixture(probeMp3);
+            localTtsClient = VoiceCallSmokeBackend.newLoopbackTtsClient(localTtsFixture);
+            VoiceCallSmokeBackend.installLocalTts(server, localTtsClient);
+        } catch (Throwable throwable) {
+            error("startLocalTtsAdapters", throwable);
+            throw new IllegalStateException("local TTS fixture preparation failed", throwable);
+        }
+    }
+
+    private static Path probePath() {
+        Path direct = outputDirectory().resolve("probe.mp3");
+        if (Files.isRegularFile(direct)) {
+            return direct;
+        }
+        Path parent = outputDirectory().getParent();
+        Path fallback = parent == null ? null
+                : parent.resolve("voice-v1-cloud-probe").resolve("probe.mp3");
+        return fallback != null && Files.isRegularFile(fallback) ? fallback : direct;
+    }
+
+    /** 恢复服务端本地适配器；重复调用幂等。 */
+    private static void restoreServerAdapters(MinecraftServer current) {
+        if (current == null) {
+            return;
+        }
+        try {
+            VoiceConversationSmokeBackend.restoreMockLlm(current);
+        } catch (Throwable throwable) {
+            error("restoreMockLlm", throwable);
+        }
+        try {
+            VoiceCallSmokeBackend.restoreLocalTts(current);
+        } catch (Throwable throwable) {
+            error("restoreLocalTts", throwable);
+        }
+        try {
+            VoiceCallSmokeBackend.restoreFakeCredentials();
+        } catch (Throwable throwable) {
+            error("restoreFakeCredentials", throwable);
+        }
     }
 
     /**
@@ -1191,18 +1898,44 @@ public final class MaidCallAnimationAcceptanceDriver {
         }
     }
 
+    /**
+     * 按女仆 body yaw 取实际右前斜侧第三人称机位，并把镜头光心放在实际头部高度。
+     *
+     * <p>旧实现固定使用全局 +X/+Z，而女仆朝向 -Z 时 +Z 是背后，实际得到右后方机位；
+     * 这里改用 body yaw 的水平正向 {@code [-sin,cos]} 与右向 {@code [-forwardZ,forwardX]}，
+     * 相对当前女仆取景。只改调试驱动的观察机位；女仆朝向、动画角度、模型和正式默认
+     * 画质/相机都不改。</p>
+     */
     private static void stabilizeCamera(Minecraft mc, EntityMaid maid) {
         if (mc.player == null || maid == null) {
             return;
         }
-        Vec3 target = new Vec3(maid.getX(), maid.getY(), maid.getZ() - 3.0D);
-        if (mc.player.position().distanceToSqr(target) > 0.0025D) {
-            mc.player.setPos(target.x, target.y, target.z);
-            mc.player.setDeltaMovement(Vec3.ZERO);
-        }
-        mc.player.setYRot(0.0F);
-        mc.player.setXRot(10.0F);
-        mc.player.setYHeadRot(0.0F);
+        double bodyYawRad = Math.toRadians(maid.yBodyRot);
+        double forwardX = -Math.sin(bodyYawRad);
+        double forwardZ = Math.cos(bodyYawRad);
+        double rightX = -forwardZ;
+        double rightZ = forwardX;
+        double cameraX = maid.getX() + rightX * OBLIQUE_SIDE_OFFSET
+                + forwardX * OBLIQUE_FORWARD_OFFSET;
+        double cameraZ = maid.getZ() + rightZ * OBLIQUE_SIDE_OFFSET
+                + forwardZ * OBLIQUE_FORWARD_OFFSET;
+        // 镜头光心围绕实际头部高度：以女仆包围盒高度估算脸/头中心，再略高一点。
+        double headY = maid.getY() + maid.getBbHeight() * HEAD_HEIGHT_FACTOR;
+        double eyeY = headY + Math.max(0.05D,
+                maid.getBbHeight() * CAMERA_EYE_ABOVE_HEAD_FACTOR);
+        // 本地观察玩家是相机实体，其眼高决定实际镜头 Y；允许其脚部位置低于地面。
+        double cameraY = eyeY - mc.player.getEyeHeight();
+        mc.player.setPos(cameraX, cameraY, cameraZ);
+        mc.player.setDeltaMovement(Vec3.ZERO);
+        double dx = maid.getX() - cameraX;
+        double dz = maid.getZ() - cameraZ;
+        double horizontal = Math.sqrt(dx * dx + dz * dz);
+        float yaw = (float) (Mth.atan2(-dx, dz) * (180.0D / Math.PI));
+        double targetY = headY;
+        float pitch = (float) (-Mth.atan2(targetY - eyeY, horizontal) * (180.0D / Math.PI));
+        mc.player.setYRot(yaw);
+        mc.player.setXRot(pitch);
+        mc.player.setYHeadRot(yaw);
         if (mc.getCameraEntity() != mc.player) {
             mc.setCameraEntity(mc.player);
         }
@@ -1304,10 +2037,70 @@ public final class MaidCallAnimationAcceptanceDriver {
         probe.put("actualServerPhase", actualInfo == null ? null : String.valueOf(actualInfo.phase()));
         probe.put("actualServerMuted", actualInfo != null && actualInfo.muted());
         probe.put("actualCallEvidence", "client VoiceCallClient state + server VoiceCallSmokeBackend STATE");
+        VoiceExpression.Visual expression = VoiceCallClient.currentExpression();
+        probe.put("expression", expression == null ? null : expression.wireName());
+        probe.put("expressionVisible", expression != null);
+        Optional<LipSyncController.MouthPose> lipPose = MaidLipSyncManager.poseIfPresent(stableId);
+        probe.put("lipSyncSourcePresent", lipPose.isPresent());
+        probe.put("mouthPose", lipPose.map(Enum::name).orElse("NONE"));
+        MouthPoseSelector.Selection<AnimatedGeoBone> mouthSelection = lipPose
+                .map(pose -> MouthPoseSelector.selectForModel(model.bones(), pose,
+                        maid.getModelId()))
+                .orElse(null);
+        AnimatedGeoBone mouthBone = mouthSelection == null
+                ? null : mouthSelection.target().bone();
+        probe.put("mouthBone", mouthBone == null ? null : mouthSelection.target().boneName());
+        probe.put("mouthBoneFallback", mouthSelection != null && mouthSelection.fallback());
+        probe.put("mouthBoneSelectionSource", "MouthPoseSelector.selectForModel(modelId) "
+                + "matches the video offscreen pass; actual frames are the separate "
+                + "video-page screenshots");
+        boolean mouthHiddenBefore = mouthBone != null && mouthBone.isHidden();
+        boolean mouthCubesHiddenBefore = mouthBone != null && mouthBone.cubesAreHidden();
+        float mouthScaleBefore = mouthBone == null ? 0.0F : mouthBone.getScaleY();
         try (MaidMouthRenderer.Scope ignored = MaidMouthRenderer.openScope()) {
             MaidMouthRenderer.applyGecko(maid, model);
             MaidVideoPose.applyGecko(maid, model);
+            boolean hiddenBefore = mouthBone != null && mouthBone.isHidden();
+            boolean cubesHiddenBefore = mouthBone != null && mouthBone.cubesAreHidden();
+            float scaleBefore = mouthBone == null ? 0.0F : mouthBone.getScaleY();
+            probe.put("mouthBoneHiddenBeforeExpression", hiddenBefore);
+            probe.put("mouthBoneCubesHiddenBeforeExpression", cubesHiddenBefore);
+            probe.put("mouthBoneScaleYBeforeExpression", mouthBone == null ? null : scaleBefore);
+            AnimatedGeoBone leftArmBone = model.bones().get("LeftArm");
+            AnimatedGeoBone leftForeArmBone = model.bones().get("LeftForeArm");
+            List<Float> leftArmBeforeExpression = boneRotation(leftArmBone);
+            List<Float> leftForeArmBeforeExpression = boneRotation(leftForeArmBone);
             MaidCallExpression.applyGecko(maid, model);
+            List<Float> leftArmAfterExpression = boneRotation(leftArmBone);
+            List<Float> leftForeArmAfterExpression = boneRotation(leftForeArmBone);
+            probe.put("leftArmRotationBeforeExpression", leftArmBeforeExpression);
+            probe.put("leftArmRotationAfterExpression", leftArmAfterExpression);
+            probe.put("leftArmUnchangedByExpression",
+                    sameBoneRotation(leftArmBeforeExpression, leftArmAfterExpression));
+            probe.put("leftForeArmRotationBeforeExpression", leftForeArmBeforeExpression);
+            probe.put("leftForeArmRotationAfterExpression", leftForeArmAfterExpression);
+            probe.put("leftForeArmUnchangedByExpression",
+                    sameBoneRotation(leftForeArmBeforeExpression, leftForeArmAfterExpression));
+
+            if (mouthBone != null) {
+                boolean hiddenAfter = mouthBone.isHidden();
+                boolean cubesHiddenAfter = mouthBone.cubesAreHidden();
+                float scaleAfter = mouthBone.getScaleY();
+                probe.put("mouthBoneHiddenAfterExpression", hiddenAfter);
+                probe.put("mouthBoneCubesHiddenAfterExpression", cubesHiddenAfter);
+                probe.put("mouthBoneScaleYAfterExpression", scaleAfter);
+                probe.put("mouthBoneUnchangedByExpression",
+                        hiddenBefore == hiddenAfter
+                                && cubesHiddenBefore == cubesHiddenAfter
+                                && Float.compare(scaleBefore, scaleAfter) == 0);
+            } else {
+                probe.put("mouthBoneUnchangedByExpression", false);
+            }
+            putRotation(probe, "head", firstBone(model.bones(), "Head", "MHead", "AllHead"));
+            putRotation(probe, "leftArm", model.bones().get("LeftArm"));
+            putRotation(probe, "leftForeArm", model.bones().get("LeftForeArm"));
+            probe.put("rightEyelidScaleY", boneScaleY(model.bones().get("RightEyelid")));
+            probe.put("leftEyelidScaleY", boneScaleY(model.bones().get("LeftEyelid")));
 
             probe.put("phoneInUse", PhoneInHandLayer.isUsingPhone(maid, model));
             putRotation(probe, "rightArm", model.bones().get("RightArm"));
@@ -1338,20 +2131,81 @@ public final class MaidCallAnimationAcceptanceDriver {
                 float dz = hand.z - head.z;
                 float distance = (float) Math.sqrt(dx * dx + dy * dy + dz * dz);
                 float frontDot = dx * faceFront.x + dy * faceFront.y + dz * faceFront.z;
+                Vector3f sideAxis = new Vector3f(faceFront)
+                        .cross(new Vector3f(0.0F, 1.0F, 0.0F));
+                if (sideAxis.lengthSquared() > 1.0E-6F) {
+                    sideAxis.normalize();
+                }
+                float sideDot = dx * sideAxis.x + dy * sideAxis.y + dz * sideAxis.z;
                 probe.put("handRelative", vector(hand));
                 probe.put("headRelative", vector(head));
                 probe.put("faceFront", vector(faceFront));
                 probe.put("handHeadDistance", distance);
                 probe.put("handInFrontOfFace", frontDot);
+                probe.put("handSideOffset", sideDot);
+                probe.put("handFrontOffset", frontDot);
+                probe.put("handVerticalOffset", dy);
+                probe.put("phonePlacementMetricSource",
+                        "recomputed hand/head locator matrices; front/side/vertical are in blocks "
+                                + "relative to the lifted face center, same head lift as MaidVideoCamera");
+                if ("voice".equals(expected)) {
+                    List<String> deviations = voiceVisualDeviationReasons(probe);
+                    probe.put("voiceVisualDeviation", !deviations.isEmpty());
+                    probe.put("voiceVisualDeviationReasons", deviations);
+                    probe.put("voiceVisualDeviationThresholds", Map.of(
+                            "maxDistance", VOICE_AT_EAR_MAX_DISTANCE,
+                            "minAbsLateral", VOICE_AT_EAR_MIN_LATERAL,
+                            "maxFront", VOICE_COVER_FACE_MAX_FRONT,
+                            "maxAbsVertical", VOICE_AT_EAR_MAX_VERTICAL));
+                    probe.put("voiceVisualDeviationNote",
+                            "actual oblique screenshot is retained in all cases; this flag only "
+                                    + "marks a phone-over-face or not-at-ear layout for visual review");
+                }
             }
         } catch (Throwable throwable) {
             error("capturePose", throwable);
             probe.put("error", throwable.getClass().getName() + ": " + throwable.getMessage());
         }
+        probe.put("mouthBoneRestoredAfterScope", mouthBone != null
+                && mouthHiddenBefore == mouthBone.isHidden()
+                && mouthCubesHiddenBefore == mouthBone.cubesAreHidden()
+                && Float.compare(mouthScaleBefore, mouthBone.getScaleY()) == 0);
         probe.put("voiceRotationsMatch", matchesVoice(probe));
         probe.put("videoRotationsMatch", matchesVideo(probe));
         probe.put("rotationMatchSource", "recomputed-diagnostic");
         return probe;
+    }
+
+    private static AnimatedGeoBone firstBone(Map<String, AnimatedGeoBone> bones,
+                                              String... names) {
+        for (String name : names) {
+            AnimatedGeoBone bone = bones.get(name);
+            if (bone != null) {
+                return bone;
+            }
+        }
+        return null;
+    }
+
+    private static Float boneScaleY(AnimatedGeoBone bone) {
+        return bone == null ? null : bone.getScaleY();
+    }
+
+    private static List<Float> boneRotation(AnimatedGeoBone bone) {
+        return bone == null ? null
+                : List.of(bone.getRotationX(), bone.getRotationY(), bone.getRotationZ());
+    }
+
+    private static boolean sameBoneRotation(List<Float> first, List<Float> second) {
+        if (first == null || second == null || first.size() != second.size()) {
+            return false;
+        }
+        for (int index = 0; index < first.size(); index++) {
+            if (Math.abs(first.get(index) - second.get(index)) > ROTATION_EPSILON) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static void putRotation(Map<String, Object> probe, String prefix, AnimatedGeoBone bone) {
@@ -1366,6 +2220,21 @@ public final class MaidCallAnimationAcceptanceDriver {
         probe.put(prefix + "XDeg", Math.toDegrees(bone.getRotationX()));
         probe.put(prefix + "YDeg", Math.toDegrees(bone.getRotationY()));
         probe.put(prefix + "ZDeg", Math.toDegrees(bone.getRotationZ()));
+    }
+
+    private static Map<String, Object> rotationOf(Map<String, Object> probe, String prefix) {
+        if (probe == null) {
+            return null;
+        }
+        Map<String, Object> rotation = new LinkedHashMap<>();
+        rotation.put("present", probe.get(prefix + "Present"));
+        rotation.put("xRad", probe.get(prefix + "XRad"));
+        rotation.put("yRad", probe.get(prefix + "YRad"));
+        rotation.put("zRad", probe.get(prefix + "ZRad"));
+        rotation.put("xDeg", probe.get(prefix + "XDeg"));
+        rotation.put("yDeg", probe.get(prefix + "YDeg"));
+        rotation.put("zDeg", probe.get(prefix + "ZDeg"));
+        return rotation;
     }
 
     private static boolean matchesVoice(Map<String, Object> probe) {
@@ -1392,6 +2261,1235 @@ public final class MaidCallAnimationAcceptanceDriver {
 
     private static List<Float> vector(Vector3f value) {
         return List.of(value.x, value.y, value.z);
+    }
+
+    /** 仅用于标记实际截图里的贴耳/遮脸偏差；不改变正式姿势或检查判定阈值来源。 */
+    private static List<String> voiceVisualDeviationReasons(Map<String, Object> probe) {
+        double distance = number(probe, "handHeadDistance");
+        double lateral = number(probe, "handSideOffset");
+        double front = number(probe, "handFrontOffset");
+        double vertical = number(probe, "handVerticalOffset");
+        if (!Double.isFinite(distance) || !Double.isFinite(lateral)
+                || !Double.isFinite(front) || !Double.isFinite(vertical)) {
+            return List.of("hand_face_metrics_missing");
+        }
+        List<String> reasons = new ArrayList<>();
+        if (distance > VOICE_AT_EAR_MAX_DISTANCE) {
+            reasons.add("phone_not_at_ear:distance=" + distance);
+        }
+        if (Math.abs(lateral) < VOICE_AT_EAR_MIN_LATERAL) {
+            reasons.add("phone_not_lateral_to_face:lateral=" + lateral);
+        }
+        if (front > VOICE_COVER_FACE_MAX_FRONT) {
+            reasons.add("phone_covers_face:front=" + front);
+        }
+        if (Math.abs(vertical) > VOICE_AT_EAR_MAX_VERTICAL) {
+            reasons.add("phone_not_at_ear_height:vertical=" + vertical);
+        }
+        return reasons;
+    }
+
+    // ------------------------------------------------------------------
+    // 主手道具 / 真实视频页 / 机位与环境证据
+    // ------------------------------------------------------------------
+
+    private static Map<String, Object> captureItemState(Minecraft mc, String label,
+                                                        Map<String, Object> poseProbe) {
+        Map<String, Object> state = new LinkedHashMap<>();
+        ItemStack clientStack = mainHandStackOf(clientMaid);
+        ItemStack serverStack = mainHandStackOf(serverMaid);
+        state.put("label", label);
+        state.put("atMs", elapsedMs());
+        state.put("clientMaidPresent", clientMaid != null);
+        state.put("serverMaidPresent", serverMaid != null);
+        state.put("clientMainHand", stackInfo(clientStack));
+        state.put("serverMainHand", stackInfo(serverStack));
+        state.put("clientMatchesServer", sameStack(clientStack, serverStack));
+        state.put("clientMatchesDistinctItem", clientStack.is(DISTINCT_MAIN_HAND_ITEM));
+        state.put("clientMainHandNonEmpty", !clientStack.isEmpty());
+        state.put("clientPhonePresent", clientMaid != null && PhoneHelper.hasPhone(clientMaid));
+        Object posePhone = poseProbe == null ? null : poseProbe.get("phoneInUse");
+        boolean phoneInUse = posePhone instanceof Boolean value ? value : phoneInUseNow(mc);
+        state.put("phoneInUse", phoneInUse);
+        state.put("phoneInUseSource", poseProbe == null
+                ? "PhoneInHandLayer.isUsingPhone on the current client model"
+                : "same actual pose probe used for this screenshot phase");
+        state.put("heldItemSuppressedForPhone", phoneInUse && !clientStack.isEmpty());
+        state.put("heldItemRenderPolicy", "GeckoLayerMaidHeldMixin cancels RIGHT renderArmWithItem "
+                + "when PhoneInHandLayer.isUsingPhone(entity, model) is true; the identical stack "
+                + "stays in the real equipment slot");
+        state.put("cameraOblique", true);
+        state.put("cameraState", cameraState(mc, clientMaid));
+        return state;
+    }
+
+    private static boolean clientMainHandMatchesServer() {
+        if (clientMaid == null || serverMaid == null) {
+            return false;
+        }
+        return sameStack(mainHandStackOf(clientMaid), mainHandStackOf(serverMaid));
+    }
+
+    /**
+     * 独立副手用例的阶段快照：真实客户端/服务端副手槽、实际姿势复算中的左臂骨骼，
+     * 用于确认 thinking 期间道具仍在副手且左臂/左前臂未被空手捂嘴动作改写。
+     */
+    private static Map<String, Object> captureOffHandState(Minecraft mc, String label,
+                                                           Map<String, Object> poseProbe) {
+        Map<String, Object> state = new LinkedHashMap<>();
+        ItemStack clientStack = offHandStackOf(clientMaid);
+        ItemStack serverStack = offHandStackOf(serverMaid);
+        state.put("label", label);
+        state.put("atMs", elapsedMs());
+        state.put("clientMaidPresent", clientMaid != null);
+        state.put("serverMaidPresent", serverMaid != null);
+        state.put("clientOffHand", stackInfo(clientStack));
+        state.put("serverOffHand", stackInfo(serverStack));
+        state.put("clientMatchesServer", sameStack(clientStack, serverStack));
+        state.put("clientMatchesDistinctItem", clientStack.is(DISTINCT_OFF_HAND_ITEM));
+        state.put("clientOffHandNonEmpty", !clientStack.isEmpty());
+        state.put("poseProbeAvailable", poseProbe != null);
+        if (poseProbe != null) {
+            state.put("expression", poseProbe.get("expression"));
+            state.put("mouthPose", poseProbe.get("mouthPose"));
+            state.put("mouthBone", poseProbe.get("mouthBone"));
+            state.put("phoneInUse", poseProbe.get("phoneInUse"));
+            state.put("leftArmUnchangedByExpression",
+                    poseProbe.get("leftArmUnchangedByExpression"));
+            state.put("leftForeArmUnchangedByExpression",
+                    poseProbe.get("leftForeArmUnchangedByExpression"));
+            state.put("leftArmRotationBeforeExpression",
+                    poseProbe.get("leftArmRotationBeforeExpression"));
+            state.put("leftArmRotationAfterExpression",
+                    poseProbe.get("leftArmRotationAfterExpression"));
+            state.put("leftForeArmRotationBeforeExpression",
+                    poseProbe.get("leftForeArmRotationBeforeExpression"));
+            state.put("leftForeArmRotationAfterExpression",
+                    poseProbe.get("leftForeArmRotationAfterExpression"));
+            for (String prefix : List.of("leftArm", "leftForeArm")) {
+                state.put(prefix + "Present", poseProbe.get(prefix + "Present"));
+                state.put(prefix + "XRad", poseProbe.get(prefix + "XRad"));
+                state.put(prefix + "YRad", poseProbe.get(prefix + "YRad"));
+                state.put(prefix + "ZRad", poseProbe.get(prefix + "ZRad"));
+                state.put(prefix + "XDeg", poseProbe.get(prefix + "XDeg"));
+                state.put(prefix + "YDeg", poseProbe.get(prefix + "YDeg"));
+                state.put(prefix + "ZDeg", poseProbe.get(prefix + "ZDeg"));
+            }
+        }
+        state.put("cameraState", cameraState(mc, clientMaid));
+        return state;
+    }
+
+    private static boolean offHandItemOk(Map<String, Object> state) {
+        return state != null
+                && Boolean.TRUE.equals(state.get("clientMatchesServer"))
+                && Boolean.TRUE.equals(state.get("clientMatchesDistinctItem"))
+                && Boolean.TRUE.equals(state.get("clientOffHandNonEmpty"));
+    }
+
+    /** 对比 thinking 活动前后左臂/左前臂骨骼是否保持同一实际旋转。 */
+    private static boolean offHandLeftArmUnchanged(Map<String, Object> baseline,
+                                                    Map<String, Object> compared) {
+        if (baseline == null || compared == null) {
+            return false;
+        }
+        for (String prefix : List.of("leftArm", "leftForeArm")) {
+            if (!Boolean.TRUE.equals(baseline.get(prefix + "Present"))
+                    || !Boolean.TRUE.equals(compared.get(prefix + "Present"))) {
+                return false;
+            }
+            for (String axis : List.of("XRad", "YRad", "ZRad")) {
+                Object first = baseline.get(prefix + axis);
+                Object second = compared.get(prefix + axis);
+                if (!(first instanceof Number a) || !(second instanceof Number b)
+                        || Math.abs(a.doubleValue() - b.doubleValue()) > ROTATION_EPSILON) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private static ItemStack mainHandStackOf(EntityMaid maid) {
+        return maid == null ? ItemStack.EMPTY : maid.getItemBySlot(EquipmentSlot.MAINHAND);
+    }
+
+    private static ItemStack offHandStackOf(EntityMaid maid) {
+        return maid == null ? ItemStack.EMPTY : maid.getItemBySlot(EquipmentSlot.OFFHAND);
+    }
+
+    private static Map<String, Object> stackInfo(ItemStack stack) {
+        Map<String, Object> info = new LinkedHashMap<>();
+        info.put("empty", stack.isEmpty());
+        info.put("id", stack.isEmpty() ? null
+                : BuiltInRegistries.ITEM.getKey(stack.getItem()).toString());
+        info.put("count", stack.getCount());
+        return info;
+    }
+
+    private static boolean sameStack(ItemStack first, ItemStack second) {
+        if (first.isEmpty() || second.isEmpty()) {
+            return first.isEmpty() && second.isEmpty();
+        }
+        return first.is(second.getItem()) && first.getCount() == second.getCount();
+    }
+
+    private static boolean phoneInUseNow(Minecraft mc) {
+        try {
+            AnimatedGeoModel model = currentModel(mc, clientMaid);
+            return model != null && PhoneInHandLayer.isUsingPhone(clientMaid, model);
+        } catch (Throwable throwable) {
+            error("phoneInUseNow", throwable);
+            return false;
+        }
+    }
+
+    private static Map<String, Object> captureVideoFraming(Minecraft mc, VideoCallPage page,
+                                                           boolean feedsReady) {
+        Map<String, Object> probe = new LinkedHashMap<>();
+        probe.put("source", "actual visible VideoCallPage in the RenderFrameEvent.Post whole frame; "
+                + "the third-person world screenshot above is not used as the page framing");
+        probe.put("atMs", elapsedMs());
+        probe.put("page", page.getClass().getSimpleName());
+        probe.put("pageVisible", PhoneOverlay.isVisible());
+        probe.put("videoEnabled", page.hasActiveVideo());
+        probe.put("realisticLayout", page.usesRealisticVideoLayout());
+        probe.put("showsPlayerVideo", page.showsPlayerVideo());
+        probe.put("realisticVideoSetting", HuhuTalkClientSettings.isRealisticVideoCall());
+        probe.put("mainPicture", "maid main picture via VideoCallView.drawMaid (realistic layout)");
+        probe.put("playerSmallWindow", "player picture-in-picture via VideoCallView.drawPlayer");
+        probe.put("feedsReady", feedsReady);
+        probe.put("feeds", videoFeedState());
+        probe.put("call", callInfoMap(serverCallInfo(mc)));
+        probe.put("videoCallId", videoCallId);
+        probe.put("environment", environmentState(mc));
+        probe.put("lighting", lightingState(mc));
+        probe.put("iris", irisState());
+        probe.put("display", display(mc));
+        probe.put("camera", cameraState(mc, clientMaid));
+        // 本卡不改正式外观参数：只记录视频主画面当前口部/袖口状态和玩家小窗实际出图情况。
+        Map<String, Object> mainPose = capturePose(mc, clientMaid, "video");
+        probe.put("mainPictureMouthPose", mainPose.get("mouthPose"));
+        probe.put("mainPictureMouthSourcePresent", mainPose.get("lipSyncSourcePresent"));
+        probe.put("mainPictureExpression", mainPose.get("expression"));
+        probe.put("mainPictureMouthBone", mainPose.get("mouthBone"));
+        probe.put("mainPicturePhoneInUse", mainPose.get("phoneInUse"));
+        probe.put("mainPicturePhoneToFaceDistance", mainPose.get("handHeadDistance"));
+        probe.put("mainPicturePhoneFrontOffset", mainPose.get("handFrontOffset"));
+        probe.put("mainPictureRightForeArm", rotationOf(mainPose, "rightForeArm"));
+        probe.put("mainPictureRightHand", rotationOf(mainPose, "rightHand"));
+        probe.put("mainPictureCuffNote", "the video main picture uses the same formal pose and "
+                + "camera pipeline; the cuff/right forearm values above are the current actual "
+                + "bone state, and no formal appearance parameter is changed by this card");
+        probe.put("mainPictureMouthNote", "at framing capture no TTS clip is active, so the "
+                + "mouth/lip-sync state is recorded as-is; later tts-*-active screenshots cover "
+                + "the speaking mouth. This card does not change the formal mouth or cuff look");
+        probe.put("playerSmallWindowStatus", Map.of(
+                "showsPlayerVideo", page.showsPlayerVideo(),
+                "playerFeedReady", Boolean.TRUE.equals(videoFeedState().get("playerReady")),
+                "realisticLayout", page.usesRealisticVideoLayout()));
+        probe.put("screenshot", "08-video-page-framing.png");
+        probe.put("screenshotSource", "RenderFrameEvent.Post actual whole frame including GUI");
+        return probe;
+    }
+
+    private static boolean videoFeedsReady() {
+        Map<String, Object> feeds = videoFeedState();
+        return Boolean.TRUE.equals(feeds.get("maidReady"))
+                && Boolean.TRUE.equals(feeds.get("playerReady"));
+    }
+
+    /**
+     * 只读反射 VideoCallView 的固定两路 Feed 当前 ready 状态；
+     * 用于证明截图时主画面/小窗确已实际出图，而不是仅靠页面配置推断。
+     */
+    private static Map<String, Object> videoFeedState() {
+        Map<String, Object> state = new LinkedHashMap<>();
+        try {
+            Object maidFeed = staticField(VideoCallView.class, "MAID");
+            Object playerFeed = staticField(VideoCallView.class, "PLAYER");
+            state.put("maidReady", field(maidFeed, "ready"));
+            state.put("maidWidth", field(maidFeed, "width"));
+            state.put("maidHeight", field(maidFeed, "height"));
+            state.put("playerReady", field(playerFeed, "ready"));
+            state.put("playerWidth", field(playerFeed, "width"));
+            state.put("playerHeight", field(playerFeed, "height"));
+            state.put("source", "VideoCallView MAID/PLAYER feed ready flags read reflectively");
+        } catch (Throwable throwable) {
+            state.put("error", throwable.getClass().getName() + ": " + throwable.getMessage());
+            error("videoFeedState", throwable);
+        }
+        return state;
+    }
+
+    private static Map<String, Object> cameraState(Minecraft mc, EntityMaid maid) {
+        Map<String, Object> camera = new LinkedHashMap<>();
+        camera.put("mode", "third-person actual right-front oblique from body yaw");
+        camera.put("controlledEntity", "local spectator player");
+        camera.put("sideOffset", OBLIQUE_SIDE_OFFSET);
+        camera.put("forwardOffset", OBLIQUE_FORWARD_OFFSET);
+        camera.put("headHeightFactor", HEAD_HEIGHT_FACTOR);
+        camera.put("cameraEyeAboveHeadFactor", CAMERA_EYE_ABOVE_HEAD_FACTOR);
+        camera.put("offsetBasis", "forward=[-sin(bodyYaw),cos(bodyYaw)], "
+                + "right=[-forwardZ,forwardX]");
+        camera.put("position", mc.player == null ? null : position(mc.player.position()));
+        camera.put("yaw", mc.player == null ? null : mc.player.getYRot());
+        camera.put("pitch", mc.player == null ? null : mc.player.getXRot());
+        camera.put("fov", mc.options.fov().get());
+        camera.put("guiScale", mc.options.guiScale().get());
+        camera.put("maidPosition", maid == null ? null : position(maid.position()));
+        if (maid != null) {
+            double bodyYawRad = Math.toRadians(maid.yBodyRot);
+            double forwardX = -Math.sin(bodyYawRad);
+            double forwardZ = Math.cos(bodyYawRad);
+            double rightX = -forwardZ;
+            double rightZ = forwardX;
+            double headY = maid.getY() + maid.getBbHeight() * HEAD_HEIGHT_FACTOR;
+            double cameraY = mc.player == null
+                    ? Double.NaN : mc.player.getY() + mc.player.getEyeHeight();
+            double offsetX = mc.player == null ? Double.NaN : mc.player.getX() - maid.getX();
+            double offsetZ = mc.player == null ? Double.NaN : mc.player.getZ() - maid.getZ();
+            double forwardDot = offsetX * forwardX + offsetZ * forwardZ;
+            double rightDot = offsetX * rightX + offsetZ * rightZ;
+            camera.put("maidBodyYaw", maid.yBodyRot);
+            camera.put("maidBbHeight", maid.getBbHeight());
+            camera.put("headTargetY", headY);
+            camera.put("cameraEyeY", Double.isFinite(cameraY) ? cameraY : null);
+            camera.put("forward", List.of(forwardX, forwardZ));
+            camera.put("right", List.of(rightX, rightZ));
+            camera.put("cameraRelativeForwardDot", Double.isFinite(forwardDot)
+                    ? forwardDot : null);
+            camera.put("cameraRelativeRightDot", Double.isFinite(rightDot) ? rightDot : null);
+            camera.put("cameraOnForwardSide", Double.isFinite(forwardDot) && forwardDot > 0.0D);
+            camera.put("cameraOnRightSide", Double.isFinite(rightDot) && rightDot > 0.0D);
+        }
+        camera.put("screenshotSource", "RenderFrameEvent.Post actual third-person world frame");
+        return camera;
+    }
+
+    private static Map<String, Object> environmentState(Minecraft mc) {
+        Map<String, Object> environment = new LinkedHashMap<>();
+        if (mc.level == null) {
+            environment.put("levelPresent", false);
+            return environment;
+        }
+        environment.put("levelPresent", true);
+        environment.put("dimension", mc.level.dimension().location().toString());
+        environment.put("dayTime", mc.level.getDayTime());
+        environment.put("gameTime", mc.level.getGameTime());
+        environment.put("raining", mc.level.isRaining());
+        environment.put("thundering", mc.level.isThundering());
+        environment.put("difficulty", String.valueOf(mc.level.getDifficulty()));
+        environment.put("localRawBrightness", clientMaid == null ? null
+                : mc.level.getMaxLocalRawBrightness(clientMaid.blockPosition()));
+        environment.put("weatherAtMaid", clientMaid == null ? null
+                : (mc.level.isRainingAt(clientMaid.blockPosition()) ? "rain" : "clear"));
+        return environment;
+    }
+
+    private static Map<String, Object> lightingState(Minecraft mc) {
+        Map<String, Object> lighting = new LinkedHashMap<>();
+        lighting.put("localRawBrightness", clientMaid == null || mc.level == null ? null
+                : mc.level.getMaxLocalRawBrightness(clientMaid.blockPosition()));
+        lighting.put("dayTime", mc.level == null ? null : mc.level.getDayTime());
+        lighting.put("mainRenderTargetWidth", mc.getMainRenderTarget().width);
+        lighting.put("mainRenderTargetHeight", mc.getMainRenderTarget().height);
+        lighting.put("iris", irisState());
+        lighting.put("source", "world light at the maid + actual main render target + Iris shader state");
+        return lighting;
+    }
+
+    /** 实际 Iris 光影状态；未安装 Iris 时明确记录为 false，不改变视频路径。 */
+    private static Map<String, Object> irisState() {
+        Map<String, Object> state = new LinkedHashMap<>();
+        state.put("checkedAtMs", elapsedMs());
+        try {
+            Class<?> apiClass = Class.forName("net.irisshaders.iris.api.v0.IrisApi",
+                    false, MaidCallAnimationAcceptanceDriver.class.getClassLoader());
+            state.put("classPresent", true);
+            Method getInstance = apiClass.getMethod("getInstance");
+            Object api = getInstance.invoke(null);
+            state.put("apiInstancePresent", api != null);
+            if (api == null) {
+                state.put("shaderPackInUse", false);
+                state.put("error", "IrisApi.getInstance() returned null");
+                return state;
+            }
+            Method inUse = apiClass.getMethod("isShaderPackInUse");
+            state.put("shaderPackInUse", Boolean.TRUE.equals(inUse.invoke(api)));
+        } catch (ClassNotFoundException notFound) {
+            state.put("classPresent", false);
+            state.put("shaderPackInUse", false);
+            state.put("error", "IrisApi class not present");
+        } catch (Throwable throwable) {
+            state.put("classPresent", true);
+            state.put("shaderPackInUse", false);
+            state.put("error", throwable.getClass().getName() + ": " + throwable.getMessage());
+        }
+        return state;
+    }
+
+    // ------------------------------------------------------------------
+    // TTS 语义 / 口型 / 退场固定场景
+    // ------------------------------------------------------------------
+
+    private static void tickTtsRounds(Minecraft mc) {
+        suppressTtsDeviceNoise();
+        if (ttsRound == null) {
+            if (ttsRoundIndex >= TTS_VISUALS.size()) {
+                finishTtsRounds(mc);
+                return;
+            }
+            ttsRound = new TtsRound(TTS_VISUALS.get(ttsRoundIndex));
+            TTS_ROUNDS.add(ttsRound);
+            ttsStep = 0;
+            ttsStepTicks = 0;
+        }
+        ttsStepTicks++;
+        if (ttsStepTicks > TTS_STEP_TIMEOUT_TICKS) {
+            ttsTimeout(mc);
+            return;
+        }
+        VoiceCallSmokeBackend.CallInfo info = serverCallInfo(mc);
+        switch (ttsStep) {
+            case 0 -> ttsPrepare(mc, info);
+            case 1 -> ttsSendTranscript(mc);
+            case 2 -> ttsWaitActive(mc, info);
+            case 3 -> ttsWaitActiveShot(mc);
+            case 4 -> ttsWaitExit(mc, info);
+            case 5 -> ttsWaitAfterShot(mc);
+            default -> ttsTimeout(mc);
+        }
+    }
+
+    /** 可见视频页 + 真实未静音 + 未播放状态，作为每轮“播放前”基线。 */
+    private static void ttsPrepare(Minecraft mc, VoiceCallSmokeBackend.CallInfo info) {
+        if (!(PhoneOverlay.getCurrentPage() instanceof VideoCallPage)) {
+            ttsRound.blockedReason = "VideoCallPage is not current at TTS round start";
+            ttsTimeout(mc);
+            return;
+        }
+        if (!PhoneOverlay.isVisible()) {
+            PhoneOverlay.toggle();
+            ttsStepTicks = 0;
+            return;
+        }
+        if (!HuhuTalkClientSettings.isRealisticVideoCall()) {
+            // 只有真实布局会离屏绘制女仆主画面；诊断同时记录强制值，收尾恢复。
+            HuhuTalkClientSettings.setRealisticVideoCall(true);
+            SCENE.put("ttsForcedRealisticVideo", true);
+            recordTransition("ttsRealisticVideoForced");
+            ttsStepTicks = 0;
+            return;
+        }
+        if (ttsStepTicks < 15) {
+            return;
+        }
+        if (info == null || info.phase() != VoiceCallState.Phase.LISTENING
+                || !VoiceCallClient.isActive()) {
+            return;
+        }
+        if (VoiceCallClient.muted() || info.muted()) {
+            if (!ttsRound.unmuteRequested) {
+                ttsRound.unmuteRequested = true;
+                VoiceCallClient.mute(false);
+                recordTransition("ttsUnmuteRequested");
+            }
+            return;
+        }
+        ttsRound.preProbe = captureTtsProbe(mc, "pre", ttsRound);
+        if (ttsRound == offHandRound) {
+            offHandPre = captureOffHandState(mc, "pre", ttsRound.preProbe);
+            SCENE.put("offHandPre", offHandPre);
+        }
+        requestShot(ttsRound.shotPre);
+        ttsStep = 1;
+        ttsStepTicks = 0;
+    }
+
+    private static void ttsSendTranscript(Minecraft mc) {
+        if (!shotDone) {
+            return;
+        }
+        VoiceCallSmokeBackend.CallInfo info = serverCallInfo(mc);
+        if (info == null || info.phase() != VoiceCallState.Phase.LISTENING
+                || info.muted() || !VoiceCallClient.isActive()) {
+            ttsRound.blockedReason = "server was not LISTENING and unmuted before transcript";
+            ttsTimeout(mc);
+            return;
+        }
+        ttsRound.callId = info.callId();
+        ttsRound.turn = info.turn();
+        ttsRound.transcript = TTS_TRANSCRIPT_PREFIX + ttsRound.wire + ":" + UUID.randomUUID();
+        ttsRound.attachBefore = VoiceConversationSmokeBackend.visualAttachApplied();
+        ttsRound.attachRejectedBefore = VoiceConversationSmokeBackend.visualAttachRejected();
+        try {
+            PacketDistributor.sendToServer(new C2SVoiceCallPacket(
+                    VoiceCallProtocol.Request.transcript(clientNonce(), ttsRound.callId,
+                            stableId, ttsRound.turn, ttsRound.transcript).toJson()));
+            ttsRound.transcriptSent = true;
+            recordTransition("ttsTranscriptSent:" + ttsRound.wire);
+        } catch (Throwable throwable) {
+            error("ttsTranscript", throwable);
+            ttsRound.blockedReason = "transcript send failed: "
+                    + throwable.getClass().getName();
+            ttsTimeout(mc);
+            return;
+        }
+        ttsStep = 2;
+        ttsStepTicks = 0;
+    }
+
+    /** 等待服务端 turn 前进到 SPEAKING，且客户端实际片段已开始播放并发布口型。 */
+    private static void ttsWaitActive(Minecraft mc, VoiceCallSmokeBackend.CallInfo info) {
+        if (info == null) {
+            return;
+        }
+        if (info.turn() == ttsRound.turn + 1) {
+            if (info.phase() == VoiceCallState.Phase.THINKING) {
+                ttsRound.sawThinking = true;
+            } else if (info.phase() == VoiceCallState.Phase.SYNTHESIZING) {
+                ttsRound.sawSynth = true;
+            } else if (info.phase() == VoiceCallState.Phase.SPEAKING) {
+                ttsRound.sawSpeaking = true;
+                ttsRound.part = info.part();
+                ttsRound.serverRefId = info.refMessageId();
+                ttsRound.serverRefHash = info.refContentHash();
+                ttsRound.serverRefBytes = info.refByteSize();
+                ttsRound.serverRefDurationMillis = info.refDurationMillis();
+                ttsRound.serverExpression = info.visualExpression();
+                long frame = clipFrame();
+                if (frame > 0L && ttsRound.firstFrame < 0L) {
+                    ttsRound.firstFrame = frame;
+                }
+                if (frame > 0L) {
+                    ttsRound.lastFrame = Math.max(ttsRound.lastFrame, frame);
+                }
+                String mouth = mouthPoseName();
+                boolean mouthActive = !"NONE".equals(mouth) && !"REST_CHILL".equals(mouth);
+                boolean expressionActive =
+                        VoiceCallClient.currentExpression() == ttsRound.visual;
+                if (frame > 0L && mouthActive && expressionActive) {
+                    ttsRound.attachAfter = VoiceConversationSmokeBackend.visualAttachApplied();
+                    ttsRound.attachRejectedAfter =
+                            VoiceConversationSmokeBackend.visualAttachRejected();
+                    ttsRound.activeProbe = captureTtsProbe(mc, "active", ttsRound);
+                    if (ttsRound == offHandRound) {
+                        offHandActive = captureOffHandState(mc, "active", ttsRound.activeProbe);
+                        SCENE.put("offHandActive", offHandActive);
+                    }
+                    ttsRound.frameAtActive = frame;
+                    ttsRound.microsAtActive = clipMicros();
+                    ttsRound.clipRunningAtActive = clipRunning();
+                    recordTransition("ttsActive:" + ttsRound.wire);
+                    requestShot(ttsRound.shotActive);
+                    ttsStep = 3;
+                    ttsStepTicks = 0;
+                }
+            }
+        } else if (info.turn() == ttsRound.turn
+                && info.phase() == VoiceCallState.Phase.LISTENING
+                && ttsStepTicks > 100) {
+            ttsRound.blockedReason = "server returned LISTENING without advancing turn";
+            ttsTimeout(mc);
+        }
+    }
+
+    /** 活动截图后，代表轮 curious 走真实 interrupt；其余轮等待自然播完。 */
+    private static void ttsWaitActiveShot(Minecraft mc) {
+        long frame = clipFrame();
+        if (frame > 0L) {
+            ttsRound.lastFrame = Math.max(ttsRound.lastFrame, frame);
+        }
+        if (!shotDone) {
+            return;
+        }
+        if (ttsRound.visual == VoiceExpression.Visual.CURIOUS && !ttsRound.interrupted) {
+            ttsRound.interrupted = true;
+            VoiceCallClient.interrupt();
+            recordTransition("ttsInterruptIssued:" + ttsRound.wire);
+        }
+        ttsStep = 4;
+        ttsStepTicks = 0;
+    }
+
+    /** 等待清音/表情消失/口型源撤销；自然结束要求服务端 completedTurn 前进到本轮 turn + 1。 */
+    private static void ttsWaitExit(Minecraft mc, VoiceCallSmokeBackend.CallInfo info) {
+        long frame = clipFrame();
+        if (frame > 0L) {
+            ttsRound.lastFrame = Math.max(ttsRound.lastFrame, frame);
+        }
+        if (info == null) {
+            return;
+        }
+        boolean expressionClear = VoiceCallClient.currentExpression() == null;
+        String mouth = mouthPoseName();
+        boolean mouthClear = "NONE".equals(mouth) || "REST_CHILL".equals(mouth);
+        boolean audioClear = !audioActivePiece() && !clipOpen() && !clipRunning();
+        boolean serverReady;
+        if (ttsRound.interrupted) {
+            serverReady = info.phase() == VoiceCallState.Phase.LISTENING;
+        } else {
+            // transcript 发送前记录的是旧 turn；服务端 completedTurn 在真实 PLAYED 后为 turn + 1。
+            serverReady = info.phase() == VoiceCallState.Phase.LISTENING
+                    && info.completedTurn() == ttsRound.turn + 1;
+            if (serverReady) {
+                ttsRound.completedNaturally = true;
+            }
+        }
+        if (serverReady && expressionClear && mouthClear && audioClear) {
+            ttsRound.afterProbe = captureTtsProbe(mc, "after", ttsRound);
+            requestShot(ttsRound.shotAfter);
+            ttsStep = 5;
+            ttsStepTicks = 0;
+        }
+    }
+
+    private static void ttsWaitAfterShot(Minecraft mc) {
+        if (!shotDone) {
+            return;
+        }
+        ttsRound.screenshotsOk = nonEmpty(outputDirectory().resolve(ttsRound.shotPre + ".png"))
+                && nonEmpty(outputDirectory().resolve(ttsRound.shotActive + ".png"))
+                && nonEmpty(outputDirectory().resolve(ttsRound.shotAfter + ".png"));
+        if (ttsRound == offHandRound) {
+            offHandAfter = captureOffHandState(mc, "after", ttsRound.afterProbe);
+            offHandRoundFinished = true;
+            SCENE.put("offHandAfter", offHandAfter);
+            SCENE.put("offHandRoundFinished", true);
+        }
+        ttsRound.finished = true;
+        recordTransition("ttsRoundFinished:" + ttsRound.wire);
+        ttsRound = null;
+        ttsRoundIndex++;
+        ttsStep = 0;
+        ttsStepTicks = 0;
+    }
+
+    private static void ttsTimeout(Minecraft mc) {
+        if (ttsRound != null) {
+            if (ttsRound.blockedReason == null) {
+                ttsRound.blockedReason = "timeout at step " + ttsStep + " after "
+                        + ttsStepTicks + " ticks; " + describeCall(serverCallInfo(mc));
+            }
+            ttsRound.finished = true;
+            recordTransition("ttsRoundBlocked:" + ttsRound.wire);
+            if (ttsRound == offHandRound) {
+                offHandBlockedReason = ttsRound.blockedReason;
+                SCENE.put("offHandBlockedReason", offHandBlockedReason);
+            }
+            if (VoiceCallClient.isActive()
+                    && VoiceCallClient.phase() == VoiceCallState.Phase.SPEAKING) {
+                VoiceCallClient.interrupt();
+            }
+            ttsRound = null;
+            ttsRoundIndex++;
+        }
+        ttsStep = 0;
+        ttsStepTicks = 0;
+        if (!VoiceCallClient.isActive()) {
+            while (ttsRoundIndex < TTS_VISUALS.size()) {
+                TtsRound skipped = new TtsRound(TTS_VISUALS.get(ttsRoundIndex));
+                skipped.blockedReason = "call was not active when this visual would run";
+                skipped.finished = true;
+                TTS_ROUNDS.add(skipped);
+                ttsRoundIndex++;
+            }
+            finishTtsRounds(mc);
+            return;
+        }
+        if (ttsRoundIndex >= TTS_VISUALS.size()) {
+            finishTtsRounds(mc);
+        }
+    }
+
+    private static void finishTtsRounds(Minecraft mc) {
+        // 原四轮通过后追加一次独立副手道具 thinking 用例；装备/同步失败不阻断原余项退场。
+        if (!offHandEquipAttempted) {
+            offHandEquipAttempted = true;
+            offHandSyncTicks = 0;
+            if (!VoiceCallClient.isActive()) {
+                offHandBlockedReason = "the call was not active when the independent off-hand "
+                        + "thinking case would start";
+                SCENE.put("offHandBlockedReason", offHandBlockedReason);
+            } else {
+                equipOffHand();
+                recordTransition("offHandEquipRequested");
+                phase = 21;
+                ticks = 0;
+                return;
+            }
+        }
+        if (PhoneOverlay.isVisible()) {
+            PhoneOverlay.toggle();
+        }
+        HuhuTalkClientSettings.setRealisticVideoCall(originalRealisticVideo);
+        SCENE.put("ttsForcedRealisticVideo", false);
+        SCENE.put("ttsMicNoiseCount", ttsMicNoiseCount);
+        SCENE.put("ttsRounds", ttsRoundEvidence());
+        SCENE.put("offHandCheckStatus", offHandCheckStatus());
+        SCENE.put("offHandBlockedReason", offHandBlockedReason);
+        SCENE.put("offHandClientSynced", offHandClientSynced);
+        SCENE.put("offHandSyncTicks", offHandSyncTicks);
+        SCENE.put("offHandPre", offHandPre);
+        SCENE.put("offHandActive", offHandActive);
+        SCENE.put("offHandAfter", offHandAfter);
+        SCENE.put("offHandMessageId", offHandRound == null ? null : offHandRound.serverRefId);
+        recordTransition("ttsRoundsDone");
+        phase = 7;
+        ticks = 0;
+    }
+
+    /**
+     * 独立副手用例准备：在服务端真实 {@link EquipmentSlot#OFFHAND} 写入可辨识盾，
+     * 只使用正常实体装备同步，不替客户端伪造物品。
+     *
+     * <p>本 profile 不驱动 {@link VoiceCallSmokeBackend#onServerTick}，因此不能把动作排进
+     * 该后端的通用队列；这里改为在当前绑定的隔离服务器上直接 {@code execute}，仍由服务端
+     * 线程写入原 {@code serverMaid}，并在写入后立刻回读真实槽位留证。</p>
+     */
+    private static void equipOffHand() {
+        MinecraftServer current = server;
+        EntityMaid maid = serverMaid;
+        SCENE.put("offHandEquipDispatchMethod", "MinecraftServer.execute");
+        SCENE.put("offHandEquipDispatchScope",
+                "currently bound isolated integrated server and original serverMaid");
+        if (current == null) {
+            offHandEquipDispatchError = "server was not bound when the off-hand equip action "
+                    + "would be dispatched";
+            SCENE.put("offHandEquipDispatchError", offHandEquipDispatchError);
+        } else {
+            long requestedAtMs = elapsedMs();
+            current.execute(() -> {
+                Map<String, Object> action = new LinkedHashMap<>();
+                action.put("method", "MinecraftServer.execute");
+                action.put("requestedAtMs", requestedAtMs);
+                action.put("atMs", elapsedMs());
+                action.put("thread", Thread.currentThread().getName());
+                action.put("ranOnServerThread", current.isSameThread());
+                action.put("sameBoundServer", current == server);
+                action.put("sameServerMaid", maid == serverMaid);
+                action.put("serverMaidPresent", maid != null);
+                try {
+                    if (maid == null) {
+                        action.put("executed", false);
+                        action.put("error", "serverMaid was missing when the queued action ran");
+                    } else {
+                        maid.setItemSlot(EquipmentSlot.OFFHAND,
+                                new ItemStack(DISTINCT_OFF_HAND_ITEM));
+                        action.put("executed", true);
+                        action.put("slot", EquipmentSlot.OFFHAND.getName());
+                        // 写入后立即回读真实服务端槽位，不用客户端值或预期值代替。
+                        action.put("stackImmediatelyAfterWrite",
+                                stackInfo(maid.getItemBySlot(EquipmentSlot.OFFHAND)));
+                    }
+                } catch (Throwable throwable) {
+                    action.put("executed", false);
+                    action.put("error", throwable.getClass().getName() + ": "
+                            + throwable.getMessage());
+                    error("offHandEquipServerAction", throwable);
+                }
+                offHandEquipServerAction = action;
+            });
+        }
+        SCENE.put("offHandEquipRequested", true);
+        SCENE.put("offHandItem", BuiltInRegistries.ITEM.getKey(DISTINCT_OFF_HAND_ITEM).toString());
+    }
+
+    /** 等客户端真实同步到服务端副手盾后，用同一 TTS transcript 语义通路人造 thinking。 */
+    private static void waitOffHandSyncAndRunThinking(Minecraft mc) {
+        offHandSyncTicks++;
+        // 服务端回调只登记 volatile 字段；这里在客户端线程汇入既有证据集合，避免并发写。
+        Map<String, Object> equipAction = offHandEquipServerAction;
+        if (equipAction != null) {
+            SCENE.put("offHandEquipServerAction", equipAction);
+            if (!offHandEquipActionRecorded) {
+                offHandEquipActionRecorded = true;
+                recordTransition("offHandEquipServerActionExecuted");
+            }
+        }
+        if (offHandEquipDispatchError != null) {
+            SCENE.put("offHandEquipDispatchError", offHandEquipDispatchError);
+        }
+        if (clientMaid == null || serverMaid == null) {
+            if (offHandSyncTicks >= OFFHAND_SYNC_TIMEOUT_TICKS) {
+                offHandBlockedReason = "client or server maid was missing before the independent "
+                        + "off-hand thinking case";
+                finishTtsRounds(mc);
+            }
+            return;
+        }
+        ItemStack serverStack = serverMaid.getItemBySlot(EquipmentSlot.OFFHAND);
+        ItemStack clientStack = clientMaid.getItemBySlot(EquipmentSlot.OFFHAND);
+        boolean synced = !serverStack.isEmpty()
+                && serverStack.is(DISTINCT_OFF_HAND_ITEM)
+                && sameStack(clientStack, serverStack);
+        SCENE.put("offHandServerStack", stackInfo(serverStack));
+        SCENE.put("offHandClientStack", stackInfo(clientStack));
+        if (!synced) {
+            if (offHandSyncTicks >= OFFHAND_SYNC_TIMEOUT_TICKS) {
+                offHandBlockedReason = "real server off-hand item was not observed on the client "
+                        + "within " + OFFHAND_SYNC_TIMEOUT_TICKS + " ticks; no synthesized client "
+                        + "item was used";
+                SCENE.put("offHandSyncTimeout", true);
+                finishTtsRounds(mc);
+            }
+            return;
+        }
+        offHandClientSynced = true;
+        SCENE.put("offHandClientSynced", true);
+        SCENE.put("offHandSyncTicks", offHandSyncTicks);
+        if (!(PhoneOverlay.getCurrentPage() instanceof VideoCallPage)) {
+            offHandBlockedReason = "VideoCallPage was no longer current before the independent "
+                    + "off-hand thinking case";
+            finishTtsRounds(mc);
+            return;
+        }
+        offHandRound = new TtsRound(VoiceExpression.Visual.THINKING, "09-offhand-thinking");
+        TTS_ROUNDS.add(offHandRound);
+        ttsRound = offHandRound;
+        ttsStep = 0;
+        ttsStepTicks = 0;
+        recordTransition("offHandThinkingRoundStarted");
+        phase = 20;
+        ticks = 0;
+    }
+
+    private static String offHandCheckStatus() {
+        if (offHandBlockedReason != null) {
+            return "blocked";
+        }
+        if (!offHandEquipAttempted) {
+            return "blocked";
+        }
+        boolean passed = offHandRound != null && offHandRound.passed()
+                && offHandItemOk(offHandPre)
+                && offHandItemOk(offHandActive)
+                && offHandItemOk(offHandAfter)
+                && Boolean.TRUE.equals(offHandActive == null
+                        ? null : offHandActive.get("leftArmUnchangedByExpression"))
+                && Boolean.TRUE.equals(offHandActive == null
+                        ? null : offHandActive.get("leftForeArmUnchangedByExpression"));
+        return passed ? "passed" : "failed";
+    }
+
+    /** 设备槽已被夹具占满；把真实麦克风 busy 噪声计数并清零，避免误结束通话。 */
+    private static void suppressTtsDeviceNoise() {
+        if (!VoiceCallClient.isActive()) {
+            ttsLastRecognitionFailures = 0;
+            return;
+        }
+        try {
+            Field field = VoiceCallClient.class.getDeclaredField("recognitionFailures");
+            field.setAccessible(true);
+            int value = field.getInt(null);
+            if (value > ttsLastRecognitionFailures) {
+                ttsMicNoiseCount += value - ttsLastRecognitionFailures;
+            } else if (value < ttsLastRecognitionFailures) {
+                ttsMicNoiseCount += value;
+            }
+            ttsLastRecognitionFailures = 0;
+            if (value != 0) {
+                field.setInt(null, 0);
+            }
+        } catch (Throwable throwable) {
+            error("suppressTtsDeviceNoise", throwable);
+        }
+    }
+
+    private static Map<String, Object> captureTtsProbe(
+            Minecraft mc, String label, TtsRound round) {
+        Map<String, Object> probe = capturePose(mc, clientMaid, label);
+        probe.put("ttsLabel", label);
+        probe.put("expectedVisual", round.wire);
+        probe.put("serverState", callInfoMap(serverCallInfo(mc)));
+        VoiceCallClientState state = clientState();
+        probe.put("clientCallId", state == null ? null : state.callId());
+        probe.put("clientTurn", state == null ? -1 : state.turn());
+        probe.put("clientPart", state == null ? -1 : state.part());
+        probe.put("clientPhase", state == null || state.phase() == null
+                ? null : state.phase().name());
+        probe.put("clipFrame", clipFrame());
+        probe.put("clipMicros", clipMicros());
+        probe.put("clipRunning", clipRunning());
+        probe.put("clipOpen", clipOpen());
+        probe.put("audioActivePiece", audioActivePiece());
+        probe.put("playedTurn", playedTurn());
+        probe.put("attachAttempts", VoiceConversationSmokeBackend.visualAttachAttempts());
+        probe.put("attachApplied", VoiceConversationSmokeBackend.visualAttachApplied());
+        probe.put("attachRejected", VoiceConversationSmokeBackend.visualAttachRejected());
+        probe.put("expressionCleared", VoiceCallClient.currentExpression() == null);
+        probe.put("mouthSourceAbsent", !MaidLipSyncManager.hasSource(stableId));
+        VoiceCallSmokeBackend.CallInfo info = serverCallInfo(mc);
+        probe.put("serverListening", info != null
+                && info.phase() == VoiceCallState.Phase.LISTENING);
+        probe.put("callActive", VoiceCallClient.isActive());
+        return probe;
+    }
+
+    private static Map<String, Object> callInfoMap(VoiceCallSmokeBackend.CallInfo info) {
+        Map<String, Object> map = new LinkedHashMap<>();
+        map.put("present", info != null);
+        if (info == null) {
+            return map;
+        }
+        map.put("callId", info.callId());
+        map.put("maidStableId", info.maidStableId());
+        map.put("turn", info.turn());
+        map.put("part", info.part());
+        map.put("phase", info.phase() == null ? null : info.phase().name());
+        map.put("muted", info.muted());
+        map.put("completedTurn", info.completedTurn());
+        map.put("completedPart", info.completedPart());
+        map.put("pieceCount", info.pieceCount());
+        map.put("refMessageId", info.refMessageId());
+        map.put("refContentHash", info.refContentHash());
+        map.put("refByteSize", info.refByteSize());
+        map.put("refDurationMillis", info.refDurationMillis());
+        map.put("visualExpression", info.visualExpression());
+        return map;
+    }
+
+    private static String describeCall(VoiceCallSmokeBackend.CallInfo info) {
+        if (info == null) {
+            return "no-server-call";
+        }
+        return "callId=" + info.callId() + " turn=" + info.turn() + " part=" + info.part()
+                + " phase=" + info.phase() + " muted=" + info.muted()
+                + " completedTurn=" + info.completedTurn();
+    }
+
+    private static String mouthPoseName() {
+        if (stableId == null) {
+            return "NONE";
+        }
+        try {
+            Optional<LipSyncController.MouthPose> pose = MaidLipSyncManager.poseIfPresent(stableId);
+            return pose.map(Enum::name).orElse("NONE");
+        } catch (Throwable throwable) {
+            error("mouthPoseName", throwable);
+            return "NONE";
+        }
+    }
+
+    private static CallAudioPlayer audioPlayer() {
+        try {
+            Object value = staticField(VoiceCallClient.class, "AUDIO");
+            return value instanceof CallAudioPlayer player ? player : null;
+        } catch (Throwable throwable) {
+            error("audioPlayer", throwable);
+            return null;
+        }
+    }
+
+    private static Clip readClip() {
+        try {
+            CallAudioPlayer player = audioPlayer();
+            if (player == null) {
+                return null;
+            }
+            Object session = field(player, "session");
+            Object handle = field(session, "handle");
+            if (handle == null) {
+                return null;
+            }
+            Object clip = field(handle, "clip");
+            return clip instanceof Clip audio ? audio : null;
+        } catch (Throwable throwable) {
+            return null;
+        }
+    }
+
+    private static long clipFrame() {
+        Clip clip = readClip();
+        return clip == null ? -1L : clip.getLongFramePosition();
+    }
+
+    private static long clipMicros() {
+        Clip clip = readClip();
+        return clip == null ? -1L : clip.getMicrosecondPosition();
+    }
+
+    private static boolean clipRunning() {
+        Clip clip = readClip();
+        return clip != null && clip.isRunning();
+    }
+
+    private static boolean clipOpen() {
+        Clip clip = readClip();
+        return clip != null && clip.isOpen();
+    }
+
+    private static boolean audioActivePiece() {
+        CallAudioPlayer player = audioPlayer();
+        return player != null && player.hasActivePiece();
+    }
+
+    private static int playedTurn() {
+        try {
+            Object value = field(clientState(), "playedTurn");
+            return value instanceof Number number ? number.intValue() : -1;
+        } catch (Throwable throwable) {
+            return -1;
+        }
+    }
+
+    private static TtsRound ttsRoundFor(VoiceExpression.Visual visual) {
+        for (TtsRound round : TTS_ROUNDS) {
+            if (round.visual == visual) {
+                return round;
+            }
+        }
+        return null;
+    }
+
+    private static List<Map<String, Object>> ttsRoundEvidence() {
+        List<Map<String, Object>> list = new ArrayList<>();
+        for (TtsRound round : TTS_ROUNDS) {
+            Map<String, Object> entry = new LinkedHashMap<>();
+            entry.put("visual", round.wire);
+            entry.put("passed", round.passed());
+            entry.put("attempted", round.transcriptSent);
+            entry.put("blockedReason", round.blockedReason);
+            entry.put("callId", round.callId);
+            entry.put("turn", round.turn);
+            entry.put("part", round.part);
+            entry.put("transcript", round.transcript);
+            entry.put("unmuteRequested", round.unmuteRequested);
+            entry.put("sawThinking", round.sawThinking);
+            entry.put("sawSynthesizing", round.sawSynth);
+            entry.put("sawSpeaking", round.sawSpeaking);
+            entry.put("serverVisualExpression", round.serverExpression);
+            entry.put("serverRefMessageId", round.serverRefId);
+            entry.put("serverRefContentHash", round.serverRefHash);
+            entry.put("serverRefByteSize", round.serverRefBytes);
+            entry.put("serverRefDurationMillis", round.serverRefDurationMillis);
+            entry.put("attachAppliedBefore", round.attachBefore);
+            entry.put("attachAppliedAfter", round.attachAfter);
+            entry.put("attachRejectedBefore", round.attachRejectedBefore);
+            entry.put("attachRejectedAfter", round.attachRejectedAfter);
+            entry.put("clipFirstFrame", round.firstFrame);
+            entry.put("clipLastFrame", round.lastFrame);
+            entry.put("clipFrameAtActive", round.frameAtActive);
+            entry.put("clipMicrosAtActive", round.microsAtActive);
+            entry.put("clipRunningAtActive", round.clipRunningAtActive);
+            entry.put("interrupted", round.interrupted);
+            entry.put("completedNaturally", round.completedNaturally);
+            entry.put("screenshotsOk", round.screenshotsOk);
+            entry.put("preProbe", round.preProbe);
+            entry.put("activeProbe", round.activeProbe);
+            entry.put("afterProbe", round.afterProbe);
+            list.add(entry);
+        }
+        return list;
+    }
+
+    private static Map<String, Object> ttsVisualCheck(TtsRound round) {
+        String id = "tts-visual-" + round.wire;
+        Map<String, Object> scenario = scenario(id);
+        boolean passed = round.passed();
+        String status = passed ? "passed"
+                : (round.blockedReason != null ? "blocked" : "failed");
+        scenario.put("ok", passed);
+        scenario.put("status", status);
+        scenario.put("visual", round.wire);
+        scenario.put("blockedReason", round.blockedReason);
+        scenario.put("callId", round.callId);
+        scenario.put("turn", round.turn);
+        scenario.put("part", round.part);
+        scenario.put("clipFrameAtActive", round.frameAtActive);
+        scenario.put("serverVisualExpression", round.serverExpression);
+        List<String> evidence = new ArrayList<>();
+        for (String name : List.of("tts-rounds.json", "scene.json", "render-probes.json",
+                round.shotPre + ".png", round.shotActive + ".png", round.shotAfter + ".png")) {
+            if (nonEmpty(outputDirectory().resolve(name))) {
+                evidence.add(name);
+            }
+        }
+        if (evidence.isEmpty()) {
+            evidence.add(id + ".json");
+        }
+        scenario.put("evidence", evidence);
+        return check(status, evidence);
+    }
+
+    private static Map<String, Object> mouthPriorityCheck() {
+        Map<String, Object> scenario = scenario("mouth-priority");
+        boolean attempted = false;
+        boolean passed = false;
+        List<String> evidence = new ArrayList<>();
+        for (TtsRound round : TTS_ROUNDS) {
+            if (round.activeProbe == null) {
+                continue;
+            }
+            attempted = true;
+            String mouth = String.valueOf(round.activeProbe.get("mouthPose"));
+            boolean mouthActive = !"NONE".equals(mouth) && !"REST_CHILL".equals(mouth);
+            boolean ok = mouthActive
+                    && round.activeProbe.get("mouthBone") != null
+                    && Boolean.TRUE.equals(
+                            round.activeProbe.get("mouthBoneUnchangedByExpression"))
+                    && Boolean.TRUE.equals(
+                            round.activeProbe.get("mouthBoneRestoredAfterScope"))
+                    && Boolean.TRUE.equals(round.activeProbe.get("expressionVisible"))
+                    && round.frameAtActive > 0L
+                    && nonEmpty(outputDirectory().resolve(round.shotActive + ".png"));
+            passed |= ok;
+            if (ok) {
+                evidence.add(round.shotActive + ".png");
+            }
+        }
+        for (String name : List.of("tts-rounds.json", "scene.json", "render-probes.json")) {
+            if (nonEmpty(outputDirectory().resolve(name))) {
+                evidence.add(name);
+            }
+        }
+        String status = passed ? "passed" : (attempted ? "failed" : "blocked");
+        scenario.put("ok", passed);
+        scenario.put("status", status);
+        scenario.put("checkedRounds", TTS_ROUNDS.size());
+        scenario.put("note", "active probe requires non-REST local lip-sync pose + selected "
+                + "video-pass mouth bone + live expression token; expression must not change "
+                + "that mouth bone, and the mouth bone must be restored after the render scope. "
+                + "Actual frames are the video call offscreen feed screenshots.");
+        if (evidence.isEmpty()) {
+            evidence.add("mouth-priority.json");
+        }
+        scenario.put("evidence", evidence);
+        return check(status, evidence);
+    }
+
+    private static Map<String, Object> expressionResetCheck() {
+        Map<String, Object> scenario = scenario("expression-reset");
+        int attempted = 0;
+        boolean allReset = true;
+        List<String> evidence = new ArrayList<>();
+        for (TtsRound round : TTS_ROUNDS) {
+            if (!round.transcriptSent) {
+                continue;
+            }
+            attempted++;
+            boolean reset = round.afterProbe != null
+                    && Boolean.TRUE.equals(round.afterProbe.get("expressionCleared"))
+                    && Boolean.TRUE.equals(round.afterProbe.get("mouthSourceAbsent"))
+                    && Boolean.TRUE.equals(round.afterProbe.get("callActive"));
+            allReset &= reset;
+            if (reset) {
+                evidence.add(round.shotAfter + ".png");
+            }
+        }
+        boolean passed = attempted > 0 && allReset;
+        String status = passed ? "passed" : (attempted > 0 ? "failed" : "blocked");
+        scenario.put("ok", passed);
+        scenario.put("status", status);
+        scenario.put("attemptedRounds", attempted);
+        scenario.put("note", "after natural PLAYED or real INTERRUPT, client expression must be "
+                + "null and the local lip-sync source absent while the call stays active.");
+        for (String name : List.of("tts-rounds.json", "scene.json", "render-probes.json")) {
+            if (nonEmpty(outputDirectory().resolve(name))) {
+                evidence.add(name);
+            }
+        }
+        if (evidence.isEmpty()) {
+            evidence.add("expression-reset.json");
+        }
+        scenario.put("evidence", evidence);
+        return check(status, evidence);
+    }
+
+    private static final class TtsRound {
+        private final VoiceExpression.Visual visual;
+        private final String wire;
+        private final String shotPre;
+        private final String shotActive;
+        private final String shotAfter;
+        private boolean unmuteRequested;
+        private boolean transcriptSent;
+        private int turn = -1;
+        private int part = -1;
+        private String callId;
+        private String transcript;
+        private int attachBefore = -1;
+        private int attachAfter = -1;
+        private int attachRejectedBefore = -1;
+        private int attachRejectedAfter = -1;
+        private boolean sawThinking;
+        private boolean sawSynth;
+        private boolean sawSpeaking;
+        private String serverRefId;
+        private String serverRefHash;
+        private int serverRefBytes;
+        private long serverRefDurationMillis;
+        private String serverExpression;
+        private long firstFrame = -1L;
+        private long lastFrame = -1L;
+        private long frameAtActive = -1L;
+        private long microsAtActive = -1L;
+        private boolean clipRunningAtActive;
+        private Map<String, Object> preProbe;
+        private Map<String, Object> activeProbe;
+        private Map<String, Object> afterProbe;
+        private boolean interrupted;
+        private boolean completedNaturally;
+        private boolean screenshotsOk;
+        private boolean finished;
+        private String blockedReason;
+
+        private TtsRound(VoiceExpression.Visual visual) {
+            this.visual = visual;
+            this.wire = visual.wireName();
+            // 原四轮沿用既有文件名，避免改变已审核证据的命名。
+            this.shotPre = "05-tts-" + wire + "-pre";
+            this.shotActive = "06-tts-" + wire + "-active";
+            this.shotAfter = "07-tts-" + wire + "-after";
+        }
+
+        private TtsRound(VoiceExpression.Visual visual, String shotPrefix) {
+            this.visual = visual;
+            this.wire = visual.wireName();
+            this.shotPre = shotPrefix + "-pre";
+            this.shotActive = shotPrefix + "-active";
+            this.shotAfter = shotPrefix + "-after";
+        }
+
+        private boolean passed() {
+            if (blockedReason != null || !finished || !screenshotsOk
+                    || !transcriptSent || callId == null || turn < 0) {
+                return false;
+            }
+            if (serverExpression == null || !serverExpression.equals(wire)
+                    || serverRefId == null || serverRefHash == null
+                    || serverRefDurationMillis <= 0L) {
+                return false;
+            }
+            if (firstFrame <= 0L || frameAtActive <= 0L || lastFrame < firstFrame) {
+                return false;
+            }
+            if (activeProbe == null
+                    || !Boolean.TRUE.equals(activeProbe.get("expressionVisible"))
+                    || !wire.equals(activeProbe.get("expression"))) {
+                return false;
+            }
+            String mouth = String.valueOf(activeProbe.get("mouthPose"));
+            if ("NONE".equals(mouth) || "REST_CHILL".equals(mouth)
+                    || activeProbe.get("mouthBone") == null
+                    || !Boolean.TRUE.equals(
+                            activeProbe.get("mouthBoneUnchangedByExpression"))) {
+                return false;
+            }
+            if (afterProbe == null
+                    || !Boolean.TRUE.equals(afterProbe.get("expressionCleared"))
+                    || !Boolean.TRUE.equals(afterProbe.get("mouthSourceAbsent"))
+                    || !Boolean.TRUE.equals(afterProbe.get("callActive"))) {
+                return false;
+            }
+            if (interrupted ? !Boolean.TRUE.equals(afterProbe.get("serverListening"))
+                    : !completedNaturally) {
+                return false;
+            }
+            return attachAfter > attachBefore
+                    && attachRejectedAfter == attachRejectedBefore;
+        }
     }
 
     // ------------------------------------------------------------------
@@ -1427,6 +3525,20 @@ public final class MaidCallAnimationAcceptanceDriver {
             // Cleanup does not change the observed scene status.
         }
         try {
+            restoreServerAdapters(server);
+        } catch (Throwable ignored) {
+            // Cleanup does not change the observed scene status.
+        }
+        if (localTtsFixture != null) {
+            localTtsFixture.close();
+            localTtsFixture = null;
+        }
+        try {
+            HuhuTalkClientSettings.setRealisticVideoCall(originalRealisticVideo);
+        } catch (Throwable ignored) {
+            // Cleanup does not change the observed scene status.
+        }
+        try {
             Minecraft mc = Minecraft.getInstance();
             mc.options.guiScale().set(originalGuiScale);
             mc.options.fov().set(originalFov);
@@ -1446,6 +3558,13 @@ public final class MaidCallAnimationAcceptanceDriver {
         Path output = outputDirectory();
         Files.createDirectories(output);
 
+        // 独立实际 TTS 轮次证据：每轮 token/服务端引用/命中骨骼/首中尾帧和截图文件名。
+        Map<String, Object> ttsRounds = new LinkedHashMap<>();
+        ttsRounds.put("schema", 1);
+        ttsRounds.put("profile", PROFILE);
+        ttsRounds.put("rounds", ttsRoundEvidence());
+        writeJson(output.resolve("tts-rounds.json"), ttsRounds);
+
         for (String id : REQUIRED) {
             writeJson(output.resolve(id + ".json"), scenario(id));
         }
@@ -1463,12 +3582,41 @@ public final class MaidCallAnimationAcceptanceDriver {
         checks.put("mode-switch", poseCheck("mode-switch", modeSwitchPassed(),
                 voiceBody() && videoBody(), "voice/video switch"));
         checks.put("hangup-disconnect-reset", hangupDisconnectCheck());
+        checks.put("conflict-recovery", conflictRecoveryCheck());
+        checks.put("real-video-framing", realVideoFramingCheck());
         for (String id : BLOCKED) {
             Map<String, Object> check = new LinkedHashMap<>();
             check.put("status", "blocked");
             check.put("evidence", List.of(BLOCKED_EVIDENCE));
             checks.put(id, check);
         }
+        // TTS 四轮按真实结果汇总；缺失轮次保持 blocked，不能借用其他轮截图或空证据通过。
+        for (VoiceExpression.Visual visual : TTS_VISUALS) {
+            String id = "tts-visual-" + visual.wireName();
+            TtsRound round = ttsRoundFor(visual);
+            if (round == null) {
+                Map<String, Object> scenario = scenario(id);
+                scenario.put("ok", false);
+                scenario.put("status", "blocked");
+                scenario.put("blocked", true);
+                scenario.put("visual", visual.wireName());
+                scenario.put("blockedReason", "tts round did not start before the driver finished");
+                List<String> evidence = new ArrayList<>();
+                if (nonEmpty(output.resolve("tts-rounds.json"))) {
+                    evidence.add("tts-rounds.json");
+                }
+                if (evidence.isEmpty()) {
+                    evidence.add(id + ".json");
+                }
+                scenario.put("evidence", evidence);
+                checks.put(id, check("blocked", evidence));
+            } else {
+                checks.put(id, ttsVisualCheck(round));
+            }
+        }
+        checks.put("mouth-priority", mouthPriorityCheck());
+        checks.put("expression-reset", expressionResetCheck());
+        checks.put("offhand-thinking-item", offHandThinkingCheck());
         // 上面的检查会补充 status/evidence，回写一次确保单项场景文件与总回执一致。
         for (String id : REQUIRED) {
             writeJson(output.resolve(id + ".json"), scenario(id));
@@ -1487,9 +3635,37 @@ public final class MaidCallAnimationAcceptanceDriver {
         acceptance.put("callMute", callMute);
         acceptance.put("hangupObserved", hangupObserved);
         acceptance.put("hangupActualPassed", hangupActualPassed());
+        acceptance.put("cameraState", SCENE.get("cameraState"));
+        acceptance.put("distinctMainHandItem", SCENE.get("distinctMainHandItem"));
+        acceptance.put("clientMainHandSynced", clientMainHandSynced);
+        acceptance.put("itemBeforeCall", itemBeforeCall);
+        acceptance.put("itemDuringVoice", itemDuringVoice);
+        acceptance.put("itemDuringVideo", itemDuringVideo);
+        acceptance.put("itemAfterHangup", itemAfterHangup);
+        acceptance.put("videoFramingProbe", videoFramingProbe);
+        acceptance.put("videoPageFramingScreenshot", "08-video-page-framing.png");
+        acceptance.put("offHandItemCoverage", SCENE.get("offHandItemCoverage"));
+        acceptance.put("offHandItemNote", SCENE.get("offHandItemNote"));
+        acceptance.put("offHandItem", SCENE.get("offHandItem"));
+        acceptance.put("offHandEquipDispatchMethod", SCENE.get("offHandEquipDispatchMethod"));
+        acceptance.put("offHandEquipServerAction", offHandEquipServerAction);
+        acceptance.put("offHandEquipDispatchError", offHandEquipDispatchError);
+        acceptance.put("offHandClientSynced", offHandClientSynced);
+        acceptance.put("offHandCheckStatus", offHandCheckStatus());
+        acceptance.put("offHandBlockedReason", offHandBlockedReason);
+        acceptance.put("offHandMessageId", offHandRound == null ? null : offHandRound.serverRefId);
+        acceptance.put("offHandPre", offHandPre);
+        acceptance.put("offHandActive", offHandActive);
+        acceptance.put("offHandAfter", offHandAfter);
         acceptance.put("disconnectObserved", disconnectObserved);
         acceptance.put("disconnectStatus", SCENE.get("disconnectCheckStatus"));
         acceptance.put("disconnectNotRunReason", SCENE.get("disconnectNotRunReason"));
+        acceptance.put("reentry", REENTRY);
+        acceptance.put("reentryPassed", reentryEvidencePassed());
+        acceptance.put("reentryStatus", SCENE.get("reentryCheckStatus"));
+        acceptance.put("reentryFailureBoundary", SCENE.get("reentryFailureBoundary"));
+        acceptance.put("reentryRedialCallId", redialAfterReentryCallId);
+        acceptance.put("reentryRedialReason", redialAfterReentryReason);
         acceptance.put("transitions", TRANSITIONS);
         acceptance.put("probes", PROBES.keySet());
         acceptance.put("screenshots", SHOTS.keySet());
@@ -1528,17 +3704,49 @@ public final class MaidCallAnimationAcceptanceDriver {
 
     private static Map<String, Object> hangupDisconnectCheck() {
         Map<String, Object> scenario = scenario("hangup-disconnect-reset");
-        scenario.put("ok", false);
-        scenario.put("status", "blocked");
-        scenario.put("blocked", true);
-        scenario.put("hangupActualPassed", hangupActualPassed());
+        boolean hangupPassed = hangupActualPassed();
+        boolean disconnectPassed = disconnectEvidencePassed();
+        boolean reentryPassed = reentryEvidencePassed();
+        boolean passed = hangupPassed && disconnectPassed && reentryPassed;
+        boolean disconnectAttempted = disconnectRequested || disconnectBefore != null;
+        boolean reentryAttempted = reentryOpenRequested || reentryOpenIssued;
+        boolean attempted = disconnectAttempted || reentryAttempted;
+        String status = passed ? "passed" : (attempted ? "failed" : "blocked");
+        scenario.put("ok", passed);
+        scenario.put("status", status);
+        if ("blocked".equals(status)) {
+            scenario.put("blocked", true);
+        } else {
+            scenario.remove("blocked");
+        }
+        scenario.put("hangupActualPassed", hangupPassed);
         scenario.put("hangupObserved", hangupObserved);
-        scenario.put("disconnectObserved", false);
+        scenario.put("disconnectObserved", disconnectObserved);
+        scenario.put("disconnectAttempted", disconnectAttempted);
+        scenario.put("disconnectEvidencePassed", disconnectPassed);
+        scenario.put("disconnectCheckStatus", SCENE.get("disconnectCheckStatus"));
         scenario.put("disconnectNotRunReason", SCENE.get("disconnectNotRunReason"));
-        scenario.put("note", "actual hangup and restored screenshot were recorded, but the combined "
-                + "hangup/disconnect/reset check stays blocked because no real network disconnect "
-                + "was run; the old onConnectionReset + synthetic HANGUP sequence did not disconnect "
-                + "the network and is no longer treated as disconnect evidence");
+        scenario.put("disconnectBefore", disconnectBefore);
+        scenario.put("disconnectAfter", disconnectAfter);
+        scenario.put("sameProcessReentryObserved",
+                Boolean.TRUE.equals(SCENE.get("sameProcessReentryObserved")));
+        scenario.put("reentryAttempted", reentryAttempted);
+        scenario.put("reentryEvidencePassed", reentryPassed);
+        scenario.put("reentryCheckStatus", SCENE.get("reentryCheckStatus"));
+        scenario.put("reentryFailureBoundary", SCENE.get("reentryFailureBoundary"));
+        scenario.put("reentryFailureDetail", SCENE.get("reentryFailureDetail"));
+        scenario.put("reentry", REENTRY);
+        scenario.put("reentryRedialStatus", redialAfterReentryStatus);
+        scenario.put("reentryRedialCallId", redialAfterReentryCallId);
+        scenario.put("reentryRedialReason", redialAfterReentryReason);
+        scenario.put("reentryVerified", "verified".equals(redialAfterReentryStatus));
+        scenario.put("note", passed
+                ? "actual hangup, the original real normal world-exit disconnect, and the same-JVM "
+                + "openWorld re-entry with the same save path/maid UUID/stableId and a real new "
+                + "call ID followed by a real hangup/reset all passed"
+                : "actual hangup and/or the original real disconnect and/or the same-JVM re-entry "
+                + "redial chain did not pass; the original before/after state, re-entry identity "
+                + "and the unverified boundary are recorded separately");
         List<String> evidence = new ArrayList<>();
         for (String name : List.of("hangup-disconnect-reset.json", "hangup-actual.json",
                 "scene.json", "render-probes.json", "04-after-hangup.png")) {
@@ -1550,7 +3758,238 @@ public final class MaidCallAnimationAcceptanceDriver {
             evidence.add("hangup-actual.json");
         }
         scenario.put("evidence", evidence);
-        return check("blocked", evidence);
+        return check(status, evidence);
+    }
+
+    /**
+     * 主手道具互斥与恢复：同一服务端道具槽、客户端实际同步、持机截图只看到手机、
+     * 挂断后原物品和数量恢复。三段截图都来自同一斜侧实际第三人称渲染帧。
+     */
+    private static Map<String, Object> conflictRecoveryCheck() {
+        Map<String, Object> scenario = scenario("conflict-recovery");
+        boolean beforeOk = itemBeforeCall != null
+                && Boolean.TRUE.equals(itemBeforeCall.get("clientMatchesDistinctItem"))
+                && Boolean.TRUE.equals(itemBeforeCall.get("clientMatchesServer"))
+                && !Boolean.TRUE.equals(itemBeforeCall.get("phoneInUse"))
+                && nonEmpty(outputDirectory().resolve("01-idle.png"));
+        boolean voiceOk = itemDuringVoice != null
+                && Boolean.TRUE.equals(itemDuringVoice.get("phoneInUse"))
+                && Boolean.TRUE.equals(itemDuringVoice.get("clientMatchesDistinctItem"))
+                && Boolean.TRUE.equals(itemDuringVoice.get("clientMatchesServer"))
+                && Boolean.TRUE.equals(itemDuringVoice.get("heldItemSuppressedForPhone"))
+                && nonEmpty(outputDirectory().resolve("02-voice-ear.png"));
+        boolean videoOk = itemDuringVideo != null
+                && Boolean.TRUE.equals(itemDuringVideo.get("phoneInUse"))
+                && Boolean.TRUE.equals(itemDuringVideo.get("clientMatchesDistinctItem"))
+                && Boolean.TRUE.equals(itemDuringVideo.get("clientMatchesServer"))
+                && Boolean.TRUE.equals(itemDuringVideo.get("heldItemSuppressedForPhone"))
+                && nonEmpty(outputDirectory().resolve("03-video-front.png"));
+        boolean afterOk = itemAfterHangup != null
+                && !Boolean.TRUE.equals(itemAfterHangup.get("phoneInUse"))
+                && Boolean.TRUE.equals(itemAfterHangup.get("clientMatchesDistinctItem"))
+                && Boolean.TRUE.equals(itemAfterHangup.get("clientMatchesServer"))
+                && sameStackInfo(itemBeforeCall == null ? null : itemBeforeCall.get("clientMainHand"),
+                        itemAfterHangup.get("clientMainHand"))
+                && nonEmpty(outputDirectory().resolve("04-after-hangup.png"));
+        boolean attempted = itemBeforeCall != null || itemDuringVoice != null
+                || itemDuringVideo != null || itemAfterHangup != null;
+        boolean passed = beforeOk && voiceOk && videoOk && afterOk;
+        String status = passed ? "passed" : (attempted ? "failed" : "blocked");
+        scenario.put("ok", passed);
+        scenario.put("status", status);
+        scenario.put("beforeOk", beforeOk);
+        scenario.put("voiceOk", voiceOk);
+        scenario.put("videoOk", videoOk);
+        scenario.put("afterOk", afterOk);
+        scenario.put("clientMainHandSynced", clientMainHandSynced);
+        scenario.put("distinctItem", SCENE.get("distinctMainHandItem"));
+        scenario.put("beforeCall", itemBeforeCall);
+        scenario.put("duringVoice", itemDuringVoice);
+        scenario.put("duringVideo", itemDuringVideo);
+        scenario.put("afterHangup", itemAfterHangup);
+        scenario.put("screenshots", List.of("01-idle.png", "02-voice-ear.png",
+                "03-video-front.png", "04-after-hangup.png"));
+        scenario.put("note", "the distinguishable main-hand item is equipped by the real server "
+                + "before the maid is tracked and is observed on the client before dialing. The "
+                + "phone/held-item mutual exclusion comes from PhoneInHandLayer.isUsingPhone + "
+                + "GeckoLayerMaidHeldMixin, not from deleting the inventory stack; the same stack "
+                + "and count must remain after hangup");
+        List<String> evidence = new ArrayList<>();
+        for (String name : List.of("01-idle.png", "02-voice-ear.png", "03-video-front.png",
+                "04-after-hangup.png", "scene.json", "render-probes.json",
+                "conflict-recovery.json")) {
+            if (nonEmpty(outputDirectory().resolve(name))) {
+                evidence.add(name);
+            }
+        }
+        if (evidence.isEmpty()) {
+            evidence.add("conflict-recovery.json");
+        }
+        scenario.put("evidence", evidence);
+        return check(status, evidence);
+    }
+
+    /**
+     * 独立副手道具 thinking：服务端真实副手槽、客户端同步、同一 transcript 语义通路、
+     * 活动帧头表情/口型、道具仍在副手，以及左臂/左前臂同一 tick 内未被表情改写。
+     */
+    private static Map<String, Object> offHandThinkingCheck() {
+        Map<String, Object> scenario = scenario("offhand-thinking-item");
+        boolean attempted = offHandEquipAttempted;
+        boolean roundOk = offHandRound != null && offHandRound.passed();
+        boolean itemPreOk = offHandItemOk(offHandPre);
+        boolean itemActiveOk = offHandItemOk(offHandActive);
+        boolean itemAfterOk = offHandItemOk(offHandAfter);
+        boolean leftArmOk = offHandActive != null
+                && Boolean.TRUE.equals(offHandActive.get("leftArmUnchangedByExpression"))
+                && Boolean.TRUE.equals(offHandActive.get("leftForeArmUnchangedByExpression"));
+        String prefix = "09-offhand-thinking";
+        boolean shots = nonEmpty(outputDirectory().resolve(prefix + "-pre.png"))
+                && nonEmpty(outputDirectory().resolve(prefix + "-active.png"))
+                && nonEmpty(outputDirectory().resolve(prefix + "-after.png"));
+        String status = offHandBlockedReason != null
+                ? "blocked"
+                : (attempted && roundOk && itemPreOk && itemActiveOk && itemAfterOk
+                        && leftArmOk && shots ? "passed" : (attempted ? "failed" : "blocked"));
+        boolean passed = "passed".equals(status);
+        scenario.put("ok", passed);
+        scenario.put("status", status);
+        scenario.put("blocked", "blocked".equals(status));
+        scenario.put("blockedReason", offHandBlockedReason);
+        scenario.put("attempted", attempted);
+        scenario.put("clientOffHandSynced", offHandClientSynced);
+        scenario.put("offHandItem", SCENE.get("offHandItem"));
+        scenario.put("equipDispatchMethod", SCENE.get("offHandEquipDispatchMethod"));
+        scenario.put("equipServerAction", offHandEquipServerAction);
+        scenario.put("equipDispatchError", offHandEquipDispatchError);
+        scenario.put("offHandSyncTicks", offHandSyncTicks);
+        scenario.put("roundPassed", roundOk);
+        scenario.put("messageId", offHandRound == null ? null : offHandRound.serverRefId);
+        scenario.put("callId", offHandRound == null ? null : offHandRound.callId);
+        scenario.put("turn", offHandRound == null ? null : offHandRound.turn);
+        scenario.put("transcript", offHandRound == null ? null : offHandRound.transcript);
+        scenario.put("serverVisualExpression", offHandRound == null
+                ? null : offHandRound.serverExpression);
+        scenario.put("headExpression", offHandActive == null
+                ? null : offHandActive.get("expression"));
+        scenario.put("mouthPose", offHandActive == null ? null : offHandActive.get("mouthPose"));
+        scenario.put("leftArmUnchangedByExpression", offHandActive == null
+                ? null : offHandActive.get("leftArmUnchangedByExpression"));
+        scenario.put("leftForeArmUnchangedByExpression", offHandActive == null
+                ? null : offHandActive.get("leftForeArmUnchangedByExpression"));
+        scenario.put("itemBefore", offHandPre);
+        scenario.put("itemActive", offHandActive);
+        scenario.put("itemAfter", offHandAfter);
+        scenario.put("screenshots", List.of(prefix + "-pre.png", prefix + "-active.png",
+                prefix + "-after.png"));
+        scenario.put("note", "real server OFFHAND item is equipped after the original four visual "
+                + "rounds; the client equipment sync is awaited before the same real transcript "
+                + "path triggers thinking. The active shot must show a thinking head expression, an "
+                + "active mouth, the same off-hand item still present, and left arm/forearm bone "
+                + "rotations unchanged by the expression in the same tick");
+        List<String> evidence = new ArrayList<>();
+        for (String name : List.of(prefix + "-pre.png", prefix + "-active.png",
+                prefix + "-after.png", "tts-rounds.json", "scene.json",
+                "render-probes.json", "offhand-thinking-item.json")) {
+            if (nonEmpty(outputDirectory().resolve(name))) {
+                evidence.add(name);
+            }
+        }
+        if (evidence.isEmpty()) {
+            evidence.add("offhand-thinking-item.json");
+        }
+        scenario.put("evidence", evidence);
+        return check(status, evidence);
+    }
+
+    /** 真实视频页整帧：女仆主画面+玩家小窗，附档位、环境、光照和 Iris 状态。 */
+    private static Map<String, Object> realVideoFramingCheck() {
+        Map<String, Object> scenario = scenario("real-video-framing");
+        Map<?, ?> feeds = videoFramingProbe != null
+                && videoFramingProbe.get("feeds") instanceof Map<?, ?> map ? map : null;
+        boolean pageShot = nonEmpty(outputDirectory().resolve("08-video-page-framing.png"));
+        boolean passed = videoFramingProbe != null
+                && Boolean.TRUE.equals(videoFramingProbe.get("videoEnabled"))
+                && Boolean.TRUE.equals(videoFramingProbe.get("realisticLayout"))
+                && Boolean.TRUE.equals(videoFramingProbe.get("showsPlayerVideo"))
+                && Boolean.TRUE.equals(videoFramingProbe.get("realisticVideoSetting"))
+                && feeds != null
+                && Boolean.TRUE.equals(feeds.get("maidReady"))
+                && Boolean.TRUE.equals(feeds.get("playerReady"))
+                && videoFramingProbe.get("environment") != null
+                && videoFramingProbe.get("lighting") != null
+                && videoFramingProbe.get("iris") != null
+                && pageShot;
+        boolean attempted = videoFramingProbe != null || pageShot;
+        String status = passed ? "passed" : (attempted ? "failed" : "blocked");
+        scenario.put("ok", passed);
+        scenario.put("status", status);
+        scenario.put("videoEnabled", videoFramingProbe == null
+                ? null : videoFramingProbe.get("videoEnabled"));
+        scenario.put("realisticLayout", videoFramingProbe == null
+                ? null : videoFramingProbe.get("realisticLayout"));
+        scenario.put("showsPlayerVideo", videoFramingProbe == null
+                ? null : videoFramingProbe.get("showsPlayerVideo"));
+        scenario.put("mainPicture", videoFramingProbe == null
+                ? null : videoFramingProbe.get("mainPicture"));
+        scenario.put("playerSmallWindow", videoFramingProbe == null
+                ? null : videoFramingProbe.get("playerSmallWindow"));
+        scenario.put("playerSmallWindowStatus", videoFramingProbe == null
+                ? null : videoFramingProbe.get("playerSmallWindowStatus"));
+        scenario.put("mainPictureMouthPose", videoFramingProbe == null
+                ? null : videoFramingProbe.get("mainPictureMouthPose"));
+        scenario.put("mainPictureMouthSourcePresent", videoFramingProbe == null
+                ? null : videoFramingProbe.get("mainPictureMouthSourcePresent"));
+        scenario.put("mainPictureExpression", videoFramingProbe == null
+                ? null : videoFramingProbe.get("mainPictureExpression"));
+        scenario.put("mainPicturePhoneInUse", videoFramingProbe == null
+                ? null : videoFramingProbe.get("mainPicturePhoneInUse"));
+        scenario.put("mainPicturePhoneToFaceDistance", videoFramingProbe == null
+                ? null : videoFramingProbe.get("mainPicturePhoneToFaceDistance"));
+        scenario.put("mainPicturePhoneFrontOffset", videoFramingProbe == null
+                ? null : videoFramingProbe.get("mainPicturePhoneFrontOffset"));
+        scenario.put("mainPictureRightForeArm", videoFramingProbe == null
+                ? null : videoFramingProbe.get("mainPictureRightForeArm"));
+        scenario.put("mainPictureRightHand", videoFramingProbe == null
+                ? null : videoFramingProbe.get("mainPictureRightHand"));
+        scenario.put("mainPictureMouthNote", videoFramingProbe == null
+                ? null : videoFramingProbe.get("mainPictureMouthNote"));
+        scenario.put("mainPictureCuffNote", videoFramingProbe == null
+                ? null : videoFramingProbe.get("mainPictureCuffNote"));
+        scenario.put("feeds", feeds);
+        scenario.put("environment", videoFramingProbe == null
+                ? null : videoFramingProbe.get("environment"));
+        scenario.put("lighting", videoFramingProbe == null
+                ? null : videoFramingProbe.get("lighting"));
+        scenario.put("iris", videoFramingProbe == null
+                ? null : videoFramingProbe.get("iris"));
+        scenario.put("call", videoFramingProbe == null
+                ? null : videoFramingProbe.get("call"));
+        scenario.put("screenshot", "08-video-page-framing.png");
+        scenario.put("note", "actual visible real-layout VideoCallPage whole frame, not the "
+                + "third-person world screenshot; requires both the maid main feed and the player "
+                + "pip feed to be ready at capture time");
+        List<String> evidence = new ArrayList<>();
+        for (String name : List.of("08-video-page-framing.png", "scene.json",
+                "render-probes.json", "real-video-framing.json")) {
+            if (nonEmpty(outputDirectory().resolve(name))) {
+                evidence.add(name);
+            }
+        }
+        if (evidence.isEmpty()) {
+            evidence.add("real-video-framing.json");
+        }
+        scenario.put("evidence", evidence);
+        return check(status, evidence);
+    }
+
+    private static boolean sameStackInfo(Object first, Object second) {
+        if (!(first instanceof Map<?, ?> a) || !(second instanceof Map<?, ?> b)) {
+            return false;
+        }
+        return java.util.Objects.equals(a.get("empty"), b.get("empty"))
+                && java.util.Objects.equals(a.get("id"), b.get("id"))
+                && java.util.Objects.equals(a.get("count"), b.get("count"));
     }
 
     private static void writeBlockedChecks(Path output) throws Exception {
@@ -1571,6 +4010,10 @@ public final class MaidCallAnimationAcceptanceDriver {
             checks.put(id, check);
         }
         blocked.put("checks", checks);
+        blocked.put("note", checks.isEmpty()
+                ? "no blocked checks remain in this card; conflict-recovery and "
+                        + "real-video-framing are now backed by actual evidence"
+                : "remaining checks are not implemented in this card");
         writeJson(output.resolve(BLOCKED_EVIDENCE), blocked);
     }
 
@@ -1588,6 +4031,20 @@ public final class MaidCallAnimationAcceptanceDriver {
         scenario.put("ok", passed);
         scenario.put("bodyEvidence", body);
         scenario.put("status", passed ? "passed" : (body ? "failed" : "blocked"));
+        if ("voice-ear-pose".equals(id) && voiceProbe != null) {
+            scenario.put("cameraAngle", "third-person oblique right-front");
+            scenario.put("cameraState", SCENE.get("voiceCameraState"));
+            scenario.put("handHeadDistance", voiceProbe.get("handHeadDistance"));
+            scenario.put("handSideOffset", voiceProbe.get("handSideOffset"));
+            scenario.put("handFrontOffset", voiceProbe.get("handFrontOffset"));
+            scenario.put("handVerticalOffset", voiceProbe.get("handVerticalOffset"));
+            scenario.put("visualDeviation",
+                    Boolean.TRUE.equals(voiceProbe.get("voiceVisualDeviation")));
+            scenario.put("visualDeviationReasons", voiceProbe.get("voiceVisualDeviationReasons"));
+            scenario.put("visualDeviationNote", "the actual oblique screenshot 02-voice-ear.png "
+                    + "is retained even when a phone-over-face or not-at-ear deviation is marked; "
+                    + "upstream still decides from the image");
+        }
         if (!passed) {
             scenario.put("blocked", !body);
             scenario.put("note", body
@@ -1784,6 +4241,15 @@ public final class MaidCallAnimationAcceptanceDriver {
         return field.get(null);
     }
 
+    private static Object field(Object instance, String name) throws ReflectiveOperationException {
+        if (instance == null) {
+            return null;
+        }
+        Field field = instance.getClass().getDeclaredField(name);
+        field.setAccessible(true);
+        return field.get(instance);
+    }
+
     private static List<Double> position(Vec3 position) {
         return List.of(position.x, position.y, position.z);
     }
@@ -1825,6 +4291,30 @@ public final class MaidCallAnimationAcceptanceDriver {
 
     private static Path outputDirectory() {
         return Path.of(System.getProperty(PROP_OUTPUT));
+    }
+
+    private static long currentPid() {
+        try {
+            return ProcessHandle.current().pid();
+        } catch (Throwable throwable) {
+            return -1L;
+        }
+    }
+
+    private static String identity(Object value) {
+        return value == null ? null : "0x" + Integer.toHexString(System.identityHashCode(value));
+    }
+
+    private static String remoteAddress(Connection connection) {
+        if (connection == null) {
+            return null;
+        }
+        try {
+            SocketAddress address = connection.getRemoteAddress();
+            return address == null ? null : address.toString();
+        } catch (Throwable throwable) {
+            return null;
+        }
     }
 
     private static long elapsedMs() {

@@ -24,6 +24,7 @@ public class SendVoiceTool implements ITool<SendVoiceTool.Result> {
     public static final String TOOL_ID = "huhutalk_send_voice";
     public static final String TEXT = "text";
     public static final String INSTRUCTION = "instruction";
+    public static final String EXPRESSION = "expression";
 
     /** text 的共用说明；summary 与参数 schema 使用同一份文案，避免两处描述漂移。 */
     private static final String TEXT_GUIDE = """
@@ -57,6 +58,11 @@ public class SendVoiceTool implements ITool<SendVoiceTool.Result> {
             "主人躺下了，我坐在床边给他讲睡前故事：开头压低声线留一点悬念，讲到小狐狸把尾巴借给淋湿的小兔子时声音自然转暖，最后轻轻收住。"
             """.trim();
 
+    /** 通话可选的视觉表情；普通语音消息不使用该字段。 */
+    private static final String EXPRESSION_GUIDE = VoiceExpression.VISUAL_GUIDE
+            + " Allowed values: curious / look_around / smile2 / thinking. "
+            + "This option applies only to the current voice-call reply; leave it empty otherwise.";
+
     private static final String TOOL_DESC = ("""
             Send a separate voice message to your master's phone chat.
             Only usable during HuhuTalk phone chats. You may choose this on your own when a short spoken
@@ -65,14 +71,18 @@ public class SendVoiceTool implements ITool<SendVoiceTool.Result> {
             Calling this tool only QUEUES the voice message for after your final reply. It is NOT sent yet,
             so never claim it has already been delivered. Do not also repeat the same words as your normal
             text reply; the voice message is an independent message. The master will tap it to play.
+            During a voice call, this tool does not send a second message: it only attaches an optional
+            delivery style and visual expression to the reply that is already spoken.
             """).trim()
             + "\ntext: " + TEXT_GUIDE
             + "\ninstruction: " + INSTRUCTION_GUIDE
+            + "\nexpression: " + EXPRESSION_GUIDE
             + "\n" + VoiceExpression.TOOL_TAG_GUIDE;
 
     private static final Codec<Result> CODEC = RecordCodecBuilder.create(instance -> instance.group(
             Codec.STRING.fieldOf(TEXT).forGetter(Result::text),
-            Codec.STRING.optionalFieldOf(INSTRUCTION, "").forGetter(Result::instruction)
+            Codec.STRING.optionalFieldOf(INSTRUCTION, "").forGetter(Result::instruction),
+            Codec.STRING.optionalFieldOf(EXPRESSION, "").forGetter(Result::expression)
     ).apply(instance, Result::new));
 
     @Override
@@ -95,6 +105,14 @@ public class SendVoiceTool implements ITool<SendVoiceTool.Result> {
                 .setDescription(INSTRUCTION_GUIDE)
                 .setRange(0, VoiceExpression.MAX_INSTRUCTION_CHARS);
         root.addProperties(INSTRUCTION, instruction, false);
+        StringParameter expression = StringParameter.create()
+                .setDescription(EXPRESSION_GUIDE)
+                .setRange(0, 32);
+        expression.addEnumValues(VoiceExpression.Visual.CURIOUS.wireName(),
+                VoiceExpression.Visual.LOOK_AROUND.wireName(),
+                VoiceExpression.Visual.SMILE2.wireName(),
+                VoiceExpression.Visual.THINKING.wireName());
+        root.addProperties(EXPRESSION, expression, false);
         return root;
     }
 
@@ -118,15 +136,18 @@ public class SendVoiceTool implements ITool<SendVoiceTool.Result> {
                                 + "automatically during this call.", toolCallId);
             }
             VoiceSendIntent.AttachResult attach =
-                    voiceCallback.attachCallInstruction(result.instruction());
+                    voiceCallback.attachCallInstruction(result.instruction(), result.expression());
             return callback.addToolResult(switch (attach) {
                 case ATTACHED -> "This is a voice call: your normal reply is already spoken automatically, "
-                        + "so no separate voice message was created. The optional delivery style was applied "
-                        + "to this turn. Do not claim you sent a separate voice message.";
-                case DUPLICATE -> "The same delivery style is already applied to this call turn. "
-                        + "Your normal reply is spoken automatically; do not claim a separate voice message.";
-                case CONFLICT -> "A different delivery style is already set for this call turn, so the new "
-                        + "style was not applied. Your normal reply is still spoken automatically.";
+                        + "so no separate voice message was created. Any recognized optional delivery style "
+                        + "and visual expression were applied to this turn. Do not claim you sent a separate "
+                        + "voice message.";
+                case DUPLICATE -> "The same delivery style and visual expression are already applied to this "
+                        + "call turn. Your normal reply is spoken automatically; do not claim a separate "
+                        + "voice message.";
+                case CONFLICT -> "A different delivery style or visual expression is already set for this call "
+                        + "turn, so the new request was not applied. Your normal reply is still spoken "
+                        + "automatically.";
                 case REJECTED -> "The delivery style is invalid; nothing was applied. "
                         + "Your normal reply is still spoken automatically.";
             }, toolCallId);
@@ -156,14 +177,20 @@ public class SendVoiceTool implements ITool<SendVoiceTool.Result> {
         }, toolCallId);
     }
 
-    public record Result(String text, String instruction) {
+    public record Result(String text, String instruction, String expression) {
         public Result {
             instruction = instruction == null ? "" : instruction;
+            expression = expression == null ? "" : expression;
         }
 
-        /** 兼容旧调用：只有 text 时 instruction 为空。 */
+        /** 兼容旧调用：只有 text 时 instruction/expression 为空。 */
         public Result(String text) {
-            this(text, "");
+            this(text, "", "");
+        }
+
+        /** 兼容旧调用：只有 text/instruction 时 expression 为空。 */
+        public Result(String text, String instruction) {
+            this(text, instruction, "");
         }
     }
 }

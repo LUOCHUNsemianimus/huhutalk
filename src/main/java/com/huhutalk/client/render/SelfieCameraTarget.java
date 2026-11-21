@@ -22,9 +22,12 @@ import net.minecraft.client.renderer.texture.AbstractTexture;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.packs.resources.ResourceManager;
 import net.minecraft.util.Mth;
+import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.HumanoidArm;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.phys.HitResult;
+import net.minecraft.client.player.AbstractClientPlayer;
 import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.EventBusSubscriber;
@@ -182,6 +185,29 @@ public final class SelfieCameraTarget {
      */
     public static boolean isPlayerSelfiePass() {
         return rendering && passSubject == null;
+    }
+
+    /**
+     * 自拍 pass 里真正举着手机的那条物理手臂；没有手机时为 {@code null}。
+     * <p>
+     * 选择规则与第一人称手持完全一致，复用 {@link ProPhoneHandRenderer#heldPhoneHand}：
+     * 主手有手机就选主手（双手都有手机时主手优先），否则选副手。
+     * 再把交互手映射到物理手臂（主手 = {@code getMainArm()}，副手 = {@code getOpposite()}），
+     * 这样左撇子玩家、手机在副手、以及自拍中换手都会立即落到正确的一侧。
+     * <p>
+     * 两个自拍 mixin 共用本方法，避免姿态与隐藏各自维护一套手选择而分歧。
+     */
+    public static HumanoidArm selfieArm(AbstractClientPlayer player) {
+        if (player == null) {
+            return null;
+        }
+        InteractionHand hand = ProPhoneHandRenderer.heldPhoneHand(player);
+        if (hand == null) {
+            return null;
+        }
+        return hand == InteractionHand.MAIN_HAND
+                ? player.getMainArm()
+                : player.getMainArm().getOpposite();
     }
 
     /** 女仆 pass 的取景实体；玩家 pass 或空闲时为 null。供 {@code CameraSelfieMixin} 替换实体实参。 */

@@ -5,6 +5,7 @@ import com.huhutalk.common.voice.VoiceCallCanceledDials;
 import com.huhutalk.common.voice.VoiceCallClientState;
 import com.huhutalk.common.voice.VoiceCallProtocol;
 import com.huhutalk.common.voice.VoiceCallState;
+import com.huhutalk.common.voice.VoiceExpression;
 import com.huhutalk.network.C2SVoiceCallPacket;
 import com.huhutalk.phone.voice.VoiceInput;
 import net.minecraft.client.Minecraft;
@@ -181,6 +182,23 @@ public final class VoiceCallClient {
 
     public static synchronized boolean muted() {
         return muted;
+    }
+
+    /**
+     * 渲染器可读的当前可见视觉表情：必须同时满足通话已校验、SPEAKING、当前女仆及
+     * 当前 turn/part 与本地实际播放片段一致。无片段/已播完/清音/挂断/错误/断线立即为
+     * null，迟到旧包不会复活。
+     */
+    public static synchronized VoiceExpression.Visual currentExpression() {
+        if (STATE.status() != VoiceCallClientState.Status.ACTIVE
+                || STATE.phase() != VoiceCallState.Phase.SPEAKING) {
+            return null;
+        }
+        if (AUDIO.turn() != STATE.turn() || AUDIO.part() != STATE.part()
+                || !Objects.equals(AUDIO.maidId(), STATE.maidId())) {
+            return null;
+        }
+        return AUDIO.currentExpression();
     }
 
     public static synchronized long elapsedMillis() {
@@ -478,7 +496,7 @@ public final class VoiceCallClient {
                 substatus = Substatus.SPEAKING;
                 if (response.ref() != null && STATE.canPlay(response.turn(), response.part())) {
                     AUDIO.beginPiece(STATE.maidId(), response.turn(), response.part(),
-                            response.ref(), effectiveNow());
+                            response.ref(), response.expression(), effectiveNow());
                 }
             }
         }

@@ -2,6 +2,7 @@ package com.huhutalk.phone;
 
 import com.huhutalk.HuhuTalk;
 import com.huhutalk.api.phone.camera.PhoneCameraHost;
+import com.huhutalk.api.phone.ui.PhoneDropdownAnimation;
 import com.huhutalk.api.phone.ui.PhoneText;
 import com.huhutalk.client.render.PhoneScreenTarget;
 import com.huhutalk.client.render.ProPhoneHandRenderer;
@@ -1944,7 +1945,9 @@ public class PhoneOverlay {
         if (!uiAnimEnabled()) {
             return false;
         }
-        return containerAnim != ContainerAnim.IDLE || transTween != null || launchActive;
+        // 页面内下拉/折叠菜单的展开收起也要逐帧重绘，否则模型屏会按空闲节流变成一顿一顿的
+        return containerAnim != ContainerAnim.IDLE || transTween != null || launchActive
+                || PhoneDropdownAnimation.hasActiveAnimation();
     }
 
     /**

@@ -145,8 +145,18 @@ public final class VoiceCallService {
 
     /**
      * LLM 成功后的转交：把本轮 TTS 文本分块并开始合成第一块。必须是主线程。
+     * 旧调用无视觉表情，保持原有行为。
      */
     public static void deliverReply(CallToken token, String ttsText, String instruction) {
+        deliverReply(token, ttsText, instruction, null);
+    }
+
+    /**
+     * 同上，并把本轮显式视觉表情写入通话。表情只在后续 SPEAKING STATE 随当前
+     * turn/part/ref 发送；异常/结束路径统一由 {@link #clearSpeech(Call)} 清理。
+     */
+    public static void deliverReply(CallToken token, String ttsText, String instruction,
+                                    VoiceExpression.Visual expression) {
         Call call = findCall(token);
         if (call == null || call.turn != token.turn()
                 || call.phase != VoiceCallState.Phase.THINKING) {
@@ -166,6 +176,7 @@ public final class VoiceCallService {
             normalizedInstruction = "";
         }
         call.turnInstruction = normalizedInstruction;
+        call.visualExpression = expression;
         call.pieces = pieces;
         call.part = 0;
         call.completedTurn = -1;
@@ -660,6 +671,7 @@ public final class VoiceCallService {
         call.currentRef = null;
         call.currentAudio = null;
         call.turnInstruction = "";
+        call.visualExpression = null;
     }
 
     private static VoiceCallProtocol.ErrorCode invalidMaidReason(MinecraftServer server,
@@ -684,10 +696,12 @@ public final class VoiceCallService {
     }
 
     private static void sendState(Call call) {
+        VoiceMessageRef ref = call.phase == VoiceCallState.Phase.SPEAKING
+                ? call.currentRef : null;
+        VoiceExpression.Visual expression = ref == null ? null : call.visualExpression;
         send(call.playerId, VoiceCallProtocol.Response.state(call.dialNonce,
                 call.callId.toString(), call.maidStableId, call.phase, call.muted,
-                call.turn, call.part, null,
-                call.phase == VoiceCallState.Phase.SPEAKING ? call.currentRef : null));
+                call.turn, call.part, null, ref, expression));
     }
 
     private static void sendCallError(Call call, VoiceCallProtocol.ErrorCode code) {
@@ -785,6 +799,7 @@ public final class VoiceCallService {
         private CompletableFuture<?> synthFuture;
         private List<String> pieces = List.of();
         private String turnInstruction = "";
+        private VoiceExpression.Visual visualExpression;
         private VoiceMessageRef currentRef;
         private byte[] currentAudio;
 

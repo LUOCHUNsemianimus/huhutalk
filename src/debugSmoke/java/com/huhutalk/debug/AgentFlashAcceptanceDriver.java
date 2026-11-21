@@ -105,13 +105,25 @@ public final class AgentFlashAcceptanceDriver {
     private static final String MAID_UNLOAD_CHECK = "maid-unload";
     private static final String GOAL_RELOAD_CHECK = "goal-reload";
     private static final String INVENTORY_CHECK = "inventory-net-gain";
-    private static final List<String> BLOCKED_CHECKS = List.of("verified-delivery");
+    private static final String DELIVERY_CHECK = "verified-delivery";
+    private static final List<String> BLOCKED_CHECKS = List.of();
+    /** 目标女仆领取距离口径，与 AgentGoalService 使用的 8 格一致。 */
+    private static final double CLAIM_DISTANCE_SQ = 8.0D * 8.0D;
+    /** 固定服务器命令入口；只通过已注册的 Brigadier 树执行，不直接写收据。 */
+    private static final String CLAIM_COMMAND = "huhutalk claim_goal_items ";
+    /** 预期：起始 1 保留，净增 2 被领取；重复命令不再改变。 */
+    private static final int DELIVERY_EXPECTED_TOTAL = 2;
     private static final long TIMEOUT_NANOS = 240_000_000_000L;
     /** 与 TicketManager 的 WiFi 覆盖半径一致：青春版仅在 3×3 区块覆盖内才持有票据。 */
     private static final int WIFI_COVER_RADIUS = 1;
     /** 目的区块释放后先观察到既有 300 tick 边界，仍滞留则延长到 600 tick。 */
     private static final int UNLOAD_WAIT_TICKS = 600;
     private static final int UNLOAD_FIRST_BOUNDARY_TICKS = 300;
+    /** 真实卸载后只为原目的区块保留一次有界重载票。 */
+    private static final int RELOAD_WAIT_TICKS = 240;
+    /** 移位回原位后等待实体重新加载并确认实际位置的有界窗口。 */
+    private static final int RESTORE_WAIT_TICKS = 60;
+    private static final double RESTORE_NEAR_PLAYER_SQ = 16.0D * 16.0D;
     /** 对照区块与目的区块保持同一玩家距离带；候选按区块坐标偏移。 */
     private static final int[][] CONTROL_CHUNK_OFFSETS = {
             {4, 0}, {-4, 0}, {0, 4}, {0, -4}, {8, 0}, {-8, 0}
@@ -119,6 +131,8 @@ public final class AgentFlashAcceptanceDriver {
     private static final String PROVIDER_EVIDENCE = "provider-model.json";
     private static final String BLOCKED_EVIDENCE = "blocked-checks.json";
     private static final String INVENTORY_EVIDENCE = "inventory-net-gain.json";
+    private static final String DELIVERY_EVIDENCE = "verified-delivery.json";
+    private static final String DELIVERY_RESTART_EVIDENCE = "verified-delivery-restart.json";
     /** 每个库存阶段留出若干正常 tick，让服务端自己的核验队列读到当前真实库存。 */
     private static final int INVENTORY_STAGE_WAIT_TICKS = 40;
     private static final int INVENTORY_VERIFY_TIMEOUT_TICKS = 200;
@@ -167,6 +181,17 @@ public final class AgentFlashAcceptanceDriver {
     private static boolean forcedChunk;
     private static boolean destinationForcedReleased;
     private static boolean destinationForcedAfterRelease;
+    /** 仅在真实卸载被观察后添加；失败与正常路径都只释放这一张票。 */
+    private static boolean reloadTicketAddedAfterUnload;
+    private static boolean reloadTicketAddResult;
+    private static boolean reloadTicketHeld;
+    private static boolean reloadTicketReleaseResult;
+    private static boolean reloadTicketForcedAfterRelease;
+    private static int reloadTicketAddedAtTick = -1;
+    private static int reloadTicketReleasedAtTick = -1;
+    private static double reloadTicketRestoreDistanceSq = -1.0D;
+    private static List<Map<String, Object>> reloadTicketForcedChunksAtAdd = new ArrayList<>();
+    private static List<Map<String, Object>> reloadTicketForcedChunksAtRelease = new ArrayList<>();
     private static boolean controlSelected;
     private static int controlChunkX;
     private static int controlChunkZ;
@@ -185,6 +210,12 @@ public final class AgentFlashAcceptanceDriver {
     private static boolean unloadObserved;
     private static boolean chunkUnloadedObserved;
     private static boolean entityPresentBefore;
+    /** 卸载夹具在移动前临时停 AI/坐姿，重载或失败清理时按原值恢复。 */
+    private static boolean maidFollowStateCaptured;
+    private static boolean maidFollowSuppressed;
+    private static boolean maidFollowRestored;
+    private static boolean maidInitialNoAi;
+    private static boolean maidInitialSittingPose;
     private static int entityIdBefore = -1;
     private static int entityIdAfter = -1;
     private static int unloadWaitTicks;
@@ -213,6 +244,43 @@ public final class AgentFlashAcceptanceDriver {
     private static int inventoryVerifyTicks;
     private static final Map<String, Object> INVENTORY_STAGES = new LinkedHashMap<>();
 
+    // 真实命令领取场景：只经由已注册的 Brigadier 树与真实背包/收据观察。
+    private static String deliveryStatus = "blocked";
+    private static String deliveryReason = "not_run";
+    private static int deliveryPlayerStartCount = -1;
+    private static int deliveryMaidBeforeClaim = -1;
+    private static int deliveryMaidAfterClaim = -1;
+    private static int deliveryPlayerAfterClaim = -1;
+    private static int deliveryReceiptTotal = -1;
+    private static int deliveryReceiptEntries = -1;
+    private static int deliveryCommandResult = -1;
+    private static int deliveryOldGoalResult = -1;
+    private static int deliveryFullResult = -1;
+    private static int deliveryRepeatResult = -1;
+    private static int deliveryRepeatMaidCount = -1;
+    private static int deliveryRepeatPlayerCount = -1;
+    private static int deliveryRepeatReceiptTotal = -1;
+    private static boolean deliveryProximityRepositioned;
+    private static String deliveryOtherPlayerStatus = "blocked";
+    private static final Map<String, Object> DELIVERY_STAGES = new LinkedHashMap<>();
+
+    // restart 阶段按同一存档中的目标、所有者、女仆 ID 回读持久收据与终态。
+    private static UUID restartInventoryMaidUuid;
+    private static String restartInventoryStableId = "";
+    private static String restartInventoryGoalId = "";
+    private static BlockPos restartInventoryPos;
+    private static int restartInventoryStartingCount = -1;
+    private static int restartInventoryExpectedDelivery = -1;
+    private static int restartInventoryPlayerStartCount = -1;
+    private static String restartInitialDeliveryStatus = "";
+    private static String restartDeliveryStatus = "blocked";
+    private static String restartDeliveryReason = "not_run";
+    private static JsonObject restartDeliverySnapshot;
+    private static int restartDeliveryReceiptTotal = -1;
+    private static int restartDeliveryReceiptEntries = -1;
+    private static int restartMaidCount = -1;
+    private static int restartPlayerCount = -1;
+
     // 阶段编号：initial 与 restart 各自独立。
     private static final int INIT_SETUP = 1;
     private static final int INIT_INVENTORY_SETUP = 2;
@@ -226,6 +294,10 @@ public final class AgentFlashAcceptanceDriver {
     private static final int INIT_RELOAD = 10;
     private static final int INIT_RESTORE = 11;
     private static final int INIT_FINALIZE = 12;
+    private static final int INIT_DELIVERY_OLD_GOAL = 13;
+    private static final int INIT_DELIVERY_FULL_INVENTORY = 14;
+    private static final int INIT_DELIVERY_CLAIM = 15;
+    private static final int INIT_DELIVERY_REPEAT = 16;
     private static final int RESTART_LOAD = 20;
     private static final int RESTART_AWAIT_ENTITY = 21;
 
@@ -338,6 +410,10 @@ public final class AgentFlashAcceptanceDriver {
                 case INIT_INVENTORY_RESTORE -> tickInventoryRestore();
                 case INIT_INVENTORY_GAIN -> tickInventoryGain();
                 case INIT_INVENTORY_VERIFY -> tickInventoryVerify();
+                case INIT_DELIVERY_OLD_GOAL -> tickDeliveryOldGoal(owner);
+                case INIT_DELIVERY_FULL_INVENTORY -> tickDeliveryFullInventory(owner);
+                case INIT_DELIVERY_CLAIM -> tickDeliveryClaim(owner);
+                case INIT_DELIVERY_REPEAT -> tickDeliveryRepeat(owner);
                 case INIT_PREPARE_UNLOAD -> {
                     prepareUnload(owner);
                     stage = INIT_MOVE;
@@ -823,8 +899,7 @@ public final class AgentFlashAcceptanceDriver {
                         inventoryReason = "terminal_evidence_mismatch";
                     }
                     writeInventoryEvidence();
-                    stage = INIT_PREPARE_UNLOAD;
-                    stageTicks = 0;
+                    proceedAfterInventoryVerification();
                     return;
                 }
             }
@@ -834,12 +909,24 @@ public final class AgentFlashAcceptanceDriver {
                 inventoryStatus = "failed";
                 inventoryReason = "tick_verification_timeout";
                 writeInventoryEvidence();
-                stage = INIT_PREPARE_UNLOAD;
-                stageTicks = 0;
+                proceedAfterInventoryVerification();
             }
         } catch (Throwable throwable) {
             abortInventory("driver_exception", "blocked");
         }
+    }
+
+    /** 只有库存净增终态已核验通过才进入真实命令领取；否则明确记录未运行原因。 */
+    private static void proceedAfterInventoryVerification() {
+        if ("passed".equals(inventoryStatus)) {
+            stage = INIT_DELIVERY_OLD_GOAL;
+        } else {
+            deliveryStatus = "blocked";
+            deliveryReason = "inventory_not_verified:" + inventoryReason;
+            writeDeliveryEvidence();
+            stage = INIT_PREPARE_UNLOAD;
+        }
+        stageTicks = 0;
     }
 
     private static boolean inventoryContractVerified(JsonObject observe) {
@@ -903,10 +990,369 @@ public final class AgentFlashAcceptanceDriver {
                 "real maid backpack IItemHandler insert/extract on the server thread");
         evidence.put("modelRequests", 0);
         evidence.put("autonomousCollectionClaimed", false);
-        evidence.put("deliveryEvidence", "unverified_no_production_delivery_path");
+        evidence.put("deliveryEvidence", DELIVERY_EVIDENCE);
         evidence.put("verifyTicks", inventoryVerifyTicks);
         evidence.put("stages", INVENTORY_STAGES);
         safeWriteJson(outputDirectory().resolve(INVENTORY_EVIDENCE), evidence);
+    }
+
+    // ------------------------------------------------------------------
+    // 真实命令领取：旧目标 ID / 满包 / 真实领取 / 重复命令，全部读真实库存
+    // ------------------------------------------------------------------
+
+    /**
+     * 先用一个不属于活动表的目标 ID 走同一条已注册命令树。预期命令返回 0，且双方
+     * 真实库存与目标持久收据都不变；以此说明旧 ID 不会命中或转移物品。
+     */
+    private static void tickDeliveryOldGoal(ServerPlayer owner) {
+        if (stageTicks == 1) {
+            try {
+                ensureClaimProximity(owner);
+                int maidBefore = inventoryStock(inventoryMaid, Items.IRON_ORE);
+                int playerBefore = playerStock(owner, Items.IRON_ORE);
+                JsonObject beforeGoal = observeInventoryGoal();
+                int receiptsBefore = deliveryReceiptTotal(beforeGoal);
+                int result = runClaimCommand(owner, inventoryGoalId + "-stale");
+                deliveryOldGoalResult = result;
+                int maidAfter = inventoryStock(inventoryMaid, Items.IRON_ORE);
+                int playerAfter = playerStock(owner, Items.IRON_ORE);
+                JsonObject afterGoal = observeInventoryGoal();
+                int receiptsAfter = deliveryReceiptTotal(afterGoal);
+                boolean unchanged = result == 0
+                        && maidBefore == inventoryOriginalCount + 2
+                        && maidAfter == maidBefore
+                        && playerAfter == playerBefore
+                        && receiptsAfter == receiptsBefore;
+                recordDeliveryStage("old-goal-id", owner, maidBefore, maidAfter,
+                        playerBefore, playerAfter, receiptsBefore, receiptsAfter,
+                        result, beforeGoal, afterGoal);
+                if (!unchanged) {
+                    failDelivery("old_goal_id_changed_inventory", "failed");
+                    return;
+                }
+            } catch (Throwable throwable) {
+                failDelivery("driver_exception", "blocked");
+                return;
+            }
+        }
+        if (stageTicks >= INVENTORY_STAGE_WAIT_TICKS) {
+            stage = INIT_DELIVERY_FULL_INVENTORY;
+            stageTicks = 0;
+        }
+    }
+
+    /**
+     * 用真实 ItemStack 填满玩家主背包后执行同一领取命令。预期因没有空间而返回 0，
+     * 女仆库存与持久收据保持不变；随后按快照恢复玩家背包，再核对玩家侧没有任何变化。
+     */
+    private static void tickDeliveryFullInventory(ServerPlayer owner) {
+        if (stageTicks == 1) {
+            int maidBefore = -1;
+            int playerBefore = -1;
+            int receiptsBefore = -1;
+            List<ItemStack> snapshot = snapshotPlayerMain(owner);
+            try {
+                maidBefore = inventoryStock(inventoryMaid, Items.IRON_ORE);
+                playerBefore = playerStock(owner, Items.IRON_ORE);
+                JsonObject beforeGoal = observeInventoryGoal();
+                receiptsBefore = deliveryReceiptTotal(beforeGoal);
+                fillPlayerMain(owner, Items.STONE, 64);
+                int result = runClaimCommand(owner, inventoryGoalId);
+                deliveryFullResult = result;
+                int maidAfter = inventoryStock(inventoryMaid, Items.IRON_ORE);
+                JsonObject afterGoal = observeInventoryGoal();
+                int receiptsAfter = deliveryReceiptTotal(afterGoal);
+                restorePlayerMain(owner, snapshot);
+                snapshot = null;
+                int playerAfterRestore = playerStock(owner, Items.IRON_ORE);
+                boolean unchanged = result == 0
+                        && maidAfter == maidBefore
+                        && receiptsAfter == receiptsBefore
+                        && playerAfterRestore == playerBefore;
+                recordDeliveryStage("full-inventory", owner, maidBefore, maidAfter,
+                        playerBefore, playerAfterRestore, receiptsBefore, receiptsAfter,
+                        result, beforeGoal, afterGoal);
+                if (!unchanged) {
+                    failDelivery("full_inventory_changed_inventory", "failed");
+                    return;
+                }
+            } catch (Throwable throwable) {
+                failDelivery("driver_exception", "blocked");
+                return;
+            } finally {
+                if (snapshot != null) {
+                    restorePlayerMain(owner, snapshot);
+                }
+            }
+        }
+        if (stageTicks >= INVENTORY_STAGE_WAIT_TICKS) {
+            stage = INIT_DELIVERY_CLAIM;
+            stageTicks = 0;
+        }
+    }
+
+    /**
+     * 用真实所有者玩家的固定服务器命令入口领取已完成目标的净增物资。只读取命令返回、
+     * 双方真实库存和 observe 暴露的持久收据，不调用任何包内收据写方法。
+     */
+    private static void tickDeliveryClaim(ServerPlayer owner) {
+        if (stageTicks == 1) {
+            try {
+                ensureClaimProximity(owner);
+                deliveryPlayerStartCount = playerStock(owner, Items.IRON_ORE);
+                int maidBefore = inventoryStock(inventoryMaid, Items.IRON_ORE);
+                JsonObject beforeGoal = observeInventoryGoal();
+                int receiptsBefore = deliveryReceiptTotal(beforeGoal);
+                int result = runClaimCommand(owner, inventoryGoalId);
+                deliveryCommandResult = result;
+                int maidAfter = inventoryStock(inventoryMaid, Items.IRON_ORE);
+                int playerAfter = playerStock(owner, Items.IRON_ORE);
+                JsonObject afterGoal = observeInventoryGoal();
+                int receiptsAfter = deliveryReceiptTotal(afterGoal);
+                int entriesAfter = deliveryReceiptEntries(afterGoal);
+                deliveryMaidBeforeClaim = maidBefore;
+                deliveryMaidAfterClaim = maidAfter;
+                deliveryPlayerAfterClaim = playerAfter;
+                deliveryReceiptTotal = receiptsAfter;
+                deliveryReceiptEntries = entriesAfter;
+                boolean complete = "completed".equals(string(afterGoal, "status", ""));
+                boolean ok = result == DELIVERY_EXPECTED_TOTAL
+                        && maidBefore == inventoryOriginalCount + 2
+                        && maidAfter == inventoryOriginalCount
+                        && playerAfter - deliveryPlayerStartCount == DELIVERY_EXPECTED_TOTAL
+                        && receiptsBefore == 0
+                        && receiptsAfter == DELIVERY_EXPECTED_TOTAL
+                        && entriesAfter >= 1
+                        && complete;
+                recordDeliveryStage("claim", owner, maidBefore, maidAfter,
+                        deliveryPlayerStartCount, playerAfter, receiptsBefore, receiptsAfter,
+                        result, beforeGoal, afterGoal);
+                if (!ok) {
+                    failDelivery("claim_evidence_mismatch", "failed");
+                    return;
+                }
+                deliveryStatus = "running";
+                deliveryReason = "";
+                writeDeliveryEvidence();
+                stage = INIT_DELIVERY_REPEAT;
+                stageTicks = 0;
+                return;
+            } catch (Throwable throwable) {
+                failDelivery("driver_exception", "blocked");
+                return;
+            }
+        }
+    }
+
+    /** 同一已完成目标再执行一次领取命令：预期 0，双方库存与收据都不再改变。 */
+    private static void tickDeliveryRepeat(ServerPlayer owner) {
+        if (stageTicks != 1) {
+            return;
+        }
+        try {
+            int maidBefore = inventoryStock(inventoryMaid, Items.IRON_ORE);
+            int playerBefore = playerStock(owner, Items.IRON_ORE);
+            JsonObject beforeGoal = observeInventoryGoal();
+            int receiptsBefore = deliveryReceiptTotal(beforeGoal);
+            int result = runClaimCommand(owner, inventoryGoalId);
+            deliveryRepeatResult = result;
+            int maidAfter = inventoryStock(inventoryMaid, Items.IRON_ORE);
+            int playerAfter = playerStock(owner, Items.IRON_ORE);
+            JsonObject afterGoal = observeInventoryGoal();
+            int receiptsAfter = deliveryReceiptTotal(afterGoal);
+            deliveryRepeatMaidCount = maidAfter;
+            deliveryRepeatPlayerCount = playerAfter;
+            deliveryRepeatReceiptTotal = receiptsAfter;
+            boolean unchanged = result == 0
+                    && maidAfter == maidBefore
+                    && maidAfter == inventoryOriginalCount
+                    && playerAfter == playerBefore
+                    && receiptsAfter == receiptsBefore
+                    && receiptsAfter == DELIVERY_EXPECTED_TOTAL;
+            recordDeliveryStage("repeat", owner, maidBefore, maidAfter,
+                    playerBefore, playerAfter, receiptsBefore, receiptsAfter,
+                    result, beforeGoal, afterGoal);
+            if (!unchanged) {
+                failDelivery("repeat_command_changed_state", "failed");
+                return;
+            }
+            deliveryStatus = "passed";
+            deliveryReason = "";
+            writeDeliveryEvidence();
+            stage = INIT_PREPARE_UNLOAD;
+            stageTicks = 0;
+        } catch (Throwable throwable) {
+            failDelivery("driver_exception", "blocked");
+        }
+    }
+
+    private static int runClaimCommand(ServerPlayer owner, String goalId) {
+        MinecraftServer server = owner.getServer();
+        if (server == null) {
+            return -1;
+        }
+        // 固定服务器命令入口：直接解析并执行已注册的 Brigadier 树，返回命令结果。
+        try {
+            return server.getCommands().getDispatcher().execute(
+                    CLAIM_COMMAND + goalId, owner.createCommandSourceStack());
+        } catch (com.mojang.brigadier.exceptions.CommandSyntaxException exception) {
+            return -1;
+        }
+    }
+
+    /** 领取要求玩家实际靠近女仆；若夹具女仆已走远，只做真实实体传送到玩家身边。 */
+    private static void ensureClaimProximity(ServerPlayer owner) {
+        if (inventoryMaid == null) {
+            return;
+        }
+        if (owner.distanceToSqr(inventoryMaid.getX(), inventoryMaid.getY(),
+                inventoryMaid.getZ()) <= CLAIM_DISTANCE_SQ) {
+            return;
+        }
+        inventoryMaid.teleportTo(owner.getX() - 2.0D, owner.getY(), owner.getZ() + 1.0D);
+        inventoryMaid.setDeltaMovement(0.0D, 0.0D, 0.0D);
+        deliveryProximityRepositioned = true;
+    }
+
+    private static JsonObject observeInventoryGoal() {
+        if (inventoryCallback == null) {
+            return null;
+        }
+        return object(parseObject(AgentGoalService.observe(inventoryCallback)), "goal");
+    }
+
+    private static int deliveryReceiptTotal(JsonObject goal) {
+        JsonObject progress = object(goal, "progress");
+        if (progress == null) {
+            return -1;
+        }
+        JsonElement receipts = progress.get("delivery_receipts");
+        if (receipts == null || !receipts.isJsonArray()) {
+            return 0;
+        }
+        int total = 0;
+        for (JsonElement element : receipts.getAsJsonArray()) {
+            if (element != null && element.isJsonObject()) {
+                int count = integer(element.getAsJsonObject(), "count", 0);
+                total = addCapped(total, count);
+            }
+        }
+        return total;
+    }
+
+    private static int deliveryReceiptEntries(JsonObject goal) {
+        JsonObject progress = object(goal, "progress");
+        return integer(progress, "delivery_receipt_count", -1);
+    }
+
+    private static int playerStock(ServerPlayer player, Item item) {
+        int total = 0;
+        for (int slot = 0; slot < player.getInventory().getContainerSize(); slot++) {
+            ItemStack stack = player.getInventory().getItem(slot);
+            if (!stack.isEmpty() && stack.is(item)) {
+                total = addCapped(total, stack.getCount());
+            }
+        }
+        return total;
+    }
+
+    private static List<ItemStack> snapshotPlayerMain(ServerPlayer player) {
+        List<ItemStack> snapshot = new ArrayList<>();
+        for (int slot = 0; slot < player.getInventory().getContainerSize(); slot++) {
+            snapshot.add(player.getInventory().getItem(slot).copy());
+        }
+        return snapshot;
+    }
+
+    private static void restorePlayerMain(ServerPlayer player, List<ItemStack> snapshot) {
+        for (int slot = 0; slot < snapshot.size(); slot++) {
+            player.getInventory().setItem(slot, snapshot.get(slot).copy());
+        }
+    }
+
+    private static void fillPlayerMain(ServerPlayer player, Item item, int count) {
+        ItemStack filler = new ItemStack(item, count);
+        for (int slot = 0; slot < player.getInventory().getContainerSize(); slot++) {
+            player.getInventory().setItem(slot, filler.copy());
+        }
+    }
+
+    private static void recordDeliveryStage(String stageName, ServerPlayer owner,
+                                            int maidBefore, int maidAfter,
+                                            int playerBefore, int playerAfter,
+                                            int receiptsBefore, int receiptsAfter,
+                                            int commandResult, JsonObject beforeGoal,
+                                            JsonObject afterGoal) {
+        Map<String, Object> record = new LinkedHashMap<>();
+        record.put("stage", stageName);
+        record.put("playerUuid", owner == null ? "" : owner.getUUID().toString());
+        record.put("commandPath", CLAIM_COMMAND + "<goal_id>");
+        record.put("commandResult", commandResult);
+        record.put("maidStockBefore", maidBefore);
+        record.put("maidStockAfter", maidAfter);
+        record.put("playerStockBefore", playerBefore);
+        record.put("playerStockAfter", playerAfter);
+        record.put("playerNetChange", playerAfter - playerBefore);
+        record.put("receiptTotalBefore", receiptsBefore);
+        record.put("receiptTotalAfter", receiptsAfter);
+        record.put("proximityRepositioned", deliveryProximityRepositioned);
+        record.put("observationBefore", beforeGoal);
+        record.put("observationAfter", afterGoal);
+        DELIVERY_STAGES.put(stageName, record);
+        writeDeliveryEvidence();
+    }
+
+    private static void failDelivery(String reason, String status) {
+        deliveryStatus = status;
+        deliveryReason = reason;
+        writeDeliveryEvidence();
+        stage = INIT_PREPARE_UNLOAD;
+        stageTicks = 0;
+    }
+
+    private static void writeDeliveryEvidence() {
+        Map<String, Object> evidence = new LinkedHashMap<>();
+        evidence.put("profile", PROFILE);
+        evidence.put("phase", PHASE_INITIAL);
+        evidence.put("check", DELIVERY_CHECK);
+        evidence.put("status", deliveryStatus);
+        evidence.put("reason", deliveryReason);
+        evidence.put("goalId", inventoryGoalId);
+        evidence.put("ownerUuid", ownerUuid);
+        evidence.put("maidUuid", inventoryMaidUuid == null ? "" : inventoryMaidUuid.toString());
+        evidence.put("stableId", inventoryStableId);
+        evidence.put("itemId", INVENTORY_ITEM_ID);
+        evidence.put("startingCount", inventoryOriginalCount);
+        evidence.put("expectedClaimedCount", DELIVERY_EXPECTED_TOTAL);
+        evidence.put("commandPath", "registered Brigadier: " + CLAIM_COMMAND + "<goal_id>");
+        evidence.put("packageReceiptWriteCalled", false);
+        evidence.put("playerStartCount", deliveryPlayerStartCount);
+        evidence.put("maidBeforeClaim", deliveryMaidBeforeClaim);
+        evidence.put("maidAfterClaim", deliveryMaidAfterClaim);
+        evidence.put("playerAfterClaim", deliveryPlayerAfterClaim);
+        evidence.put("claimCommandResult", deliveryCommandResult);
+        evidence.put("oldGoalIdCommandResult", deliveryOldGoalResult);
+        evidence.put("fullInventoryCommandResult", deliveryFullResult);
+        evidence.put("repeatCommandResult", deliveryRepeatResult);
+        evidence.put("repeatMaidCount", deliveryRepeatMaidCount);
+        evidence.put("repeatPlayerCount", deliveryRepeatPlayerCount);
+        evidence.put("repeatReceiptTotal", deliveryRepeatReceiptTotal);
+        evidence.put("receiptTotalAfterClaim", deliveryReceiptTotal);
+        evidence.put("receiptEntryCountAfterClaim", deliveryReceiptEntries);
+        evidence.put("proximityRepositioned", deliveryProximityRepositioned);
+        evidence.put("stages", DELIVERY_STAGES);
+        Map<String, Object> otherPlayer = new LinkedHashMap<>();
+        otherPlayer.put("status", deliveryOtherPlayerStatus);
+        otherPlayer.put("reason", "no_normal_isolated_path_to_second_owner_player");
+        otherPlayer.put("note", "未构造第二个真实玩家；不以模拟调用值替代实际库存");
+        evidence.put("otherOwnerBranch", otherPlayer);
+        evidence.put("modelRequests", 0);
+        safeWriteJson(outputDirectory().resolve(DELIVERY_EVIDENCE), evidence);
+    }
+
+    private static int addCapped(int left, int right) {
+        long sum = (long) left + (long) right;
+        return sum > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) sum;
     }
 
     private static IItemHandler maidInventory(EntityMaid maid) {
@@ -1005,8 +1451,39 @@ public final class AgentFlashAcceptanceDriver {
         y = Math.max(level.getMinBuildHeight() + 2,
                 Math.min(y, level.getMaxBuildHeight() - 2));
         testMaid.setInvulnerable(true);
+        suppressMaidFollowForUnload();
         testMaid.setDeltaMovement(0.0D, 0.0D, 0.0D);
         testMaid.teleportTo(destinationX + 0.5D, y, destinationZ + 0.5D);
+    }
+
+    /**
+     * 只在卸载夹具移动前临时停 AI 并坐下，避免女仆自己的跟随/漫步目标把她带离目的区块；
+     * 原值先记录，重载成功或失败收尾时由 {@link #restoreMaidFollowState()} 恢复。
+     * 产品跟随逻辑、加载表和实体 UUID 都不改。
+     */
+    private static void suppressMaidFollowForUnload() {
+        if (testMaid == null) {
+            return;
+        }
+        if (!maidFollowStateCaptured) {
+            maidInitialNoAi = testMaid.isNoAi();
+            maidInitialSittingPose = testMaid.isInSittingPose();
+            maidFollowStateCaptured = true;
+        }
+        testMaid.setNoAi(true);
+        testMaid.setInSittingPose(true);
+        maidFollowSuppressed = true;
+        maidFollowRestored = false;
+    }
+
+    private static void restoreMaidFollowState() {
+        if (!maidFollowSuppressed || testMaid == null || testMaid.isRemoved()) {
+            return;
+        }
+        testMaid.setNoAi(maidInitialNoAi);
+        testMaid.setInSittingPose(maidInitialSittingPose);
+        maidFollowSuppressed = false;
+        maidFollowRestored = true;
     }
 
     /**
@@ -1090,6 +1567,51 @@ public final class AgentFlashAcceptanceDriver {
         return level.getForcedChunks().contains(new ChunkPos(chunkX, chunkZ).toLong());
     }
 
+    /**
+     * 在真实卸载被观察后为原目的区块添加唯一一张重载票。重复调用不会重复加票，
+     * 也不会影响此前已经完成的释放/对照区块断言。
+     */
+    private static void addReloadTicketAfterUnload(ServerLevel level) {
+        if (level == null || reloadTicketHeld) {
+            return;
+        }
+        reloadTicketAddedAfterUnload = true;
+        reloadTicketAddResult = level.setChunkForced(destinationChunkX, destinationChunkZ, true);
+        reloadTicketHeld = reloadTicketAddResult;
+        reloadTicketAddedAtTick = stageTicks;
+        level.getChunk(destinationChunkX, destinationChunkZ);
+        reloadTicketForcedChunksAtAdd = forcedChunks(level);
+    }
+
+    /** 只释放本次明确添加的票；未添加或已释放时保持无操作。 */
+    private static void releaseReloadTicket() {
+        if (!reloadTicketHeld || testLevel == null) {
+            return;
+        }
+        reloadTicketReleaseResult = testLevel.setChunkForced(
+                destinationChunkX, destinationChunkZ, false);
+        reloadTicketForcedAfterRelease = isForced(
+                testLevel, destinationChunkX, destinationChunkZ);
+        reloadTicketForcedChunksAtRelease = forcedChunks(testLevel);
+        reloadTicketReleasedAtTick = stageTicks;
+        reloadTicketHeld = false;
+    }
+
+    private static List<Map<String, Object>> forcedChunks(ServerLevel level) {
+        List<Map<String, Object>> chunks = new ArrayList<>();
+        if (level == null) {
+            return chunks;
+        }
+        for (long packed : level.getForcedChunks()) {
+            ChunkPos pos = new ChunkPos(packed);
+            Map<String, Object> entry = new LinkedHashMap<>();
+            entry.put("chunkX", pos.x);
+            entry.put("chunkZ", pos.z);
+            chunks.add(entry);
+        }
+        return chunks;
+    }
+
     private static void tickUnloadWait() {
         ServerLevel level = testLevel;
         sampleUnloadState(level);
@@ -1106,6 +1628,9 @@ public final class AgentFlashAcceptanceDriver {
             if (!controlChunkUnloadedObserved && unloadReason.isBlank()) {
                 unloadReason = "empty_control_chunk_still_cached_after_destination_unload";
             }
+            // 只有真实看到实体与目的区块都离开后才加一次有界重载票；它不参与卸载过程，
+            // 保持到同一 UUID 实体恢复并回到玩家附近，失败路径同样由 finishInitial 释放。
+            addReloadTicketAfterUnload(level);
             stage = INIT_RELOAD;
             stageTicks = 0;
             return;
@@ -1252,7 +1777,7 @@ public final class AgentFlashAcceptanceDriver {
             stageTicks = 0;
             return;
         }
-        if (stageTicks >= 240) {
+        if (stageTicks >= RELOAD_WAIT_TICKS) {
             unloadReason = "entity_not_restored_after_chunk_reload";
             stage = INIT_FINALIZE;
             stageTicks = 0;
@@ -1265,13 +1790,31 @@ public final class AgentFlashAcceptanceDriver {
             stage = INIT_FINALIZE;
             return;
         }
-        testMaid.setInvulnerable(false);
-        testMaid.setDeltaMovement(0.0D, 0.0D, 0.0D);
-        testMaid.teleportTo(originalPos.getX() + 0.5D, originalPos.getY(),
-                originalPos.getZ() + 0.5D);
-        if (stageTicks < 4) {
+        // 只在首次 tick 移位到原位置；随后确认实体实际加载且贴近玩家，再释放重载票并观察。
+        if (stageTicks == 1) {
+            restoreMaidFollowState();
+            testMaid.setInvulnerable(false);
+            testMaid.setDeltaMovement(0.0D, 0.0D, 0.0D);
+            testMaid.teleportTo(originalPos.getX() + 0.5D, originalPos.getY(),
+                    originalPos.getZ() + 0.5D);
+        }
+        Entity restored = testLevel == null ? null : testLevel.getEntity(maidUuid);
+        boolean entityLoaded = restored != null && restored == testMaid && !restored.isRemoved();
+        double distanceSq = entityLoaded ? restored.distanceToSqr(owner) : -1.0D;
+        boolean nearPlayer = entityLoaded && distanceSq <= RESTORE_NEAR_PLAYER_SQ;
+        if (!entityLoaded || !nearPlayer) {
+            if (stageTicks >= RESTORE_WAIT_TICKS) {
+                unloadReason = entityLoaded
+                        ? "maid_not_near_player_after_restore"
+                        : "entity_missing_during_restore";
+                unloadStatus = "blocked";
+                stage = INIT_FINALIZE;
+                stageTicks = 0;
+            }
             return;
         }
+        reloadTicketRestoreDistanceSq = distanceSq;
+        releaseReloadTicket();
         testCallback = newCallback(testMaid, owner);
         String observe = AgentGoalService.observe(testCallback);
         goalAfterRestore = parseObject(observe);
@@ -1309,10 +1852,15 @@ public final class AgentFlashAcceptanceDriver {
         if (lifecycleDone) {
             return;
         }
+        // 卸载阶段提前结束时也把临时停用的 AI/坐姿恢复为验收前原值。
+        restoreMaidFollowState();
+        // 正常路径已在 tickRestore 释放；重载失败或超时由这里兜底释放本次唯一票。
+        releaseReloadTicket();
         if ("not_run".equals(inventoryReason) && !initialFailure.isBlank()) {
             inventoryReason = "not_run:" + initialFailure;
         }
         writeInventoryEvidence();
+        writeDeliveryEvidence();
         writeUnloadEvidence();
         if (goalId != null && !goalId.isBlank() && goalContract != null) {
             writeRestartReady();
@@ -1329,8 +1877,18 @@ public final class AgentFlashAcceptanceDriver {
         lifecycle.put("contract", goalContract);
         lifecycle.put("maidUnloadStatus", unloadStatus);
         lifecycle.put("maidUnloadReason", unloadReason);
+        lifecycle.put("maidUnloadReloadTicketAdded", reloadTicketAddedAfterUnload);
+        lifecycle.put("maidUnloadReloadTicketReleased", !reloadTicketHeld
+                && reloadTicketReleasedAtTick >= 0);
+        lifecycle.put("maidUnloadReloadTicketForcedNow", testLevel != null
+                && isForced(testLevel, destinationChunkX, destinationChunkZ));
+        lifecycle.put("maidFollowSuppressed", maidFollowStateCaptured
+                && (maidFollowSuppressed || maidFollowRestored));
+        lifecycle.put("maidFollowRestored", maidFollowRestored);
         lifecycle.put("inventoryNetGainStatus", inventoryStatus);
         lifecycle.put("inventoryNetGainReason", inventoryReason);
+        lifecycle.put("verifiedDeliveryStatus", deliveryStatus);
+        lifecycle.put("verifiedDeliveryReason", deliveryReason);
         lifecycle.put("inventoryGoalId", inventoryGoalId);
         lifecycle.put("inventoryMaidUuid", inventoryMaidUuid == null ? "" : inventoryMaidUuid.toString());
         lifecycle.put("goalReloadStatus", "pending");
@@ -1372,6 +1930,24 @@ public final class AgentFlashAcceptanceDriver {
         unloaded.put("firstBoundaryTicks", UNLOAD_FIRST_BOUNDARY_TICKS);
         evidence.put("unloaded", unloaded);
 
+        Map<String, Object> reloadTicket = new LinkedHashMap<>();
+        reloadTicket.put("addedAfterUnloadObserved", reloadTicketAddedAfterUnload);
+        reloadTicket.put("addResult", reloadTicketAddResult);
+        reloadTicket.put("held", reloadTicketHeld);
+        reloadTicket.put("releaseResult", reloadTicketReleaseResult);
+        reloadTicket.put("forcedAfterRelease", reloadTicketForcedAfterRelease);
+        reloadTicket.put("addedAtUnloadTick", reloadTicketAddedAtTick);
+        reloadTicket.put("releasedAtTick", reloadTicketReleasedAtTick);
+        reloadTicket.put("restoreDistanceSqToPlayer", reloadTicketRestoreDistanceSq);
+        reloadTicket.put("chunkX", destinationChunkX);
+        reloadTicket.put("chunkZ", destinationChunkZ);
+        reloadTicket.put("forcedChunksAtAdd", reloadTicketForcedChunksAtAdd);
+        reloadTicket.put("forcedChunksAtRelease", reloadTicketForcedChunksAtRelease);
+        reloadTicket.put("forcedChunksNow", forcedChunks(testLevel));
+        reloadTicket.put("waitLimitTicks", RELOAD_WAIT_TICKS);
+        reloadTicket.put("restoreWaitLimitTicks", RESTORE_WAIT_TICKS);
+        evidence.put("reloadTicket", reloadTicket);
+
         Map<String, Object> control = new LinkedHashMap<>();
         control.put("selected", controlSelected);
         control.put("emptyAtSelection", controlChunkEmpty);
@@ -1405,6 +1981,29 @@ public final class AgentFlashAcceptanceDriver {
         environment.put("viewDistance", serverViewDistance);
         environment.put("simulationDistance", serverSimulationDistance);
         evidence.put("environment", environment);
+        Map<String, Object> followControl = new LinkedHashMap<>();
+        followControl.put("method", "EntityMaid.setNoAi(true)+setInSittingPose(true) before the "
+                + "unload move; original values restored after reload or failure cleanup");
+        followControl.put("captured", maidFollowStateCaptured);
+        followControl.put("initialNoAi", maidInitialNoAi);
+        followControl.put("initialSittingPose", maidInitialSittingPose);
+        boolean applied = maidFollowStateCaptured && (maidFollowSuppressed || maidFollowRestored);
+        followControl.put("appliedNoAi", applied);
+        followControl.put("appliedSittingPose", applied);
+        followControl.put("suppressedNow", maidFollowSuppressed);
+        followControl.put("restored", maidFollowRestored);
+        Boolean currentNoAi = testMaid == null || testMaid.isRemoved()
+                ? null : testMaid.isNoAi();
+        Boolean currentSittingPose = testMaid == null || testMaid.isRemoved()
+                ? null : testMaid.isInSittingPose();
+        followControl.put("currentNoAi", currentNoAi);
+        followControl.put("currentSittingPose", currentSittingPose);
+        followControl.put("restoredToInitial", maidFollowRestored
+                && currentNoAi != null && currentNoAi == maidInitialNoAi
+                && currentSittingPose != null && currentSittingPose == maidInitialSittingPose);
+        followControl.put("originalUuidUnchanged", maidUuid != null && testMaid != null
+                && maidUuid.equals(testMaid.getUUID()));
+        evidence.put("maidFollowControl", followControl);
         evidence.put("samples", UNLOAD_SAMPLES);
         evidence.put("ticketSourceDistinguished",
                 unloadObserved && chunkUnloadedObserved);
@@ -1419,6 +2018,9 @@ public final class AgentFlashAcceptanceDriver {
         restored.put("stableIdUnchanged", testMaid instanceof StableIdProvider provider
                 && stableId.equals(provider.getStableId()));
         restored.put("position", testMaid == null ? null : position(testMaid.blockPosition()));
+        restored.put("loadedInLevel", testLevel != null && testMaid != null
+                && testLevel.getEntity(maidUuid) == testMaid);
+        restored.put("distanceSqToPlayer", reloadTicketRestoreDistanceSq);
         evidence.put("restored", restored);
         evidence.put("goalAfterRestore", goalAfterRestore);
         safeWriteJson(outputDirectory().resolve(UNLOAD_EVIDENCE), evidence);
@@ -1437,6 +2039,18 @@ public final class AgentFlashAcceptanceDriver {
         handoff.put("dimension", dimension);
         handoff.put("maidPosition", position(testMaid == null ? originalPos : testMaid.blockPosition()));
         handoff.put("maidUnloadStatus", unloadStatus);
+        if (inventoryGoalId != null && !inventoryGoalId.isBlank()
+                && inventoryMaidUuid != null && !inventoryStableId.isBlank()) {
+            handoff.put("inventoryGoalId", inventoryGoalId);
+            handoff.put("inventoryMaidUuid", inventoryMaidUuid.toString());
+            handoff.put("inventoryStableId", inventoryStableId);
+            handoff.put("inventoryMaidPosition", inventoryMaid == null
+                    ? null : position(inventoryMaid.blockPosition()));
+            handoff.put("inventoryStartingCount", inventoryOriginalCount);
+            handoff.put("inventoryExpectedDelivery", DELIVERY_EXPECTED_TOTAL);
+            handoff.put("inventoryPlayerStartCount", deliveryPlayerStartCount);
+            handoff.put("inventoryDeliveryStatus", deliveryStatus);
+        }
         handoff.put("note", "goal persisted in the isolated save; restart must observe, not begin");
         safeWriteJson(outputDirectory().resolve(RESTART_READY), handoff);
     }
@@ -1500,6 +2114,34 @@ public final class AgentFlashAcceptanceDriver {
             return;
         }
         restartLevel.getChunk(restartPos.getX() >> 4, restartPos.getZ() >> 4);
+        // 可选：同一存档中的真实领取目标回读上下文；缺失只让 verified-delivery 待验。
+        String inventoryId = string(handoff, "inventoryGoalId", "");
+        if (!inventoryId.isBlank()) {
+            try {
+                restartInventoryGoalId = inventoryId;
+                restartInventoryStableId = string(handoff, "inventoryStableId", "");
+                restartInventoryMaidUuid = UUID.fromString(
+                        string(handoff, "inventoryMaidUuid", ""));
+                restartInventoryStartingCount = integer(handoff, "inventoryStartingCount", -1);
+                restartInventoryExpectedDelivery = integer(handoff, "inventoryExpectedDelivery", -1);
+                restartInventoryPlayerStartCount = integer(handoff, "inventoryPlayerStartCount", -1);
+                restartInitialDeliveryStatus = string(handoff, "inventoryDeliveryStatus", "");
+                JsonObject inventoryPosition = object(handoff, "inventoryMaidPosition");
+                if (inventoryPosition != null) {
+                    restartInventoryPos = new BlockPos(integer(inventoryPosition, "x", 0),
+                            integer(inventoryPosition, "y", 0),
+                            integer(inventoryPosition, "z", 0));
+                    restartLevel.getChunk(restartInventoryPos.getX() >> 4,
+                            restartInventoryPos.getZ() >> 4);
+                }
+            } catch (Throwable throwable) {
+                restartDeliveryStatus = "blocked";
+                restartDeliveryReason = "delivery_handoff_invalid";
+            }
+        } else {
+            restartDeliveryStatus = "blocked";
+            restartDeliveryReason = "delivery_handoff_missing";
+        }
         ownerUuid = restartOwnerUuid;
         stableId = restartStableId;
         goalId = restartGoalId;
@@ -1543,6 +2185,7 @@ public final class AgentFlashAcceptanceDriver {
         boolean sameContract = restartContract.equals(observedContract);
         boolean active = "active".equals(observedStatus);
         boolean passed = sameGoal && sameContract && active && stableIdMatches && phonePresent;
+        verifyRestartDelivery(owner);
 
         Map<String, Object> observeEvidence = new LinkedHashMap<>();
         observeEvidence.put("profile", PROFILE);
@@ -1587,6 +2230,8 @@ public final class AgentFlashAcceptanceDriver {
         result.put("modelRequests", 0);
         result.put("handoff", RESTART_READY);
         result.put("observe", RESTART_OBSERVE);
+        result.put("verifiedDeliveryStatus", restartDeliveryStatus);
+        result.put("verifiedDeliveryReason", restartDeliveryReason);
         safeWriteJson(outputDirectory().resolve(RESTART_RESULT), result);
 
         Map<String, Object> lifecycle = new LinkedHashMap<>();
@@ -1600,7 +2245,108 @@ public final class AgentFlashAcceptanceDriver {
         lifecycle.put("stableId", restartStableId);
         lifecycle.put("contract", observedContract);
         lifecycle.put("lifecycleModelRequests", 0);
+        lifecycle.put("verifiedDeliveryStatus", restartDeliveryStatus);
+        lifecycle.put("verifiedDeliveryReason", restartDeliveryReason);
+        lifecycle.put("verifiedDeliveryReceiptTotal", restartDeliveryReceiptTotal);
+        lifecycle.put("verifiedDeliveryReceiptEntries", restartDeliveryReceiptEntries);
         publishLifecycle(lifecycle);
+    }
+
+    /**
+     * 新 JVM 用同一存档中的目标、所有者、女仆 UUID/stableId 回读持久收据与终态；
+     * 只 observe，不 begin，也不重新领取。任一项核心证据缺失即保持待验。
+     */
+    private static void verifyRestartDelivery(ServerPlayer owner) {
+        try {
+            if ("blocked".equals(restartDeliveryStatus)
+                    && !"not_run".equals(restartDeliveryReason)) {
+                writeRestartDeliveryEvidence(null, null);
+                return;
+            }
+            if (restartInventoryGoalId.isBlank() || restartInventoryMaidUuid == null
+                    || restartInventoryStableId.isBlank() || restartInventoryPos == null) {
+                restartDeliveryStatus = "blocked";
+                restartDeliveryReason = "delivery_handoff_incomplete";
+                writeRestartDeliveryEvidence(null, null);
+                return;
+            }
+            restartLevel.getChunk(restartInventoryPos.getX() >> 4,
+                    restartInventoryPos.getZ() >> 4);
+            Entity entity = restartLevel.getEntity(restartInventoryMaidUuid);
+            if (!(entity instanceof EntityMaid maid) || maid.isRemoved() || !maid.isAlive()) {
+                restartDeliveryStatus = "blocked";
+                restartDeliveryReason = "delivery_maid_not_alive_after_restart";
+                writeRestartDeliveryEvidence(null, null);
+                return;
+            }
+            boolean stableIdMatches = maid instanceof StableIdProvider provider
+                    && restartInventoryStableId.equals(provider.getStableId());
+            boolean phonePresent = PhoneHelper.hasPhone(maid);
+            HuhuTalkChatCallback callback = newCallback(maid, owner,
+                    restartInventoryStableId, INVENTORY_GOAL_REQUEST);
+            JsonObject observeJson = parseObject(AgentGoalService.observe(callback));
+            JsonObject goal = object(observeJson, "goal");
+            restartDeliverySnapshot = observeJson;
+            String observedGoalId = string(goal, "id", "");
+            String observedStatus = string(goal, "status", "");
+            restartDeliveryReceiptTotal = deliveryReceiptTotal(goal);
+            restartDeliveryReceiptEntries = deliveryReceiptEntries(goal);
+            restartMaidCount = inventoryStock(maid, Items.IRON_ORE);
+            restartPlayerCount = playerStock(owner, Items.IRON_ORE);
+            boolean sameGoal = restartInventoryGoalId.equals(observedGoalId);
+            boolean completed = "completed".equals(observedStatus);
+            boolean receiptsPersisted = restartDeliveryReceiptTotal
+                    == restartInventoryExpectedDelivery && restartDeliveryReceiptEntries >= 1;
+            boolean startingStockKept = restartMaidCount == restartInventoryStartingCount;
+            boolean initialPassed = "passed".equals(restartInitialDeliveryStatus);
+            boolean passed = initialPassed && stableIdMatches && phonePresent && sameGoal
+                    && completed && receiptsPersisted && startingStockKept;
+            restartDeliveryStatus = passed ? "passed" : "failed";
+            if (!passed) {
+                restartDeliveryReason = !initialPassed ? "initial_delivery_not_passed"
+                        : !sameGoal ? "delivery_goal_id_changed"
+                        : !completed ? "delivery_goal_not_completed"
+                        : !receiptsPersisted ? "delivery_receipts_not_persisted"
+                        : !startingStockKept ? "delivery_starting_stock_not_kept"
+                        : "delivery_identity_mismatch";
+            } else {
+                restartDeliveryReason = "";
+            }
+            writeRestartDeliveryEvidence(observeJson, maid);
+        } catch (Throwable throwable) {
+            restartDeliveryStatus = "blocked";
+            restartDeliveryReason = "driver_exception";
+            writeRestartDeliveryEvidence(null, null);
+        }
+    }
+
+    private static void writeRestartDeliveryEvidence(JsonObject observeJson, EntityMaid maid) {
+        Map<String, Object> evidence = new LinkedHashMap<>();
+        evidence.put("profile", PROFILE);
+        evidence.put("phase", PHASE_RESTART);
+        evidence.put("check", DELIVERY_CHECK);
+        evidence.put("status", restartDeliveryStatus);
+        evidence.put("reason", restartDeliveryReason);
+        evidence.put("newJvm", true);
+        evidence.put("beginCalled", false);
+        evidence.put("reclaimCalled", false);
+        evidence.put("modelRequests", 0);
+        evidence.put("goalId", restartInventoryGoalId);
+        evidence.put("maidUuid", restartInventoryMaidUuid == null
+                ? "" : restartInventoryMaidUuid.toString());
+        evidence.put("stableId", restartInventoryStableId);
+        evidence.put("initialDeliveryStatus", restartInitialDeliveryStatus);
+        evidence.put("expectedReceiptTotal", restartInventoryExpectedDelivery);
+        evidence.put("receiptTotal", restartDeliveryReceiptTotal);
+        evidence.put("receiptEntryCount", restartDeliveryReceiptEntries);
+        evidence.put("expectedStartingCount", restartInventoryStartingCount);
+        evidence.put("actualMaidStock", restartMaidCount);
+        evidence.put("actualPlayerStock", restartPlayerCount);
+        evidence.put("playerStartingCount", restartInventoryPlayerStartCount);
+        evidence.put("maidPresent", maid != null && !maid.isRemoved());
+        evidence.put("maidPosition", maid == null ? null : position(maid.blockPosition()));
+        evidence.put("observation", observeJson);
+        safeWriteJson(outputDirectory().resolve(DELIVERY_RESTART_EVIDENCE), evidence);
     }
 
     private static void finishRestartFailure(String reason) {
@@ -1633,6 +2379,8 @@ public final class AgentFlashAcceptanceDriver {
         lifecycle.put("maidUuid", restartMaidUuid == null ? "" : restartMaidUuid.toString());
         lifecycle.put("stableId", restartStableId);
         lifecycle.put("lifecycleModelRequests", 0);
+        lifecycle.put("verifiedDeliveryStatus", restartDeliveryStatus);
+        lifecycle.put("verifiedDeliveryReason", restartDeliveryReason);
         publishLifecycle(lifecycle);
     }
 
@@ -1695,6 +2443,10 @@ public final class AgentFlashAcceptanceDriver {
                 List.of(UNLOAD_EVIDENCE, INITIAL_GOAL_EVIDENCE)));
         checks.put(GOAL_RELOAD_CHECK, check("blocked", BLOCKED_EVIDENCE));
         checks.put(INVENTORY_CHECK, check(inventoryStatus, INVENTORY_EVIDENCE));
+        // 真实领取在 initial 仅完成前半程；持久收据回读需要同存档新 JVM。
+        String initialDeliveryCheck = "passed".equals(deliveryStatus) ? "blocked" : deliveryStatus;
+        checks.put(DELIVERY_CHECK, check(initialDeliveryCheck,
+                List.of(DELIVERY_EVIDENCE, INVENTORY_EVIDENCE)));
         for (String name : BLOCKED_CHECKS) {
             checks.put(name, check("blocked", BLOCKED_EVIDENCE));
         }
@@ -1722,6 +2474,8 @@ public final class AgentFlashAcceptanceDriver {
         String reloadStatus = string(restart, "status", "failed");
         JsonObject inventory = readObject(output.resolve(INVENTORY_EVIDENCE));
         String inventoryCheckStatus = string(inventory, "status", "blocked");
+        JsonObject deliveryRestart = readObject(output.resolve(DELIVERY_RESTART_EVIDENCE));
+        String deliveryCheckStatus = string(deliveryRestart, "status", "blocked");
 
         if (restart == null) {
             Map<String, Object> fallback = new LinkedHashMap<>();
@@ -1753,6 +2507,8 @@ public final class AgentFlashAcceptanceDriver {
         checks.put(GOAL_RELOAD_CHECK, check(reloadStatus,
                 List.of(RESTART_RESULT, RESTART_READY, RESTART_OBSERVE)));
         checks.put(INVENTORY_CHECK, check(inventoryCheckStatus, INVENTORY_EVIDENCE));
+        checks.put(DELIVERY_CHECK, check(deliveryCheckStatus,
+                List.of(DELIVERY_RESTART_EVIDENCE, DELIVERY_EVIDENCE, INVENTORY_EVIDENCE)));
         for (String name : BLOCKED_CHECKS) {
             checks.put(name, check("blocked", BLOCKED_EVIDENCE));
         }
@@ -1815,6 +2571,7 @@ public final class AgentFlashAcceptanceDriver {
             checks.put(MAID_UNLOAD_CHECK, check("blocked", BLOCKED_EVIDENCE));
             checks.put(GOAL_RELOAD_CHECK, check("blocked", BLOCKED_EVIDENCE));
             checks.put(INVENTORY_CHECK, check("blocked", INVENTORY_EVIDENCE));
+            checks.put(DELIVERY_CHECK, check("blocked", DELIVERY_EVIDENCE));
             for (String name : BLOCKED_CHECKS) {
                 checks.put(name, check("blocked", BLOCKED_EVIDENCE));
             }

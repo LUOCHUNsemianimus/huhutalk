@@ -1,8 +1,10 @@
 package com.huhutalk.command;
 
 import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
+import com.huhutalk.core.agent.AgentGoalService;
 import com.huhutalk.core.move.MaidMoveData;
 import com.huhutalk.core.move.MoveArrival;
+import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
 import net.minecraft.commands.CommandSourceStack;
@@ -10,6 +12,7 @@ import net.minecraft.commands.Commands;
 import net.minecraft.commands.arguments.EntityArgument;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
 import net.neoforged.neoforge.event.RegisterCommandsEvent;
 
@@ -32,15 +35,16 @@ public final class ModCommands {
     public static void register(RegisterCommandsEvent event) {
         event.getDispatcher().register(
                 Commands.literal("huhutalk")
-                        .requires(src -> src.hasPermission(2))
                         .then(moveCommand())
                         .then(comeCommand())
                         .then(stayCommand())
+                        .then(claimGoalItemsCommand())
         );
     }
 
     private static LiteralArgumentBuilder<CommandSourceStack> moveCommand() {
         return Commands.literal("move")
+                .requires(src -> src.hasPermission(2))
                 .then(Commands.argument("targets", EntityArgument.entities())
                         .then(Commands.argument("x", IntegerArgumentType.integer())
                                 .then(Commands.argument("y", IntegerArgumentType.integer())
@@ -59,6 +63,7 @@ public final class ModCommands {
 
     private static LiteralArgumentBuilder<CommandSourceStack> comeCommand() {
         return Commands.literal("come")
+                .requires(src -> src.hasPermission(2))
                 .then(Commands.argument("targets", EntityArgument.entities())
                         .executes(ctx -> {
                             Collection<? extends Entity> entities = EntityArgument.getEntities(ctx, "targets");
@@ -71,6 +76,7 @@ public final class ModCommands {
 
     private static LiteralArgumentBuilder<CommandSourceStack> stayCommand() {
         return Commands.literal("stay")
+                .requires(src -> src.hasPermission(2))
                 .then(Commands.argument("targets", EntityArgument.entities())
                         .then(Commands.argument("x", IntegerArgumentType.integer())
                                 .then(Commands.argument("y", IntegerArgumentType.integer())
@@ -85,6 +91,32 @@ public final class ModCommands {
                                                             Component.translatable("message.huhutalk.command.staying", n, x, y, z), true);
                                                     return 1;
                                                 })))));
+    }
+
+    /**
+     * 玩家显式领取指定目标已完成但尚未领走的契约物资。命令本身不要求 OP；是否
+     * 允许领取完全由服务端目标记录的所有者/稳定身份/维度/手机/距离校验决定。
+     * 控制台没有玩家实体，不能进入该子树。
+     */
+    private static LiteralArgumentBuilder<CommandSourceStack> claimGoalItemsCommand() {
+        return Commands.literal("claim_goal_items")
+                .requires(src -> src.getEntity() instanceof ServerPlayer)
+                .then(Commands.argument("goal_id", StringArgumentType.word())
+                        .executes(ctx -> {
+                            ServerPlayer player = ctx.getSource().getPlayerOrException();
+                            String goalId = StringArgumentType.getString(ctx, "goal_id");
+                            AgentGoalService.ClaimResult result =
+                                    AgentGoalService.claimGoalItems(player, goalId);
+                            if (!result.ok()) {
+                                ctx.getSource().sendFailure(Component.translatable(
+                                        "message.huhutalk.command.claim_failed", result.reason()));
+                                return 0;
+                            }
+                            ctx.getSource().sendSuccess(() -> Component.translatable(
+                                    "message.huhutalk.command.claimed", result.totalCount(),
+                                    result.itemTypes()), false);
+                            return result.totalCount();
+                        }));
     }
 
     /** 只对选择器命中的 EntityMaid 生效。@param pos 非空=移动到坐标；null=移动到玩家身边 */

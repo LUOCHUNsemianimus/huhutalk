@@ -40,7 +40,8 @@ public final class PhoneDropdown extends PhoneWidget {
 
     private String[] options = new String[0];
     private int selected = 0;
-    private boolean expanded;
+    /** 开合动画状态：目标开合、当前进度与可见高度都由它统一持有 */
+    private final PhoneDropdownAnimation animation = new PhoneDropdownAnimation();
     private IntConsumer onChanged;
     private Integer boxBg;
     private Integer boxText;
@@ -75,14 +76,31 @@ public final class PhoneDropdown extends PhoneWidget {
         return (selected >= 0 && selected < options.length) ? options[selected] : "";
     }
 
+    /** 目标开合状态（收起动画播放期间仍返回 false）。 */
     public boolean expanded() {
-        return expanded;
+        return animation.isOpen();
     }
 
-    /** 程序化开合（不会触发 {@link #onChange}）。 */
+    /** 程序化开合（不会触发 {@link #onChange}）；默认走共用开合动画。 */
     public PhoneDropdown setExpanded(boolean open) {
-        this.expanded = open;
+        animation.setOpen(open);
         return this;
+    }
+
+    /** 立即结束当前开合动画，停在目标状态（控件已不可见时用，避免空跑补间）。 */
+    public PhoneDropdown finishExpansion() {
+        animation.reset(animation.isOpen());
+        return this;
+    }
+
+    /** 当前开合进度 0..1；供自检页等展示中间态。 */
+    public float expansionProgress() {
+        return animation.progress();
+    }
+
+    /** 是否仍在开合补间中。 */
+    public boolean animating() {
+        return animation.isAnimating();
     }
 
     /** 用户选中某项时回调。 */
@@ -105,9 +123,17 @@ public final class PhoneDropdown extends PhoneWidget {
         return PhoneText.px(ROW_HEIGHT_PX);
     }
 
-    /** 展开时列表占用的额外高度（未展开为 0）。 */
+    /**
+     * 展开时列表占用的额外高度。开合动画中返回<b>当前可见高度</b>，
+     * 因此 {@link PhoneRow} 的布局与页面滚动边界会跟着动画平滑变化；收起结束为 0。
+     */
     public int expandedHeight() {
-        return expanded ? Math.min(VISIBLE_ROWS, options.length) * rowHeight() : 0;
+        return animation.visibleHeight(fullExpandedHeight());
+    }
+
+    /** 完全展开时列表的总高度（不受动画影响）。 */
+    private int fullExpandedHeight() {
+        return Math.min(VISIBLE_ROWS, options.length) * rowHeight();
     }
 
     @Override
@@ -146,18 +172,21 @@ public final class PhoneDropdown extends PhoneWidget {
         PhoneShapes.fillRoundedRect(g, x, y, w, h, radius, bg);
         PhoneText.drawLeftIn(g, font, selectedText(), x, y, w - PhoneText.px(14), h,
                 PhoneText.px(PAD_PX), text, PhoneText.scale(1.0f));
-        PhoneText.drawCenteredIn(g, font, expanded ? "▲" : "▼",
+        PhoneText.drawCenteredIn(g, font, animation.isOpen() ? "▲" : "▼",
                 x + w - PhoneText.px(14), y, PhoneText.px(14), h,
                 ThemeManager.getActive().accent(), PhoneText.scale(0.6f));
 
-        // 展开态列表（画在自己的矩形之外，调用方必须最后渲染它）
-        if (!expanded || options.length == 0) {
+        // 展开态列表（画在自己的矩形之外，调用方必须最后渲染它）。
+        // 高度取动画的可见高度；只绘制完整可见的行，绘制与命中共用 visibleRows。
+        int totalRows = Math.min(VISIBLE_ROWS, options.length);
+        int listH = animation.visibleHeight(totalRows * rowHeight());
+        if (listH <= 0 || totalRows == 0) {
             return;
         }
         int rowH = rowHeight();
-        int rows = Math.min(VISIBLE_ROWS, options.length);
+        int rows = animation.visibleRows(rowH, totalRows);
         int listTop = y + h;
-        PhoneShapes.fillRoundedRect(g, x, listTop, w, rows * rowH, radius, list);
+        PhoneShapes.fillRoundedRect(g, x, listTop, w, listH, radius, list);
         for (int i = 0; i < rows; i++) {
             int rowY = listTop + i * rowH;
             if (i == selected) {
@@ -173,21 +202,21 @@ public final class PhoneDropdown extends PhoneWidget {
         if (!enabled() || !isPrimaryPress(button)) {
             return false;
         }
-        if (expanded) {
+        if (animation.isOpen()) {
             int index = listIndexAt(px, py);
             if (index >= 0) {
-                expanded = false;
+                animation.setOpen(false);
                 select(index);
                 return true;
             }
             if (hit(px, py)) {
-                expanded = false;
+                animation.setOpen(false);
                 return true;
             }
             return false;
         }
         if (hit(px, py)) {
-            expanded = true;
+            animation.setOpen(true);
             return true;
         }
         return false;
@@ -195,7 +224,7 @@ public final class PhoneDropdown extends PhoneWidget {
 
     @Override
     public boolean mouseScrolled(double delta) {
-        if (!expanded || options.length == 0) {
+        if (!animation.isOpen() || options.length == 0) {
             return false;
         }
         int next = Math.max(0, Math.min(selected + (delta > 0 ? 1 : -1), options.length - 1));
@@ -207,11 +236,11 @@ public final class PhoneDropdown extends PhoneWidget {
 
     /** 点落在展开列表的第几行；不在则 -1。 */
     private int listIndexAt(double px, double py) {
-        if (!expanded || options.length == 0) {
+        if (!animation.isOpen() || options.length == 0) {
             return -1;
         }
         int rowH = rowHeight();
-        int rows = Math.min(VISIBLE_ROWS, options.length);
+        int rows = animation.visibleRows(rowH, Math.min(VISIBLE_ROWS, options.length));
         int listTop = y() + height();
         if (px < x() || px >= x() + width()) {
             return -1;

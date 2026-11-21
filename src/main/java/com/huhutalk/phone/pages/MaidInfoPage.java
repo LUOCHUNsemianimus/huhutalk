@@ -1,5 +1,6 @@
 package com.huhutalk.phone.pages;
 
+import com.huhutalk.api.phone.ui.PhoneDropdownAnimation;
 import com.huhutalk.api.phone.ui.PhoneLayout;
 import com.huhutalk.api.phone.ui.PhonePage;
 import com.huhutalk.api.phone.ui.PhoneShapes;
@@ -99,8 +100,8 @@ public class MaidInfoPage extends PhonePage {
     private final String stableId;
     private final String maidName;
 
-    /** SOS 工作模式下拉是否展开 + 高亮光标下标 */
-    private boolean modeDropdownOpen = false;
+    /** SOS 工作模式菜单的开合动画 + 高亮光标下标（自绘几何，复用公开动画状态） */
+    private final PhoneDropdownAnimation modeDropdown = new PhoneDropdownAnimation();
     private int modeCursor = 0;
 
     /**
@@ -115,8 +116,8 @@ public class MaidInfoPage extends PhonePage {
     /** {@link Confirm#DELETE_GROUP} 时：待删除的分组名（空 = 无） */
     private String confirmGroup = "";
 
-    /** 分组设置折叠栏是否展开 */
-    private boolean groupDropdownOpen = false;
+    /** 分组设置折叠栏的开合动画（与 SOS 工作模式菜单共用同一公开动画状态） */
+    private final PhoneDropdownAnimation groupDropdown = new PhoneDropdownAnimation();
 
     /**
      * 「女仆的样貌」多行输入框是否展开。
@@ -365,6 +366,8 @@ public class MaidInfoPage extends PhonePage {
         int sosRectY, sosRectH;
         int groupTitleY, groupBoxY;
         int groupRectY, groupRectH;
+        /** 分组展开区（选项 + 新建分组）的动画可见范围（逻辑坐标） */
+        int groupExpandedTop, groupExpandedH;
         List<GroupSlot> groupSlots = new ArrayList<>();
         /** 「新建分组」内联输入框那一行（逻辑坐标；{@code -1} = 未展开，不渲染也不命中） */
         int groupNewRowY = -1, groupNewRowH = 0;
@@ -426,10 +429,15 @@ public class MaidInfoPage extends PhonePage {
         L.modeListY = -1;
         L.modeListH = 0;
         int sosBottom = L.modeCardY + cardH();
-        if (modeDropdownOpen && SosBindCache.isBound(stableId)) {
-            L.modeListY = L.modeCardY + cardH();
-            L.modeListH = Math.min(DROPDOWN_VISIBLE_ROWS, SosTaskCache.getAll().size()) * dropdownRowH();
-            sosBottom = L.modeListY + L.modeListH;
+        if (SosBindCache.isBound(stableId)) {
+            // 动画可见高度直接参与 SOS 大矩形的内容总高；收起结束为 0
+            int fullListH = Math.min(DROPDOWN_VISIBLE_ROWS, SosTaskCache.getAll().size()) * dropdownRowH();
+            int visibleH = modeDropdown.visibleHeight(fullListH);
+            if (visibleH > 0) {
+                L.modeListY = L.modeCardY + cardH();
+                L.modeListH = visibleH;
+                sosBottom = L.modeListY + visibleH;
+            }
         }
         L.sosRectY = L.bindCardY - rectPad();
         L.sosRectH = sosBottom - L.sosRectY + rectPad();
@@ -442,18 +450,29 @@ public class MaidInfoPage extends PhonePage {
         L.groupBoxY = y;
         y += cardH();
         int groupBottom = L.groupBoxY + cardH();
-        if (groupDropdownOpen) {
-            for (String g : groupOptions()) {
-                L.groupSlots.add(new GroupSlot(g, y, cardH()));
-                y += cardH();
-            }
-            // 最后一行 = 「新建分组」内联输入框。行高取 max(行高, 输入框高)：
-            // 默认字体倍率下输入框(20px)比行(30px)矮，行高不变；
-            // 字体倍率调小到输入框比行还高时才需要把行撑开（否则框会压到上面的分隔线）。
-            L.groupNewRowY = y;
+        L.groupExpandedTop = groupBottom;
+        L.groupExpandedH = 0;
+        if (groupDropdown.isVisible()) {
+            // 先按完全展开排好每个槽位，再用动画可见高度裁掉尚未露出的部分
+            int expandedTop = groupBottom;
+            List<String> options = groupOptions();
             L.groupNewRowH = Math.max(cardH(), groupNewInput.preferredHeight(font));
-            y += L.groupNewRowH;
-            groupBottom = y;
+            int fullH = options.size() * cardH() + L.groupNewRowH;
+            int visibleH = groupDropdown.visibleHeight(fullH);
+            if (visibleH > 0) {
+                int cursor = expandedTop;
+                for (String g : options) {
+                    L.groupSlots.add(new GroupSlot(g, cursor, cardH()));
+                    cursor += cardH();
+                }
+                // 最后一行 = 「新建分组」内联输入框。行高取 max(行高, 输入框高)：
+                // 默认字体倍率下输入框(20px)比行(30px)矮，行高不变；
+                // 字体倍率调小到输入框比行还高时才需要把行撑开（否则框会压到上面的分隔线）。
+                L.groupNewRowY = cursor;
+                L.groupExpandedTop = expandedTop;
+                L.groupExpandedH = visibleH;
+                groupBottom = expandedTop + visibleH;
+            }
         }
         L.groupRectY = L.groupBoxY - rectPad();
         L.groupRectH = groupBottom - L.groupRectY + rectPad();
@@ -651,30 +670,47 @@ public class MaidInfoPage extends PhonePage {
         String modeShown = PhoneText.truncate(font, modeName, modeMaxW, s);
         PhoneText.draw(g, font, modeShown, modeRight - PhoneText.width(font, modeShown, s),
                 modeTextY, modeColor, s);
-        PhoneText.draw(g, font, modeDropdownOpen ? "▲" : "▼",
+        PhoneText.draw(g, font, modeDropdown.isOpen() ? "▲" : "▼",
                 rectX + rectW - PhoneText.px(16), modeTextY, 0xFFB9AAB0, s);
 
-        // 展开的工作模式列表（在 SOS 大矩形内部）
-        if (bound && modeDropdownOpen && L.modeListY >= 0) {
+        // 展开的工作模式列表（在 SOS 大矩形内部，按动画可见高度裁剪；
+        // 只绘制完整可见的行，命中同样只用这些行）
+        if (bound && L.modeListY >= 0 && L.modeListH > 0) {
             drawDivider(g, c, rectX, rectW, modeY + cardH());
             List<String> tasks = SosTaskCache.getAll();
             int listY = originY + scrollY(L.modeListY);
-            int windowStart = clamp(modeCursor - DROPDOWN_VISIBLE_ROWS / 2,
-                    Math.max(0, tasks.size() - DROPDOWN_VISIBLE_ROWS));
-            for (int i = 0; i < DROPDOWN_VISIBLE_ROWS && windowStart + i < tasks.size(); i++) {
-                int idx = windowStart + i;
-                int rowY = listY + i * dropdownRowH();
-                int textY = rowY + (dropdownRowH() - lineH) / 2 + 1;
-                if (idx == modeCursor) {
-                    PhoneShapes.fillRoundedRect(g, rectX + PhoneText.px(4), rowY, rectW - PhoneText.px(8),
-                            dropdownRowH(), 6, 0xFF4A6FB5);
-                    PhoneText.draw(g, font, formatTaskName(tasks.get(idx)), rectX + PhoneText.px(12),
-                            textY, 0xFFFFFFFF, s);
-                } else {
-                    PhoneText.draw(g, font, formatTaskName(tasks.get(idx)), rectX + PhoneText.px(12),
-                            textY, c.textPrimary(), s);
+            int clipBottom = Math.min(listY + L.modeListH, originY + contentViewHeight());
+            int visibleRows = Math.min(L.modeListH / dropdownRowH(),
+                    Math.min(DROPDOWN_VISIBLE_ROWS, tasks.size()));
+            if (clipBottom > listY && visibleRows > 0) {
+                g.enableScissor(rectX, listY, rectX + rectW, clipBottom);
+                try {
+                    int windowStart = clamp(modeCursor - DROPDOWN_VISIBLE_ROWS / 2,
+                            Math.max(0, tasks.size() - DROPDOWN_VISIBLE_ROWS));
+                    for (int i = 0; i < visibleRows; i++) {
+                        int idx = windowStart + i;
+                        if (idx >= tasks.size()) {
+                            break;
+                        }
+                        int rowY = listY + i * dropdownRowH();
+                        int textY = rowY + (dropdownRowH() - lineH) / 2 + 1;
+                        if (idx == modeCursor) {
+                            PhoneShapes.fillRoundedRect(g, rectX + PhoneText.px(4), rowY,
+                                    rectW - PhoneText.px(8), dropdownRowH(), 6, 0xFF4A6FB5);
+                            PhoneText.draw(g, font, formatTaskName(tasks.get(idx)), rectX + PhoneText.px(12),
+                                    textY, 0xFFFFFFFF, s);
+                        } else {
+                            PhoneText.draw(g, font, formatTaskName(tasks.get(idx)), rectX + PhoneText.px(12),
+                                    textY, c.textPrimary(), s);
+                        }
+                        drawDivider(g, c, rectX, rectW, rowY + dropdownRowH());
+                    }
+                } finally {
+                    // GuiGraphics 的 scissor 是栈：disableScissor() 弹出本层时已经恢复
+                    // PhonePage 包住内容区的外层裁剪。不要再 enableScissor 一次，
+                    // 否则会多压入一层，外层 finally 只弹一层，裁剪栈不平衡。
+                    g.disableScissor();
                 }
-                drawDivider(g, c, rectX, rectW, rowY + dropdownRowH());
             }
         }
     }
@@ -698,13 +734,18 @@ public class MaidInfoPage extends PhonePage {
         int currentMaxW = Math.max(0, rectW - PhoneText.px(34));
         PhoneText.draw(g, font, PhoneText.truncate(font, currentLine, currentMaxW, s),
                 rectX + PhoneText.px(12), boxTextY, c.textPrimary(), s);
-        PhoneText.draw(g, font, groupDropdownOpen ? "▲" : "▼", rectX + rectW - PhoneText.px(16),
+        PhoneText.draw(g, font, groupDropdown.isOpen() ? "▲" : "▼", rectX + rectW - PhoneText.px(16),
                 boxTextY, 0xFFB9AAB0, s);
 
-        // 展开时：分组选项 + 新建分组（都在分组大矩形内，灰色横线分隔）
-        if (groupDropdownOpen) {
+        // 展开时：分组选项 + 新建分组（都在分组大矩形内，灰色横线分隔）。
+        // 只绘制完全落在动画可见范围内的项，与下面的命中判据保持一致。
+        if (L.groupExpandedH > 0) {
             drawDivider(g, c, rectX, rectW, boxY + cardH());
+            int expandedBottom = L.groupExpandedTop + L.groupExpandedH;
             for (GroupSlot slot : L.groupSlots) {
+                if (slot.y() + slot.h() > expandedBottom) {
+                    break;
+                }
                 int y = originY + scrollY(slot.y());
                 int textY = y + (slot.h() - lineH) / 2 + 1;
                 boolean isCurrent = slot.label().equals(current); // 稳定标识比较
@@ -792,8 +833,10 @@ public class MaidInfoPage extends PhonePage {
      * <p>命中由整行负责（见 {@code onContentClick}）：输入框比行矮，点在行内空白处也该算点它。
      */
     private void renderNewGroupRow(GuiGraphics g, ColorScheme c, Layout L, int originX, int originY) {
-        if (L.groupNewRowY < 0) {
-            // 收起态：收成零尺寸，既不渲染也不接受命中（与 hideControls 同一处理）
+        // 收起态、或开合动画中尚未完整露出：收成零尺寸，既不渲染也不接受命中
+        int expandedBottom = L.groupExpandedTop + L.groupExpandedH;
+        if (L.groupNewRowY < 0 || L.groupExpandedH <= 0
+                || L.groupNewRowY + L.groupNewRowH > expandedBottom) {
             groupNewInput.bounds(0, 0, 0, 0);
             return;
         }
@@ -1035,25 +1078,27 @@ public class MaidInfoPage extends PhonePage {
             return true;
         }
 
-        // SOS 工作模式：先处理下拉列表项，再处理模式卡片展开
+        // SOS 工作模式：先处理下拉列表项，再处理模式卡片展开。
+        // 可见高度是动画进度算出来的，且只接受完整可见的行（隐藏/半露出的项不可点）。
         boolean bound = SosBindCache.isBound(stableId);
-        if (bound && modeDropdownOpen && L.modeListY >= 0
+        if (bound && modeDropdown.isOpen() && L.modeListY >= 0 && L.modeListH > 0
                 && PhoneLayout.hit(localX, logical, cardX, L.modeListY, cardW, L.modeListH)) {
             List<String> tasks = SosTaskCache.getAll();
             int windowStart = clamp(modeCursor - DROPDOWN_VISIBLE_ROWS / 2,
                     Math.max(0, tasks.size() - DROPDOWN_VISIBLE_ROWS));
             int row = (int) ((logical - L.modeListY) / dropdownRowH());
             int idx = windowStart + row;
-            if (idx >= 0 && idx < tasks.size()) {
+            if (row >= 0 && row < L.modeListH / dropdownRowH()
+                    && idx >= 0 && idx < tasks.size()) {
                 PacketDistributor.sendToServer(new C2SSetSosModePacket(stableId, tasks.get(idx)));
-                modeDropdownOpen = false;
+                modeDropdown.setOpen(false);
             }
             return true;
         }
         if (PhoneLayout.hit(localX, logical, cardX, L.modeCardY, cardW, cardH())) {
             if (bound) {
-                modeDropdownOpen = !modeDropdownOpen;
-                if (modeDropdownOpen) {
+                modeDropdown.toggle();
+                if (modeDropdown.isOpen()) {
                     modeCursor = Math.max(0, SosTaskCache.getAll().indexOf(SosBindCache.getTaskUid(stableId)));
                 }
             } else {
@@ -1064,11 +1109,13 @@ public class MaidInfoPage extends PhonePage {
 
         // 分组设置：折叠栏（点击展开/收起）
         if (PhoneLayout.hit(localX, logical, cardX, L.groupBoxY, cardW, cardH())) {
-            groupDropdownOpen = !groupDropdownOpen;
+            groupDropdown.toggle();
             return true;
         }
-        // 展开时的分组选项（都在折叠栏内部）
+        // 展开时的分组选项（都在折叠栏内部；只接受动画已完整露出的行）
+        int expandedBottom = L.groupExpandedTop + L.groupExpandedH;
         for (GroupSlot slot : L.groupSlots) {
+            if (slot.y() + slot.h() > expandedBottom) break;
             if (!PhoneLayout.hit(localX, logical, cardX, slot.y(), cardW, slot.h())) continue;
             // 右端「✕」= 删除该自定义分组。判据（isDeletableGroup）与渲染画不画 ✕ 是同一条；
             // 命中矩形（deleteMarkX/W）也和渲染共用，不会"画在一处、点在另一处"。
@@ -1083,14 +1130,16 @@ public class MaidInfoPage extends PhonePage {
                 return true;
             }
             HuhuTalkClientSettings.setMaidGroup(stableId, slot.label());
-            groupDropdownOpen = false;
+            groupDropdown.setOpen(false);
             showFlash(PhoneText.tr("gui.huhutalk.maid_info.group.assigned", MaidGroupHelper.displayGroup(slot.label())));
             return true;
         }
         // 「新建分组」那一行：**整行都是热区** —— 输入框比行矮，点在行内空白处也该算点在它上面。
         // 所以这里用行的逻辑坐标判定，命中后直接让控件开捕获屏（startEditing），
         // 不去凑控件自己的框体几何（那会把命中区缩成框那么大，很难点）。
-        if (L.groupNewRowY >= 0
+        // 开合动画中只在该行完整露出后才接受命中（与 renderNewGroupRow 同一判据）。
+        if (L.groupNewRowY >= 0 && L.groupExpandedH > 0
+                && L.groupNewRowY + L.groupNewRowH <= expandedBottom
                 && PhoneLayout.hit(localX, logical, cardX, L.groupNewRowY, cardW, L.groupNewRowH)) {
             groupNewInput.startEditing();
             return true;
@@ -1146,7 +1195,7 @@ public class MaidInfoPage extends PhonePage {
         int cardX = PhoneText.px(10);
         int cardW = width() - PhoneText.px(20);
 
-        if (SosBindCache.isBound(stableId) && modeDropdownOpen && L.modeListY >= 0) {
+        if (SosBindCache.isBound(stableId) && modeDropdown.isOpen() && L.modeListY >= 0) {
             int listTop = scrollY(L.modeListY);
             if (relX >= cardX && relX <= cardX + cardW
                     && localY >= listTop && localY <= listTop + L.modeListH) {

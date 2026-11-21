@@ -438,7 +438,8 @@ public class VisionModelSettingsPage extends PhonePage {
     private void hideControls(String siteId) {
         PhoneDropdown dd = dropdowns.get(siteId);
         if (dd != null) {
-            dd.setExpanded(false);
+            // 卡片整体收起时下拉已不可见：不要留下 0.25s 的空跑开合补间
+            dd.setExpanded(false).finishExpansion();
             dd.bounds(0, 0, 0, 0);
         }
         zero(modelInputs.get(siteId));

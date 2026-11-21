@@ -31,6 +31,8 @@ final class AgentGoalObservation {
     private static final int MAX_BACKPACK_SLOTS = 64;
     /** 单次工具结果的硬输出上限（字符）；新增配方/熔炉事实后仍保持有界。 */
     static final int MAX_OUTPUT_CHARS = 8192;
+    /** 观察中最多展示的持久交付收据条数；超出只标记截断，不影响库存/进度计数。 */
+    private static final int MAX_DELIVERY_RECEIPTS = 16;
 
     private AgentGoalObservation() {
     }
@@ -69,7 +71,7 @@ final class AgentGoalObservation {
             appendNullable(json, progress.blockedReason());
         }
         appendContract(json, goal.contract());
-        appendProgress(json, progress);
+        appendProgress(json, progress, goal.deliveries());
         json.append('}');
 
         json.append(",\"maid\":{\"uuid\":\"").append(AgentGoalJson.escape(maid.getUUID().toString()))
@@ -138,7 +140,7 @@ final class AgentGoalObservation {
                     .append("\",\"status_reason\":\"")
                     .append(AgentGoalJson.escape(goal.statusReason())).append('"');
             appendContract(minimal, goal.contract());
-            appendProgress(minimal, progress);
+            appendProgress(minimal, progress, goal.deliveries());
             minimal.append("},\"maid\":{\"dimension\":\"")
                     .append(AgentGoalJson.escape(level.dimension().location().toString()))
                     .append("\",\"position\":{\"x\":").append(origin.getX())
@@ -173,13 +175,43 @@ final class AgentGoalObservation {
         json.append("]}");
     }
 
-    /** 服务端对账结果；verified=false 表示当前进度缺少有效证据，不是已完成。 */
-    private static void appendProgress(StringBuilder json, AgentGoalProgress.Report progress) {
+    /**
+     * 服务端对账结果；verified=false 表示当前进度缺少有效证据，不是已完成。
+     * 交付证据直接来自目标记录中持久化的收据，观察只读展示，不重新转移物品。
+     */
+    private static void appendProgress(StringBuilder json, AgentGoalProgress.Report progress,
+                                       List<AgentGoalProgress.Delivery> deliveries) {
+        List<AgentGoalProgress.Delivery> receipts = new ArrayList<>();
+        if (deliveries != null) {
+            for (AgentGoalProgress.Delivery delivery : deliveries) {
+                if (delivery != null && delivery.count() > 0
+                        && delivery.removedFromInventory()
+                        && delivery.evidenceId() != null && !delivery.evidenceId().isBlank()
+                        && delivery.itemId() != null && !delivery.itemId().isBlank()) {
+                    receipts.add(delivery);
+                }
+            }
+        }
+        int shown = Math.min(receipts.size(), MAX_DELIVERY_RECEIPTS);
         json.append(",\"progress\":{\"verified\":").append(progress.verified())
                 .append(",\"reason\":\"").append(AgentGoalJson.escape(progress.reason()))
                 .append("\",\"count_scope\":\"").append(AgentGoalJson.escape(AgentGoalProgress.COUNT_SCOPE))
-                .append("\",\"delivery_evidence\":\"unverified_no_production_delivery_path\"")
-                .append(",\"required_total\":").append(progress.requiredTotal())
+                .append("\",\"delivery_evidence\":\"")
+                .append(receipts.isEmpty() ? "no_server_receipts" : "server_receipts")
+                .append("\",\"delivery_receipt_count\":").append(receipts.size())
+                .append(",\"delivery_receipts_truncated\":")
+                .append(receipts.size() > MAX_DELIVERY_RECEIPTS)
+                .append(",\"delivery_receipts\":[");
+        for (int index = 0; index < shown; index++) {
+            if (index > 0) {
+                json.append(',');
+            }
+            AgentGoalProgress.Delivery receipt = receipts.get(index);
+            json.append("{\"evidence\":\"").append(AgentGoalJson.escape(receipt.evidenceId()))
+                    .append("\",\"item\":\"").append(AgentGoalJson.escape(receipt.itemId()))
+                    .append("\",\"count\":").append(receipt.count()).append('}');
+        }
+        json.append("],\"required_total\":").append(progress.requiredTotal())
                 .append(",\"confirmed_total\":").append(progress.confirmedTotal())
                 .append(",\"complete\":").append(progress.complete())
                 .append(",\"rejected_evidence\":").append(progress.rejectedEvidence())

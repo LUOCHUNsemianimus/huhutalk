@@ -3,6 +3,10 @@ package com.huhutalk.debug;
 import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import com.huhutalk.api.phone.ui.PhoneText;
 import com.huhutalk.client.MaidListCache;
 import com.huhutalk.client.settings.HuhuTalkClientSettings;
 import com.huhutalk.client.voice.VoiceCallClient;
@@ -12,6 +16,7 @@ import com.huhutalk.common.voice.VoiceCallProtocol;
 import com.huhutalk.common.voice.VoiceCallState;
 import com.huhutalk.common.voice.VoiceDeviceSlots;
 import com.huhutalk.core.contact.MaidContactBook;
+import com.huhutalk.core.contact.MaidContactEntry;
 import com.huhutalk.init.HuhuTalkItems;
 import com.huhutalk.network.C2SVoiceCallPacket;
 import com.huhutalk.network.S2CMaidListPacket;
@@ -24,6 +29,7 @@ import com.huhutalk.phone.pages.VoiceCallPage;
 import com.mojang.blaze3d.platform.NativeImage;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.Screenshot;
+import net.minecraft.client.gui.Font;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.common.ClientboundCustomPayloadPacket;
 import net.minecraft.network.protocol.common.ServerboundCustomPayloadPacket;
@@ -68,10 +74,21 @@ import java.util.Set;
 public final class ChatCallUiAcceptanceDriver {
     private static final String PROP_PROFILE = "huhutalk.acceptanceProfile";
     private static final String PROP_OUTPUT = "huhutalk.acceptanceOutput";
+    private static final String PROP_PHASE = "huhutalk.acceptancePhase";
     private static final String PROFILE = "chat-call-ui";
+    private static final String PHASE_INITIAL = "initial";
+    private static final String PHASE_RESTART = "restart";
+    private static final boolean RESTART = PHASE_RESTART.equals(
+            System.getProperty(PROP_PHASE, PHASE_INITIAL));
+    private static final String RESTART_READY = "restart-ready.json";
+    private static final String RESTART_RESULT = "restart-result.json";
+    private static final String RESTART_CHECK = "contact-names-restart";
+    private static final long PROCESS_PID = ProcessHandle.current().pid();
     private static final String[] REQUIRED = {
             "attachment-audio", "attachment-video", "single-request", "narrow-layout",
-            "back-cancel", "failure-retry", "repeat-click", "contact-names", "dialing-cancel"
+            "back-cancel", "failure-retry", "repeat-click", "contact-names", "dialing-cancel",
+            PhoneDropdownAcceptance.SETTINGS_CHECK, PhoneDropdownAcceptance.NARROW_CHECK,
+            PhoneDropdownAcceptance.GROUPS_CHECK, PhoneDropdownAcceptance.SOS_CHECK
     };
     private static final long MAX_RUN_NANOS = 330_000_000_000L;
     private static final String DIAL_OBSERVER_NAME = "huhutalk_acceptance_dial_observer";
@@ -116,6 +133,17 @@ public final class ChatCallUiAcceptanceDriver {
     private static volatile boolean serverCredentialReady;
     private static volatile boolean phoneRemovedByServer;
     private static volatile boolean phoneRestoredByServer;
+
+    // 两阶段持久化回读：initial 写入 restart-ready，restart 只读 ContactBook。
+    private static volatile boolean restartServerReady;
+    private static boolean contactsCreated;
+    private static boolean restartResultReady;
+    private static boolean restartVerificationPassed;
+    private static String restartFailure = "";
+    private static long initialPid = -1L;
+
+    /** 联系人列表双宽度截图子阶段：0 窄屏、1 切宽屏、2 宽屏、3 恢复窄屏。 */
+    private static int contactShotStage;
 
     // 截图。
     private static boolean shotPending;
@@ -380,6 +408,11 @@ public final class ChatCallUiAcceptanceDriver {
         }
         MinecraftServer current = event.getServer();
         server = current;
+        if (RESTART) {
+            // 重启阶段只等待既有 SavedData 加载；不重建联系人、不安装假凭据。
+            restartServerReady = true;
+            return;
+        }
         VoiceCallSmokeBackend.onServerTick(current);
         if (serverSetupStarted) {
             return;
@@ -408,7 +441,11 @@ public final class ChatCallUiAcceptanceDriver {
         }
         Minecraft mc = Minecraft.getInstance();
         if (System.nanoTime() - startedNanos > MAX_RUN_NANOS) {
-            markAllPending("driver_timeout");
+            if (RESTART) {
+                restartFailure = "driver_timeout";
+            } else {
+                markAllPending("driver_timeout");
+            }
             finish(mc);
             return;
         }
@@ -416,7 +453,12 @@ public final class ChatCallUiAcceptanceDriver {
             tickClient(mc);
         } catch (Throwable throwable) {
             error("clientTick", throwable);
-            markAllPending("driver_exception");
+            if (RESTART) {
+                restartFailure = "driver_exception:"
+                        + throwable.getClass().getSimpleName();
+            } else {
+                markAllPending("driver_exception");
+            }
             finish(mc);
         }
     }
@@ -457,6 +499,10 @@ public final class ChatCallUiAcceptanceDriver {
 
     private static void tickClient(Minecraft mc) {
         if (mc.player == null || mc.level == null) {
+            return;
+        }
+        if (RESTART) {
+            tickRestart(mc);
             return;
         }
         switch (phase) {
@@ -506,12 +552,204 @@ public final class ChatCallUiAcceptanceDriver {
             case 43 -> hangupRedial(mc);
             case 44 -> waitRedialHangup(mc);
             case 45 -> returnToChatAfterCancel(mc);
-            case 46 -> finalizeScenarios(mc);
+            case 46 -> {
+                if (PhoneDropdownAcceptance.tick(mc, stableA, NAME_A)) {
+                    phase = 47;
+                    ticks = 0;
+                }
+            }
+            case 47 -> finalizeScenarios(mc);
             default -> {
                 put("attachment-audio", "phaseError", "unknown phase " + phase);
                 finish(mc);
             }
         }
+    }
+
+    // ------------------------------------------------------------------
+    // 重启阶段：只读既有 ContactBook，不重建条目、不改写姓名
+    // ------------------------------------------------------------------
+
+    private static void tickRestart(Minecraft mc) {
+        ticks++;
+        if (!restartServerReady || server == null) {
+            return;
+        }
+        // 给 SavedData 加载与首轮服务端 tick 留出稳定窗口；读取本身不写任何联系人数据。
+        if (ticks < 10) {
+            return;
+        }
+        if (!restartResultReady) {
+            verifyRestartContacts();
+        }
+        finish(mc);
+    }
+
+    /**
+     * 用第一阶段 {@code restart-ready.json} 中的 stableId 直接 {@link MaidContactBook#getEntry}
+     * 读取存档里的联系人条目，核对 PID、长短全名与状态。该路径不调用任何 mark* / getOrCreate，
+     * 不创建实体，也不安装/恢复假凭据。
+     */
+    private static void verifyRestartContacts() {
+        Path output = outputDirectory();
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("schema", 1);
+        result.put("profile", PROFILE);
+        result.put("phase", PHASE_RESTART);
+        result.put("check", RESTART_CHECK);
+        result.put("newJvm", true);
+        result.put("restartPid", PROCESS_PID);
+        result.put("readPath", "MaidContactBook.get(server).getEntry(stableId)");
+        result.put("contactBookRebuilt", false);
+        result.put("namesWritten", false);
+        result.put("initialEvidenceRetained", true);
+        List<String> missing = new ArrayList<>();
+
+        JsonObject handoff = readJsonObject(output.resolve(RESTART_READY));
+        if (handoff == null) {
+            missing.add(RESTART_READY);
+            result.put("handoff", RESTART_READY);
+            result.put("handoffReadable", false);
+        } else {
+            result.put("handoff", RESTART_READY);
+            result.put("handoffReadable", true);
+            initialPid = jsonLong(handoff, "pid", -1L);
+            boolean pidChanged = initialPid > 0L && initialPid != PROCESS_PID;
+            result.put("initialPid", initialPid);
+            result.put("pidChanged", pidChanged);
+            if (!pidChanged) {
+                missing.add("pid_changed");
+            }
+            MaidContactBook book = MaidContactBook.get(server);
+            result.put("contactBookEntryCount", book.getAllEntries().size());
+            compareRestartContact(result, missing, handoff, book, "onlineContact",
+                    "online/custom", "stableIdA", "nameA", "statusA");
+            compareRestartContact(result, missing, handoff, book, "offlineContact",
+                    "offline/long", "stableIdB", "nameB", "statusB");
+            @SuppressWarnings("unchecked")
+            Map<String, Object> online = (Map<String, Object>) result.get("onlineContact");
+            boolean onlineStatus = Boolean.TRUE.equals(online.get("statusMatches"))
+                    && "ONLINE".equals(online.get("actualStatus"));
+            result.put("onlineContactStatus", onlineStatus);
+            if (!onlineStatus) {
+                missing.add("onlineContact.onlineStatus");
+            }
+            @SuppressWarnings("unchecked")
+            Map<String, Object> offline = (Map<String, Object>) result.get("offlineContact");
+            boolean offlineStatus = Boolean.TRUE.equals(offline.get("statusMatches"))
+                    && "OFFLINE".equals(offline.get("actualStatus"));
+            result.put("offlineLongNameStatus", offlineStatus);
+            if (!offlineStatus) {
+                missing.add("offlineContact.offlineStatus");
+            }
+        }
+
+        // 只读取同一隔离目录里的 FPS 配置，不在此之前写任何 FPS；独立检查项由收尾落盘。
+        PhoneDropdownAcceptance.recordRestartReadback(output, result);
+        boolean passed = missing.isEmpty();
+        result.put("missing", missing);
+        result.put("status", passed ? "passed" : "failed");
+        result.put("reason", passed ? "" : "restart_contact_readback_incomplete");
+        try {
+            writeJson(output.resolve(RESTART_RESULT), result);
+        } catch (Throwable throwable) {
+            restartFailure = "restart_result_write_failed:"
+                    + throwable.getClass().getSimpleName();
+        }
+        restartResultReady = true;
+        restartVerificationPassed = passed;
+    }
+
+    private static void compareRestartContact(Map<String, Object> result, List<String> missing,
+                                              JsonObject handoff, MaidContactBook book,
+                                              String role, String label, String stableKey,
+                                              String nameKey, String statusKey) {
+        String expectedStableId = jsonString(handoff, stableKey);
+        String expectedName = jsonString(handoff, nameKey);
+        String expectedStatus = jsonString(handoff, statusKey);
+        MaidContactEntry entry = expectedStableId.isBlank()
+                ? null : book.getEntry(expectedStableId);
+        String actualStableId = entry == null ? null : entry.getStableId();
+        String actualName = entry == null ? null : entry.getName();
+        String actualStatus = entry == null ? null : statusName(entry);
+        boolean stableIdMatches = entry != null && expectedStableId.equals(actualStableId);
+        boolean nameMatches = entry != null && expectedName.equals(actualName);
+        boolean statusMatches = entry != null && expectedStatus.equals(actualStatus);
+
+        Map<String, Object> expected = new LinkedHashMap<>();
+        expected.put("stableId", expectedStableId);
+        expected.put("name", expectedName);
+        expected.put("nameLength", expectedName.length());
+        expected.put("status", expectedStatus);
+        Map<String, Object> actual = new LinkedHashMap<>();
+        actual.put("present", entry != null);
+        actual.put("stableId", actualStableId);
+        actual.put("name", actualName);
+        actual.put("nameLength", actualName == null ? -1 : actualName.length());
+        actual.put("status", actualStatus);
+        actual.put("dimension", entry == null ? null : entry.getDimension());
+        actual.put("ownerUuid", entry == null ? null : entry.getOwnerUuid());
+
+        Map<String, Object> contact = new LinkedHashMap<>();
+        contact.put("role", role);
+        contact.put("label", label);
+        contact.put("expected", expected);
+        contact.put("actual", actual);
+        contact.put("stableIdMatches", stableIdMatches);
+        contact.put("nameMatches", nameMatches);
+        contact.put("statusMatches", statusMatches);
+        contact.put("actualStatus", actualStatus);
+        result.put(role, contact);
+        if (entry == null) {
+            missing.add(role + ".present");
+        }
+        if (!stableIdMatches) {
+            missing.add(role + ".stableId");
+        }
+        if (!nameMatches) {
+            missing.add(role + ".name");
+        }
+        if (!statusMatches) {
+            missing.add(role + ".status");
+        }
+    }
+
+    private static String statusName(MaidContactEntry entry) {
+        return entry.getStatus() == null ? "" : entry.getStatus().name();
+    }
+
+    private static JsonObject readJsonObject(Path path) {
+        try {
+            if (!Files.isRegularFile(path)) {
+                return null;
+            }
+            return JsonParser.parseString(Files.readString(path, StandardCharsets.UTF_8))
+                    .getAsJsonObject();
+        } catch (Throwable throwable) {
+            return null;
+        }
+    }
+
+    private static String jsonString(JsonObject object, String key) {
+        try {
+            if (object != null && object.has(key) && !object.get(key).isJsonNull()) {
+                return object.get(key).getAsString();
+            }
+        } catch (Throwable ignored) {
+            // 缺字段或类型不符按空串处理，由 missing 列表显式报告。
+        }
+        return "";
+    }
+
+    private static long jsonLong(JsonObject object, String key, long fallback) {
+        try {
+            if (object != null && object.has(key) && !object.get(key).isJsonNull()) {
+                return object.get(key).getAsLong();
+            }
+        } catch (Throwable ignored) {
+            // 缺字段或类型不符按 fallback 处理。
+        }
+        return fallback;
     }
 
     private static void initialize(Minecraft mc) {
@@ -1363,9 +1601,57 @@ public final class ChatCallUiAcceptanceDriver {
 
     private static void captureContactList(Minecraft mc) {
         ticks++;
-        if (ticks < 40) {
-            return;
+        switch (contactShotStage) {
+            case 0 -> {
+                // 当前仍是 20:9 / 0.5 的 144 宽窄屏（narrow-layout 阶段设置后未恢复）。
+                if (ticks < 40) {
+                    return;
+                }
+                contactShotStage = 1;
+                recordContactList("narrow", "10-contact-list", true);
+            }
+            case 1 -> {
+                if (!shotDone || ticks < 2) {
+                    return;
+                }
+                // 补另一尺寸：切回 9:16 / 0.75 的 270 宽屏，真实重开联系人页。
+                HuhuTalkClientSettings.setPhoneAspect("9:16");
+                HuhuTalkClientSettings.setPhoneSize(0.75F);
+                PhoneOverlay.pushPage(new ContactListPage());
+                ticks = 0;
+                contactShotStage = 2;
+            }
+            case 2 -> {
+                if (ticks < 40 || !uiSettled()) {
+                    return;
+                }
+                contactShotStage = 3;
+                recordContactList("wide", "12-contact-list-wide", false);
+            }
+            case 3 -> {
+                if (!shotDone) {
+                    return;
+                }
+                // 恢复窄屏，保持后续聊天/通话场景与既有运行一致。
+                HuhuTalkClientSettings.setPhoneAspect("20:9");
+                HuhuTalkClientSettings.setPhoneSize(0.5F);
+                PhoneOverlay.pushPage(new ContactListPage());
+                ticks = 0;
+                contactShotStage = 0;
+                phase = 34;
+            }
+            default -> {
+                put("contact-names", "phaseError", "unknown contact shot stage " + contactShotStage);
+                finish(mc);
+            }
         }
+    }
+
+    /**
+     * 记录一个联系人列表宽度下的真实数据、GUI 宽度与行内几何。
+     * 名称预算按 ContactListPage 当前常量与 PhoneText.truncate 复算，用于核对截断后不会越过心形左边界。
+     */
+    private static void recordContactList(String label, String shotName, boolean expectNarrow) {
         S2CMaidListPacket.MaidDisplayInfo custom = listEntry(stableA);
         S2CMaidListPacket.MaidDisplayInfo offline = listEntry(stableB);
         boolean customOk = custom != null && NAME_A.equals(custom.name())
@@ -1379,12 +1665,157 @@ public final class ChatCallUiAcceptanceDriver {
         put("contact-names", "contactListOffline", entryMap(offline));
         put("contact-names", "contactListCustomMatches", customOk);
         put("contact-names", "contactListOfflineFallbackMatches", offlineOk);
-        mark("contact-names", customOk && offlineOk,
-                "contact list keeps the custom name for the live contact and the long name for "
-                        + "the offline fallback; stableId is only the identity key");
-        requestShot("10-contact-list", "contact-names");
-        phase = 34;
+
+        int width = PhoneOverlay.getPhoneWidth();
+        int height = PhoneOverlay.getPhoneHeight();
+        boolean widthOk = expectNarrow ? width == 144 : width == 270;
+        Map<String, Object> geometry = contactListGeometry(custom, offline);
+        boolean fit = contactRowsFit(geometry);
+        put("contact-names", label + "Width", width);
+        put("contact-names", label + "Height", height);
+        put("contact-names", label + "Gui", display(Minecraft.getInstance()));
+        put("contact-names", label + "RowLayout", geometry);
+        put("contact-names", label + "WidthMatches", widthOk);
+        put("contact-names", label + "NamesFit", fit);
+        put("contact-names", label + "Shot", shotName + ".png");
+        put("contact-names", "contactListWidthsMatch",
+                widthOk && Boolean.TRUE.equals(scenario("contact-names")
+                        .get(expectNarrow ? "wideWidthMatches" : "narrowWidthMatches")));
+        put("contact-names", "contactListNamesFit",
+                fit && Boolean.TRUE.equals(scenario("contact-names")
+                        .get(expectNarrow ? "wideNamesFit" : "narrowNamesFit")));
+
+        mark("contact-names", customOk && offlineOk && widthOk && fit,
+                "contact list at phone width " + width + " keeps the custom name and keeps the "
+                        + "truncated long name left of the favorability heart");
+        requestShot(shotName, "contact-names");
     }
+
+    /** 从实际联系人页复算两行几何；行 Y 走 PhoneList.itemY，名称走同一 PhoneText.truncate。 */
+    private static Map<String, Object> contactListGeometry(S2CMaidListPacket.MaidDisplayInfo custom,
+                                                           S2CMaidListPacket.MaidDisplayInfo offline) {
+        Map<String, Object> geometry = new LinkedHashMap<>();
+        try {
+            ContactListPage page = PhoneOverlay.getCurrentPage() instanceof ContactListPage p ? p : null;
+            if (page == null) {
+                geometry.put("pageMissing", true);
+                return geometry;
+            }
+            Font font = Minecraft.getInstance().font;
+            int width = PhoneOverlay.getPhoneWidth();
+            int height = PhoneOverlay.getPhoneHeight();
+            float nameScale = PhoneText.scale(staticFloat(ContactListPage.class, "NAME_SCALE", 1.2F));
+            float statusScale = PhoneText.scale(staticFloat(ContactListPage.class, "STATUS_SCALE", 0.7F));
+            float favBoxScale = staticFloat(ContactListPage.class, "FAV_BOX_SCALE", 1.6F);
+            int favSize = (int) (font.lineHeight * PhoneText.scale(favBoxScale));
+            int avatar = invokeInt(page, "avatarSize");
+            int rowHeight = invokeInt(page, "itemH");
+            int nameX = PhoneText.px(10) + avatar + PhoneText.px(8);
+            int favX = width - PhoneText.px(10) - favSize;
+            int rightReserve = favSize + PhoneText.px(10) + PhoneText.px(6);
+            int nameMaxW = Math.max(0, width - nameX - rightReserve);
+            int nameH = PhoneText.height(font, nameScale);
+            int statusH = PhoneText.height(font, statusScale);
+            List<?> rows = (List<?>) invokeDeclared(page, "buildRows");
+            Object list = fieldValue(page, "list");
+            geometry.put("width", width);
+            geometry.put("height", height);
+            geometry.put("display", display(Minecraft.getInstance()));
+            geometry.put("avatar", avatar);
+            geometry.put("rowHeight", rowHeight);
+            geometry.put("nameX", nameX);
+            geometry.put("nameMaxWidth", nameMaxW);
+            geometry.put("favX", favX);
+            geometry.put("favSize", favSize);
+            geometry.put("coordinateSpace", "content");
+            geometry.put("custom", contactRowGeometry("custom", custom, rows, list, font,
+                    nameX, nameScale, statusScale, nameMaxW, nameH, statusH,
+                    favX, favSize, rowHeight));
+            geometry.put("offline", contactRowGeometry("offline", offline, rows, list, font,
+                    nameX, nameScale, statusScale, nameMaxW, nameH, statusH,
+                    favX, favSize, rowHeight));
+        } catch (Throwable throwable) {
+            geometry.put("error", throwable.getClass().getName() + ": " + throwable.getMessage());
+        }
+        return geometry;
+    }
+
+    private static Map<String, Object> contactRowGeometry(
+            String role, S2CMaidListPacket.MaidDisplayInfo info, List<?> rows, Object list, Font font,
+            int nameX, float nameScale, float statusScale, int nameMaxW, int nameH, int statusH,
+            int favX, int favSize, int rowHeight) throws Exception {
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("role", role);
+        if (info == null) {
+            row.put("present", false);
+            return row;
+        }
+        int index = contactRowIndex(rows, info.stableId());
+        int rowY = index < 0 ? -1 : invokeInt(list, "itemY", new Class<?>[]{int.class}, index);
+        int centerY = rowY + rowHeight / 2;
+        int nameY = centerY - (nameH + statusH) / 2;
+        int statusY = nameY + nameH + 1;
+        int favY = centerY - favSize / 2;
+        String drawnName = PhoneText.truncate(font, info.name(), nameMaxW, nameScale);
+        int drawnWidth = PhoneText.width(font, drawnName, nameScale);
+        int nameRightEdge = nameX + drawnWidth;
+        row.put("present", true);
+        row.put("stableId", info.stableId());
+        row.put("name", info.name());
+        row.put("rowIndex", index);
+        row.put("contentRowY", rowY);
+        row.put("nameX", nameX);
+        row.put("nameY", nameY);
+        row.put("statusY", statusY);
+        row.put("nameMaxWidth", nameMaxW);
+        row.put("drawnName", drawnName);
+        row.put("drawnWidth", drawnWidth);
+        row.put("nameRightEdge", nameRightEdge);
+        row.put("favX", favX);
+        row.put("favY", favY);
+        row.put("favSize", favSize);
+        row.put("gapToFav", favX - nameRightEdge);
+        row.put("gapNonNegative", index >= 0 && favX - nameRightEdge >= 0);
+        row.put("truncated", !drawnName.equals(info.name()));
+        row.put("unchanged", drawnName.equals(info.name()));
+        return row;
+    }
+
+    private static int contactRowIndex(List<?> rows, String stableId) throws Exception {
+        for (int i = 0; i < rows.size(); i++) {
+            Object row = rows.get(i);
+            if (Boolean.TRUE.equals(invokeDeclared(row, "header"))) {
+                continue;
+            }
+            Object maid = invokeDeclared(row, "maid");
+            if (maid == null) {
+                continue;
+            }
+            if (stableId.equals(invokeDeclared(maid, "stableId"))) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static boolean contactRowsFit(Map<String, Object> geometry) {
+        return geometry.get("custom") instanceof Map<?, ?> custom
+                && geometry.get("offline") instanceof Map<?, ?> offline
+                && Boolean.TRUE.equals(custom.get("gapNonNegative"))
+                && Boolean.TRUE.equals(offline.get("gapNonNegative"))
+                && Boolean.TRUE.equals(custom.get("unchanged"))
+                && Boolean.TRUE.equals(offline.get("truncated"));
+    }
+
+    private static float staticFloat(Class<?> type, String name, float fallback) {
+        try {
+            Object value = staticField(type, name);
+            return value instanceof Number number ? number.floatValue() : fallback;
+        } catch (Throwable throwable) {
+            return fallback;
+        }
+    }
+
 
     private static void openLongNameChat(Minecraft mc) {
         if (!shotDone) {
@@ -1947,7 +2378,7 @@ public final class ChatCallUiAcceptanceDriver {
 
     private static void finalizeScenarios(Minecraft mc) {
         ticks++;
-        if (ticks < 5) {
+        if (ticks < 20 || !uiSettled()) {
             return;
         }
         ChatPage current = currentChat();
@@ -1959,12 +2390,17 @@ public final class ChatCallUiAcceptanceDriver {
         boolean namesOk = Boolean.TRUE.equals(scenario("contact-names").get("contactListCustomMatches"))
                 && Boolean.TRUE.equals(scenario("contact-names")
                 .get("contactListOfflineFallbackMatches"))
+                && Boolean.TRUE.equals(scenario("contact-names").get("contactListWidthsMatch"))
+                && Boolean.TRUE.equals(scenario("contact-names").get("contactListNamesFit"))
                 && Boolean.TRUE.equals(scenario("contact-names").get("chatLongNameMatches"))
                 && Boolean.TRUE.equals(scenario("contact-names").get("hudNameMatchesCustom"))
                 && NAME_A.equals(reopenedName);
         mark("contact-names", namesOk,
-                "contact list, chat title and HUD agree on the display name; reopening the "
-                        + "custom contact still shows " + reopenedName);
+                "contact list at widths " + scenario("contact-names").get("narrowWidth")
+                        + "/" + scenario("contact-names").get("wideWidth")
+                        + " truncates the long name before the favorability heart; chat title "
+                        + "and HUD agree on the display name; reopening the custom contact still shows "
+                        + reopenedName);
         // 只保留已完成的最终判定；截图和状态转换已逐项落盘。
         finish(mc);
     }
@@ -2258,6 +2694,7 @@ public final class ChatCallUiAcceptanceDriver {
         stableB = MaidStableIdHelper.generate();
         book.getOrCreateEntry(stableB, NAME_B, owner);
         book.markOffline(stableB, gameTime);
+        contactsCreated = true;
 
         put("attachment-audio", "isolatedContact", NAME_A);
         put("attachment-audio", "isolatedStableId", stableA);
@@ -2359,11 +2796,15 @@ public final class ChatCallUiAcceptanceDriver {
     // 截图
     // ------------------------------------------------------------------
 
-    private static void requestShot(String name, String scenarioId) {
+    static void requestShot(String name, String scenarioId) {
         shotName = name;
         shotScenario = scenarioId;
         shotPending = true;
         shotDone = false;
+    }
+
+    static boolean isShotDone() {
+        return shotDone;
     }
 
     // ------------------------------------------------------------------
@@ -2376,10 +2817,26 @@ public final class ChatCallUiAcceptanceDriver {
         }
         finished = true;
         try {
-            cleanup();
-            writeAcceptance();
+            if (RESTART) {
+                ensureRestartResult();
+                writeRestartAcceptance();
+            } else {
+                cleanup();
+                writeRestartReady();
+                writeAcceptance();
+            }
         } catch (Throwable throwable) {
             error("writeAcceptance", throwable);
+            if (RESTART) {
+                try {
+                    restartFailure = "restart_receipt_failed:"
+                            + throwable.getClass().getSimpleName();
+                    ensureRestartResult();
+                    writeRestartAcceptance();
+                } catch (Throwable ignored) {
+                    // 输出目录不可写时已无落盘位置，客户端仍会在 finally 中退出。
+                }
+            }
         } finally {
             if (mc != null) {
                 mc.stop();
@@ -2424,6 +2881,46 @@ public final class ChatCallUiAcceptanceDriver {
         }
         if (leaseTwo != null) {
             leaseTwo.close();
+        }
+    }
+
+    /**
+     * 第一阶段收尾写盘：记录真实 ContactBook 中的两个 stableId、全名、状态和本 JVM PID。
+     * 只有联系人确实创建成功时才写；宿主据此用同一存档启动第二个 JVM。
+     */
+    private static void writeRestartReady() {
+        if (!contactsCreated || server == null || stableA == null || stableB == null) {
+            return;
+        }
+        try {
+            MaidContactBook book = MaidContactBook.get(server);
+            MaidContactEntry online = book.getEntry(stableA);
+            MaidContactEntry offline = book.getEntry(stableB);
+            if (online == null || offline == null) {
+                return;
+            }
+            Map<String, Object> handoff = new LinkedHashMap<>();
+            handoff.put("schema", 1);
+            handoff.put("profile", PROFILE);
+            handoff.put("phase", PHASE_INITIAL);
+            handoff.put("pid", PROCESS_PID);
+            handoff.put("ownerUuid", server.getPlayerList().getPlayers().isEmpty()
+                    ? "" : server.getPlayerList().getPlayers().get(0).getUUID().toString());
+            handoff.put("stableIdA", stableA);
+            handoff.put("nameA", online.getName());
+            handoff.put("statusA", statusName(online));
+            handoff.put("stableIdB", stableB);
+            handoff.put("nameB", offline.getName());
+            handoff.put("statusB", statusName(offline));
+            handoff.put("contactBookEntryCount", book.getAllEntries().size());
+            handoff.put("originalVideoCallFps", PhoneDropdownAcceptance.originalFps());
+            handoff.put("videoCallFps", HuhuTalkClientSettings.getVideoCallFps());
+            handoff.put("videoCallFpsSequence", PhoneDropdownAcceptance.fpsSequence());
+            handoff.put("note", "contacts persisted in the isolated save; restart must only read "
+                    + "the existing ContactBook entries and huhutalk/settings.json FPS value");
+            writeJson(outputDirectory().resolve(RESTART_READY), handoff);
+        } catch (Throwable throwable) {
+            error("writeRestartReady", throwable);
         }
     }
 
@@ -2503,6 +3000,141 @@ public final class ChatCallUiAcceptanceDriver {
         writeJson(output.resolve("acceptance.json"), acceptance);
     }
 
+    /**
+     * 重启阶段若没有完成正常回读，也必须留下带实测缺项/原因的 restart-result.json。
+     */
+    private static void ensureRestartResult() {
+        if (restartResultReady) {
+            return;
+        }
+        Path output = outputDirectory();
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("schema", 1);
+        result.put("profile", PROFILE);
+        result.put("phase", PHASE_RESTART);
+        result.put("check", RESTART_CHECK);
+        result.put("newJvm", true);
+        result.put("restartPid", PROCESS_PID);
+        result.put("initialPid", initialPid);
+        result.put("pidChanged", initialPid > 0L && initialPid != PROCESS_PID);
+        result.put("contactBookRebuilt", false);
+        result.put("namesWritten", false);
+        result.put("status", "failed");
+        String reason = restartFailure.isBlank()
+                ? "restart_verification_not_completed" : restartFailure;
+        result.put("reason", reason);
+        result.put("missing", List.of("restart_contact_readback"));
+        try {
+            JsonObject handoff = readJsonObject(output.resolve(RESTART_READY));
+            if (handoff != null) {
+                initialPid = jsonLong(handoff, "pid", initialPid);
+                result.put("initialPid", initialPid);
+                result.put("pidChanged", initialPid > 0L && initialPid != PROCESS_PID);
+                result.put("expectedStableIdA", jsonString(handoff, "stableIdA"));
+                result.put("expectedStableIdB", jsonString(handoff, "stableIdB"));
+            }
+            writeJson(output.resolve(RESTART_RESULT), result);
+        } catch (Throwable throwable) {
+            restartFailure = reason + ":" + throwable.getClass().getSimpleName();
+        }
+        restartResultReady = true;
+        restartVerificationPassed = false;
+    }
+
+    /**
+     * 第二阶段独立回执：保留第一阶段 acceptance.json 的 checks、截图证据与通过项，
+     * 只把 restart-result.json 追加为证据，并新增 contact-names-restart 判定。
+     * 若重启回读失败，contact-names 改为 failed 但证据和 initialStatus 原样保留。
+     */
+    private static void writeRestartAcceptance() throws Exception {
+        Path output = outputDirectory();
+        Files.createDirectories(output);
+        JsonObject acceptance = readJsonObject(output.resolve("acceptance.json"));
+        if (acceptance == null) {
+            acceptance = new JsonObject();
+            acceptance.addProperty("schema", 1);
+            acceptance.addProperty("profile", PROFILE);
+            acceptance.addProperty("completed", true);
+            JsonObject checks = new JsonObject();
+            for (String id : REQUIRED) {
+                JsonObject check = new JsonObject();
+                check.addProperty("status", "blocked");
+                JsonArray evidence = new JsonArray();
+                evidence.add(RESTART_RESULT);
+                check.add("evidence", evidence);
+                checks.add(id, check);
+            }
+            acceptance.add("checks", checks);
+        }
+        JsonObject checks = acceptance.has("checks") && acceptance.get("checks").isJsonObject()
+                ? acceptance.getAsJsonObject("checks") : new JsonObject();
+        acceptance.add("checks", checks);
+        JsonObject contact = checks.has("contact-names")
+                && checks.get("contact-names").isJsonObject()
+                ? checks.getAsJsonObject("contact-names") : new JsonObject();
+        String initialStatus = contact.has("status")
+                ? contact.get("status").getAsString() : "blocked";
+        contact.addProperty("initialStatus", initialStatus);
+        contact.addProperty("restartStatus",
+                restartVerificationPassed ? "passed" : "failed");
+        if (!restartVerificationPassed) {
+            contact.addProperty("status", "failed");
+        }
+        appendEvidence(contact, RESTART_RESULT);
+        if (nonEmptyFile(output.resolve(RESTART_READY))) {
+            appendEvidence(contact, RESTART_READY);
+        }
+        checks.add("contact-names", contact);
+
+        JsonObject restartCheck = new JsonObject();
+        restartCheck.addProperty("status", restartVerificationPassed ? "passed" : "failed");
+        JsonArray restartEvidence = new JsonArray();
+        restartEvidence.add(RESTART_RESULT);
+        if (nonEmptyFile(output.resolve(RESTART_READY))) {
+            restartEvidence.add(RESTART_READY);
+        }
+        restartCheck.add("evidence", restartEvidence);
+        checks.add(RESTART_CHECK, restartCheck);
+
+        JsonObject restartResult = readJsonObject(output.resolve(RESTART_RESULT));
+        boolean fpsRestartPassed = restartResult != null
+                && restartResult.has("fpsReadbackPassed")
+                && restartResult.get("fpsReadbackPassed").isJsonPrimitive()
+                && restartResult.get("fpsReadbackPassed").getAsBoolean();
+        JsonObject fpsRestartCheck = new JsonObject();
+        fpsRestartCheck.addProperty("status", fpsRestartPassed ? "passed" : "failed");
+        JsonArray fpsEvidence = new JsonArray();
+        fpsEvidence.add(RESTART_RESULT);
+        if (nonEmptyFile(output.resolve(RESTART_READY))) {
+            fpsEvidence.add(RESTART_READY);
+        }
+        fpsRestartCheck.add("evidence", fpsEvidence);
+        checks.add("settings-fps-restart", fpsRestartCheck);
+        JsonObject settingsCheck = checks.has(PhoneDropdownAcceptance.SETTINGS_CHECK)
+                && checks.get(PhoneDropdownAcceptance.SETTINGS_CHECK).isJsonObject()
+                ? checks.getAsJsonObject(PhoneDropdownAcceptance.SETTINGS_CHECK)
+                : new JsonObject();
+        settingsCheck.addProperty("restartStatus", fpsRestartPassed ? "passed" : "failed");
+        appendEvidence(settingsCheck, RESTART_RESULT);
+        checks.add(PhoneDropdownAcceptance.SETTINGS_CHECK, settingsCheck);
+        acceptance.addProperty("restartVerification",
+                restartVerificationPassed ? "passed" : "failed");
+        writeJson(output.resolve("acceptance.json"), acceptance);
+    }
+
+    private static void appendEvidence(JsonObject check, String file) {
+        JsonArray evidence = check.has("evidence") && check.get("evidence").isJsonArray()
+                ? check.getAsJsonArray("evidence") : new JsonArray();
+        for (int i = 0; i < evidence.size(); i++) {
+            if (file.equals(evidence.get(i).getAsString())) {
+                check.add("evidence", evidence);
+                return;
+            }
+        }
+        evidence.add(file);
+        check.add("evidence", evidence);
+    }
+
     private static Map<String, Object> check(String status, List<String> evidence) {
         Map<String, Object> check = new LinkedHashMap<>();
         check.put("status", status);
@@ -2518,7 +3150,7 @@ public final class ChatCallUiAcceptanceDriver {
         }
     }
 
-    private static void writeJson(Path path, Map<String, Object> value) throws Exception {
+    private static void writeJson(Path path, Object value) throws Exception {
         Files.createDirectories(path.getParent());
         Files.writeString(path, GSON.toJson(value), StandardCharsets.UTF_8);
     }
@@ -2560,7 +3192,7 @@ public final class ChatCallUiAcceptanceDriver {
         });
     }
 
-    private static void mark(String id, boolean ok, String note) {
+    static void mark(String id, boolean ok, String note) {
         Map<String, Object> scenario = scenario(id);
         scenario.put("ok", ok);
         scenario.put("note", note);
@@ -2569,8 +3201,12 @@ public final class ChatCallUiAcceptanceDriver {
         }
     }
 
-    private static void put(String id, String key, Object value) {
+    static void put(String id, String key, Object value) {
         scenario(id).put(key, value);
+    }
+
+    static Object scenarioValue(String id, String key) {
+        return scenario(id).get(key);
     }
 
     @SuppressWarnings("unchecked")

@@ -86,6 +86,23 @@ public record AgentGoal(
                 Status.ACTIVE, "", 0L);
     }
 
+    /**
+     * 追加已真实扣除并绑定当前目标的交付收据。完成目标的冻结完成证据原样保留；
+     * 调用方只能追加服务端领取链路实际生成的证据。
+     */
+    public AgentGoal withDeliveries(List<AgentGoalProgress.Delivery> appended) {
+        if (appended == null || appended.isEmpty()) {
+            return this;
+        }
+        List<AgentGoalProgress.Delivery> combined =
+                new java.util.ArrayList<>(deliveries.size() + appended.size());
+        combined.addAll(deliveries);
+        combined.addAll(appended);
+        return new AgentGoal(id, ownerUuid, stableId, maidUuid, dimension, requestText,
+                createdGameTime, contract, baseline, combined, completionEvidence,
+                status, statusReason, endedGameTime);
+    }
+
     /** 同一目标进入非完成终态；不刷新开始时间，也不改写冻结契约。 */
     public AgentGoal withStatus(Status terminalStatus, String reason, long gameTime) {
         return new AgentGoal(id, ownerUuid, stableId, maidUuid, dimension, requestText,
