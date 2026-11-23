@@ -20,11 +20,261 @@ import static org.junit.Assert.assertTrue;
  */
 public class AgentDecisionLoopTest {
 
+    private static final String SCOUT_OBSERVATION = "{\"action_options\":{\"options\":["
+            + "{\"action\":\"navigate\",\"x\":1,\"y\":64,\"z\":2,\"scout_purpose\":true}]}}";
+
+    @Test
+    public void scoutHandleRequiresCurrentMarkedCoordinateAndAcceptedActionId() {
+        var run = run(MAID_A, "scout", 0L);
+        long first = run.beginPlan(0L);
+        run.captureScoutOptions(first, SCOUT_OBSERVATION);
+        run.onModelFailure(first, "failed", 0L);
+        long next = run.beginPlan(20L);
+        run.captureScoutOptions(first, SCOUT_OBSERVATION);
+        run.onDecision(next, AgentDecisionLoop.GoalRun.Decision.navigate(1, 64, 2), 20L,
+                (id, d) -> new AgentDecisionLoop.GoalRun.ExecResult(true, "", "stale"), false);
+        assertFalse(run.matchesScoutAction("stale"));
+
+        var mismatch = run(MAID_A, "mismatch", 0L);
+        long token = mismatch.beginPlan(0L);
+        mismatch.captureScoutOptions(token, SCOUT_OBSERVATION);
+        mismatch.onDecision(token, AgentDecisionLoop.GoalRun.Decision.navigate(1, 64, 3), 0L,
+                (id, d) -> new AgentDecisionLoop.GoalRun.ExecResult(true, "", "wrong"), false);
+        assertFalse(mismatch.matchesScoutAction("wrong"));
+
+        var rejected = run(MAID_A, "rejected", 0L);
+        token = rejected.beginPlan(0L);
+        rejected.captureScoutOptions(token, SCOUT_OBSERVATION);
+        rejected.onDecision(token, AgentDecisionLoop.GoalRun.Decision.navigate(1, 64, 2), 0L,
+                (id, d) -> new AgentDecisionLoop.GoalRun.ExecResult(false, "rejected", "bad"), false);
+        assertFalse(rejected.matchesScoutAction("bad"));
+
+        var accepted = run(MAID_A, "accepted", 0L);
+        token = accepted.beginPlan(0L);
+        accepted.captureScoutOptions(token, SCOUT_OBSERVATION);
+        accepted.onDecision(token, AgentDecisionLoop.GoalRun.Decision.navigate(1, 64, 2), 0L,
+                (id, d) -> new AgentDecisionLoop.GoalRun.ExecResult(true, "", "exact"), false);
+        assertTrue(accepted.matchesScoutAction("exact"));
+        assertFalse(accepted.matchesScoutAction("other"));
+        assertFalse(accepted.matchesScoutAction(""));
+    }
+
+    @Test
+    public void missingOrCompactedOptionsCannotQualify() {
+        for (String observation : List.of("{}", "{\"action_options\":{}}", "{\"action_options\":{\"options\":[{\"action\":\"navigate\",\"x\":1,\"y\":64,\"z\":2}]}}")) {
+            var run = run(MAID_A, "missing", 0L);
+            long token = run.beginPlan(0L);
+            run.captureScoutOptions(token, observation);
+            run.onDecision(token, AgentDecisionLoop.GoalRun.Decision.navigate(1, 64, 2), 0L,
+                    (id, d) -> new AgentDecisionLoop.GoalRun.ExecResult(true, "", "id"), false);
+            assertFalse(run.matchesScoutAction("id"));
+        }
+    }
+
+    @Test
+    public void recoveryRequiresCurrentOfferedCoordinateAndWaitsForRealHandle() {
+        String observation = "{\"action_options\":{\"options\":[{\"action\":\"recover_navigation\",\"x\":1,\"y\":64,\"z\":2}]}}";
+        var parsed = AgentBackgroundPlanner.parseDecision("{\"action\":\"recover_navigation\",\"x\":1,\"y\":64,\"z\":2}");
+        assertNotNull(parsed);
+        var rejected = run(MAID_A, "recovery-reject", 0);
+        long token = rejected.beginPlan(0);
+        rejected.captureScoutOptions(token, observation);
+        AtomicBoolean called = new AtomicBoolean();
+        rejected.onDecision(token, AgentDecisionLoop.GoalRun.Decision.recoverNavigation(1, 64, 3), 0,
+                (id, decision) -> { called.set(true); return new AgentDecisionLoop.GoalRun.ExecResult(true, "", "id"); }, false);
+        assertFalse(called.get());
+        var accepted = run(MAID_A, "recovery-accept", 0);
+        token = accepted.beginPlan(0);
+        accepted.captureScoutOptions(token, observation);
+        accepted.onDecision(token, parsed, 0,
+                (id, decision) -> new AgentDecisionLoop.GoalRun.ExecResult(true, "recovery_navigation_accepted", "real-handle"), false);
+        assertEquals("recovery_navigation_accepted", accepted.statusReason());
+        assertFalse(accepted.canRequestPlan(1, false));
+        accepted.onNavigationOutcome(outcome("recovery-accept", "real-handle", "arrived", "arrived"), 1);
+        assertTrue(accepted.canRequestPlan(1, false));
+        var stale = run(MAID_A, "recovery-stale", 0);
+        long old = stale.beginPlan(0);
+        stale.captureScoutOptions(old, observation);
+        stale.onModelFailure(old, "failed", 0);
+        long current = stale.beginPlan(20);
+        stale.captureScoutOptions(old, observation);
+        stale.onDecision(current, parsed, 20,
+                (id, decision) -> { called.set(true); return new AgentDecisionLoop.GoalRun.ExecResult(true, "", "id"); }, false);
+        assertFalse(called.get());
+    }
+
+    private static AgentDecisionLoop.GoalRun scaffoldRun() {
+        String request = "搭高三格 minecraft:cobblestone 0 64 0 1 67 0";
+        AgentGoal goal = AgentGoal.begin("scaffold", UUID.randomUUID(), "stable", MAID_A,
+                net.minecraft.world.level.Level.OVERWORLD, request, 0,
+                AgentGoalProgress.Contract.unverified("test"), AgentGoalProgress.Baseline.of(java.util.Map.of()));
+        return new AgentDecisionLoop.GoalRun(goal);
+    }
+
+    @Test
+    public void scaffoldRequiresDedicatedCurrentOfferedOption() {
+        String offered = "{\"action_options\":{\"options\":[{\"action\":\"scaffold_ascent\"}]}}";
+        var decision = AgentBackgroundPlanner.parseDecision("{\"action\":\"scaffold_ascent\"}");
+        assertNotNull(decision);
+        assertNull(AgentBackgroundPlanner.parseDecision("{\"action\":\"scaffold_ascent\",\"x\":0}"));
+        AtomicBoolean called = new AtomicBoolean();
+        AgentDecisionLoop.GoalRun.ActionExecutor executor = (id, d) -> {
+            called.set(true); return new AgentDecisionLoop.GoalRun.ExecResult(true, "accepted");
+        };
+        var ordinary = run(MAID_A, "ordinary", 0);
+        long token = ordinary.beginPlan(0);
+        ordinary.captureScoutOptions(token, offered);
+        ordinary.onDecision(token, decision, 0, executor, false);
+        assertFalse(called.get());
+        var missing = scaffoldRun();
+        token = missing.beginPlan(0);
+        missing.captureScoutOptions(token, "{\"action_options\":{\"options\":[]}}");
+        missing.onDecision(token, decision, 0, executor, false);
+        assertFalse(called.get());
+        var stale = scaffoldRun();
+        long old = stale.beginPlan(0);
+        stale.captureScoutOptions(old, offered);
+        stale.onModelFailure(old, "failed", 0);
+        token = stale.beginPlan(20);
+        stale.onDecision(old, decision, 20, executor, false);
+        stale.onDecision(token, decision, 20, executor, false);
+        assertFalse(called.get());
+        var wrong = scaffoldRun();
+        token = wrong.beginPlan(0);
+        wrong.captureScoutOptions(token, offered);
+        wrong.onDecision(token, AgentDecisionLoop.GoalRun.Decision.navigate(1, 64, 0), 0, executor, false);
+        assertFalse(called.get());
+        var accepted = scaffoldRun();
+        token = accepted.beginPlan(0);
+        accepted.captureScoutOptions(token, offered);
+        accepted.onDecision(token, decision, 0, executor, false);
+        assertTrue(called.get());
+        assertEquals("scaffold_accepted", accepted.statusReason());
+        assertFalse(accepted.canRequestPlan(1, false));
+    }
+
     private static final UUID MAID_A = UUID.fromString("00000000-0000-0000-0000-0000000000a1");
+
+    @Test
+    public void scoutQualificationRequiresTwoObservedActualArrivals() {
+        var run = run(MAID_A, "scout", 0L);
+        var first = new net.minecraft.core.BlockPos(1, 64, 2);
+        long token = run.beginPlan(0L);
+        run.captureScoutOptions(token, SCOUT_OBSERVATION);
+        run.onDecision(token, AgentDecisionLoop.GoalRun.Decision.navigate(1, 64, 2), 0L,
+                (id, d) -> new AgentDecisionLoop.GoalRun.ExecResult(true, "", "one"), false);
+        run.scoutArrived("wrong", "overworld", first);
+        run.confirmScoutObservation("overworld", first);
+        assertFalse(run.prospectQualified("overworld"));
+        run.scoutArrived("one", "overworld", first);
+        run.confirmScoutObservation("other", first);
+        run.confirmScoutObservation("overworld", first.offset(2, 0, 0));
+        assertFalse(run.prospectQualified("overworld"));
+        run.confirmScoutObservation("overworld", first);
+        run.scoutArrived("one", "overworld", first.offset(10, 0, 0));
+        run.confirmScoutObservation("overworld", first.offset(10, 0, 0));
+        assertFalse(run.prospectQualified("overworld"));
+        run.onNavigationOutcome(outcome("scout", "one", "arrived", "arrived"), 1L);
+        token = run.beginPlan(1L);
+        run.captureScoutOptions(token, SCOUT_OBSERVATION);
+        run.onDecision(token, AgentDecisionLoop.GoalRun.Decision.navigate(1, 64, 2), 1L,
+                (id, d) -> new AgentDecisionLoop.GoalRun.ExecResult(true, "", "two"), false);
+        run.scoutArrived("two", "overworld", first.offset(6, 0, 0));
+        assertFalse(run.prospectQualified("overworld"));
+        run.confirmScoutObservation("overworld", first.offset(6, 0, 0));
+        assertTrue(run.prospectQualified("overworld"));
+        assertFalse(run.prospectQualified("other"));
+        assertFalse(run(MAID_A, "new-goal", 0L).prospectQualified("overworld"));
+    }
     private static final UUID MAID_B = UUID.fromString("00000000-0000-0000-0000-0000000000b2");
+
+    @Test
+    public void furnaceHandoffKeepsWaitingForActualOutput() {
+        var run = run(MAID_A, "goal-a", 0);
+        long request = run.beginPlan(0);
+        run.onDecision(request, AgentDecisionLoop.GoalRun.Decision.reachInteract(
+                        "smelt", 8, 64, 0, null, "minecraft:raw_iron", "minecraft:coal"),
+                0, (id, decision) -> new AgentDecisionLoop.GoalRun.ExecResult(true, ""), false);
+        run.onFurnaceHandoff(100);
+        run.onTick(AgentReachInteract.TIMEOUT_TICKS + 41);
+        assertEquals("smelting_started", run.statusReason());
+        assertFalse(run.canRequestPlan(AgentReachInteract.TIMEOUT_TICKS + 41, false));
+        run.onResourceOutcome(new AgentGoalService.ResourceOutcome("goal-a", "furnace-job", "smelted", ""),
+                AgentReachInteract.TIMEOUT_TICKS + 42);
+        assertTrue(run.canRequestPlan(AgentReachInteract.TIMEOUT_TICKS + 42, false));
+    }
 
     private static final AgentDecisionLoop.GoalRun.ActionExecutor ACCEPT =
             (goalId, decision) -> new AgentDecisionLoop.GoalRun.ExecResult(true, "");
+
+    @Test
+    public void oldGatherUsesOnlyOneBoundOptionFromTheCurrentRequest() {
+        var stone = AgentDecisionLoop.GoalRun.Decision.gather(AgentResourceAction.Kind.STONE);
+        var log = AgentDecisionLoop.GoalRun.Decision.gather(AgentResourceAction.Kind.LOG);
+        var run = run(MAID_A, "first-iron-gather", 0);
+        long token = run.beginPlan(0);
+        run.captureScoutOptions(token, """
+                {"action_options":{"options":[
+                  {"action":"reach_interact","interaction":"gather_stone","x":-35,"y":71,"z":-53},
+                  {"action":"navigate","x":-16,"y":64,"z":-12,"scout_purpose":true,"wood_step":"search_for_logs"}
+                ]}}
+                """);
+        var exact = run.resolveOfferedGather(stone);
+        assertEquals("gather_stone", exact.interaction());
+        assertEquals(Integer.valueOf(-35), exact.x());
+        assertEquals(Integer.valueOf(71), exact.y());
+        assertEquals(Integer.valueOf(-53), exact.z());
+        assertNull(run.resolveOfferedGather(log));
+        assertEquals("gather_log_needs_search_for_logs", run.gatherOptionMiss(log.resource()));
+
+        run.onModelFailure(token, "failed", 0);
+        long next = run.beginPlan(20);
+        assertTrue(next > token);
+        run.captureScoutOptions(token, """
+                {"action_options":{"options":[{"action":"gather","resource":"log"}]}}
+                """);
+        assertNull(run.resolveOfferedGather(log));
+        assertNull(run.resolveOfferedGather(stone));
+        run.captureScoutOptions(next, """
+                {"action_options":{"options":[
+                  {"action":"reach_interact","interaction":"gather_stone","x":0,"y":64,"z":1},
+                  {"action":"reach_interact","interaction":"gather_stone","x":0,"y":64,"z":2},
+                  {"action":"navigate","x":1,"y":65,"z":0,"wood_step":"return_to_surface"}
+                ]}}
+                """);
+        assertNull(run.resolveOfferedGather(stone));
+        assertNull(run.resolveOfferedGather(log));
+        assertEquals("gather_log_needs_return_to_surface", run.gatherOptionMiss(log.resource()));
+    }
+
+    @Test
+    public void firstIronLocallyRechecksAnEmptyMenuWithoutSpendingBudget() {
+        var run = new AgentDecisionLoop.GoalRun(MAID_A, "first-iron", 0,
+                AgentFirstIngotBudget.Progress.fresh(), true);
+        String empty = "{\"action_options\":{\"status\":\"empty\",\"reason\":\"no_executable_action\",\"options\":[]}}";
+        String available = "{\"action_options\":{\"status\":\"available\",\"options\":[]}}";
+        assertFalse(run.hasActionableMenu(empty, 0));
+        assertFalse(run.canRequestPlan(1, false));
+        assertEquals(0, run.planningBudget().used());
+        assertTrue(run.canRequestPlan(AgentDecisionLoop.RETRY_DELAY_TICKS, false));
+        assertTrue(run.hasActionableMenu(available, AgentDecisionLoop.RETRY_DELAY_TICKS));
+        assertEquals("action_options_recovered", run.statusReason());
+        assertTrue(run.beginPlan(AgentDecisionLoop.RETRY_DELAY_TICKS) > 0);
+        assertEquals(1, run.planningBudget().used());
+    }
+
+    @Test
+    public void persistentlyEmptyFirstIronMenuStopsWithoutRequestingAModelDecision() {
+        var run = new AgentDecisionLoop.GoalRun(MAID_A, "first-iron", 0,
+                AgentFirstIngotBudget.Progress.fresh(), true);
+        String empty = "{\"action_options\":{\"status\":\"empty\",\"reason\":\"no_executable_action\",\"options\":[]}}";
+        assertFalse(run.hasActionableMenu(empty, 0));
+        assertFalse(run.hasActionableMenu(empty, AgentDecisionLoop.WAIT_TICKS));
+        assertEquals("no_executable_action", run.statusReason());
+        assertFalse(run.canRequestPlan(AgentDecisionLoop.WAIT_TICKS + 1, false));
+        assertEquals(0, run.planningBudget().used());
+        assertTrue(run(MAID_A, "ordinary", 0).hasActionableMenu(empty, 0));
+    }
 
     private static AgentDecisionLoop.GoalRun run(UUID maidId, String goalId, long created) {
         return new AgentDecisionLoop.GoalRun(maidId, goalId, created);
@@ -251,6 +501,108 @@ public class AgentDecisionLoopTest {
     }
 
     @Test
+    public void externalNavigationContentionWaitsThenResumesWithoutFailureBudget() {
+        AgentDecisionLoop.GoalRun run = run(MAID_A, "goal-a", 0L);
+        run.onNavigationContended(0L);
+        assertEquals(AgentDecisionLoop.GoalRun.Phase.WAITING, run.phase());
+        assertEquals("navigation_contended", run.statusReason());
+        assertEquals("占用期间不能发模型请求", 0, run.planningRequests());
+        assertFalse(run.canRequestPlan(10L, false));
+
+        // 短占用期间不重复请求；期限未到仍保持可延续的等待状态。
+        run.onTick(AgentDecisionLoop.NAVIGATION_CONTENTION_LIMIT_TICKS - 1L);
+        assertEquals(AgentDecisionLoop.GoalRun.Phase.WAITING, run.phase());
+        assertEquals(0, run.planningRequests());
+
+        run.onNavigationIdle(30L);
+        assertEquals(AgentDecisionLoop.GoalRun.Phase.AWAITING_FIRST, run.phase());
+        assertEquals("navigation_idle", run.statusReason());
+        assertTrue("解除后必须重新核验并继续", run.canRequestPlan(30L, false));
+
+        long first = run.beginPlan(30L);
+        run.onDecision(first, AgentDecisionLoop.GoalRun.Decision.navigate(1, 64, 1), 30L,
+                (goalId, decision) -> new AgentDecisionLoop.GoalRun.ExecResult(
+                        false, "external_navigation"), false);
+        assertTrue("等待期不计失败，恢复后第一次失败仍是普通重试",
+                run.statusReason().startsWith("retry:navigate:external_navigation"));
+
+        long second = run.beginPlan(30L + AgentDecisionLoop.RETRY_DELAY_TICKS);
+        AtomicBoolean executed = new AtomicBoolean(false);
+        run.onDecision(second, AgentDecisionLoop.GoalRun.Decision.navigate(2, 64, 2),
+                30L + AgentDecisionLoop.RETRY_DELAY_TICKS, (goalId, decision) -> {
+                    executed.set(true);
+                    return new AgentDecisionLoop.GoalRun.ExecResult(true, "");
+                }, false);
+        assertTrue(executed.get());
+        assertEquals(AgentDecisionLoop.GoalRun.Phase.WAITING, run.phase());
+        assertEquals(2, run.planningRequests());
+    }
+
+    @Test
+    public void sustainedExternalNavigationIsBoundedWithDistinctReasonAndNeverResumes() {
+        AgentDecisionLoop.GoalRun run = run(MAID_A, "goal-a", 0L);
+        run.onNavigationContended(0L);
+
+        run.onTick(AgentDecisionLoop.NAVIGATION_CONTENTION_LIMIT_TICKS + 1L);
+        assertEquals(AgentDecisionLoop.GoalRun.Phase.BLOCKED, run.phase());
+        assertEquals("navigation_contended_timeout", run.statusReason());
+        assertEquals("持续占用不能变成模型请求预算消耗", 0, run.planningRequests());
+
+        run.onNavigationIdle(AgentDecisionLoop.NAVIGATION_CONTENTION_LIMIT_TICKS + 2L);
+        assertEquals("超时后空闲也不能自动复活", AgentDecisionLoop.GoalRun.Phase.BLOCKED,
+                run.phase());
+        assertFalse(run.canRequestPlan(AgentDecisionLoop.NAVIGATION_CONTENTION_LIMIT_TICKS + 3L,
+                false));
+    }
+
+    @Test
+    public void decisionArrivingDuringContentionIsDeferredAndOldGenerationNeverReplays() {
+        AgentDecisionLoop.GoalRun run = run(MAID_A, "goal-a", 0L);
+        long token = run.beginPlan(0L);
+        run.onDeferredForNavigation(token, 5L);
+        assertEquals(AgentDecisionLoop.GoalRun.Phase.WAITING, run.phase());
+        assertEquals("navigation_contended", run.statusReason());
+        assertEquals(1, run.planningRequests());
+        assertFalse("临时占用解除前不能立即再请求", run.canRequestPlan(6L, false));
+
+        run.onNavigationIdle(20L);
+        assertTrue(run.canRequestPlan(20L, false));
+        long next = run.beginPlan(20L);
+        assertTrue("旧代次结果已过期", run.isStale(token));
+
+        AtomicBoolean executed = new AtomicBoolean(false);
+        AgentDecisionLoop.GoalRun.ActionExecutor executor = (goalId, decision) -> {
+            executed.set(true);
+            return new AgentDecisionLoop.GoalRun.ExecResult(true, "");
+        };
+        run.onDecision(token, AgentDecisionLoop.GoalRun.Decision.navigate(1, 64, 1),
+                21L, executor, false);
+        assertFalse("占用期间暂存的旧决策不能在新代次重放", executed.get());
+        run.onDecision(next, AgentDecisionLoop.GoalRun.Decision.navigate(2, 64, 2),
+                21L, executor, false);
+        assertTrue("只执行一次重新规划后的决策", executed.get());
+    }
+
+    @Test
+    public void cancellationDuringContentionDropsDeferredDecisionAndStopsRequests() {
+        AgentDecisionLoop.GoalRun run = run(MAID_A, "goal-a", 0L);
+        long token = run.beginPlan(0L);
+        run.onDeferredForNavigation(token, 0L);
+        run.cancel("goal_replaced");
+        run.onNavigationIdle(10L);
+
+        assertEquals(AgentDecisionLoop.GoalRun.Phase.CANCELLED, run.phase());
+        assertFalse(run.canRequestPlan(10L, false));
+        AtomicBoolean executed = new AtomicBoolean(false);
+        run.onDecision(token, AgentDecisionLoop.GoalRun.Decision.navigate(1, 64, 1),
+                10L, (goalId, decision) -> {
+                    executed.set(true);
+                    return new AgentDecisionLoop.GoalRun.ExecResult(true, "");
+                }, false);
+        assertFalse("目标取消/替换后旧决策绝不执行", executed.get());
+    }
+
+    @Test
     public void foregroundNavigationAcceptanceDefersFirstBackgroundPlanUntilTerminal() {
         AgentDecisionLoop.GoalRun run = run(MAID_A, "goal-a", 0L);
         assertTrue(run.canRequestPlan(0L, false));
@@ -261,6 +613,57 @@ public class AgentDecisionLoopTest {
 
         run.onNavigationOutcome(outcome("goal-a", "action-1", "arrived", "arrived"), 150L);
         assertTrue(run.canRequestPlan(150L, false));
+    }
+
+    @Test
+    public void lateNavigationRetryExtendsOnlyTheExistingWaitAndHandlesTerminalOnce() {
+        AgentDecisionLoop.GoalRun run = run(MAID_A, "goal-a", 0L);
+        run.onNavigationAccepted("action-1", 0L);
+        long originalLimit = run.waitUntilTick();
+        String reason = run.statusReason();
+        run.onNavigationRetryStarted(200L);
+        assertEquals(200L + AgentNavigation.TIMEOUT_TICKS + 40L, run.waitUntilTick());
+        assertEquals(reason, run.statusReason());
+        assertEquals(0, run.planningRequests());
+        run.onTick(originalLimit + 1L);
+        assertEquals(AgentDecisionLoop.GoalRun.Phase.WAITING, run.phase());
+        assertFalse(run.canRequestPlan(originalLimit + 1L, false));
+        AgentActionOutcome terminal = outcome("goal-a", "action-1", "arrived", "arrived");
+        run.onNavigationOutcome(terminal, 400L);
+        assertTrue(run.canRequestPlan(400L, false));
+        long request = run.beginPlan(400L);
+        run.onNavigationOutcome(terminal, 401L);
+        assertFalse(run.isStale(request));
+        assertEquals(1, run.planningRequests());
+    }
+
+    @Test
+    public void retryDoesNotShortenWaitOrReviveOtherPhasesAndDeadlineStillApplies() {
+        AgentDecisionLoop.GoalRun normal = run(MAID_A, "goal-a", 0L);
+        normal.onNavigationAccepted("action-1", 0L);
+        long originalLimit = normal.waitUntilTick();
+        normal.onNavigationRetryStarted(-1L);
+        assertEquals(originalLimit, normal.waitUntilTick());
+        normal.onTick(originalLimit + 1L);
+        normal.onNavigationRetryStarted(originalLimit + 2L);
+        assertEquals(AgentDecisionLoop.GoalRun.Phase.BLOCKED, normal.phase());
+        assertEquals(originalLimit, normal.waitUntilTick());
+
+        AgentDecisionLoop.GoalRun contended = run(MAID_A, "goal-a", 0L);
+        contended.onNavigationContended(0L);
+        long contentionLimit = contended.waitUntilTick();
+        contended.onNavigationRetryStarted(200L);
+        assertEquals(contentionLimit, contended.waitUntilTick());
+        contended.cancel("cancelled");
+        contended.onNavigationRetryStarted(300L);
+        assertEquals(AgentDecisionLoop.GoalRun.Phase.CANCELLED, contended.phase());
+
+        AgentDecisionLoop.GoalRun deadline = run(MAID_A, "goal-a", 0L);
+        deadline.onNavigationAccepted("action-1", 0L);
+        deadline.onNavigationRetryStarted(AgentGoalService.GOAL_TTL_TICKS - 1L);
+        deadline.onTick(AgentGoalService.GOAL_TTL_TICKS);
+        assertEquals(AgentDecisionLoop.GoalRun.Phase.CANCELLED, deadline.phase());
+        assertEquals("goal_expired", deadline.statusReason());
     }
 
     @Test
@@ -312,6 +715,53 @@ public class AgentDecisionLoopTest {
     }
 
     @Test
+    public void rejectedNavigationFailuresAreScopedToTarget() {
+        int[][] targets = {{26, 77, 70}, {29, 75, 63}, {30, 77, 61}, {27, 75, 68}};
+        AgentDecisionLoop.GoalRun run = run(MAID_A, "goal-a", 0L);
+        for (int i = 0; i < targets.length; i++) {
+            long now = i * 100L;
+            assertTrue(run.canRequestPlan(now, false));
+            long token = run.beginPlan(now);
+            int[] target = targets[i];
+            run.onDecision(token, AgentDecisionLoop.GoalRun.Decision.navigate(target[0], target[1], target[2]),
+                    now, (id, decision) -> new AgentDecisionLoop.GoalRun.ExecResult(false, "path_unreachable"), false);
+            assertEquals(AgentDecisionLoop.GoalRun.Phase.AWAITING_FIRST, run.phase());
+            assertEquals("retry:navigate:path_unreachable", run.statusReason());
+        }
+        assertTrue(run.canRequestPlan(400L, false));
+    }
+
+    @Test
+    public void sameRejectedNavigationTargetStillHitsRepeatedFailureLimit() {
+        AgentDecisionLoop.GoalRun run = run(MAID_A, "goal-a", 0L);
+        for (int i = 0; i < 4; i++) {
+            long now = i * 100L;
+            assertTrue(run.canRequestPlan(now, false));
+            run.onDecision(run.beginPlan(now), AgentDecisionLoop.GoalRun.Decision.navigate(26, 77, 70),
+                    now, (id, decision) -> new AgentDecisionLoop.GoalRun.ExecResult(false, "path_unreachable"), false);
+        }
+        assertEquals(AgentDecisionLoop.GoalRun.Phase.BLOCKED, run.phase());
+        assertEquals("repeated_failure:navigate:path_unreachable", run.statusReason());
+    }
+
+    @Test
+    public void blockedNavigationOutcomesUseTheirOwnTarget() {
+        AgentDecisionLoop.GoalRun run = run(MAID_A, "goal-a", 0L);
+        for (int i = 0; i < 4; i++) {
+            long now = i * 100L;
+            assertTrue(run.canRequestPlan(now, false));
+            run.onDecision(run.beginPlan(now), AgentDecisionLoop.GoalRun.Decision.navigate(2, 64, 2),
+                    now, ACCEPT, false);
+            run.onNavigationOutcome(new AgentActionOutcome("goal-a", "action-" + i,
+                    "blocked", "path_ended_before_target", i, 64, 0,
+                    "minecraft:overworld", 100L, 140L, 40L), now + 5);
+            assertEquals(AgentDecisionLoop.GoalRun.Phase.AWAITING_FIRST, run.phase());
+            assertEquals("retry:navigation_terminal:path_ended_before_target", run.statusReason());
+        }
+        assertTrue(run.canRequestPlan(500L, false));
+    }
+
+    @Test
     public void acceptedPathsThatKeepEndingBlockedUseTheFailureBudget() {
         AgentDecisionLoop.GoalRun run = run(MAID_A, "goal-a", 0L);
         for (int attempt = 0; attempt < 4; attempt++) {
@@ -326,6 +776,54 @@ public class AgentDecisionLoopTest {
         assertEquals(AgentDecisionLoop.GoalRun.Phase.BLOCKED, run.phase());
         assertEquals("repeated_failure:navigation_terminal:path_ended_before_target", run.statusReason());
         assertFalse(run.canRequestPlan(500L, false));
+    }
+
+    @Test
+    public void prospectDecisionIsParsedAndOnlyOneBoundedActionIsAccepted() {
+        AgentDecisionLoop.GoalRun.Decision prospect = AgentBackgroundPlanner.parseDecision(
+                "{\"action\":\"prospect\",\"x\":3,\"y\":63,\"z\":4}");
+        assertNotNull(prospect);
+        assertEquals(AgentDecisionLoop.GoalRun.Action.PROSPECT, prospect.action());
+        assertEquals(3, prospect.x().intValue());
+        assertEquals(63, prospect.y().intValue());
+        assertEquals(4, prospect.z().intValue());
+        assertNull("探挖必须带完整坐标",
+                AgentBackgroundPlanner.parseDecision("{\"action\":\"prospect\",\"x\":3}"));
+
+        AgentDecisionLoop.GoalRun run = run(MAID_A, "goal-a", 0L);
+        long token = run.beginPlan(0L);
+        run.onDecision(token, prospect, 0L, ACCEPT, false);
+        assertEquals(AgentDecisionLoop.GoalRun.Phase.AWAITING_FIRST, run.phase());
+        assertEquals("prospected", run.statusReason());
+        assertEquals(1, run.planningRequests());
+
+        long rejectedToken = run.beginPlan(1L);
+        run.onDecision(rejectedToken, prospect, 1L,
+                (goalId, decision) -> new AgentDecisionLoop.GoalRun.ExecResult(
+                        false, "prospect_budget_exhausted"), false);
+        assertTrue("拒绝回执必须进入有界失败重试，不能假装成功",
+                run.statusReason().startsWith("retry:prospect:prospect_budget_exhausted"));
+        assertFalse(run.isInFlight());
+    }
+
+    @Test
+    public void prospectWaitsForLandingAndKeepsDigSuccessWhenNavigationFailsToStart() {
+        var decision = AgentDecisionLoop.GoalRun.Decision.prospect(3, 63, 4);
+        var run = run(MAID_A, "goal-a", 0L);
+        long token = run.beginPlan(0L);
+        run.onDecision(token, decision, 0L, (id, action) ->
+                new AgentDecisionLoop.GoalRun.ExecResult(true, "prospect_navigation_accepted", "step"), false);
+        assertEquals(AgentDecisionLoop.GoalRun.Phase.WAITING, run.phase());
+        assertFalse(run.canRequestPlan(1L, false));
+        run.onNavigationOutcome(outcome("goal-a", "step", "arrived", "arrived"), 2L);
+        assertTrue(run.canRequestPlan(2L, false));
+
+        var failed = run(MAID_A, "goal-b", 0L);
+        long failedToken = failed.beginPlan(0L);
+        failed.onDecision(failedToken, decision, 0L, (id, action) ->
+                new AgentDecisionLoop.GoalRun.ExecResult(true, "prospect_navigation_failed:no_path"), false);
+        assertEquals(AgentDecisionLoop.GoalRun.Phase.AWAITING_FIRST, failed.phase());
+        assertEquals("prospect_navigation_failed:no_path", failed.statusReason());
     }
 
     @Test
@@ -353,5 +851,124 @@ public class AgentDecisionLoopTest {
                         "{\"action\":\"blocked\",\"reason\":\"no_path\"}");
         assertNotNull(blocked);
         assertEquals(AgentDecisionLoop.GoalRun.Action.BLOCKED, blocked.action());
+    }
+
+    @Test
+    public void normalGoalKeepsTheExistingFortyRequestBudgetEvenIfMilestonesArePushed() {
+        AgentDecisionLoop.GoalRun run = run(MAID_A, "goal-a", 0L);
+        run.applyPlanningBudget(new AgentFirstIngotBudget.Progress(0,
+                java.util.Set.of(AgentFirstIngotBudget.Milestone.WOODEN_PICKAXE,
+                        AgentFirstIngotBudget.Milestone.RAW_IRON)));
+        assertEquals("普通目标不得继承首铁里程碑奖励",
+                AgentDecisionLoop.MAX_PLANNING_REQUESTS, run.planningBudget().limit());
+        assertFalse(run.claimFirstIngotMilestone(AgentFirstIngotBudget.Milestone.FURNACE));
+    }
+
+    @Test
+    public void firstIronMilestoneOnTheFortiethRequestExtendsBeforeTheNextBudgetCheck() {
+        AgentDecisionLoop.GoalRun run = new AgentDecisionLoop.GoalRun(MAID_A, "goal-a", 0L,
+                AgentFirstIngotBudget.Progress.fresh(), true);
+        long now = 0L;
+        // 39 次交替签名请求，专门把预算推到第 40 次之前而不触发同签名阻塞。
+        for (int index = 0; index < 39; index++) {
+            assertTrue(run.canRequestPlan(now, false));
+            long token = run.beginPlan(now);
+            run.onModelFailure(token, "sig-" + (index % 2), now);
+            now += AgentDecisionLoop.RETRY_DELAY_TICKS;
+        }
+        assertTrue(run.canRequestPlan(now, false));
+        long request = run.beginPlan(now);
+        assertEquals(40, run.planningRequests());
+        assertEquals(40, run.planningBudget().limit());
+
+        // 第 40 次请求提交的真实木镐合成在动作执行内完成记账；下一次判断立即生效。
+        AgentDecisionLoop.GoalRun.ActionExecutor claimDuringCommit = (goalId, decision) -> {
+            run.claimFirstIngotMilestone(AgentFirstIngotBudget.Milestone.WOODEN_PICKAXE);
+            return new AgentDecisionLoop.GoalRun.ExecResult(true, "");
+        };
+        run.onDecision(request, AgentDecisionLoop.GoalRun.Decision.craft("minecraft:wooden_pickaxe"),
+                now, claimDuringCommit, false);
+        assertEquals(AgentDecisionLoop.GoalRun.Phase.AWAITING_FIRST, run.phase());
+        assertEquals(60, run.planningBudget().limit());
+        assertTrue("第 40 次提交的有效里程碑必须允许下一轮", run.canRequestPlan(now, false));
+        long next = run.beginPlan(now);
+        assertTrue(next > request);
+        assertEquals(41, run.planningRequests());
+    }
+
+    @Test
+    public void duplicateMilestoneDoesNotExtendTwiceAndHardCapBlocksAtOneHundredTwenty() {
+        AgentDecisionLoop.GoalRun run = new AgentDecisionLoop.GoalRun(MAID_A, "goal-a", 0L,
+                AgentFirstIngotBudget.Progress.fresh(), true);
+        assertTrue(run.claimFirstIngotMilestone(AgentFirstIngotBudget.Milestone.FURNACE));
+        assertFalse(run.claimFirstIngotMilestone(AgentFirstIngotBudget.Milestone.FURNACE));
+        assertEquals(60, run.planningBudget().limit());
+        assertEquals(1, run.planningBudget().claimed().size());
+
+        AgentDecisionLoop.GoalRun capped = new AgentDecisionLoop.GoalRun(MAID_B, "goal-b", 0L,
+                new AgentFirstIngotBudget.Progress(119, java.util.Set.of(
+                        AgentFirstIngotBudget.Milestone.WOODEN_PICKAXE,
+                        AgentFirstIngotBudget.Milestone.STONE_PICKAXE,
+                        AgentFirstIngotBudget.Milestone.FURNACE,
+                        AgentFirstIngotBudget.Milestone.RAW_IRON)), true);
+        assertEquals(120, capped.planningBudget().limit());
+        long token = capped.beginPlan(0L);
+        assertEquals(120, capped.planningRequests());
+        capped.onModelFailure(token, "network", 0L);
+        assertEquals("120 硬上限后必须进入预算耗尽", AgentDecisionLoop.GoalRun.Phase.BLOCKED,
+                capped.phase());
+        assertEquals("budget_exhausted", capped.statusReason());
+        assertEquals(-1L, capped.beginPlan(AgentDecisionLoop.RETRY_DELAY_TICKS));
+    }
+
+    @Test
+    public void cancellationKeepsTheSameGoalUsageAndClaimedMilestones() {
+        AgentDecisionLoop.GoalRun run = new AgentDecisionLoop.GoalRun(MAID_A, "goal-a", 0L,
+                new AgentFirstIngotBudget.Progress(31, java.util.Set.of(
+                        AgentFirstIngotBudget.Milestone.STONE_PICKAXE)), true);
+        run.cancel("goal_cancelled");
+        assertEquals(AgentDecisionLoop.GoalRun.Phase.CANCELLED, run.phase());
+        assertEquals(31, run.planningRequests());
+        assertEquals(60, run.planningBudget().limit());
+        assertTrue(run.planningBudget().claimed()
+                .contains(AgentFirstIngotBudget.Milestone.STONE_PICKAXE));
+        assertFalse("取消后不能借重发回调继续请求", run.canRequestPlan(10_000L, false));
+    }
+
+    @Test
+    public void statusExposesUsedCurrentLimitAndClaimedMilestones() {
+        AgentDecisionLoop.GoalRun run = new AgentDecisionLoop.GoalRun(MAID_A, "goal-a", 0L,
+                new AgentFirstIngotBudget.Progress(7, java.util.Set.of(
+                        AgentFirstIngotBudget.Milestone.WOODEN_PICKAXE,
+                        AgentFirstIngotBudget.Milestone.RAW_IRON)), true);
+        AgentDecisionLoop.Status status = run.status();
+        assertEquals(7, status.planningRequests());
+        assertEquals(80, status.maxPlanningRequests());
+        String json = status.toJson();
+        assertTrue(json.contains("\"planning_requests\":7"));
+        assertTrue(json.contains("\"max_planning_requests\":80"));
+        assertTrue(json.contains("\"planning_budget\":{\"used\":7,\"limit\":80"));
+        assertTrue(json.contains("wooden_pickaxe"));
+        assertTrue(json.contains("raw_iron"));
+    }
+
+    @Test
+    public void onlyActiveOrWaitingRunKeepsFirstIronFollowYieldAuthorized() {        AgentDecisionLoop.GoalRun run = run(MAID_A, "goal-a", 0L);
+        assertTrue("登记后仍可继续执行", run.continuable());
+        long token = run.beginPlan(0L);
+        assertTrue("规划中仍应让路", run.continuable());
+        run.onDecision(token, AgentDecisionLoop.GoalRun.Decision.wait("waiting"),
+                0L, ACCEPT, false);
+        assertEquals(AgentDecisionLoop.GoalRun.Phase.WAITING, run.phase());
+        assertTrue("有界等待仍可继续", run.continuable());
+        run.cancel("goal_cancelled");
+        assertFalse("取消后必须立即恢复普通跟随", run.continuable());
+
+        AgentDecisionLoop.GoalRun blocked = run(MAID_B, "goal-b", 0L);
+        long blockedToken = blocked.beginPlan(0L);
+        blocked.onDecision(blockedToken,
+                AgentDecisionLoop.GoalRun.Decision.blocked("no_path"), 0L, ACCEPT, false);
+        assertEquals(AgentDecisionLoop.GoalRun.Phase.BLOCKED, blocked.phase());
+        assertFalse("阻塞后必须立即恢复普通跟随", blocked.continuable());
     }
 }

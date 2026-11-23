@@ -12,6 +12,8 @@
   "key.huhutalk.phone_back": "手机右键（手机内返回）",
   "key.huhutalk.camera_facing": "切换前/后摄（自拍）",
   "huhutalk.toast.photo_saved": "已保存到相册",
+  "task.huhutalk.autonomous_work": "自主工作",
+  "task.huhutalk.autonomous_work.desc": "运行 Agent 任务期间启用，任务结束时恢复原工作。",
   "task.huhutalk.remote_supply": "远程补给",
   "task.huhutalk.remote_supply.desc": "主人血量或饱食度偏低时，自动从自己的背包/隙间里挑一件合适的食物或药水用在他身上，并在手机聊天页留下记录（不会打扰你）。",
   "gui.huhutalk.app.huhutalk": "HuhuTalk",

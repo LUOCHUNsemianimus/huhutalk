@@ -86,7 +86,7 @@ final class AgentFurnaceAction {
         }
         BlockState state = level.getBlockState(target);
         if (!state.is(Blocks.FURNACE)) {
-            return Start.fail("not_empty_furnace", goal.id());
+            return Start.fail("not_a_furnace", goal.id());
         }
         if (!(level.getBlockEntity(target) instanceof AbstractFurnaceBlockEntity furnace)) {
             return Start.fail("not_a_furnace", goal.id());

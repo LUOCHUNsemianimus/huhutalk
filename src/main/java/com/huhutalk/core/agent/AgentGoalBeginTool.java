@@ -23,6 +23,8 @@ public class AgentGoalBeginTool implements ITool<AgentGoalBeginTool.Result> {
     private static final String TOOL_DESC = """
             Start one server-side goal for this maid when the master clearly asks her to do a real
             in-world job (for example gathering a resource, going somewhere, or fetching something).
+            For the exact request 寻找矿洞并撤离, start a goal using this tool.
+            Single-block orders can use the literal format 放置 圆石 x y z or 破坏 石头 x y z.
             Do NOT call this for casual chat, questions, or vague wishes.
             No parameters: the server already has the master's actual request text for this phone
             turn, so never retype or invent the goal text.

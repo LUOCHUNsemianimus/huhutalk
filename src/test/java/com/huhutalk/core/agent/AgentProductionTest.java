@@ -1,7 +1,10 @@
 package com.huhutalk.core.agent;
 
+import net.minecraft.core.BlockPos;
+import net.minecraft.world.phys.Vec3;
 import org.junit.Test;
 
+import java.util.List;
 import java.util.UUID;
 
 import static org.junit.Assert.assertEquals;
@@ -82,6 +85,86 @@ public class AgentProductionTest {
         assertEquals("重复回执不能解锁第二次后续规划",
                 AgentDecisionLoop.GoalRun.Phase.WAITING, run.phase());
         assertFalse(run.canRequestPlan(322L, false));
+    }
+
+    @Test
+    public void repeatedSmeltIsRejectedOnlyForSameLoadedNonFurnaceTarget() {
+        AgentDecisionLoop.GoalRun.Decision smelt = AgentDecisionLoop.GoalRun.Decision.smelt(
+                1, 64, -2, "minecraft:raw_iron", "minecraft:coal");
+        BlockPos target = new BlockPos(1, 64, -2);
+
+        assertEquals("smelt_not_a_furnace", AgentGoalService.repeatedActionRejection(
+                smelt, "smelt", "not_a_furnace", target, true, false, false, false));
+        assertNull("未加载坐标必须恢复正常校验", AgentGoalService.repeatedActionRejection(
+                smelt, "smelt", "not_a_furnace", target, false, false, false, false));
+        assertNull("方块变化为炉后必须恢复真实校验", AgentGoalService.repeatedActionRejection(
+                smelt, "smelt", "not_a_furnace", target, true, true, false, false));
+        assertNull("不同坐标不能套用旧失败", AgentGoalService.repeatedActionRejection(
+                smelt, "smelt", "not_a_furnace", new BlockPos(2, 64, -2),
+                true, false, false, false));
+        assertNull("其它失败原因不参与拦截", AgentGoalService.repeatedActionRejection(
+                smelt, "smelt", "furnace_not_empty", target, true, false, false, false));
+        assertNull("其它动作不能套用熔炼失败", AgentGoalService.repeatedActionRejection(
+                AgentDecisionLoop.GoalRun.Decision.place(
+                        "minecraft:furnace", 1, 64, -2),
+                "smelt", "not_a_furnace", target, true, false, false, false));
+    }
+
+    @Test
+    public void repeatedLogGatherIsRejectedOnlyWithoutReachableLogAndWithReadySticks() {
+        AgentDecisionLoop.GoalRun.Decision gather =
+                AgentDecisionLoop.GoalRun.Decision.gather(AgentResourceAction.Kind.LOG);
+
+        assertEquals("recommend:minecraft:stick", AgentGoalService.repeatedActionRejection(
+                gather, "gather", "no_visible_log_in_reach", null, false, false, false, true));
+        assertNull("出现真实可达原木后必须恢复校验", AgentGoalService.repeatedActionRejection(
+                gather, "gather", "no_visible_log_in_reach", null, false, false, true, true));
+        assertNull("没有可执行木棍前置时不能拦截", AgentGoalService.repeatedActionRejection(
+                gather, "gather", "no_visible_log_in_reach", null, false, false, false, false));
+        assertNull("坐标采集失败不能冒充按类型采集",
+                AgentGoalService.repeatedActionRejection(gather, "gather",
+                        "no_visible_log_in_reach", new BlockPos(5, 64, 5),
+                        false, false, false, true));
+        assertNull("external_navigation 等其它失败不被卷入",
+                AgentGoalService.repeatedActionRejection(gather, "gather",
+                        "external_navigation", null, false, false, false, true));
+        assertNull("别的资源类型不被卷入", AgentGoalService.repeatedActionRejection(
+                AgentDecisionLoop.GoalRun.Decision.gather(AgentResourceAction.Kind.STONE),
+                "gather", "no_visible_log_in_reach", null, false, false, false, true));
+        assertNull("别的动作不被卷入", AgentGoalService.repeatedActionRejection(
+                AgentDecisionLoop.GoalRun.Decision.craft("minecraft:stick"),
+                "gather", "no_visible_log_in_reach", null, false, false, false, true));
+    }
+
+    @Test
+    public void locallyRejectedRepeatUsesTheExistingFailureBudget() {
+        AgentDecisionLoop.GoalRun run = run();
+        long token = run.beginPlan(100L);
+        run.onLocallyRejected(token, "recommend:minecraft:stick", 100L);
+        assertTrue(run.statusReason().startsWith("retry:duplicate_action:recommend:minecraft:stick"));
+        assertEquals(AgentDecisionLoop.GoalRun.Phase.AWAITING_FIRST, run.phase());
+    }
+
+    @Test
+    public void placeCandidatesPreferSupportedCellsAndStayBounded() {
+        Vec3 eye = new Vec3(0.5D, 64.5D, 0.5D);
+        List<AgentCraftAction.PlaceCandidate> valid = List.of(
+                new AgentCraftAction.PlaceCandidate(new BlockPos(1, 64, 0), false),
+                new AgentCraftAction.PlaceCandidate(new BlockPos(3, 64, 0), true),
+                new AgentCraftAction.PlaceCandidate(new BlockPos(2, 64, 0), true),
+                new AgentCraftAction.PlaceCandidate(new BlockPos(0, 64, 1), true),
+                new AgentCraftAction.PlaceCandidate(new BlockPos(1, 64, 1), true));
+
+        List<BlockPos> chosen = AgentCraftAction.choosePlaceCandidates(eye, valid, 3);
+
+        assertEquals("候选最多三个且必须优先有支撑的坐标", 3, chosen.size());
+        assertEquals(new BlockPos(0, 64, 1), chosen.get(0));
+        assertEquals(new BlockPos(1, 64, 1), chosen.get(1));
+        assertEquals(new BlockPos(2, 64, 0), chosen.get(2));
+        assertFalse("更近但没有支撑的坐标不能抢在有效支撑位之前",
+                chosen.contains(new BlockPos(1, 64, 0)));
+        assertTrue("没有通过校验的坐标时诚实返回空候选",
+                AgentCraftAction.choosePlaceCandidates(eye, List.of(), 3).isEmpty());
     }
 
     @Test

@@ -59,6 +59,8 @@ public final class AgentGoalProgress {
             new Alias("铁锭", "minecraft:iron_ingot"),
             new Alias("粗铁", "minecraft:raw_iron"),
             new Alias("小麦", "minecraft:wheat"),
+            new Alias("牛奶桶", "minecraft:milk_bucket"),
+            new Alias("牛奶", "minecraft:milk_bucket"),
             new Alias("火药", "minecraft:gunpowder")
     );
 

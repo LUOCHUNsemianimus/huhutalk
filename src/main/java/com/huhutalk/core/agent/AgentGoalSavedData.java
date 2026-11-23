@@ -1,5 +1,6 @@
 package com.huhutalk.core.agent;
 
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.CompoundTag;
@@ -105,6 +106,18 @@ public final class AgentGoalSavedData extends SavedData {
         tag.putString("status", goal.status().jsonName());
         tag.putString("status_reason", goal.statusReason());
         tag.putLong("ended", goal.endedGameTime());
+        AgentFirstIngotBudget.save(tag, goal.planningBudget());
+        AgentProspectStair.save(tag, goal.prospectStair());
+        saveCaveRoute(tag, goal.caveRoute());
+        if (goal.origin() != null && goal.origin().dimension() != null
+                && goal.origin().position() != null) {
+            CompoundTag origin = new CompoundTag();
+            origin.putString("dimension", goal.origin().dimension().location().toString());
+            origin.putInt("x", goal.origin().position().getX());
+            origin.putInt("y", goal.origin().position().getY());
+            origin.putInt("z", goal.origin().position().getZ());
+            tag.put("order_origin", origin);
+        }
 
         CompoundTag contract = new CompoundTag();
         contract.putString("status", goal.contract().status());
@@ -185,7 +198,79 @@ public final class AgentGoalSavedData extends SavedData {
         return new AgentGoal(id, ownerId, tag.getString("stable_id"), maidId, dimension,
                 tag.getString("request"), tag.getLong("created"), contract, baseline,
                 deliveries, completion, status, tag.getString("status_reason"),
-                tag.getLong("ended"));
+                tag.getLong("ended"), AgentFirstIngotBudget.load(tag),
+                AgentProspectStair.load(tag, id), loadOrigin(tag), loadCaveRoute(tag));
+    }
+
+    private static void saveCaveRoute(CompoundTag goal, AgentCaveRoute state) {
+        if (state == null) return;
+        CompoundTag tag = new CompoundTag();
+        tag.putString("phase", state.phase().name());
+        tag.putInt("remaining", state.remainingSearchTicks());
+        tag.putInt("area_remaining", state.remainingAreaTicks());
+        tag.putString("return_reason", state.returnReason());
+        ListTag route = new ListTag();
+        for (BlockPos pos : state.route()) {
+            CompoundTag entry = new CompoundTag();
+            entry.putInt("x", pos.getX());
+            entry.putInt("y", pos.getY());
+            entry.putInt("z", pos.getZ());
+            route.add(entry);
+        }
+        tag.put("route", route);
+        ListTag landings = new ListTag();
+        for (AgentCaveRoute.Landing landing : state.landings()) {
+            CompoundTag entry = new CompoundTag();
+            entry.putLong("from", landing.from().asLong());
+            entry.putLong("expected", landing.expected().asLong());
+            entry.putLong("actual", landing.actual().asLong());
+            landings.add(entry);
+        }
+        tag.put("landings", landings);
+        goal.put("cave_route", tag);
+    }
+
+    private static AgentCaveRoute loadCaveRoute(CompoundTag goal) {
+        if (!goal.contains("cave_route", Tag.TAG_COMPOUND)) return null;
+        CompoundTag tag = goal.getCompound("cave_route");
+        if (!tag.contains("phase", Tag.TAG_STRING) || !tag.contains("remaining", Tag.TAG_INT)
+                || !tag.contains("route", Tag.TAG_LIST)) return null;
+        ListTag list = tag.getList("route", Tag.TAG_COMPOUND);
+        if (list.isEmpty() || list.size() > AgentCaveRoute.MAX_ROUTE_LENGTH) return null;
+        List<BlockPos> route = new ArrayList<>();
+        for (int i = 0; i < list.size(); i++) {
+            CompoundTag entry = list.getCompound(i);
+            if (!entry.contains("x", Tag.TAG_INT) || !entry.contains("y", Tag.TAG_INT)
+                    || !entry.contains("z", Tag.TAG_INT)) return null;
+            route.add(new BlockPos(entry.getInt("x"), entry.getInt("y"), entry.getInt("z")));
+        }
+        ListTag landingTags = tag.getList("landings", Tag.TAG_COMPOUND);
+        if (landingTags.size() > AgentCaveRoute.MAX_ROUTE_LENGTH) return null;
+        List<AgentCaveRoute.Landing> landings = new ArrayList<>();
+        for (int i = 0; i < landingTags.size(); i++) {
+            CompoundTag entry = landingTags.getCompound(i);
+            if (!entry.contains("from", Tag.TAG_LONG) || !entry.contains("expected", Tag.TAG_LONG)
+                    || !entry.contains("actual", Tag.TAG_LONG)) return null;
+            landings.add(new AgentCaveRoute.Landing(BlockPos.of(entry.getLong("from")),
+                    BlockPos.of(entry.getLong("expected")), BlockPos.of(entry.getLong("actual"))));
+        }
+        try {
+            return new AgentCaveRoute(AgentCaveRoute.Phase.valueOf(tag.getString("phase")),
+                    tag.getInt("remaining"), route.get(0), route,
+                    tag.getInt("area_remaining"), tag.getString("return_reason"), landings);
+        } catch (IllegalArgumentException ex) {
+            return null;
+        }
+    }
+
+    private static AgentGoal.Origin loadOrigin(CompoundTag tag) {
+        if (!tag.contains("order_origin", Tag.TAG_COMPOUND)) return null;
+        CompoundTag origin = tag.getCompound("order_origin");
+        ResourceLocation dimension = ResourceLocation.tryParse(origin.getString("dimension"));
+        if (dimension == null || !origin.contains("x", Tag.TAG_INT)
+                || !origin.contains("y", Tag.TAG_INT) || !origin.contains("z", Tag.TAG_INT)) return null;
+        return new AgentGoal.Origin(ResourceKey.create(Registries.DIMENSION, dimension),
+                new BlockPos(origin.getInt("x"), origin.getInt("y"), origin.getInt("z")));
     }
 
     private static AgentGoalProgress.Contract loadContract(CompoundTag tag) {

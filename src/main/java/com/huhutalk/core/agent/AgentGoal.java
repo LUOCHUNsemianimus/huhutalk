@@ -1,5 +1,6 @@
 package com.huhutalk.core.agent;
 
+import net.minecraft.core.BlockPos;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.level.Level;
 
@@ -30,8 +31,30 @@ public record AgentGoal(
         List<AgentGoalProgress.ItemProgress> completionEvidence,
         Status status,
         String statusReason,
-        long endedGameTime
+        long endedGameTime,
+        AgentFirstIngotBudget.Progress planningBudget,
+        AgentProspectStair.State prospectStair,
+        Origin origin,
+        AgentCaveRoute caveRoute
 ) {
+
+    public AgentGoal(String id, UUID ownerUuid, String stableId, UUID maidUuid,
+                     ResourceKey<Level> dimension, String requestText, long createdGameTime,
+                     AgentGoalProgress.Contract contract, AgentGoalProgress.Baseline baseline,
+                     List<AgentGoalProgress.Delivery> deliveries,
+                     List<AgentGoalProgress.ItemProgress> completionEvidence, Status status,
+                     String statusReason, long endedGameTime, AgentFirstIngotBudget.Progress planningBudget,
+                     AgentProspectStair.State prospectStair, Origin origin) {
+        this(id, ownerUuid, stableId, maidUuid, dimension, requestText, createdGameTime,
+                contract, baseline, deliveries, completionEvidence, status, statusReason,
+                endedGameTime, planningBudget, prospectStair, origin, null);
+    }
+
+    public record Origin(ResourceKey<Level> dimension, BlockPos position) {
+        public Origin {
+            position = position == null ? null : position.immutable();
+        }
+    }
 
     /** 目标生命周期；终态仍可读回，但不能被旧回调抢占新目标。 */
     public enum Status {
@@ -71,6 +94,10 @@ public record AgentGoal(
                 ? List.of() : List.copyOf(completionEvidence);
         status = status == null ? Status.ACTIVE : status;
         statusReason = statusReason == null ? "" : statusReason;
+        planningBudget = planningBudget == null
+                ? AgentFirstIngotBudget.Progress.fresh() : planningBudget;
+        prospectStair = prospectStair == null || !java.util.Objects.equals(id, prospectStair.goalId())
+                ? AgentProspectStair.State.fresh(id) : prospectStair;
         if (status != Status.COMPLETED) {
             completionEvidence = List.of();
         }
@@ -81,9 +108,18 @@ public record AgentGoal(
                                   ResourceKey<Level> dimension, String requestText,
                                   long createdGameTime, AgentGoalProgress.Contract contract,
                                   AgentGoalProgress.Baseline baseline) {
+        return begin(id, ownerUuid, stableId, maidUuid, dimension, requestText, createdGameTime,
+                contract, baseline, null);
+    }
+
+    static AgentGoal begin(String id, UUID ownerUuid, String stableId, UUID maidUuid,
+                           ResourceKey<Level> dimension, String requestText, long createdGameTime,
+                           AgentGoalProgress.Contract contract, AgentGoalProgress.Baseline baseline,
+                           Origin origin) {
         return new AgentGoal(id, ownerUuid, stableId, maidUuid, dimension, requestText,
                 createdGameTime, contract, baseline, List.of(), List.of(),
-                Status.ACTIVE, "", 0L);
+                Status.ACTIVE, "", 0L, AgentFirstIngotBudget.Progress.fresh(),
+                AgentProspectStair.State.fresh(id), origin);
     }
 
     /**
@@ -100,14 +136,34 @@ public record AgentGoal(
         combined.addAll(appended);
         return new AgentGoal(id, ownerUuid, stableId, maidUuid, dimension, requestText,
                 createdGameTime, contract, baseline, combined, completionEvidence,
-                status, statusReason, endedGameTime);
+                status, statusReason, endedGameTime, planningBudget, prospectStair, origin, caveRoute);
+    }
+
+    /** 同一目标追加/替换已持久化的规划预算；不改变目标生命周期或冻结契约。 */
+    AgentGoal withPlanningBudget(AgentFirstIngotBudget.Progress budget) {
+        return new AgentGoal(id, ownerUuid, stableId, maidUuid, dimension, requestText,
+                createdGameTime, contract, baseline, deliveries, completionEvidence,
+                status, statusReason, endedGameTime, budget, prospectStair, origin, caveRoute);
+    }
+
+    /** 同一目标追加/替换唯一探挖阶梯状态；不改变目标生命周期或冻结契约。 */
+    AgentGoal withProspectStair(AgentProspectStair.State stair) {
+        return new AgentGoal(id, ownerUuid, stableId, maidUuid, dimension, requestText,
+                createdGameTime, contract, baseline, deliveries, completionEvidence,
+                status, statusReason, endedGameTime, planningBudget, stair, origin, caveRoute);
+    }
+
+    AgentGoal withCaveRoute(AgentCaveRoute route) {
+        return new AgentGoal(id, ownerUuid, stableId, maidUuid, dimension, requestText,
+                createdGameTime, contract, baseline, deliveries, completionEvidence,
+                status, statusReason, endedGameTime, planningBudget, prospectStair, origin, route);
     }
 
     /** 同一目标进入非完成终态；不刷新开始时间，也不改写冻结契约。 */
     public AgentGoal withStatus(Status terminalStatus, String reason, long gameTime) {
         return new AgentGoal(id, ownerUuid, stableId, maidUuid, dimension, requestText,
                 createdGameTime, contract, baseline, deliveries, List.of(),
-                terminalStatus, reason, gameTime);
+                terminalStatus, reason, gameTime, planningBudget, prospectStair, origin, caveRoute);
     }
 
     /** 完成时冻结每项已验证进度，之后库存变化或存档回读都不再重算。 */
@@ -115,6 +171,6 @@ public record AgentGoal(
                                     String reason, long gameTime) {
         return new AgentGoal(id, ownerUuid, stableId, maidUuid, dimension, requestText,
                 createdGameTime, contract, baseline, deliveries, evidence,
-                Status.COMPLETED, reason, gameTime);
+                Status.COMPLETED, reason, gameTime, planningBudget, prospectStair, origin, caveRoute);
     }
 }

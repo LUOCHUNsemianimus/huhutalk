@@ -9,6 +9,9 @@ import com.github.tartaricacid.touhoulittlemaid.entity.task.TaskManager;
 import com.github.tartaricacid.touhoulittlemaid.item.bauble.BaubleManager;
 import com.huhutalk.client.render.PhoneInHandLayer;
 import com.huhutalk.core.agent.AgentGoalBeginTool;
+import com.huhutalk.core.agent.AgentAutonomousWork;
+import com.huhutalk.core.agent.TaskAutonomousWork;
+import net.neoforged.neoforge.common.NeoForge;
 import com.huhutalk.core.agent.AgentGoalCancelTool;
 import com.huhutalk.core.agent.AgentGoalObserveTool;
 import com.huhutalk.core.agent.AgentMineTool;
@@ -49,6 +52,8 @@ public class HuhuTalkTLMExtension implements ILittleMaid {
     @Override
     public void addMaidTask(TaskManager manager) {
         manager.add(TaskMoveTo.INSTANCE);
+        manager.add(TaskAutonomousWork.INSTANCE);
+        NeoForge.EVENT_BUS.addListener(AgentAutonomousWork::onMaidTick);
         // 远程补给：主人血量/饱食度低时自动从她背包里出东西（需求 2.1，图标金苹果）
         manager.add(TaskRemoteSupply.INSTANCE);
     }
@@ -62,6 +67,7 @@ public class HuhuTalkTLMExtension implements ILittleMaid {
         // 手机归档检索/按 ID 读取；只允许 HuhuTalk 手机会话，quote=true 才挂引用
         register.register(new SearchPhoneHistoryTool());
         register.register(new GetPhoneMessageTool());
+        com.huhutalk.core.news.WorldNewsTool.create().ifPresent(register::register);
         // 手机语音：女仆可自主选择发一条独立语音，主人点击气泡才播放（后台排队，不自动 TTS）
         register.register(new SendVoiceTool());
         // 手机自拍：普通在线手机聊天里请求为女仆拍一张真实模型 + 身后世界的独立图片消息

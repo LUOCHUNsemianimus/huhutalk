@@ -6,6 +6,7 @@ import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.tags.ItemTags;
+import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
@@ -18,9 +19,12 @@ import net.minecraft.world.item.crafting.ShapedRecipe;
 import net.minecraft.world.item.crafting.ShapelessRecipe;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.shapes.CollisionContext;
 import net.neoforged.neoforge.items.IItemHandler;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 
 /**
@@ -44,6 +48,12 @@ final class AgentCraftAction {
             "crimson_planks", "warped_planks");
     /** 工作台搜索半径（格）。 */
     private static final int TABLE_RADIUS = 3;
+    /** 观测中最多给出的放置候选数；执行仍按动作当时逐项复核。 */
+    static final int MAX_PLACE_CANDIDATES = 3;
+    /** 候选只在本卡触及范围附近的有限盒内抽样，不扫描全服。 */
+    private static final int PLACE_SCAN_RADIUS = 3;
+    /** 同一列内优先脚部高度，再向相邻上下层搜索。 */
+    private static final int[] PLACE_VERTICAL_OFFSETS = {0, 1, -1, 2, -2};
 
     private AgentCraftAction() {
     }
@@ -68,6 +78,10 @@ final class AgentCraftAction {
     }
 
     private record Crafted(int slot, ItemStack stack) {
+    }
+
+    /** 一个已通过真实放置校验的候选；supported 仅用于排序，不是放置前提。 */
+    record PlaceCandidate(BlockPos pos, boolean supported) {
     }
 
     /** 读取女仆普通背包；不读取玩家、隙间箱或创造物品栏。 */
@@ -100,11 +114,54 @@ final class AgentCraftAction {
         return false;
     }
 
+    /** 提交时绑定的那一张工作台是否仍是已加载、可见且在真实触及内的真实方块。 */
+    static boolean hasCraftingTableAt(ServerLevel level, EntityMaid maid, BlockPos target) {
+        if (level == null || maid == null || target == null
+                || !level.isInWorldBounds(target) || !level.getWorldBorder().isWithinBounds(target)
+                || !level.hasChunkAt(target)
+                || !level.getBlockState(target).is(Blocks.CRAFTING_TABLE)) {
+            return false;
+        }
+        return maid.getEyePosition().distanceToSqr(target.getCenter())
+                <= AgentResourceAction.MAX_REACH * AgentResourceAction.MAX_REACH
+                && AgentOreObservation.isVisibleTarget(level, maid.getEyePosition(), target);
+    }
+
+    /**
+     * 观察与首铁前置共用的可制作判断：工作台门槛、同一真实 {@link #plan} 和
+     * {@link CraftingRecipe#matches} 语义。只读背包，不消耗物品。
+     */
+    static boolean canCraft(ServerLevel level, IItemHandler handler, CraftingRecipe recipe,
+                            boolean tableAvailable) {
+        if (level == null || handler == null || recipe == null) {
+            return false;
+        }
+        if (needsTable(recipe) && !tableAvailable) {
+            return false;
+        }
+        Plan plan = plan(handler, recipe);
+        return plan != null && recipe.matches(plan.input(), level);
+    }
+
     /**
      * 按命名原版配方合成一次。只接受真实合成配方；结果、余料与投入在同一个背包内一致
      * 变更，任何空间或匹配失败都在消耗前返回。
      */
     static Outcome craft(ServerLevel level, EntityMaid maid, AgentGoal goal, String recipeId) {
+        return craft(level, maid, goal, recipeId, null);
+    }
+
+    /**
+     * 到达交互入口使用：3x3 配方必须使用提交时绑定的那一张真实工作台，不能换成附近
+     * 另一张台。配方、原料和提交语义仍与普通 craft 完全相同。
+     */
+    static Outcome craftAt(ServerLevel level, EntityMaid maid, AgentGoal goal, String recipeId,
+                          BlockPos requiredTable) {
+        return craft(level, maid, goal, recipeId, requiredTable);
+    }
+
+    private static Outcome craft(ServerLevel level, EntityMaid maid, AgentGoal goal,
+                                 String recipeId, BlockPos requiredTable) {
         if (recipeId == null || recipeId.isBlank()) {
             return Outcome.fail("recipe_id_required", goal.id());
         }
@@ -120,7 +177,9 @@ final class AgentCraftAction {
             return Outcome.fail("not_a_crafting_recipe", goal.id());
         }
         boolean needsTable = needsTable(recipe);
-        if (needsTable && !hasCraftingTable(level, maid)) {
+        if (needsTable && (requiredTable != null
+                ? !hasCraftingTableAt(level, maid, requiredTable)
+                : !hasCraftingTable(level, maid))) {
             return Outcome.fail("crafting_table_required", goal.id());
         }
         IItemHandler handler = backpack(maid);
@@ -224,6 +283,16 @@ final class AgentCraftAction {
      */
     static Outcome place(ServerLevel level, EntityMaid maid, AgentGoal goal,
                          String itemId, int x, int y, int z) {
+        return place(level, maid, goal, itemId, new BlockPos(x, y, z), false);
+    }
+
+    static Outcome placeBasic(ServerLevel level, EntityMaid maid, AgentGoal goal,
+                              String itemId, BlockPos target) {
+        return place(level, maid, goal, itemId, target, true);
+    }
+
+    private static Outcome place(ServerLevel level, EntityMaid maid, AgentGoal goal,
+                                 String itemId, BlockPos target, boolean basic) {
         if (itemId == null || itemId.isBlank()) {
             return Outcome.fail("item_id_required", goal.id());
         }
@@ -231,35 +300,27 @@ final class AgentCraftAction {
         if (id == null) {
             return Outcome.fail("invalid_item_id", goal.id());
         }
-        Item item = BuiltInRegistries.ITEM.get(id);
-        if (item != Items.CRAFTING_TABLE && item != Items.FURNACE) {
+        Item item = basic ? BuiltInRegistries.BLOCK.get(id).asItem() : BuiltInRegistries.ITEM.get(id);
+        if (!(item instanceof BlockItem blockItem)
+                || (basic ? blockItem.getBlock() != BuiltInRegistries.BLOCK.get(id)
+                          : item != Items.CRAFTING_TABLE && item != Items.FURNACE)) {
             return Outcome.fail("item_not_placeable", goal.id());
         }
-        BlockPos target = new BlockPos(x, y, z);
-        if (!level.isInWorldBounds(target) || !level.getWorldBorder().isWithinBounds(target)) {
-            return Outcome.fail("target_out_of_bounds", goal.id());
+        ResourceLocation inventoryId = BuiltInRegistries.ITEM.getKey(item);
+        BlockState placementState = blockItem.getBlock().defaultBlockState();
+        String rejection = placementRejection(level, maid, target, placementState);
+        if (rejection != null) {
+            return Outcome.fail(rejection, goal.id());
         }
-        if (!level.hasChunkAt(target)) {
-            return Outcome.fail("target_chunk_unloaded", goal.id());
-        }
-        if (maid.getEyePosition().distanceToSqr(target.getX() + 0.5D, target.getY() + 0.5D,
-                target.getZ() + 0.5D) > AgentResourceAction.MAX_REACH * AgentResourceAction.MAX_REACH) {
-            return Outcome.fail("target_too_far", goal.id());
-        }
-        if (!level.getBlockState(target).isAir()) {
-            return Outcome.fail("target_not_empty", goal.id());
-        }
-        if (!AgentOreObservation.isVisibleTarget(level, maid.getEyePosition(), target)) {
-            return Outcome.fail("target_not_visible", goal.id());
-        }
-        if (!maid.canPlaceBlock(target)) {
-            return Outcome.fail("place_not_permitted", goal.id());
+        if (basic && (!level.isInWorldBounds(target.below())
+                || !level.getBlockState(target.below()).isFaceSturdy(level, target.below(), net.minecraft.core.Direction.UP))) {
+            return Outcome.fail("target_needs_support", goal.id());
         }
         IItemHandler handler = backpack(maid);
         if (handler == null) {
             return Outcome.fail("backpack_unavailable", goal.id());
         }
-        int slot = AgentResourceAction.findItemSlot(handler, id);
+        int slot = AgentResourceAction.findItemSlot(handler, inventoryId);
         if (slot < 0) {
             return Outcome.fail("item_not_in_backpack", goal.id());
         }
@@ -267,10 +328,13 @@ final class AgentCraftAction {
         if (taken.isEmpty()) {
             return Outcome.fail("item_not_in_backpack", goal.id());
         }
+        ItemStack rollback = taken.copy();
         boolean placed = maid.placeItemBlock(target, taken);
-        if (!placed || !level.getBlockState(target).is(((net.minecraft.world.item.BlockItem) item).getBlock())) {
+        if (!placed || !level.getBlockState(target).is(blockItem.getBlock())) {
             // 放置失败时把取出的那一份放回原槽，不消耗物品。
-            handler.insertItem(slot, taken.copy(), false);
+            if (!placed) {
+                handler.insertItem(slot, rollback, false);
+            }
             return Outcome.fail("placement_failed", goal.id());
         }
         BlockState after = level.getBlockState(target);
@@ -278,7 +342,7 @@ final class AgentCraftAction {
         StringBuilder json = new StringBuilder(512);
         json.append("{\"ok\":true,\"status\":\"placed\",\"goal_id\":\"")
                 .append(AgentGoalJson.escape(goal.id()))
-                .append("\",\"item\":\"").append(AgentGoalJson.escape(id.toString()))
+                .append("\",\"item\":\"").append(AgentGoalJson.escape(inventoryId.toString()))
                 .append("\",\"position\":{\"x\":").append(target.getX())
                 .append(",\"y\":").append(target.getY())
                 .append(",\"z\":").append(target.getZ())
@@ -289,7 +353,190 @@ final class AgentCraftAction {
         return Outcome.success(json.toString());
     }
 
-    /** 当前背包能真实合成、且属于首铁白名单的配方；只读，不消耗物品。 */
+    static boolean canPlaceRecoverySupport(ServerLevel level, EntityMaid maid, BlockPos target) {
+        BlockPos support = target.below();
+        if (!level.isInWorldBounds(support) || !level.getWorldBorder().isWithinBounds(support)
+                || !AgentNavigation.isChunkLoaded(level, support)
+                || !level.getBlockState(support).isFaceSturdy(level, support, net.minecraft.core.Direction.UP)) return false;
+        String item = recoverySupportItem(maid);
+        if (item == null) return false;
+        return placementRejection(level, maid, target, BuiltInRegistries.BLOCK.get(ResourceLocation.parse(item)).defaultBlockState()) == null;
+    }
+
+    static String recoverySupportItem(EntityMaid maid) {
+        IItemHandler handler = backpack(maid);
+        if (handler == null) return null;
+        for (Item item : new Item[]{Items.COBBLESTONE, Items.WHITE_WOOL}) {
+            int slot = AgentResourceAction.findItemSlot(handler, BuiltInRegistries.ITEM.getKey(item));
+            if (slot >= 0 && !handler.extractItem(slot, 1, true).isEmpty())
+                return BuiltInRegistries.ITEM.getKey(item).toString();
+        }
+        return null;
+    }
+
+    /**
+     * 观测候选与执行共用的单格放置校验。按 TLM 实际走的 {@code BlockItem.place} 语义：
+     * 已加载、触及、可替换空位、可见、通过女仆保护检查，且目标方块状态可存活、
+     * 与实体碰撞不重叠。TLM 的 {@code BlockPlaceContext} 玩家为 null，因此实体碰撞使用
+     * {@link CollisionContext#empty()}，与 {@code BlockItem.canPlace} 完全一致。
+     *
+     * @return 稳定失败原因；通过返回 null。调用方不得据此跳过动作当时的复核。
+     */
+    private static String placementRejection(ServerLevel level, EntityMaid maid, BlockPos target,
+                                             BlockState placementState) {
+        if (!level.isInWorldBounds(target) || !level.getWorldBorder().isWithinBounds(target)) {
+            return "target_out_of_bounds";
+        }
+        if (!level.hasChunkAt(target)) {
+            return "target_chunk_unloaded";
+        }
+        if (maid.getEyePosition().distanceToSqr(target.getX() + 0.5D, target.getY() + 0.5D,
+                target.getZ() + 0.5D) > AgentResourceAction.MAX_REACH * AgentResourceAction.MAX_REACH) {
+            return "target_too_far";
+        }
+        if (!level.getBlockState(target).isAir()) {
+            return "target_not_empty";
+        }
+        if (!AgentOreObservation.isVisibleTarget(level, maid.getEyePosition(), target)) {
+            return "target_not_visible";
+        }
+        if (!maid.canPlaceBlock(target)) {
+            return "place_not_permitted";
+        }
+        if (!placementState.canSurvive(level, target)) {
+            return "target_cannot_survive";
+        }
+        if (!level.isUnobstructed(placementState, target, CollisionContext.empty())) {
+            return "target_obstructed";
+        }
+        return null;
+    }
+
+    /** 一次有界放置选址结果；skippedNoItem 表示背包没有可放置的工作站物品，未扫描世界。 */
+    record PlaceScan(List<BlockPos> candidates, int unloadedPositions, boolean skippedNoItem) {
+        PlaceScan {
+            candidates = candidates == null ? List.of() : List.copyOf(candidates);
+        }
+    }
+
+    /** 背包里是否真有一份可以放置的工作台或熔炉；没有时不值得再做选址扫描。 */
+    static boolean hasPlaceableWorkstationItem(EntityMaid maid) {
+        IItemHandler handler = backpack(maid);
+        if (handler == null) {
+            return false;
+        }
+        for (int slot = 0; slot < handler.getSlots(); slot++) {
+            ItemStack stack = handler.getStackInSlot(slot);
+            if (!stack.isEmpty()
+                    && (stack.is(Items.CRAFTING_TABLE) || stack.is(Items.FURNACE))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 有界收集真实可放置的工作台/熔炉坐标。候选只来自女仆周围有限盒内的已加载区块，
+     * 并复用 {@link #placementRejection} 的触及、可见、可替换、保护和实体碰撞校验；
+     * 工作台与熔炉同为完整方块，两者都通过才输出。背包没有可放置物品时直接跳过整个
+     * 选址扫描；候选不是保留或可达承诺，执行时仍复核。
+     */
+    static PlaceScan scanPlaceCandidates(ServerLevel level, EntityMaid maid,
+                                         java.util.TreeSet<String> unknown) {
+        if (!hasPlaceableWorkstationItem(maid)) {
+            return new PlaceScan(List.of(), 0, true);
+        }
+        BlockPos origin = maid.blockPosition();
+        BlockState tableState = Blocks.CRAFTING_TABLE.defaultBlockState();
+        BlockState furnaceState = Blocks.FURNACE.defaultBlockState();
+        List<PlaceCandidate> valid = new ArrayList<>();
+        int unloaded = 0;
+        for (int dy : PLACE_VERTICAL_OFFSETS) {
+            for (int dx = -PLACE_SCAN_RADIUS; dx <= PLACE_SCAN_RADIUS; dx++) {
+                for (int dz = -PLACE_SCAN_RADIUS; dz <= PLACE_SCAN_RADIUS; dz++) {
+                    if (dx == 0 && dy == 0 && dz == 0) {
+                        continue;
+                    }
+                    BlockPos pos = origin.offset(dx, dy, dz);
+                    if (!level.hasChunkAt(pos)) {
+                        unloaded++;
+                        continue;
+                    }
+                    if (!level.getWorldBorder().isWithinBounds(pos)) {
+                        continue;
+                    }
+                    if (placementRejection(level, maid, pos, tableState) != null
+                            || placementRejection(level, maid, pos, furnaceState) != null) {
+                        continue;
+                    }
+                    boolean supported = isSupported(level, pos);
+                    valid.add(new PlaceCandidate(pos, supported));
+                }
+            }
+        }
+        if (unloaded > 0) {
+            unknown.add("place_candidates.chunks");
+        }
+        return new PlaceScan(choosePlaceCandidates(maid.getEyePosition(), valid,
+                MAX_PLACE_CANDIDATES), unloaded, false);
+    }
+
+    /** 把同一轮已经算出的选址结果写入观察；不重扫世界。 */
+    static void appendPlaceCandidates(StringBuilder json, PlaceScan scan) {
+        List<BlockPos> candidates = scan.candidates();
+        json.append(",\"place_candidates\":{\"max_candidates\":").append(MAX_PLACE_CANDIDATES)
+                .append(",\"scan_radius\":").append(PLACE_SCAN_RADIUS)
+                .append(",\"skipped_no_item\":").append(scan.skippedNoItem())
+                .append(",\"unloaded_positions\":").append(scan.unloadedPositions())
+                .append(",\"candidates\":[");
+        boolean first = true;
+        for (BlockPos pos : candidates) {
+            if (!first) {
+                json.append(',');
+            }
+            first = false;
+            json.append("{\"x\":").append(pos.getX())
+                    .append(",\"y\":").append(pos.getY())
+                    .append(",\"z\":").append(pos.getZ()).append('}');
+        }
+        json.append("],\"sample_semantics\":\"bounded loaded air cells within the maid's real place ")
+                .append("reach and sight line that passed the same replaceability/protection check ")
+                .append("and the vanilla BlockItem canSurvive plus entity-collision ")
+                .append("(CollisionContext.empty, matching TLM's null-player BlockPlaceContext) ")
+                .append("checks as execution; supported cells are listed first; not reserved, ")
+                .append("reachable, or path-validated, and every place is revalidated when executed\"}");
+    }
+
+    /** 候选排序：有实心支撑者优先，其次按到眼睛的距离，最后按坐标稳定排序。 */
+    static List<BlockPos> choosePlaceCandidates(Vec3 eye, List<PlaceCandidate> valid, int max) {
+        if (valid == null || valid.isEmpty() || max <= 0) {
+            return List.of();
+        }
+        List<PlaceCandidate> ordered = new ArrayList<>(valid);
+        ordered.sort(Comparator
+                .comparing((PlaceCandidate candidate) -> !candidate.supported())
+                .thenComparingDouble(candidate -> eye.distanceToSqr(Vec3.atCenterOf(candidate.pos())))
+                .thenComparingInt(candidate -> candidate.pos().getX())
+                .thenComparingInt(candidate -> candidate.pos().getY())
+                .thenComparingInt(candidate -> candidate.pos().getZ()));
+        int limit = Math.min(ordered.size(), max);
+        List<BlockPos> result = new ArrayList<>(limit);
+        for (int index = 0; index < limit; index++) {
+            result.add(ordered.get(index).pos());
+        }
+        return result;
+    }
+
+    /** 只读取已加载的相邻方块状态，不触发区块加载。 */
+    private static boolean isSupported(ServerLevel level, BlockPos pos) {
+        BlockPos below = pos.below();
+        if (!level.hasChunkAt(below)) {
+            return false;
+        }
+        BlockState support = level.getBlockState(below);
+        return support.isSolid() && support.getFluidState().isEmpty();
+    }
+
     static void appendCraftable(StringBuilder json, ServerLevel level, EntityMaid maid,
                                 java.util.TreeSet<String> unknown) {
         IItemHandler handler = backpack(maid);
@@ -355,7 +602,7 @@ final class AgentCraftAction {
     }
 
     /** 三格配方需要工作台；二格形状与四件以内无序配方可用随身网格。 */
-    private static boolean needsTable(Recipe<?> recipe) {
+    static boolean needsTable(Recipe<?> recipe) {
         if (recipe instanceof ShapedRecipe shaped) {
             return shaped.getWidth() > 2 || shaped.getHeight() > 2;
         }

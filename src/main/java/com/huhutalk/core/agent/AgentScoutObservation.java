@@ -1,17 +1,26 @@
 package com.huhutalk.core.agent;
 
+import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.pathfinder.Path;
 import net.minecraft.world.phys.Vec3;
 
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.ArrayDeque;
+import java.util.function.BiPredicate;
 
 /**
  * 只读、有界的可见落脚候选观察。用于起点附近没有可见原料时，给模型少量可以亲自走去的
@@ -22,14 +31,26 @@ import java.util.Set;
  * 女仆眼睛到脚部站位之间存在与 {@link AgentOreObservation} 相同的保守空气通道。结果只表示
  * “当前已加载、可见、站得下的少量位置”，不表示可达、可寻路或已被保留；实际移动仍由普通
  * {@code navigate} 按原有距离、路径、预算和回执复核。</p>
+ *
+ * <p>当首铁前置已经需要石料或铁矿时，还会在同样的八个方位、三档距离的列上做少量有界视线
+ * 抽样：只承认与女仆眼睛之间空气通道成立、且紧邻一个已复核安全站位的裸露资源方块。
+ * 埋藏或被遮挡的资源不会被读取结果暴露，也不会出现在输出中。没有命中时仍返回尽量方位
+ * 不同的探索候选，优先中远距离，避免只在最近到达点附近来回。</p>
  */
 final class AgentScoutObservation {
 
     /** 候选与本卡导航上限之间留出余量，避免给出超出普通导航距离的位置。 */
     static final int MIN_DISTANCE = 4;
     static final int MAX_DISTANCE = 10;
-    /** 单次最多返回的候选数。 */
+    /** 单次最多返回的探索候选数。 */
     static final int MAX_CANDIDATES = 6;
+    /** 单次最多返回的朝资源站位候选数。 */
+    static final int MAX_APPROACHES = 3;
+    /** 每个方位距离列最多做的资源视线抽样数，保证抽样均匀且总量有界。 */
+    private static final int MAX_RESOURCE_SIGHT_PER_COLUMN = 2;
+    private static final int LOG_SCOUT_RADIUS = 12;
+    private static final int LOG_SCOUT_HEIGHT = 5;
+    private static final int LOG_SIGHT_LIMIT = 48;
     /** 每个方位只取近、中、远三档，保持“4–10 格邻近方位抽样”。 */
     private static final int[] SAMPLE_DISTANCES = {MIN_DISTANCE, 7, MAX_DISTANCE};
     /** 在同一列内优先尝试与女仆脚部同一高度，再向上下小幅搜索。 */
@@ -38,25 +59,126 @@ final class AgentScoutObservation {
     private static final int[][] BEARING_VECTORS = {
             {1, 0}, {1, 1}, {0, 1}, {-1, 1}, {-1, 0}, {-1, -1}, {0, -1}, {1, -1}
     };
+    /** 资源邻近的安全站位偏移：资源正上方以及四个水平相邻格。 */
+    private static final int[][] APPROACH_STAND_OFFSETS = {
+            {0, 1, 0}, {1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1}
+    };
+
+    private static final int[][] LOG_STAND_OFFSETS = {
+            {1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1},
+            {1, -1, 0}, {-1, -1, 0}, {0, -1, 1}, {0, -1, -1},
+            {1, -2, 0}, {-1, -2, 0}, {0, -2, 1}, {0, -2, -1},
+            {2, 0, 0}, {-2, 0, 0}, {0, 0, 2}, {0, 0, -2},
+            {2, -1, 0}, {-2, -1, 0}, {0, -1, 2}, {0, -1, -2}
+    };
 
     private AgentScoutObservation() {
+    }
+
+    static boolean endsAt(Path path, BlockPos target) {
+        return path != null && path.canReach() && path.getEndNode() != null
+                && path.getEndNode().asBlockPos().equals(target);
+    }
+
+    static boolean makesProgress(BlockPos origin, BlockPos target, BlockPos pos) {
+        return origin.distSqr(pos) >= 4.0D && pos.distSqr(target) + 4.0D < origin.distSqr(target);
+    }
+
+    /** 当前阶段真正需要靠近的资源；{@code none} 表示还没有能挖它的镐。 */
+    enum ResourceTarget {
+        NONE("none"),
+        LOG("log"),
+        STONE("stone"),
+        IRON("iron");
+
+        private final String jsonName;
+
+        ResourceTarget(String jsonName) {
+            this.jsonName = jsonName;
+        }
+
+        String jsonName() {
+            return jsonName;
+        }
+    }
+
+    /** 列内找到的一个安全落脚点；方位与距离仅用于选择多样性。 */
+    record Foothold(BlockPos position, int bearing, int distance) {
+    }
+
+    /** 一个从真实可见资源出发、可站立的接近候选；不承诺可达或可挖。 */
+    record Approach(String kind, String id, BlockPos resource, BlockPos stand) {
     }
 
     /**
      * 一次有界抽样；{@code unloadedColumns} 仅用于标记观察不完整，不把未加载区块当作候选。
      */
-    record Scan(int columnsSampled, int unloadedColumns, List<BlockPos> candidates) {
+    record Scan(int columnsSampled, int unloadedColumns, ResourceTarget target,
+                List<Approach> approaches, List<BlockPos> candidates,
+                List<Foothold> footholds, List<BlockPos> caveStands) {
+        Scan {
+            approaches = approaches == null ? List.of() : List.copyOf(approaches);
+            candidates = candidates == null ? List.of() : List.copyOf(candidates);
+            footholds = footholds == null ? List.of() : List.copyOf(footholds);
+            caveStands = caveStands == null ? List.of() : List.copyOf(caveStands);
+        }
+
+        Scan(int columnsSampled, int unloadedColumns, ResourceTarget target,
+             List<Approach> approaches, List<BlockPos> candidates, List<Foothold> footholds) {
+            this(columnsSampled, unloadedColumns, target, approaches, candidates, footholds, List.of());
+        }
+
+        Scan(int columnsSampled, int unloadedColumns, ResourceTarget target,
+             List<Approach> approaches, List<BlockPos> candidates) {
+            this(columnsSampled, unloadedColumns, target, approaches, candidates, List.of());
+        }
     }
 
-    static Scan scan(ServerLevel level, BlockPos origin, Vec3 eye, List<BlockPos> recentArrivals) {
-        List<BlockPos> candidates = new ArrayList<>();
+    /**
+     * 按当前前置选择资源阶段：木料链还缺料时先找可见原木，然后才是木镐能挖的石头，
+     * 最后是石镐能挖的铁矿；已有粗铁后不再把任何矿物当作当前资源目标。未知不作肯定，
+     * 只有真实工具与真实缺口事实才进入阶段。
+     */
+    static ResourceTarget target(boolean hasStoneCapablePickaxe, boolean hasIronPickaxe,
+                                 boolean hasRawIron) {
+        return target(hasStoneCapablePickaxe, hasIronPickaxe, hasRawIron, false);
+    }
+
+    static ResourceTarget target(boolean hasStoneCapablePickaxe, boolean hasIronPickaxe,
+                                 boolean hasRawIron, boolean needsWood) {
+        if (needsWood) {
+            return ResourceTarget.LOG;
+        }
+        if (!hasStoneCapablePickaxe) {
+            return ResourceTarget.NONE;
+        }
+        if (!hasIronPickaxe) {
+            return ResourceTarget.STONE;
+        }
+        return hasRawIron ? ResourceTarget.NONE : ResourceTarget.IRON;
+    }
+
+    static Scan scan(ServerLevel level, BlockPos origin, Vec3 eye, List<BlockPos> recentArrivals,
+                     ResourceTarget requestedTarget) {
+        return scan(level, origin, eye, recentArrivals, List.of(), requestedTarget);
+    }
+
+    static Scan scan(ServerLevel level, BlockPos origin, Vec3 eye, List<BlockPos> recentArrivals,
+                     List<BlockPos> exploredPlaces, ResourceTarget requestedTarget) {
+        return scan(level, origin, eye, recentArrivals, exploredPlaces, requestedTarget, null);
+    }
+
+    static Scan scan(ServerLevel level, BlockPos origin, Vec3 eye, List<BlockPos> recentArrivals,
+                     List<BlockPos> exploredPlaces, ResourceTarget requestedTarget,
+                     AgentProspectStair.State stair) {
+        List<Foothold> footholds = new ArrayList<>();
         Set<Long> seenColumns = new HashSet<>();
         int sampled = 0;
         int unloaded = 0;
 
-        scan:
         for (int distance : SAMPLE_DISTANCES) {
-            for (int[] bearing : BEARING_VECTORS) {
+            for (int bearingIndex = 0; bearingIndex < BEARING_VECTORS.length; bearingIndex++) {
+                int[] bearing = BEARING_VECTORS[bearingIndex];
                 boolean diagonal = bearing[0] != 0 && bearing[1] != 0;
                 int step = diagonal ? (int) Math.round(distance / Math.sqrt(2.0D)) : distance;
                 BlockPos column = origin.offset(step * bearing[0], 0, step * bearing[1]);
@@ -78,7 +200,8 @@ final class AgentScoutObservation {
                         continue;
                     }
                     BlockPos feetPos = new BlockPos(column.getX(), y, column.getZ());
-                    if (recentArrivals.contains(feetPos)) {
+                    if (recentArrivals.contains(feetPos)
+                            || isNear(feetPos, exploredPlaces, AgentResourceMemory.DEDUPE_DISTANCE)) {
                         continue;
                     }
                     BlockState feet = chunk.getBlockState(feetPos);
@@ -90,16 +213,488 @@ final class AgentScoutObservation {
                     if (!AgentOreObservation.isVisibleTarget(level, eye, feetPos)) {
                         continue;
                     }
-                    candidates.add(feetPos.immutable());
-                    if (candidates.size() >= MAX_CANDIDATES) {
-                        break scan;
-                    }
+                    footholds.add(new Foothold(feetPos.immutable(), bearingIndex, distance));
                     // 每列只取一个站位，避免同一方位刷满候选列表。
                     break;
                 }
             }
         }
-        return new Scan(sampled, unloaded, List.copyOf(candidates));
+
+        ResourceTarget target = requestedTarget == null ? ResourceTarget.NONE : requestedTarget;
+        List<Approach> approaches = switch (target) {
+            case LOG -> findLogApproaches(level, origin, eye, recentArrivals);
+            case STONE, IRON -> findApproaches(level, origin, eye, recentArrivals, target);
+            case NONE -> List.of();
+        };
+        List<BlockPos> approachStands = new ArrayList<>(approaches.size());
+        for (Approach approach : approaches) {
+            approachStands.add(approach.stand());
+        }
+        List<BlockPos> candidates = selectExplorationCandidates(footholds, approachStands,
+                MAX_CANDIDATES);
+        if (candidates.isEmpty() && approaches.isEmpty()) {
+            candidates = localCandidates(origin, recentArrivals, exploredPlaces,
+                    (from, to) -> localStep(level, from, to, eye));
+        }
+        List<BlockPos> caves = target == ResourceTarget.STONE || target == ResourceTarget.IRON
+                ? AgentCaveObservation.scan(level, origin, eye, stair) : List.of();
+        return new Scan(sampled, unloaded, target, approaches, candidates, footholds, caves);
+    }
+
+    /** Reorder only existing observed exploration stands, before the bounded snapshot is made. */
+    static Scan preferAwayFromOrigin(Scan scan, BlockPos maid, AgentGoal.Origin home,
+                                     net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> dimension,
+                                     AgentResourceMemory.State memory, boolean firstIron) {
+        if (scan == null || maid == null || home == null || home.position() == null
+                || home.dimension() == null || !home.dimension().equals(dimension) || !firstIron
+                || (scan.target() != ResourceTarget.STONE && scan.target() != ResourceTarget.IRON)
+                || AgentProspectGuard.surfaceCheck(home, dimension, maid).allowed()) {
+            return scan;
+        }
+        List<BlockPos> stands;
+        if (scan.footholds().isEmpty()) {
+            stands = new ArrayList<>(scan.candidates());
+        } else {
+            List<Foothold> usable = new ArrayList<>();
+            for (Foothold foothold : scan.footholds()) {
+                if (memory == null || !memory.isFailed(foothold.position(), maid)) {
+                    usable.add(foothold);
+                }
+            }
+            List<BlockPos> excluded = new ArrayList<>();
+            for (Approach approach : scan.approaches()) excluded.add(approach.stand());
+            stands = new ArrayList<>(selectExplorationCandidates(usable, excluded, usable.size()));
+        }
+        stands.removeIf(pos -> memory != null && memory.isFailed(pos, maid));
+        long start = horizontalDistanceSquared(maid, home.position());
+        stands.sort(Comparator
+                .comparing((BlockPos pos) -> !AgentProspectGuard.surfaceCheck(home, dimension, pos).allowed())
+                .thenComparing(pos -> horizontalDistanceSquared(pos, home.position()) < start + 4L));
+        return new Scan(scan.columnsSampled(), scan.unloadedColumns(), scan.target(), scan.approaches(),
+                stands.subList(0, Math.min(stands.size(), MAX_CANDIDATES)), scan.footholds(), scan.caveStands());
+    }
+
+    private static long horizontalDistanceSquared(BlockPos left, BlockPos right) {
+        long dx = (long) left.getX() - right.getX();
+        long dz = (long) left.getZ() - right.getZ();
+        return dx * dx + dz * dz;
+    }
+
+    /** Bounded cardinal flood fill: every transition must independently be a safe natural step. */
+    static List<BlockPos> localCandidates(BlockPos origin, List<BlockPos> recent,
+                                          List<BlockPos> explored,
+                                          BiPredicate<BlockPos, BlockPos> canStep) {
+        ArrayDeque<BlockPos> queue = new ArrayDeque<>();
+        Set<BlockPos> seen = new HashSet<>();
+        List<Foothold> found = new ArrayList<>();
+        queue.add(origin);
+        seen.add(origin);
+        int[][] directions = {{1, 0}, {0, 1}, {-1, 0}, {0, -1}};
+        while (!queue.isEmpty()) {
+            BlockPos from = queue.removeFirst();
+            for (int[] direction : directions) {
+                for (int dy : new int[]{0, 1, -1}) {
+                    BlockPos to = from.offset(direction[0], dy, direction[1]);
+                    int dx = to.getX() - origin.getX();
+                    int dz = to.getZ() - origin.getZ();
+                    if (dx * dx + dz * dz > 9
+                            || Math.abs(to.getY() - origin.getY()) > 3
+                            || seen.contains(to) || !canStep.test(from, to)) {
+                        continue;
+                    }
+                    seen.add(to);
+                    queue.addLast(to);
+                    // Even from the nearest edge of the origin block, the ordinary arrival
+                    // radius must not already include this target.
+                    double nearestX = Math.max(0.0D, Math.abs(dx) - 0.5D);
+                    double nearestZ = Math.max(0.0D, Math.abs(dz) - 0.5D);
+                    if (nearestX * nearestX + nearestZ * nearestZ <= 2.25D
+                            || (recent != null && recent.contains(to))
+                            || isNear(to, explored, AgentResourceMemory.DEDUPE_DISTANCE)) {
+                        continue;
+                    }
+                    int bearing = (int) Math.round(Math.atan2(dz, dx) * 4.0D / Math.PI);
+                    found.add(new Foothold(to, bearing, dx * dx + dz * dz));
+                }
+            }
+        }
+        return selectExplorationCandidates(found, List.of(), MAX_CANDIDATES);
+    }
+
+    private static boolean localStep(ServerLevel level, BlockPos from, BlockPos to, Vec3 eye) {
+        if (!isLocalStand(level, to) || !AgentOreObservation.isVisibleTarget(level, eye, to)) {
+            return false;
+        }
+        // A one-block ascent needs an extra clear block over the departure point.
+        return to.getY() <= from.getY() || isLoadedOpen(level, from.above(2));
+    }
+
+    private static boolean isLoadedOpen(ServerLevel level, BlockPos pos) {
+        if (!level.isInWorldBounds(pos) || !level.getWorldBorder().isWithinBounds(pos)) {
+            return false;
+        }
+        LevelChunk chunk = level.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
+        if (chunk == null) {
+            return false;
+        }
+        BlockState state = chunk.getBlockState(pos);
+        return isLocalOpen(state, state.getCollisionShape(level, pos).isEmpty());
+    }
+
+    static boolean isLocalOpen(BlockState state, boolean emptyCollision) {
+        return isLocalOpen(state.isAir() || state.is(Blocks.VINE) || state.is(Blocks.SHORT_GRASS)
+                        || state.is(Blocks.TALL_GRASS) || state.is(Blocks.FERN) || state.is(Blocks.LARGE_FERN),
+                emptyCollision, state.getFluidState().isEmpty());
+    }
+
+    static boolean isLocalOpen(boolean allowed, boolean emptyCollision, boolean emptyFluid) {
+        return allowed && emptyCollision && emptyFluid;
+    }
+
+    private static boolean isLocalStand(ServerLevel level, BlockPos pos) {
+        if (!isLoadedOpen(level, pos) || !isLoadedOpen(level, pos.above())
+                || !level.isInWorldBounds(pos.below())) {
+            return false;
+        }
+        LevelChunk chunk = level.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
+        BlockState support = chunk.getBlockState(pos.below());
+        return support.getFluidState().isEmpty() && !isDangerous(support)
+                && (isSafeSupport(support) || support.is(BlockTags.LEAVES))
+                && support.isCollisionShapeFullBlock(level, pos.below());
+    }
+
+    /**
+     * 在同样的有界采样列内寻找当前阶段匹配、且从女仆眼睛确实可见的裸露资源，并为每个
+     * 资源找出一个紧邻的安全站位。只有资源视线成立时才输出；埋藏或被遮挡的方块不会
+     * 产生任何输出。每列视线抽样有固定上限，找到足够候选即停止。
+     */
+    private static List<Approach> findLogApproaches(ServerLevel level, BlockPos origin, Vec3 eye,
+                                                    List<BlockPos> recentArrivals) {
+        List<BlockPos> logs = new ArrayList<>();
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        for (int dx = -LOG_SCOUT_RADIUS; dx <= LOG_SCOUT_RADIUS; dx++) {
+            for (int dz = -LOG_SCOUT_RADIUS; dz <= LOG_SCOUT_RADIUS; dz++) {
+                if (dx * dx + dz * dz > LOG_SCOUT_RADIUS * LOG_SCOUT_RADIUS) continue;
+                int x = origin.getX() + dx;
+                int z = origin.getZ() + dz;
+                if (!level.getWorldBorder().isWithinBounds(pos.set(x, origin.getY(), z))) continue;
+                LevelChunk chunk = level.getChunkSource().getChunkNow(x >> 4, z >> 4);
+                if (chunk == null) continue;
+                for (int dy = -LOG_SCOUT_HEIGHT; dy <= LOG_SCOUT_HEIGHT; dy++) {
+                    int y = origin.getY() + dy;
+                    if (!level.isOutsideBuildHeight(y) && chunk.getBlockState(pos.set(x, y, z)).is(BlockTags.LOGS)) {
+                        logs.add(pos.immutable());
+                    }
+                }
+            }
+        }
+        logs.sort(Comparator.comparingDouble(log -> eye.distanceToSqr(Vec3.atCenterOf(log))));
+        List<Approach> approaches = new ArrayList<>();
+        Set<Long> seenStands = new HashSet<>();
+        for (int i = 0; i < Math.min(logs.size(), LOG_SIGHT_LIMIT); i++) {
+            BlockPos log = logs.get(i);
+            if (!AgentOreObservation.isVisibleResource(level, eye, log)) continue;
+            Approach approach = findApproachStand(level, origin, eye, recentArrivals, ResourceTarget.LOG, log, seenStands);
+            if (approach == null) continue;
+            approaches.add(approach);
+            if (approaches.size() >= MAX_APPROACHES) break;
+        }
+        return selectApproaches(approaches, eye, MAX_APPROACHES);
+    }
+
+    private static List<Approach> findApproaches(ServerLevel level, BlockPos origin, Vec3 eye,
+                                                 List<BlockPos> recentArrivals,
+                                                 ResourceTarget target) {
+        List<Approach> found = new ArrayList<>();
+        Set<Long> seenResources = new HashSet<>();
+        Set<Long> seenStands = new HashSet<>();
+        Set<Long> seenColumns = new HashSet<>();
+
+        scan:
+        for (int distance : SAMPLE_DISTANCES) {
+            for (int[] bearing : BEARING_VECTORS) {
+                boolean diagonal = bearing[0] != 0 && bearing[1] != 0;
+                int step = diagonal ? (int) Math.round(distance / Math.sqrt(2.0D)) : distance;
+                BlockPos column = origin.offset(step * bearing[0], 0, step * bearing[1]);
+                if (!level.getWorldBorder().isWithinBounds(column)
+                        || !seenColumns.add(column.asLong())) {
+                    continue;
+                }
+                LevelChunk chunk = level.getChunkSource()
+                        .getChunkNow(column.getX() >> 4, column.getZ() >> 4);
+                if (chunk == null) {
+                    continue;
+                }
+                int sightSamples = 0;
+                for (int verticalOffset : VERTICAL_OFFSETS) {
+                    int y = origin.getY() + verticalOffset;
+                    if (level.isOutsideBuildHeight(y)) {
+                        continue;
+                    }
+                    BlockPos resource = new BlockPos(column.getX(), y, column.getZ());
+                    if (!seenResources.add(resource.asLong())
+                            || !matchesTarget(chunk.getBlockState(resource), target)) {
+                        continue;
+                    }
+                    if (sightSamples >= MAX_RESOURCE_SIGHT_PER_COLUMN) {
+                        continue;
+                    }
+                    sightSamples++;
+                    if (!AgentOreObservation.isVisibleResource(level, eye, resource)) {
+                        continue;
+                    }
+                    Approach approach = findApproachStand(level, origin, eye, recentArrivals,
+                            target, resource, seenStands);
+                    if (approach != null) {
+                        found.add(approach);
+                        if (found.size() >= MAX_APPROACHES) {
+                            break scan;
+                        }
+                    }
+                }
+            }
+        }
+        return selectApproaches(found, eye, MAX_APPROACHES);
+    }
+
+    /**
+     * 资源邻近站位的同轮复核：已加载、在世界边界内、在探索距离上限内、不在最近到达点、
+     * 脚/头为空、支撑安全、女仆当前可见，并且从该站位眼睛也能看到资源且资源在触及范围内。
+     */
+    private static Approach findApproachStand(ServerLevel level, BlockPos origin, Vec3 eye,
+                                              List<BlockPos> recentArrivals, ResourceTarget target,
+                                              BlockPos resource, Set<Long> seenStands) {
+        double reachSqr = AgentResourceAction.MAX_REACH * AgentResourceAction.MAX_REACH;
+        boolean log = target == ResourceTarget.LOG;
+        int maxDistance = log ? LOG_SCOUT_RADIUS + 2 : MAX_DISTANCE;
+        double maxDistanceSqr = (double) maxDistance * maxDistance;
+        for (int[] offset : log ? LOG_STAND_OFFSETS : APPROACH_STAND_OFFSETS) {
+            BlockPos stand = resource.offset(offset[0], offset[1], offset[2]);
+            if (log ? seenStands.contains(stand.asLong()) : !seenStands.add(stand.asLong())) {
+                continue;
+            }
+            if (origin.distSqr(stand) > maxDistanceSqr
+                    || !level.isInWorldBounds(stand)
+                    || !level.getWorldBorder().isWithinBounds(stand)
+                    || recentArrivals.contains(stand)) {
+                continue;
+            }
+            LevelChunk chunk = level.getChunkSource()
+                    .getChunkNow(stand.getX() >> 4, stand.getZ() >> 4);
+            if (chunk == null) {
+                continue;
+            }
+            if (!isOpen(chunk.getBlockState(stand))
+                    || !isOpen(chunk.getBlockState(stand.above()))
+                    || !isSafeSupport(chunk.getBlockState(stand.below()))) {
+                continue;
+            }
+            if (!AgentOreObservation.isVisibleTarget(level, eye, stand)) {
+                continue;
+            }
+            Vec3 standEye = new Vec3(stand.getX() + 0.5D, stand.getY() + 1.62D, stand.getZ() + 0.5D);
+            if (!AgentOreObservation.isVisibleResource(level, standEye, resource)
+                    || standEye.distanceToSqr(Vec3.atCenterOf(resource)) > reachSqr) {
+                continue;
+            }
+            String id = BuiltInRegistries.BLOCK.getKey(
+                    chunk.getBlockState(resource).getBlock()).toString();
+            if (log) seenStands.add(stand.asLong());
+            return new Approach(target.jsonName(), id, resource.immutable(), stand.immutable());
+        }
+        return null;
+    }
+
+    private static boolean matchesTarget(BlockState state, ResourceTarget target) {
+        return switch (target) {
+            case LOG -> state.is(BlockTags.LOGS);
+            case STONE -> AgentOreObservation.isVanillaStone(state);
+            case IRON -> state.is(BlockTags.IRON_ORES);
+            case NONE -> false;
+        };
+    }
+
+    /**
+     * 探索候选排序：同一方位只保留最远可用站位，再按中远优先、方向与坐标稳定排序，
+     * 取有界数量。这样远候选不会被近处候选提前挤出，也不会围绕同一方向重复。
+     */
+    static List<BlockPos> selectExplorationCandidates(List<Foothold> footholds,
+                                                      List<BlockPos> excluded, int max) {
+        if (footholds == null || footholds.isEmpty() || max <= 0) {
+            return List.of();
+        }
+        Map<Integer, Foothold> bestPerBearing = new HashMap<>();
+        for (Foothold foothold : footholds) {
+            if (foothold == null || foothold.position() == null) {
+                continue;
+            }
+            if (excluded != null && isNear(foothold.position(), excluded,
+                    AgentResourceMemory.DEDUPE_DISTANCE)) {
+                continue;
+            }
+            Foothold current = bestPerBearing.get(foothold.bearing());
+            if (current == null || foothold.distance() > current.distance()
+                    || (foothold.distance() == current.distance()
+                    && comparePositions(foothold.position(), current.position()) < 0)) {
+                bestPerBearing.put(foothold.bearing(), foothold);
+            }
+        }
+        List<Foothold> ranked = new ArrayList<>(bestPerBearing.values());
+        ranked.sort(Comparator
+                .comparing((Foothold foothold) -> foothold.distance() < 7)
+                .thenComparing(Comparator.comparingInt(Foothold::distance).reversed())
+                .thenComparingInt(Foothold::bearing)
+                .thenComparing((left, right) -> comparePositions(left.position(), right.position())));
+        int limit = Math.min(ranked.size(), max);
+        List<BlockPos> result = new ArrayList<>(limit);
+        for (int index = 0; index < limit; index++) {
+            result.add(ranked.get(index).position());
+        }
+        return List.copyOf(result);
+    }
+
+    /** 朝资源站位优先按真实距离排序并保持有界；接近同一资源的重复站位由调用方去重。 */
+    static List<Approach> selectApproaches(List<Approach> approaches, Vec3 eye, int max) {
+        if (approaches == null || approaches.isEmpty() || eye == null || max <= 0) {
+            return List.of();
+        }
+        List<Approach> ranked = new ArrayList<>();
+        for (Approach approach : approaches) {
+            if (approach != null && approach.stand() != null && approach.resource() != null) {
+                ranked.add(approach);
+            }
+        }
+        ranked.sort(Comparator
+                .comparingDouble((Approach approach) ->
+                        eye.distanceToSqr(Vec3.atCenterOf(approach.stand())))
+                .thenComparing(Approach::kind)
+                .thenComparing((left, right) -> comparePositions(left.stand(), right.stand()))
+                .thenComparing((left, right) -> comparePositions(left.resource(), right.resource())));
+        int limit = Math.min(ranked.size(), max);
+        return List.copyOf(ranked.subList(0, limit));
+    }
+
+    /** 两个坐标是否落在同一“已探索”半径内；用于拒绝只差一格的重复目标。 */
+    static boolean isNear(BlockPos position, List<BlockPos> others, double distance) {
+        if (position == null || others == null || others.isEmpty() || distance <= 0.0D) {
+            return false;
+        }
+        double limit = distance * distance;
+        for (BlockPos other : others) {
+            if (other != null && other.distSqr(position) <= limit) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 从本轮到过的真实落脚点里挑出朝目标推进的中继。它只处理“目标超出单步导航距离”的
+     * 情况：中继必须在普通导航范围内、明显更接近目标、且不是已探索/已失败的点。到达后
+     * 由下一次观察重新计算，不能把中继当成目标已抵达。
+     */
+    static List<BlockPos> relayCandidates(Scan scan, BlockPos maid, BlockPos desired,
+                                          AgentResourceMemory.State memory, int max) {
+        if (scan == null || maid == null || desired == null || max <= 0) {
+            return List.of();
+        }
+        double navSqr = AgentNavigation.MAX_TARGET_DISTANCE * AgentNavigation.MAX_TARGET_DISTANCE;
+        double startDistance = maid.distSqr(desired);
+        List<BlockPos> result = new ArrayList<>();
+        for (Foothold foothold : scan.footholds()) {
+            BlockPos position = foothold.position();
+            if (position == null || result.contains(position)
+                    || maid.distSqr(position) > navSqr
+                    || position.distSqr(desired) + 4.0D >= startDistance) {
+                continue;
+            }
+            if (memory != null && (memory.isNearVisit(position)
+                    || memory.isFailed(position, maid))) {
+                continue;
+            }
+            result.add(position);
+        }
+        result.sort(Comparator
+                .comparingDouble((BlockPos position) -> position.distSqr(desired))
+                .thenComparing((left, right) -> comparePositions(left, right)));
+        return List.copyOf(result.subList(0, Math.min(result.size(), max)));
+    }
+
+    /** 目标旁边一个当前已加载、可站立且从女仆眼睛可见的落脚点；太远或不可站返回 null。 */
+    static BlockPos nearestUsableStand(ServerLevel level, EntityMaid maid, BlockPos desired,
+                                       List<BlockPos> avoided, int maxRadius) {
+        if (level == null || maid == null || desired == null) {
+            return null;
+        }
+        BlockPos origin = maid.blockPosition();
+        double navSqr = AgentNavigation.MAX_TARGET_DISTANCE * AgentNavigation.MAX_TARGET_DISTANCE;
+        BlockPos best = null;
+        double bestDistance = Double.MAX_VALUE;
+        int radius = Math.max(1, maxRadius);
+        for (int dy = -1; dy <= 1; dy++) {
+            for (int dx = -radius; dx <= radius; dx++) {
+                for (int dz = -radius; dz <= radius; dz++) {
+                    if (dx == 0 && dy == 0 && dz == 0) {
+                        continue;
+                    }
+                    BlockPos stand = desired.offset(dx, dy, dz);
+                    if (origin.distSqr(stand) > navSqr
+                            || isNear(stand, avoided, AgentResourceMemory.DEDUPE_DISTANCE)
+                            || !isUsableStand(level, stand)
+                            || !AgentOreObservation.isVisibleTarget(level,
+                            maid.getEyePosition(), stand)) {
+                        continue;
+                    }
+                    double distance = origin.distSqr(stand);
+                    if (distance < bestDistance) {
+                        bestDistance = distance;
+                        best = stand.immutable();
+                    }
+                }
+            }
+        }
+        return best;
+    }
+
+    /** 只读已加载区块：脚/头为空、脚下实心且无流体/明显危险；不触发加载。 */
+    static boolean isUsableStand(ServerLevel level, BlockPos stand) {
+        if (level == null || stand == null || !level.isInWorldBounds(stand)
+                || !level.isInWorldBounds(stand.above())
+                || !level.getWorldBorder().isWithinBounds(stand)) {
+            return false;
+        }
+        LevelChunk chunk = level.getChunkSource()
+                .getChunkNow(stand.getX() >> 4, stand.getZ() >> 4);
+        if (chunk == null) {
+            return false;
+        }
+        return isOpen(chunk.getBlockState(stand))
+                && isOpen(chunk.getBlockState(stand.above()))
+                && isSafeSupport(chunk.getBlockState(stand.below()));
+    }
+
+    /** A confirmed landing may occupy non-colliding vegetation such as short grass. */
+    static boolean isSafeLandedStand(ServerLevel level, BlockPos stand) {
+        if (!level.isInWorldBounds(stand.below()) || !level.isInWorldBounds(stand.above())
+                || !level.getWorldBorder().isWithinBounds(stand)) return false;
+        LevelChunk chunk = level.getChunkSource().getChunkNow(stand.getX() >> 4, stand.getZ() >> 4);
+        if (chunk == null || !isSafeSupport(chunk.getBlockState(stand.below()))) return false;
+        BlockState feet = chunk.getBlockState(stand);
+        BlockPos above = stand.above();
+        BlockState head = chunk.getBlockState(above);
+        return !isDangerous(feet) && !isDangerous(head)
+                && feet.getFluidState().isEmpty() && head.getFluidState().isEmpty()
+                && feet.getCollisionShape(level, stand).isEmpty()
+                && head.getCollisionShape(level, above).isEmpty();
+    }
+
+    private static int comparePositions(BlockPos left, BlockPos right) {
+        int byX = Integer.compare(left.getX(), right.getX());
+        if (byX != 0) {
+            return byX;
+        }
+        int byY = Integer.compare(left.getY(), right.getY());
+        return byY != 0 ? byY : Integer.compare(left.getZ(), right.getZ());
     }
 
     /** 脚部与头部必须是无流体的空气。 */

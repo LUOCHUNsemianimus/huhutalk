@@ -23,6 +23,12 @@ import static org.junit.Assert.assertTrue;
  * 只交付起始库存不完成、重复/错误证据最多计一次，以及完成证据的稳定回读。
  */
 public class AgentGoalProgressTest {
+    @Test
+    public void trustsOnlyTheSingleMilkBucketContractForTheMilkAdapter() {
+        assertTrue(AgentAnimalAction.isMilkGoal(AgentGoalProgress.freeze("帮我获取1桶牛奶")));
+        assertFalse(AgentAnimalAction.isMilkGoal(AgentGoalProgress.freeze("帮我获取2桶牛奶")));
+        assertFalse(AgentAnimalAction.isMilkGoal(AgentGoalProgress.freeze("帮我获取1个铁锭")));
+    }
 
     private static final UUID OWNER = UUID.fromString("00000000-0000-0000-0000-0000000000d1");
     private static final UUID MAID = UUID.fromString("00000000-0000-0000-0000-0000000000d2");
@@ -48,6 +54,31 @@ public class AgentGoalProgressTest {
                                                      List<AgentGoalProgress.Delivery> deliveries) {
         return AgentGoalProgress.evaluate(contract, AgentGoalProgress.Baseline.of(baseline),
                 OWNER, MAID, GOAL, current, deliveries);
+    }
+
+    @Test
+    public void orderOriginIsFrozenAndSurvivesReplacementAndReload() {
+        var mutable = new net.minecraft.core.BlockPos.MutableBlockPos(-50, 80, 100);
+        var origin = new AgentGoal.Origin(net.minecraft.world.level.Level.OVERWORLD, mutable);
+        AgentGoal first = AgentGoal.begin("first", OWNER, "stable", MAID,
+                net.minecraft.world.level.Level.OVERWORLD, "iron", 1L,
+                contract(IRON, 1), AgentGoalProgress.Baseline.of(Map.of()), origin);
+        mutable.set(0, 0, 0);
+        AgentGoalSavedData data = new AgentGoalSavedData();
+        data.put(first.withStatus(AgentGoal.Status.CANCELLED, "cancelled", 2L));
+        AgentGoal restored = AgentGoalSavedData.load(data.save(new CompoundTag(), null), null).get(MAID);
+        assertEquals(new net.minecraft.core.BlockPos(-50, 80, 100), restored.origin().position());
+        AgentGoal second = AgentGoal.begin("second", OWNER, "stable", MAID,
+                net.minecraft.world.level.Level.OVERWORLD, "iron", 3L,
+                contract(IRON, 1), AgentGoalProgress.Baseline.of(Map.of()),
+                new AgentGoal.Origin(net.minecraft.world.level.Level.OVERWORLD, new net.minecraft.core.BlockPos(90, 70, 90)));
+        data.put(second);
+        assertEquals(second.origin(), AgentGoalSavedData.load(data.save(new CompoundTag(), null), null).get(MAID).origin());
+        AgentGoal legacy = AgentGoal.begin("legacy", OWNER, "stable", MAID,
+                net.minecraft.world.level.Level.OVERWORLD, "iron", 4L,
+                contract(IRON, 1), AgentGoalProgress.Baseline.of(Map.of()));
+        data.put(legacy);
+        assertNull(AgentGoalSavedData.load(data.save(new CompoundTag(), null), null).get(MAID).origin());
     }
 
     @Test
@@ -251,6 +282,33 @@ public class AgentGoalProgressTest {
                 AgentGoalProgress.completedReport(contract, List.of());
         assertFalse(missing.complete());
         assertEquals("completion_evidence_missing", missing.reason());
+    }
+
+    @Test
+    public void planningBudgetSurvivesCancellationAndSavedDataRoundTrip() {
+        AgentGoalProgress.Contract contract = contract(IRON, 1);
+        AgentGoal goal = AgentGoal.begin("goal-budget", OWNER, "stable-budget", MAID,
+                ResourceKey.create(Registries.DIMENSION,
+                        ResourceLocation.tryParse("minecraft:overworld")),
+                "取得1铁锭", 100L, contract, AgentGoalProgress.Baseline.of(Map.of()))
+                .withPlanningBudget(new AgentFirstIngotBudget.Progress(45,
+                        java.util.Set.of(AgentFirstIngotBudget.Milestone.WOODEN_PICKAXE,
+                                AgentFirstIngotBudget.Milestone.FURNACE)));
+        AgentGoal cancelled = goal.withStatus(AgentGoal.Status.CANCELLED,
+                "goal_cancelled", 200L);
+
+        AgentGoalSavedData data = new AgentGoalSavedData();
+        data.put(cancelled);
+        AgentGoal reread = AgentGoalSavedData.load(data.save(new CompoundTag(), null), null)
+                .get(MAID);
+        assertNotNull(reread);
+        assertEquals(AgentGoal.Status.CANCELLED, reread.status());
+        assertEquals("取消回调不得重置同一目标用量", 45, reread.planningBudget().used());
+        assertEquals("已认领里程碑不得因取消回落", 80, reread.planningBudget().limit());
+        assertTrue(reread.planningBudget().claimed()
+                .contains(AgentFirstIngotBudget.Milestone.WOODEN_PICKAXE));
+        assertTrue(reread.planningBudget().claimed()
+                .contains(AgentFirstIngotBudget.Milestone.FURNACE));
     }
 
     @Test

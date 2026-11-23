@@ -28,7 +28,7 @@ final class AgentGoalObservation {
     /** 背包与线索列表的输出条数上限。 */
     private static final int MAX_ITEM_TYPES = 24;
     /** 单次最多读取的背包槽位，避免异常大的处理器放大成本。 */
-    private static final int MAX_BACKPACK_SLOTS = 64;
+    static final int MAX_BACKPACK_SLOTS = 64;
     /** 单次工具结果的硬输出上限（字符）；新增配方/熔炉事实后仍保持有界。 */
     static final int MAX_OUTPUT_CHARS = 8192;
     /** 观察中最多展示的持久交付收据条数；超出只标记截断，不影响库存/进度计数。 */
@@ -41,6 +41,34 @@ final class AgentGoalObservation {
                         AgentNavigation action, AgentNavigation terminal,
                         String resourceActionJson, String activeSmeltJson,
                         AgentGoalProgress.Report progress) {
+        return build(goal, maid, action, terminal, resourceActionJson, activeSmeltJson,
+                progress, null, null, null);
+    }
+
+    static String build(AgentGoal goal, EntityMaid maid,
+                        AgentNavigation action, AgentNavigation terminal,
+                        String resourceActionJson, String activeSmeltJson,
+                        AgentGoalProgress.Report progress, BlockPos rememberedTable) {
+        return build(goal, maid, action, terminal, resourceActionJson, activeSmeltJson,
+                progress, rememberedTable, null, null);
+    }
+
+    static String build(AgentGoal goal, EntityMaid maid,
+                        AgentNavigation action, AgentNavigation terminal,
+                        String resourceActionJson, String activeSmeltJson,
+                        AgentGoalProgress.Report progress, BlockPos rememberedTable,
+                        AgentProspectStair.State prospectStair,
+                        AgentReachInteract reachAction) {
+        return build(goal, maid, action, terminal, resourceActionJson, activeSmeltJson, progress,
+                rememberedTable, prospectStair, reachAction, false);
+    }
+
+    static String build(AgentGoal goal, EntityMaid maid,
+                        AgentNavigation action, AgentNavigation terminal,
+                        String resourceActionJson, String activeSmeltJson,
+                        AgentGoalProgress.Report progress, BlockPos rememberedTable,
+                        AgentProspectStair.State prospectStair,
+                        AgentReachInteract reachAction, boolean planning) {
         if (!(maid.level() instanceof ServerLevel level)) {
             return AgentGoalJson.error("chunk_unavailable");
         }
@@ -70,8 +98,15 @@ final class AgentGoalObservation {
         } else {
             appendNullable(json, progress.blockedReason());
         }
+        if (goal.caveRoute() != null) {
+            json.append(",\"cave_phase\":\"").append(goal.caveRoute().phase().name())
+                    .append("\",\"cave_area_remaining\":").append(goal.caveRoute().remainingAreaTicks())
+                    .append(",\"cave_return_reason\":\"").append(AgentGoalJson.escape(goal.caveRoute().returnReason())).append('"');
+        }
         appendContract(json, goal.contract());
         appendProgress(json, progress, goal.deliveries());
+        AgentSingleBlockOrder.appendObservation(json, goal);
+        appendCaveLanding(json, goal.caveRoute());
         json.append('}');
 
         json.append(",\"maid\":{\"uuid\":\"").append(AgentGoalJson.escape(maid.getUUID().toString()))
@@ -93,17 +128,123 @@ final class AgentGoalObservation {
         } else {
             json.append(shown.toJson(now));
         }
+        json.append(",\"reach_interact_action\":")
+                .append(reachAction == null || !reachAction.matches(goal)
+                        ? "null" : reachAction.toJson(now));
+
+        // 观察数据先按同一轮世界状态算好，普通与紧凑输出共用，避免超预算时重扫世界。
+        AgentOreObservation.ResourceScan scan =
+                AgentOreObservation.scanResources(level, origin, maid.getEyePosition());
+        // 首铁前置在规划快照中按当前背包/主手、已观测工作站和同一配方数据重算。
+        // 最近动作回执只保留在顶层 last_resource_action，不在前置 JSON 中重复整份大对象。
+        AgentFirstIngotPrerequisites.Result prerequisites =
+                AgentFirstIngotPrerequisites.collect(level, maid, goal, progress, scan,
+                        rememberedTable);
+        AgentScoutObservation.ResourceTarget scoutTarget = AgentScoutObservation.target(
+                prerequisites.hasStoneCapablePickaxe(), prerequisites.hasIronPickaxe(),
+                prerequisites.hasRawIron(), prerequisites.woodChain().needsWood());
+        // 只复用本目标曾真实见过/到过的位置；换目标或换维度时记忆为空。
+        AgentResourceMemory.State resourceMemory =
+                AgentGoalService.resourceMemoryFor(maid, goal);
+        AgentScoutObservation.Scan scout = AgentScoutObservation.scan(level, origin,
+                maid.getEyePosition(),
+                AgentDecisionLoop.recentArrivals(level.getServer(), maid.getUUID(), goal.id()),
+                resourceMemory.visits(), scoutTarget,
+                prospectStair != null && goal.id().equals(prospectStair.goalId()) ? prospectStair : null);
+        scout = AgentScoutObservation.preferAwayFromOrigin(scout, origin, goal.origin(),
+                level.dimension(), resourceMemory, prerequisites.applicable());
+        if (planning && goal.dimension().equals(level.dimension())) {
+            AgentDecisionLoop.confirmScoutObservation(level.getServer(), maid.getUUID(), goal.id(),
+                    level.dimension().location().toString(), origin);
+        }
+        resourceMemory = AgentGoalService.rememberObservation(goal, maid, scan, scout);
+        // 放置候选与执行共享同一套触及/可见/可替换/实体碰撞校验；不可用时诚实给空列表。
+        AgentCraftAction.PlaceScan placeScan =
+                AgentCraftAction.scanPlaceCandidates(level, maid, unknown);
+        // 探挖候选只来自当轮守卫放行的少量可见自然土石；不输出任何隐藏矿物或方块名称。
+        AgentProspectAction.Offer prospect = AgentProspectAction.offer(
+                level, maid, goal, progress, prerequisites, scan, prospectStair, scout.caveStands());
+        if (prerequisites.applicable()) {
+            var inputs = AgentFirstIngotOptions.filterProtectedResources(scout, resourceMemory,
+                    pos -> AgentNavigationRecovery.routeSupportProtected(goal, level.dimension(), pos));
+            scout = inputs.scout();
+            resourceMemory = inputs.memory();
+        }
+        boolean yieldedStair = AgentGoalService.yieldedStair(goal, maid, prospect, planning);
+        if (yieldedStair && prospectStair != null) {
+            AgentProspectStair.State stair = prospectStair;
+            AgentResourceMemory.State currentMemory = resourceMemory;
+            List<BlockPos> unexplored = scout.candidates().stream()
+                    .filter(pos -> !pos.equals(stair.entrance()) && !pos.equals(stair.nextStand())
+                            && !currentMemory.isNearVisit(pos)).toList();
+            List<BlockPos> caves = scout.caveStands().stream()
+                    .filter(pos -> !pos.equals(stair.entrance()) && !pos.equals(stair.nextStand())
+                            && !currentMemory.isNearVisit(pos)).toList();
+            scout = new AgentScoutObservation.Scan(scout.columnsSampled(), scout.unloadedColumns(),
+                    scout.target(), scout.approaches(), unexplored, scout.footholds(), caves);
+            prospect = new AgentProspectAction.Offer(prospect.available(), prospect.reason(),
+                    prospect.candidates(), prospect.used(), prospect.max(), prospect.remaining(), null, prospect.stair());
+        }
+        String prospectJson = prospect.toJson();
+        // 记忆工作台若超出单步导航范围，选项只能给段内真实落脚中继；抵近则给台旁可站格。
+        AgentFirstIngotPrerequisites.TableMemory tableMemory = prerequisites.tableMemory();
+        BlockPos tableStand = tableMemory.position() == null ? null
+                : AgentScoutObservation.nearestUsableStand(level, maid, tableMemory.position(),
+                resourceMemory.visits(), 2);
+        // 当轮可直接复制的短清单：只复用上面已经算出的前置、资源、探挖与放置事实，
+        // 不重扫世界；普通与 compact 输出共用同一份结果。
+        AgentFirstIngotOptions.Result actionOptions = AgentFirstIngotOptions.collect(
+                level, maid, goal, prerequisites, scan, prospect, scout, placeScan,
+                resourceMemory, tableStand);
+        if (actionOptions.applicable()) {
+            AgentScoutRoutes routes = new AgentScoutRoutes(level, maid, goal.caveRoute() == null);
+            actionOptions = AgentFirstIngotOptions.preflight(actionOptions, routes, resourceMemory);
+            List<AgentScoutObservation.Approach> reachableApproaches = new ArrayList<>();
+            for (AgentScoutObservation.Approach approach : scout.approaches()) {
+                if (!resourceMemory.isFailed(approach.stand(), origin)
+                        && routes.reachable(approach.stand())) reachableApproaches.add(approach);
+            }
+            List<BlockPos> reachableCandidates = new ArrayList<>();
+            for (BlockPos candidate : scout.candidates()) {
+                if (!resourceMemory.isFailed(candidate, origin)
+                        && routes.reachable(candidate)) reachableCandidates.add(candidate);
+            }
+            if (actionOptions.options().isEmpty() && reachableCandidates.isEmpty() && goal.caveRoute() == null) {
+                for (AgentScoutObservation.Foothold foothold : scout.footholds()) {
+                    BlockPos candidate = foothold.position();
+                    if (!resourceMemory.isFailed(candidate, origin) && routes.reachable(candidate)) {
+                        reachableCandidates.add(candidate);
+                        break;
+                    }
+                }
+            }
+            scout = new AgentScoutObservation.Scan(scout.columnsSampled(), scout.unloadedColumns(),
+                    scout.target(), reachableApproaches, reachableCandidates, scout.footholds(), scout.caveStands());
+            if (actionOptions.options().isEmpty() && !reachableCandidates.isEmpty()) {
+                actionOptions = AgentFirstIngotOptions.explore(actionOptions, reachableCandidates.get(0));
+            }
+        }
+        BlockPos recoveryCandidate = AgentGoalService.recoveryCandidate(level, maid, goal, resourceMemory);
+        boolean recoveryExecutable = recoveryCandidate != null && actionOptions.applicable();
+        actionOptions = AgentFirstIngotOptions.withRecovery(actionOptions, recoveryCandidate);
+        String routeDiagnosis = routeDiagnosis(level, goal, origin, resourceMemory, recoveryExecutable);
+        String directionalDrops = directionalDrops(level, maid, goal, resourceMemory, now);
+        // 短清单紧跟当前动作，模型在长环境观察之前先看到本轮真正可以提交的选择。
+        json.append(",\"action_options\":").append(actionOptions.toJson());
+        json.append(",\"route_diagnosis\":").append(routeDiagnosis)
+                    .append(",\"directional_drops\":").append(directionalDrops);
 
         appendMainHand(json, maid);
         appendBackpack(json, maid, unknown);
         appendNearby(json, level, origin, unknown);
-        appendScoutCandidates(json, level, origin, maid.getEyePosition(),
-                AgentDecisionLoop.recentArrivals(level.getServer(), maid.getUUID(), goal.id()), unknown);
-        AgentOreObservation.ResourceScan scan =
-                AgentOreObservation.scanResources(level, origin, maid.getEyePosition());
+        AgentCraftAction.appendPlaceCandidates(json, placeScan);
+        appendScoutCandidates(json, scout, unknown);
+        appendResourceMemory(json, resourceMemory);
+        json.append(",\"prospect_candidates\":").append(prospectJson);
         appendResources(json, scan, unknown);
         appendOres(json, scan.ironScan(), unknown);
         AgentCraftAction.appendCraftable(json, level, maid, unknown);
+        json.append(",\"first_ingot_prerequisites\":").append(prerequisites.toJson(false));
         // 最近一次生产动作与当前熔炉任务都是服务端真实事实；旧目标结果由服务层清空。
         json.append(",\"last_resource_action\":")
                 .append(resourceActionJson == null ? "null" : resourceActionJson);
@@ -141,20 +282,135 @@ final class AgentGoalObservation {
                     .append(AgentGoalJson.escape(goal.statusReason())).append('"');
             appendContract(minimal, goal.contract());
             appendProgress(minimal, progress, goal.deliveries());
+            AgentSingleBlockOrder.appendObservation(minimal, goal);
+            appendCaveLanding(minimal, goal.caveRoute());
             minimal.append("},\"maid\":{\"dimension\":\"")
                     .append(AgentGoalJson.escape(level.dimension().location().toString()))
                     .append("\",\"position\":{\"x\":").append(origin.getX())
                     .append(",\"y\":").append(origin.getY()).append(",\"z\":").append(origin.getZ())
                     .append("},\"health\":{\"current\":").append(round(maid.getHealth()))
                     .append(",\"max\":").append(round(maid.getMaxHealth()))
-                    .append("}},\"action\":\"unknown\",\"backpack\":\"unknown\",")
-                    .append("\"nearby\":\"unknown\",\"scout_candidates\":\"unknown\",")
-                    .append("\"ores\":\"unknown\",\"craftable\":\"unknown\",")
-                    .append("\"active_smelt\":\"unknown\",")
-                    .append("\"unknown\":[\"observation_truncated\"]}");
+                    .append("}},\"action\":\"unknown\",\"action_options\":")
+                    .append(actionOptions.toJson())
+                    .append(",\"navigation_recovery\":").append(shown == null ? "null" : shown.recoverySummary())
+                    .append(",\"route_diagnosis\":").append(routeDiagnosis)
+                    .append(",\"directional_drops\":").append(directionalDrops)
+                    .append(",\"backpack\":\"unknown\",")
+                    .append("\"nearby\":\"unknown\",")
+                    .append(compactCoordinates(scout, scan, placeScan,
+                            prerequisites.tableMemory(), prospectJson, resourceMemory))
+                    .append(",\"ores\":\"unknown\",\"craftable\":\"unknown\",")
+                    .append("\"active_smelt\":\"unknown\",\"first_ingot_prerequisites\":")
+                    .append(prerequisites.toJson(true))
+                    .append(",\"last_resource_action\":")
+                    .append(resourceActionJson == null ? "null" : resourceActionJson)
+                    .append(",\"unknown\":[\"observation_truncated\"]}");
             return minimal.toString();
         }
         return result;
+    }
+
+    static boolean nearDrop(BlockPos origin, BlockPos lower) {
+        if (origin.getY() != lower.getY()) return false;
+        long dx = (long) origin.getX() - lower.getX(), dz = (long) origin.getZ() - lower.getZ();
+        if (Math.abs(dx) > 4 || Math.abs(dz) > 4) return false;
+        return dx * dx + dz * dz <= 16;
+    }
+
+    static BlockPos dropMiddle(BlockPos upper, BlockPos lower) {
+        long dx = (long) upper.getX() - lower.getX(), dz = (long) upper.getZ() - lower.getZ();
+        if ((long) upper.getY() - lower.getY() != 2 || !((Math.abs(dx) == 2 && dz == 0) || (Math.abs(dz) == 2 && dx == 0))) return null;
+        return lower.offset((int) (dx / 2), 1, (int) (dz / 2));
+    }
+
+    private static String directionalDrops(ServerLevel level, EntityMaid maid, AgentGoal goal,
+                                           AgentResourceMemory.State memory, long now) {
+        StringBuilder out = new StringBuilder("[");
+        for (AgentResourceMemory.Drop drop : memory.drops()) {
+            if (out.length() > 1) out.append(',');
+            BlockPos upper = drop.from(), lower = drop.to();
+            String advice = "reobserve";
+            BlockPos candidate = null;
+            if (now >= drop.tick() && now - drop.tick() <= 1200 && nearDrop(maid.blockPosition(), lower)
+                    && AgentNavigation.isChunkLoaded(level, upper) && AgentNavigation.isChunkLoaded(level, lower)
+                    && AgentScoutObservation.isUsableStand(level, upper) && AgentScoutObservation.isUsableStand(level, lower)) {
+                advice = "find_alternate_ascent";
+                BlockPos middle = dropMiddle(upper, lower);
+                if (middle != null && visibleDropMiddle(level, maid.getEyePosition(), middle)
+                        && AgentGoalService.isSingleIronIngotGoal(goal)) {
+                    AgentNavigationRecovery.Diagnosis diagnosis = AgentNavigationRecovery.diagnoseOrdinary(level, lower, middle);
+                    boolean margin = AgentNavigationRecovery.ordinaryLandingMarginSafe(level, lower, middle);
+                    if (margin && diagnosis != null && "missing_support".equals(diagnosis.category())
+                            && AgentCraftAction.canPlaceRecoverySupport(level, maid, middle.below())) {
+                        advice = "consider_support"; candidate = middle.below();
+                    } else if (margin && diagnosis != null && "possible_clearance".equals(diagnosis.category())
+                            && AgentProspectAction.canConsiderOrdinaryClearance(level, maid, goal, diagnosis.obstacle())) {
+                        advice = "consider_clearance"; candidate = diagnosis.obstacle();
+                    }
+                }
+            }
+            out.append("{\"from\":").append(AgentNavigation.positionJson(upper))
+                    .append(",\"to\":").append(AgentNavigation.positionJson(lower))
+                    .append(",\"method\":\"drop\",\"one_way\":true,\"return_advice\":\"")
+                    .append(advice).append("\",\"candidate\":").append(AgentNavigation.positionJson(candidate)).append('}');
+        }
+        return out.append(']').toString();
+    }
+
+    private static boolean visibleDropMiddle(ServerLevel level, Vec3 eye, BlockPos middle) {
+        for (BlockPos pos : List.of(middle.below(), middle, middle.above())) {
+            if (!level.isInWorldBounds(pos) || !level.getWorldBorder().isWithinBounds(pos)
+                    || !AgentNavigation.isChunkLoaded(level, pos)
+                    || !AgentOreObservation.isVisibleTarget(level, eye, pos)) return false;
+        }
+        return true;
+    }
+
+    private static String routeDiagnosis(ServerLevel level, AgentGoal goal, BlockPos origin,
+                                         AgentResourceMemory.State memory, boolean recoveryExecutable) {
+        AgentNavigationRecovery.Diagnosis result = diagnoseRoute(level, goal, origin, memory);
+        if (result == null) return "null";
+        StringBuilder json = new StringBuilder("{\"from\":");
+        appendPosition(json, result.from());
+        json.append(",\"destination\":"); appendPosition(json, result.destination());
+        json.append(",\"obstacle\":");
+        if (result.obstacle() == null) json.append("null"); else appendPosition(json, result.obstacle());
+        return json.append(",\"category\":\"").append(result.category())
+                .append("\",\"proposed_action\":\"").append(result.proposedAction())
+                .append("\",\"executable\":").append(recoveryExecutable).append('}').toString();
+    }
+
+    static AgentNavigationRecovery.Diagnosis diagnoseRoute(ServerLevel level, AgentGoal goal,
+                                                              BlockPos origin, AgentResourceMemory.State memory) {
+        if (!goal.dimension().equals(level.dimension()) || goal.status().terminal()) return null;
+        AgentResourceMemory.Failure failure = null;
+        for (int i = memory.failures().size() - 1; i >= 0; i--) {
+            AgentResourceMemory.Failure candidate = memory.failures().get(i);
+            if (origin.equals(candidate.from()) && ("no_path".equals(candidate.reason())
+                    || "path_unreachable".equals(candidate.reason()) || "navigation_failed".equals(candidate.reason())
+                    || "path_ended_before_target".equals(candidate.reason()) || "timeout".equals(candidate.reason())
+                    || "route_support_missing".equals(candidate.reason()))
+                    && AgentNavigationRecovery.registeredEdge(goal, origin, candidate.target())) { failure = candidate; break; }
+        }
+        if (failure == null) return null;
+        BlockPos target = failure.target();
+        boolean loaded = true;
+        for (BlockPos pos : java.util.List.of(origin.below(), origin, origin.above(), target.below(), target, target.above(), target.above(2))) {
+            if (!level.isInWorldBounds(pos) || !level.getWorldBorder().isWithinBounds(pos)
+                    || !AgentNavigation.isChunkLoaded(level, pos)) { loaded = false; break; }
+        }
+        if (!loaded) {
+            return AgentNavigationRecovery.classify(origin, target, true, false,
+                    false, false, false, false, false, false, false);
+        }
+        BlockState feet = level.getBlockState(target), head = level.getBlockState(target.above());
+        BlockState support = level.getBlockState(target.below()), transition = level.getBlockState(target.above(2));
+        boolean open = transition.isAir() && transition.getFluidState().isEmpty();
+        return AgentNavigationRecovery.classify(origin, target, true, true,
+                AgentScoutObservation.isUsableStand(level, origin), feet.isAir() && feet.getFluidState().isEmpty(),
+                head.isAir() && head.getFluidState().isEmpty(), support.isAir() && support.getFluidState().isEmpty(),
+                AgentScoutObservation.isUsableStand(level, target), open,
+                transition.isSolid() && transition.getFluidState().isEmpty());
     }
 
     /** 冻结契约原样输出；未核验时不携带部分要求。 */
@@ -364,21 +620,22 @@ final class AgentGoalObservation {
     }
 
     /**
-     * 追加少量已加载、可见且有支撑的落脚候选。候选只用于扩大观察方向，不是可达或保留承诺；
-     * 模型选择后仍走普通 navigate 的原有路径、距离、预算和回执。
+     * 追加少量已加载、可见且有支撑的探索落脚候选，以及当前阶段朝真实可见资源的安全站位。
+     * 候选只用于扩大观察方向，不是可达或保留承诺；模型选择后仍走普通 navigate 的原有
+     * 路径、距离、预算和回执。埋藏或被遮挡的资源样本不会出现在这里。
      */
-    private static void appendScoutCandidates(StringBuilder json, ServerLevel level, BlockPos origin,
-                                              Vec3 eye,
-                                              List<BlockPos> recentArrivals,
+    private static void appendScoutCandidates(StringBuilder json, AgentScoutObservation.Scan scan,
                                               TreeSet<String> unknown) {
-        AgentScoutObservation.Scan scan = AgentScoutObservation.scan(level, origin, eye, recentArrivals);
         if (scan.unloadedColumns() > 0) {
             unknown.add("scout_candidates.chunks");
         }
-        json.append(",\"scout_candidates\":{\"min_distance\":")
+        json.append(",\"scout_candidates\":{\"target\":\"")
+                .append(scan.target().jsonName())
+                .append("\",\"min_distance\":")
                 .append(AgentScoutObservation.MIN_DISTANCE)
                 .append(",\"max_distance\":").append(AgentScoutObservation.MAX_DISTANCE)
                 .append(",\"max_candidates\":").append(AgentScoutObservation.MAX_CANDIDATES)
+                .append(",\"max_approaches\":").append(AgentScoutObservation.MAX_APPROACHES)
                 .append(",\"columns_sampled\":").append(scan.columnsSampled())
                 .append(",\"unloaded_columns\":").append(scan.unloadedColumns())
                 .append(",\"candidates\":[");
@@ -388,14 +645,237 @@ final class AgentGoalObservation {
                 json.append(',');
             }
             first = false;
-            json.append("{\"x\":").append(pos.getX())
-                    .append(",\"y\":").append(pos.getY())
-                    .append(",\"z\":").append(pos.getZ()).append('}');
+            appendPosition(json, pos);
+        }
+        json.append("],\"resource_approaches\":[");
+        first = true;
+        for (AgentScoutObservation.Approach approach : scan.approaches()) {
+            if (!first) {
+                json.append(',');
+            }
+            first = false;
+            json.append("{\"kind\":\"").append(AgentGoalJson.escape(approach.kind()))
+                    .append("\",\"id\":\"").append(AgentGoalJson.escape(approach.id()))
+                    .append("\",\"target\":");
+            appendPosition(json, approach.resource());
+            json.append(",\"stand\":");
+            appendPosition(json, approach.stand());
+            json.append('}');
         }
         json.append("],\"sample_semantics\":\"bounded loaded surface footholds with empty feet/head, ")
                 .append("solid non-fluid support, no obvious dangerous floor, and a conservative ")
-                .append("line of sight from the maid's eyes; not reachable, walkable, reserved, or ")
+                .append("line of sight from the maid's eyes; resource_approaches list only exposed ")
+                .append("blocks of the current target kind (stone after a wooden pickaxe, iron ore ")
+                .append("with a stone pickaxe) that are visible from the maid's eyes and from a ")
+                .append("nearby safe stand within the same exploration range; buried or occluded ")
+                .append("blocks are never listed; not reachable, walkable, reserved, or ")
                 .append("path-validated; navigation still checks the route\"}");
+    }
+
+    static String compactCoordinates(AgentScoutObservation.Scan scout,
+                                     AgentOreObservation.ResourceScan scan,
+                                     AgentCraftAction.PlaceScan placeScan) {
+        return compactCoordinates(scout, scan, placeScan, AgentFirstIngotPrerequisites.TableMemory.NONE,
+                null);
+    }
+
+    /**
+     * 超过完整输出预算时的紧凑关键坐标块。复用同一轮已经算出的探索、资源、放置与
+     * 工作台记忆，不重扫世界；只裁剪条数，保持与普通观察相同的对象/数组类型。
+     */
+    static String compactCoordinates(AgentScoutObservation.Scan scout,
+                                     AgentOreObservation.ResourceScan scan,
+                                     AgentCraftAction.PlaceScan placeScan,
+                                     AgentFirstIngotPrerequisites.TableMemory tableMemory) {
+        return compactCoordinates(scout, scan, placeScan, tableMemory, null);
+    }
+
+    /**
+     * 紧凑输出仍保留当轮探挖候选；候选本身已由服务端守卫与当轮预算筛过，不重扫世界。
+     */
+    static String compactCoordinates(AgentScoutObservation.Scan scout,
+                                     AgentOreObservation.ResourceScan scan,
+                                     AgentCraftAction.PlaceScan placeScan,
+                                     AgentFirstIngotPrerequisites.TableMemory tableMemory,
+                                     String prospectJson) {
+        return compactCoordinates(scout, scan, placeScan, tableMemory, prospectJson, null);
+    }
+
+    /**
+     * 紧凑输出仍保留当轮探挖候选与目标内已见资源记忆；候选本身已由服务端守卫与当轮预算
+     * 筛过，记忆条目也有固定上限，不重扫世界。
+     */
+    static String compactCoordinates(AgentScoutObservation.Scan scout,
+                                     AgentOreObservation.ResourceScan scan,
+                                     AgentCraftAction.PlaceScan placeScan,
+                                     AgentFirstIngotPrerequisites.TableMemory tableMemory,
+                                     String prospectJson,
+                                     AgentResourceMemory.State resourceMemory) {
+        StringBuilder json = new StringBuilder(512);
+        int scoutLimit = Math.min(scout.candidates().size(), 4);
+        int approachLimit = Math.min(scout.approaches().size(), 2);
+        json.append("\"scout_candidates\":{\"target\":\"")
+                .append(scout.target().jsonName()).append("\",\"candidates\":[");
+        for (int index = 0; index < scoutLimit; index++) {
+            if (index > 0) {
+                json.append(',');
+            }
+            appendPosition(json, scout.candidates().get(index));
+        }
+        json.append("],\"resource_approaches\":[");
+        for (int index = 0; index < approachLimit; index++) {
+            if (index > 0) {
+                json.append(',');
+            }
+            AgentScoutObservation.Approach approach = scout.approaches().get(index);
+            json.append("{\"kind\":\"").append(AgentGoalJson.escape(approach.kind()))
+                    .append("\",\"id\":\"").append(AgentGoalJson.escape(approach.id()))
+                    .append("\",\"target\":");
+            appendPosition(json, approach.resource());
+            json.append(",\"stand\":");
+            appendPosition(json, approach.stand());
+            json.append('}');
+        }
+        json.append("]}");
+
+        int resourceLimit = Math.min(scan.resources().size(), 3);
+        json.append(",\"resources\":{\"samples\":[");
+        for (int index = 0; index < resourceLimit; index++) {
+            if (index > 0) {
+                json.append(',');
+            }
+            AgentOreObservation.ResourceSample sample = scan.resources().get(index);
+            json.append("{\"kind\":\"").append(AgentGoalJson.escape(sample.kind()))
+                    .append("\",\"id\":\"").append(AgentGoalJson.escape(sample.id()))
+                    .append("\",\"position\":");
+            appendPosition(json, sample.position());
+            json.append('}');
+        }
+        json.append("]}");
+
+        int placeLimit = Math.min(placeScan.candidates().size(), 2);
+        json.append(",\"place_candidates\":{\"skipped_no_item\":")
+                .append(placeScan.skippedNoItem()).append(",\"candidates\":[");
+        for (int index = 0; index < placeLimit; index++) {
+            if (index > 0) {
+                json.append(',');
+            }
+            appendPosition(json, placeScan.candidates().get(index));
+        }
+        json.append("]}");
+        // 紧凑输出仍保留工作台记忆：离开已放工作台时优先回到已知坐标核验，
+        // 而不是把剩余木板反复用来重做一台。
+        json.append(",\"remembered_crafting_table\":");
+        AgentFirstIngotPrerequisites.appendTableMemory(json,
+                tableMemory == null ? AgentFirstIngotPrerequisites.TableMemory.NONE : tableMemory);
+        json.append(",\"prospect_candidates\":")
+                .append(prospectJson == null ? "{\"status\":\"unknown\"}" : prospectJson);
+        appendCompactResourceMemory(json, resourceMemory);
+        return json.toString();
+    }
+
+    /**
+     * 目标内已见资源/已走站点/已失败导航的有界记忆。条目只来自真实的当轮视线与真实到达
+     * 回执；它不代表资源仍在或可采，返回后仍须当前视线复核。
+     */
+    private static void appendResourceMemory(StringBuilder json,
+                                             AgentResourceMemory.State memory) {
+        AgentResourceMemory.State state = memory == null
+                ? AgentResourceMemory.State.empty(null, null) : memory;
+        int resourceLimit = Math.min(state.resources().size(), 4);
+        int visitLimit = Math.min(state.visits().size(), 4);
+        int failureLimit = Math.min(state.failures().size(), 3);
+        json.append(",\"resource_memory\":{\"goal_scoped\":true,\"resources\":[");
+        for (int index = 0; index < resourceLimit; index++) {
+            if (index > 0) {
+                json.append(',');
+            }
+            AgentResourceMemory.Resource resource = state.resources()
+                    .get(state.resources().size() - resourceLimit + index);
+            json.append("{\"kind\":\"").append(AgentGoalJson.escape(resource.kind()))
+                    .append("\",\"id\":\"").append(AgentGoalJson.escape(resource.id()))
+                    .append("\",\"position\":");
+            appendPosition(json, resource.position());
+            json.append(",\"stand\":");
+            appendPosition(json, resource.stand());
+            json.append('}');
+        }
+        json.append("],\"visited\":[");
+        for (int index = 0; index < visitLimit; index++) {
+            if (index > 0) {
+                json.append(',');
+            }
+            appendPosition(json, state.visits().get(state.visits().size() - visitLimit + index));
+        }
+        json.append("],\"failed_destinations\":[");
+        for (int index = 0; index < failureLimit; index++) {
+            if (index > 0) {
+                json.append(',');
+            }
+            AgentResourceMemory.Failure failure = state.failures()
+                    .get(state.failures().size() - failureLimit + index);
+            json.append("{\"target\":");
+            appendPosition(json, failure.target());
+            json.append(",\"from\":");
+            appendPosition(json, failure.from());
+            json.append(",\"reason\":\"").append(AgentGoalJson.escape(failure.reason()))
+                    .append("\"}");
+        }
+        json.append("],\"sample_semantics\":\"only resources previously confirmed by a real line ")
+                .append("of sight from a real maid stand, real arrived exploration stands, and real ")
+                .append("navigation failures; bounded per goal and cleared on goal/dimension change; ")
+                .append("remembered coordinates are return-to-observe only and are never mined without ")
+                .append("a fresh current sight check; hidden blocks are never recorded\"}");
+    }
+
+    /** 超预算紧凑输出中的同一记忆，只保留更少条目；不重算世界。 */
+    private static void appendCompactResourceMemory(StringBuilder json,
+                                                    AgentResourceMemory.State memory) {
+        AgentResourceMemory.State state = memory == null
+                ? AgentResourceMemory.State.empty(null, null) : memory;
+        int resourceLimit = Math.min(state.resources().size(), 2);
+        json.append(",\"resource_memory\":{\"resources\":[");
+        for (int index = 0; index < resourceLimit; index++) {
+            if (index > 0) {
+                json.append(',');
+            }
+            AgentResourceMemory.Resource resource = state.resources()
+                    .get(state.resources().size() - resourceLimit + index);
+            json.append("{\"kind\":\"").append(AgentGoalJson.escape(resource.kind()))
+                    .append("\",\"id\":\"").append(AgentGoalJson.escape(resource.id()))
+                    .append("\",\"position\":");
+            appendPosition(json, resource.position());
+            json.append(",\"stand\":");
+            appendPosition(json, resource.stand());
+            json.append('}');
+        }
+        int visitLimit = Math.min(state.visits().size(), 2);
+        json.append("],\"visited\":[");
+        for (int index = 0; index < visitLimit; index++) {
+            if (index > 0) {
+                json.append(',');
+            }
+            appendPosition(json, state.visits().get(state.visits().size() - visitLimit + index));
+        }
+        json.append("]}");
+    }
+
+    private static void appendCaveLanding(StringBuilder json, AgentCaveRoute route) {
+        AgentCaveRoute.Landing landing = route == null ? null : route.latestLanding();
+        if (landing == null) return;
+        json.append(",\"cave_landing\":{\"from\":");
+        appendPosition(json, landing.from());
+        json.append(",\"expected\":");
+        appendPosition(json, landing.expected());
+        json.append(",\"actual\":");
+        appendPosition(json, landing.actual());
+        json.append(",\"return_path\":\"unverified\"}");
+    }
+
+    private static void appendPosition(StringBuilder json, BlockPos pos) {
+        json.append("{\"x\":").append(pos.getX())
+                .append(",\"y\":").append(pos.getY())
+                .append(",\"z\":").append(pos.getZ()).append('}');
     }
 
     /**

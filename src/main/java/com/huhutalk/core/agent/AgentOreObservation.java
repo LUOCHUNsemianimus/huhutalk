@@ -10,6 +10,7 @@ import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.phys.Vec3;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -87,17 +88,14 @@ final class AgentOreObservation {
      * 候选方块仍必须满足与眼睛之间的保守空气通道。
      */
     static ResourceScan scanResources(ServerLevel level, BlockPos origin, Vec3 eye) {
-        List<Sample> ores = new ArrayList<>();
-        List<ResourceSample> resources = new ArrayList<>();
+        // 先把本体积内所有可见候选收齐，再按与眼睛的距离为每类保留最近样本。这样
+        // 扫描顺序不会让先遇到的远处样本占满配额、把更近的可用样本挤掉。
+        List<Sample> allOres = new ArrayList<>();
+        List<ResourceSample> allResources = new ArrayList<>();
         Set<Long> chunks = new HashSet<>();
         int positions = 0;
         int unloaded = 0;
-        int logs = 0;
-        int stones = 0;
-        int stations = 0;
         boolean scanTruncated = false;
-        boolean ironTruncated = false;
-        boolean resourcesTruncated = false;
 
         scan:
         for (int dy = -VERTICAL_RADIUS; dy <= VERTICAL_RADIUS; dy++) {
@@ -126,58 +124,71 @@ final class AgentOreObservation {
                     BlockState state = chunk.getBlockState(pos);
 
                     if (state.is(BlockTags.IRON_ORES)) {
-                        if (!isVisible(level, eye, pos)) {
-                            continue;
-                        }
-                        if (ores.size() >= MAX_RESULTS) {
-                            ironTruncated = true;
+                        if (!isVisibleResource(level, eye, pos)) {
                             continue;
                         }
                         String id = BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString();
-                        ores.add(new Sample(id, pos.immutable()));
+                        allOres.add(new Sample(id, pos.immutable()));
                         continue;
                     }
 
                     String kind;
                     if (state.is(BlockTags.LOGS)) {
                         kind = "log";
-                        if (logs >= MAX_LOGS) {
-                            resourcesTruncated = true;
-                            continue;
-                        }
                     } else if (isVanillaStone(state)) {
                         kind = "stone";
-                        if (stones >= MAX_STONE) {
-                            resourcesTruncated = true;
-                            continue;
-                        }
                     } else if (state.is(Blocks.CRAFTING_TABLE) || state.is(Blocks.FURNACE)) {
                         kind = "station";
-                        if (stations >= MAX_STATIONS) {
-                            resourcesTruncated = true;
-                            continue;
-                        }
                     } else {
                         continue;
                     }
-                    if (!isVisible(level, eye, pos)) {
-                        continue;
-                    }
+                    boolean visible = "station".equals(kind) ? isVisibleTarget(level, eye, pos)
+                            : isVisibleResource(level, eye, pos);
+                    if (!visible) continue;
                     String id = BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString();
-                    resources.add(new ResourceSample(kind, id, pos.immutable()));
-                    if ("log".equals(kind)) {
-                        logs++;
-                    } else if ("stone".equals(kind)) {
-                        stones++;
-                    } else {
-                        stations++;
-                    }
+                    allResources.add(new ResourceSample(kind, id, pos.immutable()));
                 }
             }
         }
 
+        allOres.sort(nearestSample(eye));
+        boolean ironTruncated = allOres.size() > MAX_RESULTS;
+        List<Sample> ores = List.copyOf(allOres.subList(0,
+                Math.min(allOres.size(), MAX_RESULTS)));
+
+        boolean resourcesTruncated = false;
+        List<ResourceSample> resources = new ArrayList<>();
+        resourcesTruncated |= appendNearest(resources, allResources, "log", MAX_LOGS, eye);
+        resourcesTruncated |= appendNearest(resources, allResources, "stone", MAX_STONE, eye);
+        resourcesTruncated |= appendNearest(resources, allResources, "station", MAX_STATIONS, eye);
+
         return new ResourceScan(positions, chunks.size(), unloaded, scanTruncated, ironTruncated,
-                resourcesTruncated, List.copyOf(ores), List.copyOf(resources));
+                resourcesTruncated, ores, List.copyOf(resources));
+    }
+
+    private static Comparator<Sample> nearestSample(Vec3 eye) {
+        return Comparator
+                .comparingDouble((Sample sample) -> eye.distanceToSqr(
+                        Vec3.atCenterOf(sample.position())))
+                .thenComparing(sample -> sample.position().asLong());
+    }
+
+    /** 每类只保留最近的可见样本；返回该类是否因配额被截断。 */
+    private static boolean appendNearest(List<ResourceSample> destination,
+                                         List<ResourceSample> candidates, String kind, int max,
+                                         Vec3 eye) {
+        List<ResourceSample> group = new ArrayList<>();
+        for (ResourceSample candidate : candidates) {
+            if (kind.equals(candidate.kind())) {
+                group.add(candidate);
+            }
+        }
+        group.sort(Comparator
+                .comparingDouble((ResourceSample sample) -> eye.distanceToSqr(
+                        Vec3.atCenterOf(sample.position())))
+                .thenComparing(sample -> sample.position().asLong()));
+        destination.addAll(group.subList(0, Math.min(group.size(), max)));
+        return group.size() > max;
     }
 
     /** 只承认首铁白名单里的原版石料，不扩展到任意方块。 */
@@ -188,8 +199,16 @@ final class AgentOreObservation {
                 || state.is(Blocks.COBBLED_DEEPSLATE);
     }
 
-    private static boolean isVisible(ServerLevel level, Vec3 eye, BlockPos pos) {
-        return visibility(level, eye, pos) == Visibility.VISIBLE;
+    // Try the center first, then one inset point toward each face. Every traversed cell
+    // still has to be loaded and open; no target behind a fully blocking wall is exposed.
+    static boolean isVisibleResource(ServerLevel level, Vec3 eye, BlockPos target) {
+        if (isVisibleTarget(level, eye, target)) return true;
+        Vec3 center = Vec3.atCenterOf(target);
+        for (net.minecraft.core.Direction face : net.minecraft.core.Direction.values()) {
+            Vec3 point = center.add(face.getStepX() * .35D, face.getStepY() * .35D, face.getStepZ() * .35D);
+            if (visibility(level, eye, target, point) == Visibility.VISIBLE) return true;
+        }
+        return false;
     }
 
     /**
@@ -198,14 +217,14 @@ final class AgentOreObservation {
      * 目标格且中间格全部为空气时才返回 true。
      */
     static boolean isVisibleTarget(ServerLevel level, Vec3 eye, BlockPos target) {
-        return visibility(level, eye, target) == Visibility.VISIBLE;
+        return visibility(level, eye, target, Vec3.atCenterOf(target)) == Visibility.VISIBLE;
     }
 
     /**
      * 从眼睛到目标方块中心的保守空气通道。只读取区块自身保存的状态，不调用可能访问
      * 相邻位置的碰撞/形状方法。目标格与起始格不要求为空气，中间格必须全部为空气。
      */
-    private static Visibility visibility(ServerLevel level, Vec3 eye, BlockPos target) {
+    private static Visibility visibility(ServerLevel level, Vec3 eye, BlockPos target, Vec3 point) {
         int x = floor(eye.x);
         int y = floor(eye.y);
         int z = floor(eye.z);
@@ -216,9 +235,9 @@ final class AgentOreObservation {
             return Visibility.VISIBLE;
         }
 
-        double dx = targetX + 0.5D - eye.x;
-        double dy = targetY + 0.5D - eye.y;
-        double dz = targetZ + 0.5D - eye.z;
+        double dx = point.x - eye.x;
+        double dy = point.y - eye.y;
+        double dz = point.z - eye.z;
         int stepX = Double.compare(dx, 0.0D);
         int stepY = Double.compare(dy, 0.0D);
         int stepZ = Double.compare(dz, 0.0D);

@@ -78,9 +78,22 @@ final class AgentResourceAction {
         }
     }
 
+    /**
+     * 单块破坏的完整真实回执。采集与探挖共用同一份破坏/掉落/拾取/耐久代码，
+     * 调用方只决定哪一格可以尝试，不能另写一套到账路径。
+     */
+    record Break(Outcome outcome, int provenItems, int gainedItems, int damageBefore,
+                 int damageAfter, boolean toolBroke, String blockBefore, String blockAfter) {
+    }
+
     /** 旧挖铁入口的兼容包装：仍只接受铁矿，输出字段与语义保持原样。 */
     static String execute(ServerLevel level, EntityMaid maid, AgentGoal goal, BlockPos target) {
         return mineResource(level, maid, goal, target, Kind.IRON_ORE).json();
+    }
+
+    /** 到达后交互入口使用的指定铁矿采集；仍走唯一的破坏/掉落/拾取/耐久实现。 */
+    static Outcome mineIron(ServerLevel level, EntityMaid maid, AgentGoal goal, BlockPos target) {
+        return mineResource(level, maid, goal, target, Kind.IRON_ORE);
     }
 
     /** 后台 gather 入口：自动识别原木/石头/铁矿，再走同一套采集与掉落证明。 */
@@ -93,6 +106,9 @@ final class AgentResourceAction {
      */
     private static Outcome mineResource(ServerLevel level, EntityMaid maid, AgentGoal goal,
                                         BlockPos target, Kind required) {
+        if (AgentNavigationRecovery.routeSupportProtected(goal, level.dimension(), target)) {
+            return Outcome.fail("route_support_protected", goal.id());
+        }
         BlockState original = level.getBlockState(target);
         Kind kind = classify(original);
         if (required != null) {
@@ -108,25 +124,74 @@ final class AgentResourceAction {
             return Outcome.fail("wrong_tool", goal.id());
         }
         // 复核当下快照，而不是复用观察时缓存的位置结论；该检查不加载区块。
-        if (!AgentOreObservation.isVisibleTarget(level, maid.getEyePosition(), target)) {
+        if (!AgentOreObservation.isVisibleResource(level, maid.getEyePosition(), target)) {
             return Outcome.fail("target_not_visible", goal.id());
         }
 
+        return breakAndCollect(level, maid, goal, target, original, tool, "mined",
+                required == null ? kind.id() : null, semantics(kind)).outcome();
+    }
+
+    /**
+     * 唯一的单块真实破坏实现：真实 {@link EntityMaid#destroyBlock(BlockPos, boolean)}、
+     * 真实 {@link Block#getDrops}、一次工具耐久、真实掉落实体与同物品数量对照拾取。
+     * 调用方必须先完成目标类型、工具、可见性与探挖守卫；本方法不扩大允许范围。
+     */
+    static Outcome breakRegisteredBlock(ServerLevel level, EntityMaid maid, AgentGoal goal,
+                                        BlockPos target, BlockState state) {
+        if (state.isAir() || state.getDestroySpeed(level, target) < 0) {
+            return Outcome.fail("target_not_breakable", goal.id());
+        }
+        ItemStack tool = maid.getMainHandItem();
+        if (state.requiresCorrectToolForDrops() && !tool.isCorrectToolForDrops(state)) {
+            var inventory = maid.getAvailableBackpackInv();
+            String toolId = null;
+            for (int slot = 0; inventory != null && slot < inventory.getSlots(); slot++) {
+                ItemStack candidate = inventory.getStackInSlot(slot);
+                if (!candidate.isEmpty() && candidate.isCorrectToolForDrops(state)) {
+                    toolId = BuiltInRegistries.ITEM.getKey(candidate.getItem()).toString();
+                    break;
+                }
+            }
+            if (toolId == null) {
+                return Outcome.fail("correct_tool_required", goal.id());
+            }
+            Outcome equipped = equip(maid, goal, toolId);
+            if (!equipped.ok()) {
+                return equipped;
+            }
+            tool = maid.getMainHandItem();
+            if (!tool.isCorrectToolForDrops(state)) {
+                return Outcome.fail("correct_tool_required", goal.id());
+            }
+        }
+        return breakAndCollect(level, maid, goal, target, state, tool, "broken", null,
+                "one authorized block was broken using the current tool and game drop rules").outcome();
+    }
+
+    static Break breakAndCollect(ServerLevel level, EntityMaid maid, AgentGoal goal,
+                                 BlockPos target, BlockState original, ItemStack tool,
+                                 String status, String resourceId, String semantics) {
         String blockBefore = BuiltInRegistries.BLOCK.getKey(original.getBlock()).toString();
         String toolId = BuiltInRegistries.ITEM.getKey(tool.getItem()).toString();
         int damageBefore = tool.getDamageValue();
         int maxDamage = tool.getMaxDamage();
+        boolean hadTool = !tool.isEmpty();
+        var blockEntity = original.hasBlockEntity() ? level.getBlockEntity(target) : null;
 
         // false 表示由本动作自己处理掉落；该调用自身带有 canDestroyBlock 保护。
         boolean broken = maid.destroyBlock(target, false);
         if (!broken) {
-            return Outcome.fail("destroy_not_permitted", goal.id());
+            return new Break(Outcome.fail("destroy_not_permitted", goal.id()), 0, 0,
+                    damageBefore, damageBefore, false, blockBefore, blockBefore);
         }
 
-        List<ItemStack> drops = Block.getDrops(original, level, target, null, maid, tool);
+        List<ItemStack> drops = Block.getDrops(original, level, target, blockEntity, maid, tool);
         original.spawnAfterBreak(level, target, tool, true);
-        maid.hurtAndBreak(tool, 1);
-        boolean toolBroke = tool.isEmpty();
+        if (hadTool) {
+            maid.hurtAndBreak(tool, 1);
+        }
+        boolean toolBroke = hadTool && tool.isEmpty();
         int damageAfter = toolBroke ? -1 : tool.getDamageValue();
 
         StringBuilder entities = new StringBuilder(256);
@@ -205,7 +270,8 @@ final class AgentResourceAction {
         String blockAfter = BuiltInRegistries.BLOCK.getKey(after.getBlock()).toString();
 
         StringBuilder json = new StringBuilder(768);
-        json.append("{\"ok\":true,\"status\":\"mined\",\"goal_id\":\"")
+        json.append("{\"ok\":true,\"status\":\"").append(AgentGoalJson.escape(status))
+                .append("\",\"goal_id\":\"")
                 .append(AgentGoalJson.escape(goal.id()))
                 .append("\",\"target\":{\"x\":").append(target.getX())
                 .append(",\"y\":").append(target.getY())
@@ -214,8 +280,8 @@ final class AgentResourceAction {
                 .append("\",\"block_after\":\"").append(AgentGoalJson.escape(blockAfter))
                 .append("\",\"broken\":true");
         // 旧 mine 工具的铁矿输出不加新字段，保持既有 id/格式/状态不变。
-        if (required == null) {
-            json.append(",\"resource\":\"").append(kind.id()).append('"');
+        if (resourceId != null) {
+            json.append(",\"resource\":\"").append(AgentGoalJson.escape(resourceId)).append('"');
         }
         json.append(",\"tool\":{\"item\":\"").append(AgentGoalJson.escape(toolId))
                 .append("\",\"damage_before\":").append(damageBefore)
@@ -230,9 +296,10 @@ final class AgentResourceAction {
                 .append(",\"inventory_gain\":").append(gainTotal)
                 .append(",\"proven_items\":").append(provenTotal)
                 .append(",\"entities\":[").append(entities).append("]}")
-                .append(",\"semantics\":\"").append(AgentGoalJson.escape(semantics(kind)))
+                .append(",\"semantics\":\"").append(AgentGoalJson.escape(semantics))
                 .append("\"}");
-        return Outcome.success(json.toString());
+        return new Break(Outcome.success(json.toString()), provenTotal, gainTotal,
+                damageBefore, damageAfter, toolBroke, blockBefore, blockAfter);
     }
 
     private static Kind classify(BlockState state) {
@@ -256,7 +323,7 @@ final class AgentResourceAction {
                 || state.is(Blocks.COBBLED_DEEPSLATE);
     }
 
-    private static boolean toolAllowed(Kind kind, ItemStack tool, BlockState state) {
+    static boolean toolAllowed(Kind kind, ItemStack tool, BlockState state) {
         if (tool.isEmpty()) {
             return false;
         }
