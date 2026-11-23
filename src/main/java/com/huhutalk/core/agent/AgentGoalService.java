@@ -128,7 +128,10 @@ public final class AgentGoalService {
     }
 
     /** 完成一次真实生产动作后的待消费回执，只用于唤醒下一轮规划。 */
-    record ResourceOutcome(String goalId, String actionId, String status, String reason) {
+    record ResourceOutcome(String goalId, String actionId, String status, String reason, BlockPos target) {
+        ResourceOutcome(String goalId, String actionId, String status, String reason) {
+            this(goalId, actionId, status, reason, null);
+        }
     }
 
     /**
@@ -454,6 +457,25 @@ public final class AgentGoalService {
      */
     public static String navigate(HuhuTalkChatCallback callback, String goalId, int x, int y, int z) {
         return runWithActiveSession(callback, () -> navigateLocked(callback, goalId, x, y, z));
+    }
+
+    public static String gatherKnownStone(HuhuTalkChatCallback callback, String goalId, int x, int y, int z) {
+        return runWithActiveSession(callback, () -> {
+            Validation validation = validate(callback);
+            if (!validation.ok()) return AgentGoalJson.error(validation.reason());
+            if (goalId == null || goalId.isBlank()) return AgentGoalJson.error("goal_id_required");
+            PerServer state = existingState(validation.server());
+            if (state == null) return AgentGoalJson.error("no_active_goal");
+            synchronized (state) {
+                AgentGoal goal = state.goals.get(validation.maid().getUUID());
+                if (goal == null) return AgentGoalJson.error("no_active_goal");
+                String binding = goalBindingReason(goal, validation);
+                if (binding != null) return AgentGoalJson.error(binding);
+                ResourceAttempt attempt = reachInteractForGoal(validation.server(), validation.maid().getUUID(),
+                        goalId, "gather_stone", x, y, z, null);
+                return attempt.ok() ? attempt.json() : AgentGoalJson.error(attempt.reason(), goalId);
+            }
+        });
     }
 
     private static String navigateLocked(HuhuTalkChatCallback callback, String goalId, int x, int y, int z) {
@@ -922,6 +944,10 @@ public final class AgentGoalService {
             }
             if (!AgentNavigation.isChunkLoaded(context.level(), target)) {
                 return ResourceAttempt.fail("target_chunk_unloaded");
+            }
+            if (interaction.gatherKind() != null && (AgentSingleBlockOrder.parse(goal.requestText()) != null
+                    || AgentAnimalAction.isMilkGoal(goal.contract()))) {
+                return ResourceAttempt.fail("action_not_authorized_for_goal");
             }
             if (interaction == AgentReachInteract.Interaction.GATHER_STONE
                     && AgentNavigationRecovery.routeSupportProtected(goal, context.level().dimension(), target)) {
@@ -1414,7 +1440,7 @@ public final class AgentGoalService {
         } else if (status != AgentReachInteract.Status.CANCELLED) {
             state.resourceOutcomes.put(action.maidUuid(), new ResourceOutcome(action.goalId(),
                     action.actionId(), status == AgentReachInteract.Status.SUCCEEDED
-                    ? "completed" : "blocked", reason));
+                    ? "completed" : "blocked", reason, action.target()));
         }
     }
 
@@ -2182,10 +2208,11 @@ public final class AgentGoalService {
                 BlockPos target = new BlockPos(decision.x(), decision.y(), decision.z());
                 boolean loaded = context.level().isInWorldBounds(target)
                         && context.level().hasChunkAt(target);
-                boolean isFurnace = loaded
-                        && context.level().getBlockState(target).is(Blocks.FURNACE);
+                boolean visible = loaded && AgentOreObservation.isVisibleTarget(
+                        context.level(), context.maid().getEyePosition(), target);
+                boolean isFurnace = visible && context.level().getBlockState(target).is(Blocks.FURNACE);
                 return repeatedActionRejection(decision, fact.action(), fact.reason(),
-                        fact.target(), loaded, isFurnace, false, false);
+                        fact.target(), visible, isFurnace, false, false);
             }
             if (decision.action() != AgentDecisionLoop.GoalRun.Action.GATHER
                     || decision.resource() != AgentResourceAction.Kind.LOG) {
@@ -2415,6 +2442,15 @@ public final class AgentGoalService {
      * 当前目标是否仍有一个真实导航动作在运行。后台续跑在旧动作终态到达、但新动作仍在跑时
      * 只记录事实并继续等待，不能叠加第二个决策。
      */
+    static boolean hasRunningReachInteraction(MinecraftServer server, UUID maidId, String goalId) {
+        PerServer state = existingState(server);
+        if (state == null) return false;
+        synchronized (state) {
+            AgentReachInteract action = state.reachActions.get(maidId);
+            return action != null && action.running() && action.goalId().equals(goalId);
+        }
+    }
+
     static boolean hasRunningNavigation(MinecraftServer server, UUID maidId, String goalId) {
         if (server == null || maidId == null || goalId == null || !server.isSameThread()) {
             return false;

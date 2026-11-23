@@ -437,7 +437,11 @@ final class AgentReachInteract {
     /** 终态回执附上真实生产动作 JSON；结果仍由现有合成/采集入口生成。 */
     String terminalJson(long now, String resultJson) {
         String base = toJson(now);
+        String targetState = "target_removed".equals(reason) ? "removed"
+                : interactionAttempted ? "confirmed" : "not_reconfirmed";
         return base.substring(0, base.length() - 1)
+                + ",\"target_state\":\"" + targetState + "\""
+                + (status == Status.BLOCKED ? ",\"next_capabilities\":[\"observe\",\"navigate\",\"select_known_target\"]" : "")
                 + ",\"result\":" + (resultJson == null ? "null" : resultJson) + "}";
     }
 

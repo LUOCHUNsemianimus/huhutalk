@@ -98,10 +98,8 @@ final class AgentFirstIngotOptions {
                     json.append(options.get(index).json());
                 }
                 json.append("],\"truncated\":").append(truncated)
-                        .append(",\"semantics\":\"copy exactly one option object as the whole reply; ")
-                        .append("every coordinate, item and recipe id above comes from this round's ")
-                        .append("real backpack, recipe, visibility, reach, guard and place checks; ")
-                        .append("the server revalidates and may reject any action, and never executes ")
+                        .append(",\"semantics\":\"recommended options; supported explicit intents may name independently known targets; ")
+                        .append("the server verifies authorization and execution conditions, and never executes ")
                         .append("one on the model's behalf\"");
             }
             return json.append('}').toString();

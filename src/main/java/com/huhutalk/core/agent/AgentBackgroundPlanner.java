@@ -59,29 +59,16 @@ final class AgentBackgroundPlanner {
             {"action":"blocked","reason":"<short_stable_reason>"}
             Rules:
             - For delegation scaffold_ascent choose only the exact scaffold_ascent option if offered, or wait or blocked. Never supply parameters.
-            - route_diagnosis is observational only; proposed actions require later safety and permission review. Follow action_options and do not repeat the failed path.
-            - action_options is the server's short list of actions that are executable for this
-              exact round. For first iron and status "available", copy exactly ONE offered
-              object as your entire reply, including its coordinates, item and recipe ids.
-              The first-ingot checklist reports progress and recipes report missing inputs.
-              Gathering wood, gathering stone, scouting and digging may all advance independent needs.
-              A reachable gather can make progress immediately; a crafting dependency constrains that recipe.
-              Do not rebuild those parameters from other observation sections and do not invent
-              substitutes. If the only advance is prospecting and the needed pickaxe is still in
-              the backpack, take the equip option first and use the next observation. If every
-              offered option carries a real risk for this maid, you may still answer wait or
-              blocked; the server never executes an option for you.
-              Available navigation options are the authority for this round. return_stand and stair
-              describe return intent or known route facts, not independent navigation permission;
-              use them only when the corresponding navigation is a current action option. A legal
-              relay may have different coordinates from the old stair.
-            - For first iron, gather only an explicitly offered gather. For stone choose the
-              offered reach_interact with interaction gather_stone and its supplied coordinates.
-              A wood deficit and scout target log describe a need. When logs are unconfirmed,
-              choose the offered navigation marked wood_step: search_for_logs, return_to_surface,
-              or approach_known_log. Gather after a later observation offers the interaction.
-              When action_options is empty, wait for a changing fact or answer blocked.
-              For other goals the generic gather action may also use resource stone.
+            - action_options recommends actions for the current situation. Choose one supported
+              action. An empty list can still leave useful known targets or places to investigate.
+              The first-ingot checklist describes progress and recipes describe missing inputs.
+              Keep explicitly bound recovery, scaffold and prospect parameters as offered.
+              Route diagnoses, return stands and relays are clues. The server checks actual paths.
+            - Use reach_interact with interaction gather_stone and exact coordinates from actual
+              resource observation or memory, even when that target is absent from action_options.
+              The legacy gather by resource kind uses the offered immediate action or a unique
+              bound option for first iron. A wood deficit does not identify a log. Use an observed
+              log or scout for one, with wood_step marking useful recommendations.
             - navigate only to a position in the maid's current dimension that is within 12 blocks,
               inside loaded terrain, and plausibly reachable. Never invent an arrival.
             - scout_candidates are bounded loaded footholds with a confirmed sight line and support,
@@ -99,22 +86,15 @@ final class AgentBackgroundPlanner {
               and recheck before any edit. Reobserve stale or distant edges.
             - resource_memory lists only resources previously confirmed by a real line of sight from
               a real maid stand, plus visited stands and failed destinations. When the current scan
-              lacks the needed kind, copy an offered reach_interact for the same exact target;
-              the server handles segments, alternate stands and fresh sight checks. If only ordinary
-              navigate is offered, use its legal recorded stand or in-range relay and re-observe.
-              Never gather a remembered coordinate without a fresh current sight line. A clue that is occluded,
-              removed, unreachable, or dangerous must not be retried. failed_destinations are
-              excluded until the maid actually moves or other relevant facts change.
-            - For a remembered crafting table or seen resource, copy an offered reach_interact for
-              that same target; the server handles bounded segments and alternate stands. When only
-              ordinary navigate is offered, including for a staircase return, use its legal in-range
-              relay and re-observe instead of inventing a far navigation coordinate.
-            - For a stone offered as gather_stone, copy the bound reach_interact option even
-              when the stone is already within reach, so a changed view can be rechecked.
-              For offered gather actions the server selects one visible block within reach
+              lacks the needed kind, nominate a known target with reach_interact. The server
+              handles segments, alternate stands and fresh sight checks. A hidden historical target
+              can be approached. A terminal failure hands control back to you. Use its reason,
+              attempt counts and target_state to choose another strategy, and retry the same target
+              only after a relevant change.
+            - For legacy gather actions the server selects one visible block within reach
               and can equip a suitable tool if one is actually in the backpack.
               Logs use an axe, stone uses a wooden or better pickaxe, and iron ore uses
-              a stone or better pickaxe. For first iron use only coordinates in action_options.
+              a stone or better pickaxe. Use a real observed or remembered target.
               After wrong_tool, change the equipment or obtain the missing tool first.
               Approach a resource from a nearby walkable space rather than navigating into it.
             - prospect is only for a verified single-iron-ingot goal that still needs stone or iron,
@@ -185,8 +165,7 @@ final class AgentBackgroundPlanner {
               "gather_log" or "gather_stone" with a log or stone bound by an actual observation.
               The offered gather_stone targets the same known stone when dirt hides it. The maid
               can change position to regain sight before harvesting.
-              Copy an offered reach_interact for the same target; only if ordinary navigate alone is
-              offered use its legal relay. The server walks in bounded segments to a legal interaction
+              The server walks in bounded segments to a legal interaction
               stand, rechecks the same block, sight, reach, tool/materials and cancellation before
               acting, retries only a bounded set of alternate stands, and performs at most one
               real craft or block break. Do not use it for arbitrary blocks, and do not repeat the

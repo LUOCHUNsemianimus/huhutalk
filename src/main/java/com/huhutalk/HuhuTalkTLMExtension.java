@@ -9,6 +9,7 @@ import com.github.tartaricacid.touhoulittlemaid.entity.task.TaskManager;
 import com.github.tartaricacid.touhoulittlemaid.item.bauble.BaubleManager;
 import com.huhutalk.client.render.PhoneInHandLayer;
 import com.huhutalk.core.agent.AgentGoalBeginTool;
+import com.huhutalk.core.agent.AgentGatherStoneTool;
 import com.huhutalk.core.agent.AgentAutonomousWork;
 import com.huhutalk.core.agent.TaskAutonomousWork;
 import net.neoforged.neoforge.common.NeoForge;
@@ -82,6 +83,7 @@ public class HuhuTalkTLMExtension implements ILittleMaid {
         // 近距开采：只在匹配当前目标、无活动导航且主手镐适配时破坏一个铁矿，
         // 并用真实掉落实体与库存净增共同返回拾取证据。
         register.register(new AgentMineTool());
+        register.register(new AgentGatherStoneTool());
     }
 
     /**

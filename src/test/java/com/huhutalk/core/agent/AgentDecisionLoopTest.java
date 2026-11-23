@@ -1,5 +1,7 @@
 package com.huhutalk.core.agent;
 
+import net.minecraft.core.BlockPos;
+
 import org.junit.Test;
 
 import java.util.ArrayList;
@@ -248,32 +250,21 @@ public class AgentDecisionLoopTest {
     }
 
     @Test
-    public void firstIronLocallyRechecksAnEmptyMenuWithoutSpendingBudget() {
+    public void emptyRecommendationMenuStillAllowsAnExplicitKnownTargetIntent() {
         var run = new AgentDecisionLoop.GoalRun(MAID_A, "first-iron", 0,
                 AgentFirstIngotBudget.Progress.fresh(), true);
-        String empty = "{\"action_options\":{\"status\":\"empty\",\"reason\":\"no_executable_action\",\"options\":[]}}";
-        String available = "{\"action_options\":{\"status\":\"available\",\"options\":[]}}";
-        assertFalse(run.hasActionableMenu(empty, 0));
-        assertFalse(run.canRequestPlan(1, false));
-        assertEquals(0, run.planningBudget().used());
-        assertTrue(run.canRequestPlan(AgentDecisionLoop.RETRY_DELAY_TICKS, false));
-        assertTrue(run.hasActionableMenu(available, AgentDecisionLoop.RETRY_DELAY_TICKS));
-        assertEquals("action_options_recovered", run.statusReason());
-        assertTrue(run.beginPlan(AgentDecisionLoop.RETRY_DELAY_TICKS) > 0);
-        assertEquals(1, run.planningBudget().used());
-    }
-
-    @Test
-    public void persistentlyEmptyFirstIronMenuStopsWithoutRequestingAModelDecision() {
-        var run = new AgentDecisionLoop.GoalRun(MAID_A, "first-iron", 0,
-                AgentFirstIngotBudget.Progress.fresh(), true);
-        String empty = "{\"action_options\":{\"status\":\"empty\",\"reason\":\"no_executable_action\",\"options\":[]}}";
-        assertFalse(run.hasActionableMenu(empty, 0));
-        assertFalse(run.hasActionableMenu(empty, AgentDecisionLoop.WAIT_TICKS));
-        assertEquals("no_executable_action", run.statusReason());
-        assertFalse(run.canRequestPlan(AgentDecisionLoop.WAIT_TICKS + 1, false));
-        assertEquals(0, run.planningBudget().used());
-        assertTrue(run(MAID_A, "ordinary", 0).hasActionableMenu(empty, 0));
+        long token = run.beginPlan(0);
+        run.captureScoutOptions(token, "{\"action_options\":{\"status\":\"empty\",\"options\":[]}}");
+        var decision = AgentBackgroundPlanner.parseDecision(
+                "{\"action\":\"reach_interact\",\"interaction\":\"gather_stone\",\"x\":2,\"y\":64,\"z\":0}");
+        run.onDecision(token, decision, 0, (id, request) -> {
+            assertEquals("gather_stone", request.interaction());
+            assertEquals(Integer.valueOf(2), request.x());
+            return new AgentDecisionLoop.GoalRun.ExecResult(true, "accepted");
+        }, false);
+        run.onResourceOutcome(new AgentGoalService.ResourceOutcome("first-iron", "intent-1",
+                "blocked", "segment_limit", new BlockPos(2, 64, 0)), 20);
+        assertTrue(run.canRequestPlan(20 + AgentDecisionLoop.RETRY_DELAY_TICKS, false));
     }
 
     private static AgentDecisionLoop.GoalRun run(UUID maidId, String goalId, long created) {

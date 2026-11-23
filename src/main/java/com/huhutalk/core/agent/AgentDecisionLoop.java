@@ -140,19 +140,17 @@ public final class AgentDecisionLoop {
         } else {
             run.onNavigationIdle(now);
         }
-        if (!run.canRequestPlan(now, navigationRunning || isBusy(context) || needsLanding(run, context.maid()))) {
+        if (!run.canRequestPlan(now, navigationRunning || isBusy(context) || needsLanding(run, context.maid())
+                || AgentGoalService.hasRunningReachInteraction(server, run.maidId, run.goalId))) {
             return;
         }
-        if (AgentGoalService.maybeStartFirstIngotCave(server, run.maidId, run.goalId)) {
+        if (!run.interactionHandoff && AgentGoalService.maybeStartFirstIngotCave(server, run.maidId, run.goalId)) {
             return;
         }
         java.util.Optional<AgentGoalService.PlanningSnapshot> snapshot =
                 AgentGoalService.captureForPlanning(server, run.maidId, run.goalId);
         if (snapshot.isEmpty()) {
             run.cancel("goal_invalidated");
-            return;
-        }
-        if (!run.hasActionableMenu(snapshot.get().observationJson(), now)) {
             return;
         }
         String prior = run.statusReason();
@@ -223,7 +221,8 @@ public final class AgentDecisionLoop {
             run.onNavigationOutcome(outcome, now, navigationRunning);
             return;
         }
-        boolean busy = navigationRunning || isBusy(context) || needsLanding(run, context.maid());
+        boolean busy = navigationRunning || isBusy(context) || needsLanding(run, context.maid())
+                || AgentGoalService.hasRunningReachInteraction(server, maidId, goalId);
         // 只有外部/原生导航在占用：本次决策不执行、不记真实动作失败，进入有界的
         // 等待；空闲后按同一目标与代次重新规划。晚到的旧决策由代次校验丢弃。
         if (!busy && AgentGoalService.externalNavigationBusy(server, maidId, goalId)) {
@@ -620,7 +619,7 @@ public final class AgentDecisionLoop {
         private long requestStartTick = -1L;
         private long retryAtTick;
         private long waitUntilTick;
-        private long emptyMenuSince = -1L;
+        private boolean interactionHandoff;
         private boolean navigationContended;
         private String statusReason = "registered";
         private int sameFailureCount;
@@ -679,27 +678,6 @@ public final class AgentDecisionLoop {
             return true;
         }
 
-        /** Recheck a temporarily empty first-iron menu locally before spending a planning turn. */
-        boolean hasActionableMenu(String observationJson, long now) {
-            if (!firstIron) return true;
-            JsonObject options = JsonParser.parseString(observationJson).getAsJsonObject()
-                    .getAsJsonObject("action_options");
-            if (options == null || !"empty".equals(options.get("status").getAsString())) {
-                if (emptyMenuSince >= 0L) statusReason = "action_options_recovered";
-                emptyMenuSince = -1L;
-                return true;
-            }
-            if (emptyMenuSince < 0L) emptyMenuSince = now;
-            if (now - emptyMenuSince >= WAIT_TICKS) {
-                phase = Phase.BLOCKED;
-                statusReason = options.get("reason").getAsString();
-            } else {
-                retryAtTick = now + RETRY_DELAY_TICKS;
-                statusReason = "rechecking_empty_action_options";
-            }
-            return false;
-        }
-
         /** 生成一次请求代次；非等待首轮状态返回 -1，确保同一目标只有一个在途决策。 */
         long beginPlan(long now) {
             if (phase != Phase.AWAITING_FIRST) {
@@ -711,6 +689,7 @@ public final class AgentDecisionLoop {
                 return -1L;
             }
             phase = Phase.PLANNING;
+            interactionHandoff = false;
             planningBudget = planningBudget.reserve();
             activeRequestId = ++nextRequestId;
             scoutRequestId = activeRequestId;
@@ -1348,8 +1327,9 @@ public final class AgentDecisionLoop {
                 cancel("goal_expired");
                 return;
             }
+            interactionHandoff = outcome.target() != null;
             if ("blocked".equals(outcome.status())) {
-                fail("resource_terminal:" + normalize(outcome.reason()), now);
+                fail("resource_terminal:" + normalize(outcome.reason()), outcome.target(), now);
                 return;
             }
             resetProgressBudget(now, "resource_terminal:" + normalize(outcome.status())

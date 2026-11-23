@@ -84,15 +84,15 @@ final class AgentFurnaceAction {
         if (wanted == null || wantedFuel == null) {
             return Start.fail("invalid_item_id", goal.id());
         }
+        if (!AgentOreObservation.isVisibleTarget(level, maid.getEyePosition(), target)) {
+            return Start.fail("target_not_visible", goal.id());
+        }
         BlockState state = level.getBlockState(target);
         if (!state.is(Blocks.FURNACE)) {
             return Start.fail("not_a_furnace", goal.id());
         }
         if (!(level.getBlockEntity(target) instanceof AbstractFurnaceBlockEntity furnace)) {
             return Start.fail("not_a_furnace", goal.id());
-        }
-        if (!AgentOreObservation.isVisibleTarget(level, maid.getEyePosition(), target)) {
-            return Start.fail("target_not_visible", goal.id());
         }
         for (int slot = INPUT_SLOT; slot <= OUTPUT_SLOT; slot++) {
             if (!furnace.getItem(slot).isEmpty()) {

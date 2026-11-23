@@ -109,6 +109,9 @@ final class AgentResourceAction {
         if (AgentNavigationRecovery.routeSupportProtected(goal, level.dimension(), target)) {
             return Outcome.fail("route_support_protected", goal.id());
         }
+        if (!AgentOreObservation.isVisibleResource(level, maid.getEyePosition(), target)) {
+            return Outcome.fail("target_not_visible", goal.id());
+        }
         BlockState original = level.getBlockState(target);
         Kind kind = classify(original);
         if (required != null) {
@@ -123,11 +126,6 @@ final class AgentResourceAction {
         if (!toolAllowed(kind, tool, original)) {
             return Outcome.fail("wrong_tool", goal.id());
         }
-        // 复核当下快照，而不是复用观察时缓存的位置结论；该检查不加载区块。
-        if (!AgentOreObservation.isVisibleResource(level, maid.getEyePosition(), target)) {
-            return Outcome.fail("target_not_visible", goal.id());
-        }
-
         return breakAndCollect(level, maid, goal, target, original, tool, "mined",
                 required == null ? kind.id() : null, semantics(kind)).outcome();
     }
