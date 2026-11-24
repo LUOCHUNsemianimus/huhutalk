@@ -32,6 +32,7 @@ public final class MaidMouthRenderer {
             ThreadLocal.withInitial(ArrayDeque::new);
 
     /** 视频 pass 中按模型调整嘴叶本地 Z，避免部分几何仍埋在脸部。 */
+    private static final String WINE_FOX = "geckolib:winefox";
     private static final String WINE_FOX_SAINT = "geckolib:winefox_saint";
     private static final String WINE_FOX_MINI = "geckolib:winefox_mini";
     private static final String WINE_FOX_MATURED = "geckolib:winefox_matured";
@@ -72,6 +73,31 @@ public final class MaidMouthRenderer {
             return;
         }
         String modelId = VideoCallView.isMaidCamera(maid) ? maid.getModelId() : null;
+        frame.applyCubesForModel(mouthBones(modelId, model), pose.get(), modelId);
+    }
+
+    /**
+     * 显式动作的嘴型入口：只在同一 render scope 内使用。哈欠调用方须确认没有
+     * 口型播放源；wink 仅在短标志帧选择笑嘴。模型没有登记任何可识别嘴叶时返回 false，调用方据此保守回退，
+     * 不写口部骨骼，也不退到通用别名。
+     */
+    public static boolean applyModelMouth(EntityMaid maid, AnimatedGeoModel model,
+                                          MouthPose desired) {
+        MouthPoseSelector.Frame frame = currentFrame();
+        if (frame == null || maid == null || model == null || desired == null) {
+            return false;
+        }
+        String modelId = VideoCallView.isMaidCamera(maid) ? maid.getModelId() : null;
+        Map<String, MouthPoseSelector.BoneVisibility> bones = mouthBones(modelId, model);
+        if (MouthPoseSelector.selectForModel(bones, desired, modelId) == null) {
+            return false;
+        }
+        frame.applyCubesForModel(bones, desired, modelId);
+        return true;
+    }
+
+    private static Map<String, MouthPoseSelector.BoneVisibility> mouthBones(
+            String modelId, AnimatedGeoModel model) {
         Map<String, MouthPoseSelector.BoneVisibility> bones = new HashMap<>();
         for (Map.Entry<String, AnimatedGeoBone> entry : model.bones().entrySet()) {
             if (MouthPoseSelector.isMouthBone(entry.getKey())
@@ -80,7 +106,7 @@ public final class MaidMouthRenderer {
                 bones.put(entry.getKey(), new GeckoBone(entry.getValue()));
             }
         }
-        frame.applyCubesForModel(bones, pose.get(), modelId);
+        return bones;
     }
 
     /**
@@ -131,7 +157,7 @@ public final class MaidMouthRenderer {
                 default -> null;
             };
         }
-        if (WINE_FOX_SAINT.equals(modelId)) {
+        if (WINE_FOX.equals(modelId) || WINE_FOX_SAINT.equals(modelId)) {
             return switch (boneName) {
                 case "weixiao", "xiao", "jingya" -> -0.95F;
                 default -> null;

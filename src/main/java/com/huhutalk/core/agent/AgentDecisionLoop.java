@@ -100,11 +100,18 @@ public final class AgentDecisionLoop {
             runs = new ArrayList<>(state.runs.values());
         }
         for (GoalRun run : runs) {
-            tickRun(server, state, run);
+            tickRun(server, state, run, AgentBackgroundPlanner.DEFAULT_TRANSPORT);
         }
     }
 
-    private static void tickRun(MinecraftServer server, PerServer state, GoalRun run) {
+    static void tickGoal(MinecraftServer server, UUID maidId, String goalId, AgentBackgroundPlanner.Transport transport) {
+        if (server == null || !server.isSameThread() || transport == null) return;
+        GoalRun run = findRun(server, maidId, goalId);
+        if (run != null) tickRun(server, state(server), run, transport);
+    }
+
+    private static void tickRun(MinecraftServer server, PerServer state, GoalRun run,
+                                AgentBackgroundPlanner.Transport transport) {
         java.util.Optional<AgentGoalService.BackgroundContext> maybe =
                 AgentGoalService.backgroundContext(server, run.maidId, run.goalId);
         if (maybe.isEmpty()) {
@@ -162,7 +169,7 @@ public final class AgentDecisionLoop {
         // 请求计数在真正发网络请求前先落入目标存档；正常回读不会重置同一目标用量。
         AgentGoalService.persistPlanningBudget(server, run.maidId, run.goalId,
                 run.planningBudget());
-        AgentBackgroundPlanner.request(server, snapshot.get(), requestId, prior);
+        AgentBackgroundPlanner.request(server, snapshot.get(), requestId, prior, transport);
     }
 
     private static boolean needsLanding(GoalRun run, EntityMaid maid) {
@@ -254,6 +261,10 @@ public final class AgentDecisionLoop {
                     boolean accepted = result.has("ok") && result.get("ok").getAsBoolean();
                     return new GoalRun.ExecResult(accepted, accepted ? "scaffold_accepted" :
                             (result.has("reason") ? result.get("reason").getAsString() : "scaffold_rejected"));
+                }
+                case RETURN_TO_OWNER -> {
+                    AgentGoalService.NavigationAttempt attempt = AgentGoalService.returnToOwnerForGoal(server, maidId, id);
+                    return new GoalRun.ExecResult(attempt.ok(), attempt.reason(), attempt.actionId());
                 }
                 case NAVIGATE -> {
                     AgentGoalService.NavigationAttempt attempt = AgentGoalService.navigateForGoal(
@@ -498,6 +509,7 @@ public final class AgentDecisionLoop {
 
         enum Action {
             NAVIGATE,
+            RETURN_TO_OWNER,
             SCAFFOLD_ASCENT,
             RECOVER_NAVIGATION,
             GATHER,
@@ -1033,6 +1045,14 @@ public final class AgentDecisionLoop {
                     } else {
                         fail("scaffold:" + normalize(result == null ? "no_result" : result.reason()), now);
                     }
+                }
+                case RETURN_TO_OWNER -> {
+                    ExecResult result = executor.execute(goalId, decision);
+                    if (result != null && result.accepted() && result.actionId() != null && !result.actionId().isBlank()) {
+                        phase = Phase.WAITING;
+                        waitUntilTick = now + AgentNavigation.TIMEOUT_TICKS + 40L;
+                        statusReason = "navigation_accepted";
+                    } else fail("return_to_owner:" + normalize(result == null ? "no_result" : result.reason()), now);
                 }
                 case NAVIGATE -> {
                     if (decision.x() == null || decision.y() == null || decision.z() == null) {

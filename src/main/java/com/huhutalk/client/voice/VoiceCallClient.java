@@ -1,6 +1,7 @@
 package com.huhutalk.client.voice;
 
 import com.huhutalk.HuhuTalk;
+import com.huhutalk.client.render.MaidCallExpression;
 import com.huhutalk.common.voice.VoiceCallCanceledDials;
 import com.huhutalk.common.voice.VoiceCallClientState;
 import com.huhutalk.common.voice.VoiceCallProtocol;
@@ -124,6 +125,8 @@ public final class VoiceCallClient {
 
         SPEECH.cancel();
         AUDIO.reset();
+        // 新通话不复用上一次通话已消费的动作 cue 身份。
+        MaidCallExpression.resetGestureState();
         VoiceAudioFocus.release();
         STATE.reset();
         TRANSCRIPTS.clear();
@@ -190,15 +193,33 @@ public final class VoiceCallClient {
      * null，迟到旧包不会复活。
      */
     public static synchronized VoiceExpression.Visual currentExpression() {
-        if (STATE.status() != VoiceCallClientState.Status.ACTIVE
-                || STATE.phase() != VoiceCallState.Phase.SPEAKING) {
-            return null;
-        }
-        if (AUDIO.turn() != STATE.turn() || AUDIO.part() != STATE.part()
-                || !Objects.equals(AUDIO.maidId(), STATE.maidId())) {
+        if (!isPlayingState()) {
             return null;
         }
         return AUDIO.currentExpression();
+    }
+
+    /**
+     * 当前实际播放片段的稳定身份：通话 callId + turn + part。
+     *
+     * <p>与 {@link #currentExpression()} 使用同一组已校验字段，但不依赖本片段是否带表情；
+     * 渲染层用它区分“同一 cue 的多帧采样”和“后续 cue”。返回 null 表示此刻没有与通话
+     * 状态一致的实际播放片段。</p>
+     */
+    public static synchronized String currentPlaybackCueId() {
+        if (!isPlayingState() || STATE.callId() == null) {
+            return null;
+        }
+        return STATE.callId() + "#" + STATE.turn() + "#" + STATE.part();
+    }
+
+    private static boolean isPlayingState() {
+        if (STATE.status() != VoiceCallClientState.Status.ACTIVE
+                || STATE.phase() != VoiceCallState.Phase.SPEAKING) {
+            return false;
+        }
+        return AUDIO.turn() == STATE.turn() && AUDIO.part() == STATE.part()
+                && Objects.equals(AUDIO.maidId(), STATE.maidId());
     }
 
     public static synchronized long elapsedMillis() {
@@ -294,6 +315,8 @@ public final class VoiceCallClient {
                 STATE.maidId(), STATE.turn()));
         SPEECH.cancel();
         AUDIO.reset();
+        // 主动打断立即停止正在播放/待播的手势，不等待下一次渲染帧。
+        MaidCallExpression.resetGestureState();
         waitingForState = true;
         substatus = Substatus.WAITING_STATE;
     }
@@ -416,6 +439,7 @@ public final class VoiceCallClient {
         CANCELED_DIALS.clear();
         SPEECH.cancel();
         AUDIO.reset();
+        MaidCallExpression.resetGestureState();
         VoiceAudioFocus.release();
         STATE.reset();
         TRANSCRIPTS.clear();
@@ -525,6 +549,7 @@ public final class VoiceCallClient {
             // 可能是 turn 超时（随后 STATE）或心跳断开：短暂等待 STATE，期间不采集。
             SPEECH.cancel();
             AUDIO.reset();
+            MaidCallExpression.resetGestureState();
             waitingForState = true;
             timeoutWaitDeadlineNanos = effectiveNow() + millis(TIMEOUT_STATE_WAIT_MILLIS);
             substatus = Substatus.WAITING_STATE;
@@ -534,6 +559,7 @@ public final class VoiceCallClient {
         if (isRecoverable(code)) {
             SPEECH.cancel();
             AUDIO.reset();
+            MaidCallExpression.resetGestureState();
             waitingForState = true;
             substatus = Substatus.WAITING_STATE;
             errorKey = key(code);
@@ -663,6 +689,8 @@ public final class VoiceCallClient {
         }
         SPEECH.cancel();
         AUDIO.reset();
+        // 显式手势是渲染层短寿命状态；挂断/断线/错误结束时立即清掉，不等下一帧。
+        MaidCallExpression.resetGestureState();
         VoiceAudioFocus.release();
         endedAtNanos = System.nanoTime();
         STATE.reset();

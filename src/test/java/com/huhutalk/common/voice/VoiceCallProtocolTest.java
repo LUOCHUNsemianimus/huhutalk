@@ -116,6 +116,41 @@ public class VoiceCallProtocolTest {
     }
 
     @Test
+    public void gestureExpressionRoundTripsOnSpeakingStateWithRef() {
+        VoiceMessageRef ref = new VoiceMessageRef("call-1-1-0",
+                "b".repeat(64), 4, 1000L, CALL);
+        for (VoiceExpression.Visual gesture : new VoiceExpression.Visual[] {
+                VoiceExpression.Visual.NOD, VoiceExpression.Visual.SHAKE,
+                VoiceExpression.Visual.WAVE, VoiceExpression.Visual.SHRUG,
+                VoiceExpression.Visual.POINT, VoiceExpression.Visual.YAWN,
+                VoiceExpression.Visual.SQUINT_LEAN, VoiceExpression.Visual.WINK, VoiceExpression.Visual.KISS}) {
+            VoiceCallProtocol.Response state = VoiceCallProtocol.Response.state(
+                    NONCE, CALL, MAID, VoiceCallState.Phase.SPEAKING, false, 1, 0,
+                    null, ref, gesture);
+            VoiceCallProtocol.Response decoded =
+                    VoiceCallProtocol.Response.decodeJson(state.toJson(), null);
+            assertEquals(gesture, decoded.expression());
+            assertEquals(VoiceCallState.Phase.SPEAKING, decoded.phase());
+        }
+
+        // 手势 ID 仍占用同一个 wire 字符串通道；未知值按无表情回退，不改变旧包。
+        VoiceCallProtocol.Response unknown = VoiceCallProtocol.Response.state(
+                NONCE, CALL, MAID, VoiceCallState.Phase.SPEAKING, false, 1, 0,
+                null, ref);
+        JsonObject json = JsonParser.parseString(unknown.toJson()).getAsJsonObject();
+        json.addProperty("expression", "future_gesture");
+        VoiceCallProtocol.Response decodedUnknown =
+                VoiceCallProtocol.Response.decodeJson(json.toString(), null);
+        assertNull(decodedUnknown.expression());
+
+        // 非 SPEAKING 状态仍不得携带任何表情/手势。
+        assertThrows(VoiceException.class,
+                () -> VoiceCallProtocol.Response.state(NONCE, CALL, MAID,
+                        VoiceCallState.Phase.LISTENING, false, 1, 0, null, null,
+                        VoiceExpression.Visual.WAVE));
+    }
+
+    @Test
     public void errorCarriesOnlyFixedCodeAndNoText() {
         VoiceCallProtocol.Response error = VoiceCallProtocol.Response.error(
                 NONCE, CALL, MAID, VoiceCallProtocol.ErrorCode.STALE_TURN);

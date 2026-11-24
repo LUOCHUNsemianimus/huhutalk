@@ -47,9 +47,139 @@ final class AgentNavigation {
     private final UUID maidUuid;
     private final ResourceKey<Level> dimension;
     private final BlockPos target;
+    private BlockPos ownerFeet;
+    void bindOwnerFeet(BlockPos feet) { ownerFeet = feet.immutable(); }
+    BlockPos ownerFeet() { return ownerFeet; }
     private final long startGameTime;
     private final boolean exactStand;
     private Path path;
+    private AgentNativePathBinding nativeBinding;
+    private String nativePathChange;
+    AgentNativePathBinding nativeBinding() { return nativeBinding; }
+    void bindNativePath(AgentNativePathBinding binding) { nativeBinding = binding; }
+    void recordNativePathChange(NativePathObservation.Evidence<Path> evidence, BlockPos feet) {
+        nativePathChange = "{\"source\":\"" + evidence.source().name().toLowerCase(Locale.ROOT)
+                + "\",\"feet\":" + positionJson(feet) + ",\"tick\":" + evidence.tick()
+                + ",\"result_empty\":" + (evidence.newPath() == null) + "}";
+    }
+    private PathNavigation fallNavigation;
+    private Object fallMoveControl;
+    private long fallWrites, fallStart = -1, fallDescent = -1, fallContact = -1;
+    private net.minecraft.world.phys.Vec3 fallPosition;
+    private BlockPos fallColumn;
+    boolean observingFall() { return fallStart >= 0; }
+    void beginFall(EntityMaid maid, PathNavigation navigation, long writes, long now) {
+        fallNavigation = navigation; fallMoveControl = maid.getMoveControl(); fallWrites = writes;
+        fallStart = now; fallPosition = maid.position(); fallColumn = maid.blockPosition().immutable();
+    }
+    boolean fallControlMatches(EntityMaid maid, PathNavigation navigation, long writes) {
+        return navigation == fallNavigation && maid.getMoveControl() == fallMoveControl && writes == fallWrites
+                && maid.blockPosition().getX() == fallColumn.getX() && maid.blockPosition().getZ() == fallColumn.getZ();
+    }
+    long fallStart() { return fallStart; }
+    boolean fallDescended() { return fallDescent >= 0; }
+    void recordFallDescent(long now) { fallDescent = now; }
+    void recordFallContact(long now) { fallContact = now; }
+    double fallY() { return fallPosition.y; }
+    private int nativeRecoveryAttempts;
+    private long nativeRecoveryTime = -1;
+    private BlockPos nativeRecoveryFeet;
+    private String nativeRecoveryResult;
+    private boolean nativeRecoveryTargetSafe;
+    AgentSurfaceSwim.Retry nativeRetryState(long now) {
+        return surfaceSwim ? surfaceRetryState(now)
+                : AgentSurfaceSwim.retryState(nativeRecoveryAttempts, nativeRecoveryTime, now);
+    }
+    void nativeRecoveryAttempt(long now, BlockPos feet, boolean targetSafe) {
+        nativeRecoveryAttempts++;
+        nativeRecoveryTime = now;
+        nativeRecoveryFeet = feet.immutable();
+        nativeRecoveryTargetSafe = targetSafe;
+        if (surfaceSwim) surfaceAttempt(now, feet);
+    }
+    boolean hasNativeRecovery() { return nativeRecoveryResult != null; }
+    void nativeRecoveryResult(String result, boolean targetSafe) {
+        nativeRecoveryResult = result;
+        nativeRecoveryTargetSafe = targetSafe;
+    }
+    private boolean surfaceSwim;
+    private boolean fluidEgress;
+    private net.neoforged.neoforge.fluids.FluidType egressFluid;
+    private BlockPos egressStart;
+    void useFluidEgress(BlockPos start, net.neoforged.neoforge.fluids.FluidType fluid) {
+        fluidEgress = true; egressStart = start.immutable(); egressFluid = fluid;
+    }
+    boolean fluidEgress() { return fluidEgress; }
+    BlockPos egressStart() { return egressStart; }
+    net.neoforged.neoforge.fluids.FluidType egressFluid() { return egressFluid; }
+    private BlockPos surfaceSegmentExit;
+    private BlockPos surfaceSelectedExit;
+    private boolean surfaceDryContinuation;
+    private String surfaceRouteFailure;
+    BlockPos surfaceSegmentTarget() { return surfaceSegmentExit == null ? target : surfaceSegmentExit; }
+    boolean surfaceDryContinuation() { return surfaceDryContinuation; }
+    void surfaceExit(BlockPos exit) { surfaceSegmentExit = exit.immutable(); surfaceSelectedExit = exit.immutable(); }
+    void surfaceContinueDry() { surfaceSegmentExit = null; surfaceDryContinuation = true; }
+    void surfaceRouteFailure(String failure) { surfaceRouteFailure = failure; }
+    private BlockPos surfaceTerminalFeet;
+    private boolean surfaceTerminalWater;
+    private boolean surfaceTerminalGround;
+    private int surfaceAttempts;
+    private boolean surfaceDriftConfirmed;
+    private long surfaceAttemptTime = -1, surfaceSampleTime = -1;
+    private BlockPos surfaceAttemptFeet;
+    private Path surfaceSamplePath;
+    private net.minecraft.world.phys.Vec3 surfaceFlow = net.minecraft.world.phys.Vec3.ZERO;
+    private long surfaceFlowTime = -1;
+    net.minecraft.world.phys.Vec3 surfaceFlow(Path path, long now) {
+        return path == surfaceSamplePath && now >= surfaceFlowTime && now - surfaceFlowTime <= 20
+                ? surfaceFlow : net.minecraft.world.phys.Vec3.ZERO;
+    }
+    private double surfaceX, surfaceZ;
+    private int surfaceProgress;
+    AgentSurfaceSwim.Retry surfaceRetryState(long now) { return AgentSurfaceSwim.retryState(surfaceAttempts, surfaceAttemptTime, now); }
+    boolean surfaceDriftConfirmed() { return surfaceDriftConfirmed; }
+    void surfaceAttempt(long now, BlockPos feet) {
+        surfaceAttempts++; surfaceAttemptTime = now; surfaceAttemptFeet = feet.immutable();
+        surfaceSampleTime = -1; surfaceDriftConfirmed = false; surfaceFlowTime = -1;
+    }
+    boolean surfaceDrift(EntityMaid maid, Path current, long now, net.minecraft.world.phys.Vec3 flow) {
+        if (current != surfaceSamplePath || surfaceSampleTime < 0 || now < surfaceSampleTime) {
+            surfaceSamplePath = current; surfaceSampleTime = now; surfaceFlowTime = -1; surfaceX = maid.getX();
+            surfaceZ = maid.getZ(); surfaceProgress = current.getNextNodeIndex(); return false;
+        }
+        if (flow.x * flow.x + flow.z * flow.z >= 0.000001D) { surfaceFlow = flow; surfaceFlowTime = now; }
+        if (now - surfaceSampleTime < 10) return surfaceDriftConfirmed;
+        int index = Math.min(current.getNextNodeIndex(), current.getNodeCount() - 1);
+        if (index < 0) return false;
+        var next = current.getNode(index);
+        var previous = current.getNode(Math.max(0, index - 1));
+        double rx = next.x - previous.x, rz = next.z - previous.z;
+        double nx = maid.getX() - (next.x + 0.5D), nz = maid.getZ() - (next.z + 0.5D);
+        double dx = maid.getX() - surfaceX, dz = maid.getZ() - surfaceZ;
+        boolean drift = AgentSurfaceSwim.drift(flow.x, flow.z, dx,
+                dz, rx, rz, nx * nx + nz * nz, current.getNextNodeIndex() - surfaceProgress);
+        surfaceSampleTime = now; surfaceX = maid.getX(); surfaceZ = maid.getZ();
+        surfaceProgress = current.getNextNodeIndex();
+        surfaceDriftConfirmed |= drift;
+        return surfaceDriftConfirmed;
+    }
+    private final Handoff handoff = new Handoff();
+    static final class Handoff {
+        private Object navigation, path, oldNavigation, oldPath;
+        private long time = -1, writes, oldWrites;
+        void record(Object oldNavigation, Object oldPath, long oldWrites, Object navigation, Object path, long writes, long now) {
+            this.oldNavigation = oldNavigation; this.oldPath = oldPath; this.oldWrites = oldWrites;
+            this.navigation = navigation; this.path = path; this.writes = writes; this.time = now;
+        }
+        boolean consume(Object oldNavigation, Object oldActual, long oldWrites, Object navigation, Object actual, long writes, long now) {
+            boolean matches = this.oldNavigation == oldNavigation && oldPath != null && oldActual == null
+                    && oldWrites == this.oldWrites + 1 && this.navigation == navigation && path != null && path == actual
+                    && writes == this.writes && now >= time && now - time <= 1;
+            this.navigation = null; path = null; this.oldNavigation = null; oldPath = null; time = -1;
+            return matches;
+        }
+    }
     private boolean drySurface;
     private Path previouslyCheckedSurfacePath;
     private boolean viaWalkTarget;
@@ -290,13 +420,47 @@ final class AgentNavigation {
         return startGameTime;
     }
 
+    static boolean currentGeneration(Object action, Object current, String actionGoal, String currentGoal) {
+        return action != null && action == current && actionGoal != null && actionGoal.equals(currentGoal);
+    }
+
+    void useSurfaceSwim() { surfaceSwim = true; }
+    boolean surfaceSwim() { return surfaceSwim; }
+    void captureSurfaceTerminal(EntityMaid maid) {
+        if (surfaceSwim && maid != null) {
+            surfaceTerminalFeet = maid.blockPosition().immutable();
+            surfaceTerminalWater = maid.isInWater();
+            surfaceTerminalGround = maid.onGround();
+        }
+    }
+    void recordHandoff(PathNavigation oldNavigation, Path oldPath, long oldWrites,
+                       PathNavigation navigation, Path nextPath, long writes, long now) {
+        handoff.record(oldNavigation, oldPath, oldWrites, navigation, nextPath, writes, now);
+    }
+    boolean consumeHandoff(EntityMaid maid, ServerLevel level, PathNavigation navigation, long now) {
+        AgentNativePathBinding old = nativeBinding;
+        var previous = old == null ? null : AgentNativePathBinding.before(old.navigation());
+        var current = AgentNativePathBinding.before(navigation);
+        boolean matches = old != null && old.maid() == maid && old.level() == level && old.path() == path
+                && previous != null && current != null
+                && handoff.consume(old.navigation(), previous.path(), previous.writes(), navigation, current.path(), current.writes(), now);
+        if (matches) {
+            path = current.path();
+            nativeBinding = new AgentNativePathBinding(maid, level, navigation, path, current.writes());
+        }
+        return matches;
+    }
+    static boolean landed(boolean onGround, boolean inWater, BlockPos feet, BlockPos target, boolean usable) {
+        return onGround && !inWater && target.equals(feet) && usable;
+    }
+
     void requireDrySurfacePath() {
         drySurface = true;
     }
 
     boolean unsafeSurfacePath(ServerLevel level, Path candidate) {
         if (!drySurface || candidate == null || candidate.isDone()) return false;
-        if (!AgentScoutObservation.isSafeLandedStand(level, candidate.getNextNode().asBlockPos())) return true;
+        if (!AgentScoutObservation.isUsableStand(level, candidate.getNextNode().asBlockPos())) return true;
         if (previouslyCheckedSurfacePath != candidate) {
             if (!AgentScoutRoutes.safeSurfacePath(level, candidate)) return true;
             previouslyCheckedSurfacePath = candidate;
@@ -323,6 +487,7 @@ final class AgentNavigation {
     }
 
     void attachPath(Path path) {
+        nativeBinding = null;
         this.path = path;
         this.viaWalkTarget = false;
     }
@@ -332,6 +497,7 @@ final class AgentNavigation {
      * 因此不持有路径引用；完成/替换判断只认目标位置本身。
      */
     void useWalkTarget() {
+        nativeBinding = null;
         this.viaWalkTarget = true;
         this.path = null;
     }
@@ -457,6 +623,7 @@ final class AgentNavigation {
     }
 
     void finish(Status status, String reason, long endGameTime) {
+        nativeBinding = null;
         this.status = status;
         this.reason = reason == null ? "" : reason;
         this.endGameTime = endGameTime;
@@ -538,7 +705,32 @@ final class AgentNavigation {
                         .append(",\"vertical_delta\":").append(evidenceNextNode.getY() - evidenceFeet.getY());
             }
         }
+        if (observingFall()) {
+            json.append(",\"fall_observation\":{\"start_tick\":").append(fallStart)
+                    .append(",\"x\":").append(fallPosition.x).append(",\"y\":").append(fallPosition.y)
+                    .append(",\"z\":").append(fallPosition.z).append(",\"writes\":").append(fallWrites)
+                    .append(",\"descent_tick\":").append(fallDescent)
+                    .append(",\"contact_tick\":").append(fallContact).append('}');
+        }
+        if (nativePathChange != null) json.append(",\"native_path_change\":").append(nativePathChange);
         json.append(",\"recovery\":").append(recoverySummary());
+        if (nativeRecoveryResult != null) {
+            json.append(",\"native_recovery\":{\"attempts\":").append(nativeRecoveryAttempts)
+                    .append(",\"from\":").append(positionJson(nativeRecoveryFeet))
+                    .append(",\"result\":\"").append(AgentGoalJson.escape(nativeRecoveryResult))
+                    .append("\",\"target_safe\":").append(nativeRecoveryTargetSafe).append('}');
+        }
+        if (surfaceSwim) {
+            json.append(",\"surface_replans\":").append(surfaceAttempts)
+                    .append(",\"surface_replan_from\":").append(positionJson(surfaceAttemptFeet))
+                    .append(",\"surface_selected_exit\":").append(positionJson(surfaceSelectedExit))
+                    .append(",\"surface_route_failure\":").append(surfaceRouteFailure == null ? "null" : "\"" + AgentGoalJson.escape(surfaceRouteFailure) + "\"");
+        }
+        if (surfaceSwim && surfaceTerminalFeet != null) {
+            json.append(",\"surface_terminal\":{\"feet\":").append(positionJson(surfaceTerminalFeet))
+                    .append(",\"in_water\":").append(surfaceTerminalWater)
+                    .append(",\"on_ground\":").append(surfaceTerminalGround).append('}');
+        }
         return json.append('}').toString();
     }
 }

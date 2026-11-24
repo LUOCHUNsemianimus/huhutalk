@@ -1,0 +1,57 @@
+package com.huhutalk.core.agent;
+
+import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.entity.ai.navigation.PathNavigation;
+import net.minecraft.world.level.pathfinder.Path;
+
+/** Identity of one direct installation; brain WALK_TARGET installations are deliberately excluded. */
+record AgentNativePathBinding(EntityMaid maid, ServerLevel level, PathNavigation navigation, Path path, long writes) {
+    record Before(Path path, long writes) {}
+
+    static Before before(PathNavigation navigation) {
+        return navigation instanceof NativePathObservationAccess access
+                ? new Before(navigation.getPath(), access.huhutalk$pathWriteCount()) : null;
+    }
+
+    static AgentNativePathBinding installed(EntityMaid maid, ServerLevel level, PathNavigation navigation,
+                                             Path requested, Before before, boolean started) {
+        if (before == null || !(navigation instanceof NativePathObservationAccess access)) return null;
+        long after = access.huhutalk$pathWriteCount();
+        return started && maid.level() == level && maid.getNavigation() == navigation
+                && requested != null && navigation.getPath() == requested && before.path() != requested
+                && after == before.writes() + 1
+                ? new AgentNativePathBinding(maid, level, navigation, requested, after) : null;
+    }
+
+    enum Installation { OWNED, FAILED, EXTERNAL }
+
+    static Installation classifyInstallation(Object beforePath, long beforeWrites, Object candidate,
+                                             Object currentPath, long currentWrites, boolean started,
+                                             boolean identityAndActivityClear) {
+        if (!identityAndActivityClear || currentWrites < beforeWrites || currentWrites > beforeWrites + 1)
+            return Installation.EXTERNAL;
+        if (currentWrites == beforeWrites)
+            return currentPath == beforePath && currentPath == null ? Installation.FAILED : Installation.EXTERNAL;
+        if (currentPath != null && currentPath != candidate) return Installation.EXTERNAL;
+        if (!started || currentPath == null || candidate == null || beforePath == candidate)
+            return Installation.FAILED;
+        return Installation.OWNED;
+    }
+
+    static boolean canClearInstallation(Object expectedPath, Object currentPath, long expectedWrites,
+                                        long currentWrites, boolean identityAndActivityClear) {
+        return identityAndActivityClear && expectedPath != null && expectedPath == currentPath
+                && expectedWrites == currentWrites;
+    }
+
+    static boolean matches(Object boundMaid, Object maid, Object boundLevel, Object level,
+                           Object boundNavigation, Object navigation, Object boundPath, Object actionPath,
+                           Object currentPath, long writes, NativePathObservation.Evidence<?> evidence,
+                           boolean currentAction, boolean clear) {
+        return currentAction && clear && boundMaid == maid && boundLevel == level
+                && boundNavigation == navigation && boundPath != null && boundPath == actionPath
+                && evidence != null && evidence.oldPath() == boundPath
+                && evidence.newPath() == currentPath && evidence.writesBefore() == writes;
+    }
+}

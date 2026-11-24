@@ -10,13 +10,16 @@ import com.github.tartaricacid.touhoulittlemaid.item.bauble.BaubleManager;
 import com.huhutalk.client.render.PhoneInHandLayer;
 import com.huhutalk.core.agent.AgentGoalBeginTool;
 import com.huhutalk.core.agent.AgentGatherStoneTool;
+import com.huhutalk.core.agent.AgentGatherLogTool;
 import com.huhutalk.core.agent.AgentAutonomousWork;
 import com.huhutalk.core.agent.TaskAutonomousWork;
 import net.neoforged.neoforge.common.NeoForge;
 import com.huhutalk.core.agent.AgentGoalCancelTool;
 import com.huhutalk.core.agent.AgentGoalObserveTool;
 import com.huhutalk.core.agent.AgentMineTool;
+import com.huhutalk.core.agent.AgentReachInteractTool;
 import com.huhutalk.core.agent.AgentNavigateTool;
+import com.huhutalk.core.agent.AgentReturnToOwnerTool;
 import com.huhutalk.core.archive.GetPhoneMessageTool;
 import com.huhutalk.core.archive.SearchPhoneHistoryTool;
 import com.huhutalk.core.chat.MaidPhoneContexts;
@@ -80,10 +83,13 @@ public class HuhuTalkTLMExtension implements ILittleMaid {
         register.register(new AgentGoalCancelTool());
         // 导航动作：只在匹配当前目标时排队，由服务端 tick 推进并给出实际终止原因。
         register.register(new AgentNavigateTool());
+        register.register(new AgentReturnToOwnerTool());
         // 近距开采：只在匹配当前目标、无活动导航且主手镐适配时破坏一个铁矿，
         // 并用真实掉落实体与库存净增共同返回拾取证据。
         register.register(new AgentMineTool());
+        register.register(new AgentReachInteractTool());
         register.register(new AgentGatherStoneTool());
+        register.register(new AgentGatherLogTool());
     }
 
     /**

@@ -125,13 +125,20 @@ public final class MaidCallAnimationAcceptanceDriver {
     private static final String PROP_WORLD = "huhutalk.voiceBubbleSmokeWorld";
     private static final String PROFILE = "maid-call-animation";
     private static final String NAME = "验收小雨";
-    private static final String MODEL_ID = "geckolib:winefox_mini";
+    private static final String PROP_MODEL = "huhutalk.maidCallAnimationModel";
+    // 本卡以大正女仆酒狐 geckolib:winefox 为唯一首验模型。
+    private static final String DEFAULT_MODEL_ID = "geckolib:winefox";
+    private static final String MODEL_ID = modelIdFromProperty();
 
     private static final List<String> REQUIRED = List.of(
             "voice-ear-pose", "video-front-pose", "mode-switch", "conflict-recovery",
             "hangup-disconnect-reset", "mouth-priority", "real-video-framing",
             "tts-visual-smile2", "tts-visual-curious", "tts-visual-look-around",
-            "tts-visual-thinking", "expression-reset", "offhand-thinking-item");
+            "tts-visual-thinking", "tts-visual-nod", "tts-visual-shake",
+            "tts-visual-wave", "tts-visual-shrug", "tts-visual-point",
+            "tts-visual-yawn", "tts-visual-squint_lean",
+            "gesture-cue-lifecycle", "gesture-interrupt-cleanup",
+            "expression-reset", "offhand-thinking-item");
     private static final List<String> BLOCKED = List.of();
     private static final String BLOCKED_EVIDENCE = "blocked-checks.json";
 
@@ -156,10 +163,22 @@ public final class MaidCallAnimationAcceptanceDriver {
             VoiceExpression.Visual.SMILE2,
             VoiceExpression.Visual.CURIOUS,
             VoiceExpression.Visual.LOOK_AROUND,
-            VoiceExpression.Visual.THINKING);
+            VoiceExpression.Visual.THINKING,
+            // 大正显式动作场景：沿用同一 TtsRound/本地回环/TTS_VISUALS 队列。
+            VoiceExpression.Visual.NOD,
+            VoiceExpression.Visual.SHAKE,
+            VoiceExpression.Visual.WAVE,
+            VoiceExpression.Visual.SHRUG,
+            VoiceExpression.Visual.POINT,
+            VoiceExpression.Visual.SQUINT_LEAN,
+            VoiceExpression.Visual.YAWN,
+            VoiceExpression.Visual.WINK, VoiceExpression.Visual.KISS);
     private static final String TTS_TRANSCRIPT_PREFIX =
             VoiceConversationSmokeBackend.VISUAL_TRANSCRIPT_PREFIX;
     private static final int TTS_STEP_TIMEOUT_TICKS = 400;
+    // 哈欠只在确认安静的间隙启动；取抬头峰值附近作为有效帧。
+    private static final long YAWN_PEAK_MIN_MILLIS = 220L;
+    private static final long YAWN_PEAK_MAX_MILLIS = 520L;
     private static final long MAX_RUN_NANOS = 300_000_000_000L;
     private static final int CALL_TIMEOUT_TICKS = 250;
     private static final int PHASE_TIMEOUT_TICKS = 180;
@@ -545,6 +564,9 @@ public final class MaidCallAnimationAcceptanceDriver {
         SCENE.put("profile", PROFILE);
         SCENE.put("maidName", NAME);
         SCENE.put("requestedModelId", MODEL_ID);
+        SCENE.put("modelIdProperty", PROP_MODEL);
+        SCENE.put("modelIdSource", System.getProperty(PROP_MODEL) == null
+                || System.getProperty(PROP_MODEL).isBlank() ? "default" : "jvmProperty");
         SCENE.put("controlledCamera", "spectator player at the maid's actual right-front oblique "
                 + "position computed from body yaw; fixed yaw/pitch/FOV; same actual "
                 + "RenderFrameEvent.Post screenshot path");
@@ -647,6 +669,7 @@ public final class MaidCallAnimationAcceptanceDriver {
         SCENE.put("stableId", stableId);
         SCENE.put("maidEntityUuid", clientMaid.getUUID().toString());
         SCENE.put("clientModelId", clientMaid.getModelId());
+        SCENE.put("clientModelIdMatchesRequested", modelSyncPassed());
         SCENE.put("maidPosition", position(clientMaid.position()));
         SCENE.put("cameraPosition", position(mc.player.position()));
         SCENE.put("cameraYaw", mc.player.getYRot());
@@ -2101,6 +2124,9 @@ public final class MaidCallAnimationAcceptanceDriver {
             putRotation(probe, "leftForeArm", model.bones().get("LeftForeArm"));
             probe.put("rightEyelidScaleY", boneScaleY(model.bones().get("RightEyelid")));
             probe.put("leftEyelidScaleY", boneScaleY(model.bones().get("LeftEyelid")));
+            AnimatedGeoBone smileBone = model.bones().get("xiao");
+            probe.put("smile1Bone", smileBone == null ? null : "xiao");
+            probe.put("smile1CubesHidden", smileBone == null ? null : smileBone.cubesAreHidden());
 
             probe.put("phoneInUse", PhoneInHandLayer.isUsingPhone(maid, model));
             putRotation(probe, "rightArm", model.bones().get("RightArm"));
@@ -2658,6 +2684,10 @@ public final class MaidCallAnimationAcceptanceDriver {
             case 3 -> ttsWaitActiveShot(mc);
             case 4 -> ttsWaitExit(mc, info);
             case 5 -> ttsWaitAfterShot(mc);
+            case 6 -> ttsWaitQuietGap(mc, info);
+            case 7 -> ttsWaitQuietGestureDone(mc);
+            case 8 -> ttsWaitCueLifecycle(mc);
+            case 9 -> ttsWaitKissBlink(mc);
             default -> ttsTimeout(mc);
         }
     }
@@ -2765,11 +2795,39 @@ public final class MaidCallAnimationAcceptanceDriver {
                 if (frame > 0L) {
                     ttsRound.lastFrame = Math.max(ttsRound.lastFrame, frame);
                 }
+                // 哈欠是安静间隙动作：确认渲染层已收到 yawn 提示后，等待音频/口型源
+                // 真正安静，再在抬头峰值取有效帧。其余手势继续走并行活动帧。
+                if (ttsRound.visual == VoiceExpression.Visual.YAWN) {
+                    boolean cueSeen = MaidCallExpression.gestureAwaitingQuiet()
+                            || "yawn".equals(MaidCallExpression.activeGestureWire())
+                            || VoiceCallClient.currentExpression()
+                                    == VoiceExpression.Visual.YAWN;
+                    if (cueSeen) {
+                        ttsRound.yawnCueSeen = true;
+                        ttsRound.attachAfter =
+                                VoiceConversationSmokeBackend.visualAttachApplied();
+                        ttsRound.attachRejectedAfter =
+                                VoiceConversationSmokeBackend.visualAttachRejected();
+                        recordTransition("ttsYawnCueSeen");
+                        ttsStep = 6;
+                        ttsStepTicks = 0;
+                    }
+                    return;
+                }
                 String mouth = mouthPoseName();
                 boolean mouthActive = !"NONE".equals(mouth) && !"REST_CHILL".equals(mouth);
                 boolean expressionActive =
                         VoiceCallClient.currentExpression() == ttsRound.visual;
-                if (frame > 0L && mouthActive && expressionActive) {
+                // 旧四表情必须同时有口型；新手势只要 token 与实际动作都在，就尽早抓帧，
+                // 口型仍可并行，但不作为手势有效帧的硬前提。
+                boolean mouthRequired = !ttsRound.visual.isGesture();
+                long gestureMs = MaidCallExpression.activeGestureElapsedMillis();
+                boolean markerReady = ttsRound.visual == VoiceExpression.Visual.WINK
+                        ? "wink".equals(MaidCallExpression.activeGestureWire()) && gestureMs >= 400L && gestureMs <= 550L
+                        : ttsRound.visual != VoiceExpression.Visual.KISS
+                        || ("kiss".equals(MaidCallExpression.activeGestureWire()) && gestureMs >= 620L && gestureMs <= 780L);
+                if (frame > 0L && expressionActive && markerReady
+                        && (mouthActive || !mouthRequired)) {
                     ttsRound.attachAfter = VoiceConversationSmokeBackend.visualAttachApplied();
                     ttsRound.attachRejectedAfter =
                             VoiceConversationSmokeBackend.visualAttachRejected();
@@ -2809,6 +2867,112 @@ public final class MaidCallAnimationAcceptanceDriver {
             VoiceCallClient.interrupt();
             recordTransition("ttsInterruptIssued:" + ttsRound.wire);
         }
+        // 用代表手势轮真实验证主动打断：同一时刻读取打断前后的渲染层状态。
+        if (ttsRound.visual == VoiceExpression.Visual.SQUINT_LEAN && !ttsRound.interrupted) {
+            ttsRound.interruptAttempted = true;
+            ttsRound.gestureAtInterrupt = MaidCallExpression.activeGestureWire();
+            ttsRound.gestureAwaitingQuietAtInterrupt =
+                    MaidCallExpression.gestureAwaitingQuiet();
+            ttsRound.gestureStartsAtInterrupt = MaidCallExpression.gestureStartCount();
+            ttsRound.interrupted = true;
+            VoiceCallClient.interrupt();
+            ttsRound.gestureAfterInterrupt = MaidCallExpression.activeGestureWire();
+            ttsRound.gestureAwaitingQuietAfterInterrupt =
+                    MaidCallExpression.gestureAwaitingQuiet();
+            ttsRound.gestureStartsAfterInterrupt = MaidCallExpression.gestureStartCount();
+            recordTransition("ttsGestureInterruptIssued:" + ttsRound.wire);
+            ttsStep = 4;
+            ttsStepTicks = 0;
+            return;
+        }
+        if (ttsRound.visual == VoiceExpression.Visual.KISS && ttsRound.blinkProbe == null) {
+            ttsStep = 9;
+            ttsStepTicks = 0;
+            return;
+        }
+        if (ttsRound.visual == VoiceExpression.Visual.NOD && !ttsRound.lifecycleStarted) {
+            ttsRound.lifecycleStarted = true;
+            ttsRound.lifecycleCueAtStart = MaidCallExpression.activeGestureCueId();
+            ttsRound.lifecycleStartsAtStart = MaidCallExpression.gestureStartCount();
+            ttsStep = 8;
+            ttsStepTicks = 0;
+            return;
+        }
+        ttsStep = 4;
+        ttsStepTicks = 0;
+    }
+
+    private static void ttsWaitKissBlink(Minecraft mc) {
+        long ms = MaidCallExpression.activeGestureElapsedMillis();
+        if ("kiss".equals(MaidCallExpression.activeGestureWire()) && ms >= 1540L && ms <= 1650L) {
+            ttsRound.blinkProbe = captureTtsProbe(mc, "kiss-return-blink", ttsRound);
+            recordTransition("ttsKissReturnBlink");
+            requestShot(ttsRound.shotBlink);
+            ttsStep = 3;
+            ttsStepTicks = 0;
+        } else if (ms > 1650L || (ms < 0L && ttsStepTicks > 10)) {
+            ttsRound.blockedReason = "kiss return blink frame was missed";
+            ttsTimeout(mc);
+        }
+    }
+
+    /**
+     * 同一实际播放 cue 只启动一次动作：等点头在音频仍播放时自然结束，再继续采样
+     * 一段时间；若动作重新出现或启动次数增加，说明旧实现的长句重播问题仍在。
+     */
+    private static void ttsWaitCueLifecycle(Minecraft mc) {
+        VoiceCallClientState state = clientState();
+        String cue = VoiceCallClient.currentPlaybackCueId();
+        long starts = MaidCallExpression.gestureStartCount();
+        if (ttsRound.lifecycleCueAtStart == null) {
+            ttsRound.lifecycleBlockedReason = "no gesture cue id was visible at the active frame";
+            finishCueLifecycle();
+            return;
+        }
+        if (cue == null || !cue.equals(ttsRound.lifecycleCueAtStart)) {
+            if (!ttsRound.lifecycleCompletedWithinCue) {
+                ttsRound.lifecycleBlockedReason = "the playback cue ended before the nod action "
+                        + "finished naturally";
+            }
+            finishCueLifecycle();
+            return;
+        }
+        if ("nod".equals(MaidCallExpression.activeGestureWire())) {
+            ttsRound.lifecycleSawActive = true;
+            if (ttsRound.lifecycleCompletedWithinCue) {
+                ttsRound.lifecycleReplayedWithinCue = true;
+                ttsRound.lifecycleStartsAfterWait = starts;
+            }
+        } else if (!ttsRound.lifecycleCompletedWithinCue
+                && cue.equals(MaidCallExpression.lastConsumedGestureCue())) {
+            ttsRound.lifecycleSawActive = true;
+            ttsRound.lifecycleCompletedWithinCue = true;
+            ttsRound.lifecycleCompletedAtMs = elapsedMs();
+            ttsRound.lifecycleConsumedCue = MaidCallExpression.lastConsumedGestureCue();
+            ttsRound.lifecycleCueStillPlayingAtCompletion = cue;
+            ttsRound.lifecycleStartsAtCompletion = starts;
+            recordTransition("ttsGestureCueCompleted:" + ttsRound.wire);
+        }
+        if (ttsRound.lifecycleCompletedWithinCue) {
+            ttsRound.lifecycleWaitTicks++;
+            if (ttsRound.lifecycleWaitTicks >= 30) {
+                ttsRound.lifecycleStartsAfterWait = starts;
+                ttsRound.lifecycleCueAfterWait = cue;
+                finishCueLifecycle();
+                return;
+            }
+        }
+        if (ttsStepTicks > 220) {
+            ttsRound.lifecycleBlockedReason = "cue lifecycle sampling timed out with state="
+                    + (state == null ? "none" : state.turn() + "/" + state.part())
+                    + " cue=" + cue + " gesture=" + MaidCallExpression.activeGestureWire();
+            finishCueLifecycle();
+        }
+    }
+
+    private static void finishCueLifecycle() {
+        ttsRound.lifecycleProbe = captureTtsProbe(Minecraft.getInstance(), "lifecycle", ttsRound);
+        recordTransition("ttsGestureCueLifecycleDone:" + ttsRound.wire);
         ttsStep = 4;
         ttsStepTicks = 0;
     }
@@ -2845,13 +3009,60 @@ public final class MaidCallAnimationAcceptanceDriver {
         }
     }
 
+    /**
+     * 哈欠专属：等真实播放源消失后的安静间隙，在抬头峰值附近抓一张有效帧。
+     * 音频未真正安静时绝不伪造动作帧，超时由统一 ttsTimeout 记录阻塞原因。
+     */
+    private static void ttsWaitQuietGap(Minecraft mc, VoiceCallSmokeBackend.CallInfo info) {
+        long frame = clipFrame();
+        if (frame > 0L) {
+            ttsRound.lastFrame = Math.max(ttsRound.lastFrame, frame);
+        }
+        if ("yawn".equals(MaidCallExpression.activeGestureWire())) {
+            long elapsed = MaidCallExpression.activeGestureElapsedMillis();
+            if (elapsed >= YAWN_PEAK_MIN_MILLIS && elapsed <= YAWN_PEAK_MAX_MILLIS) {
+                ttsRound.quietGesture = true;
+                ttsRound.yawnMouthApplied = MaidCallExpression.yawnMouthApplied();
+                ttsRound.activeProbe = captureTtsProbe(mc, "active", ttsRound);
+                ttsRound.frameAtActive = frame > 0L ? frame : ttsRound.lastFrame;
+                recordTransition("ttsQuietGestureActive:yawn");
+                requestShot(ttsRound.shotActive);
+                ttsStep = 7;
+                ttsStepTicks = 0;
+            }
+            return;
+        }
+        if (info != null && info.phase() == VoiceCallState.Phase.LISTENING
+                && !MaidLipSyncManager.hasSource(stableId)
+                && !MaidCallExpression.gestureAwaitingQuiet()
+                && ttsStepTicks > 100) {
+            ttsRound.blockedReason = "yawn cue was seen but no quiet-gap gesture became active";
+            ttsTimeout(mc);
+        }
+    }
+
+    /** 哈欠有效帧后等待动作自然回落，再走原有退场/复位检查。 */
+    private static void ttsWaitQuietGestureDone(Minecraft mc) {
+        if (!shotDone) {
+            return;
+        }
+        if (MaidCallExpression.gestureAwaitingQuiet()
+                || "yawn".equals(MaidCallExpression.activeGestureWire())) {
+            return;
+        }
+        ttsStep = 4;
+        ttsStepTicks = 0;
+    }
+
     private static void ttsWaitAfterShot(Minecraft mc) {
         if (!shotDone) {
             return;
         }
         ttsRound.screenshotsOk = nonEmpty(outputDirectory().resolve(ttsRound.shotPre + ".png"))
                 && nonEmpty(outputDirectory().resolve(ttsRound.shotActive + ".png"))
-                && nonEmpty(outputDirectory().resolve(ttsRound.shotAfter + ".png"));
+                && nonEmpty(outputDirectory().resolve(ttsRound.shotAfter + ".png"))
+                && (ttsRound.visual != VoiceExpression.Visual.KISS
+                || nonEmpty(outputDirectory().resolve(ttsRound.shotBlink + ".png")));
         if (ttsRound == offHandRound) {
             offHandAfter = captureOffHandState(mc, "after", ttsRound.afterProbe);
             offHandRoundFinished = true;
@@ -3102,6 +3313,18 @@ public final class MaidCallAnimationAcceptanceDriver {
         Map<String, Object> probe = capturePose(mc, clientMaid, label);
         probe.put("ttsLabel", label);
         probe.put("expectedVisual", round.wire);
+        // 显式动作证据：模型 ID、动作 ID、渲染分支和关键帧时刻在同一条探针里。
+        probe.put("activeGesture", MaidCallExpression.activeGestureWire());
+        probe.put("gestureElapsedMillis", MaidCallExpression.activeGestureElapsedMillis());
+        probe.put("gestureAwaitingQuiet", MaidCallExpression.gestureAwaitingQuiet());
+        probe.put("gestureCueId", MaidCallExpression.activeGestureCueId());
+        probe.put("lastConsumedGestureCue", MaidCallExpression.lastConsumedGestureCue());
+        probe.put("gestureStartCount", MaidCallExpression.gestureStartCount());
+        probe.put("playbackCueId", VoiceCallClient.currentPlaybackCueId());
+        probe.put("yawnMouthApplied", MaidCallExpression.yawnMouthApplied());
+        probe.put("yawnMouthChecked", true);
+        probe.put("renderBranch", "gecko video offscreen feed: MaidMouthRenderer.applyGecko -> "
+                + "MaidVideoPose.applyGecko -> MaidCallExpression.applyGecko");
         probe.put("serverState", callInfoMap(serverCallInfo(mc)));
         VoiceCallClientState state = clientState();
         probe.put("clientCallId", state == null ? null : state.callId());
@@ -3276,8 +3499,40 @@ public final class MaidCallAnimationAcceptanceDriver {
             entry.put("interrupted", round.interrupted);
             entry.put("completedNaturally", round.completedNaturally);
             entry.put("screenshotsOk", round.screenshotsOk);
+            entry.put("quietGesture", round.quietGesture);
+            entry.put("yawnCueSeen", round.yawnCueSeen);
+            entry.put("yawnMouthApplied", round.yawnMouthApplied);
+            entry.put("interruptAttempted", round.interruptAttempted);
+            entry.put("gestureAtInterrupt", round.gestureAtInterrupt);
+            entry.put("gestureAfterInterrupt", round.gestureAfterInterrupt);
+            entry.put("gestureAwaitingQuietAfterInterrupt",
+                    round.gestureAwaitingQuietAfterInterrupt);
+            entry.put("gestureStartsAtInterrupt", round.gestureStartsAtInterrupt);
+            entry.put("gestureStartsAfterInterrupt", round.gestureStartsAfterInterrupt);
+            entry.put("lifecycleStarted", round.lifecycleStarted);
+            entry.put("lifecycleCueAtStart", round.lifecycleCueAtStart);
+            entry.put("lifecycleCompletedWithinCue", round.lifecycleCompletedWithinCue);
+            entry.put("lifecycleReplayedWithinCue", round.lifecycleReplayedWithinCue);
+            entry.put("lifecycleConsumedCue", round.lifecycleConsumedCue);
+            entry.put("lifecycleCueStillPlayingAtCompletion",
+                    round.lifecycleCueStillPlayingAtCompletion);
+            entry.put("lifecycleCueAfterWait", round.lifecycleCueAfterWait);
+            entry.put("lifecycleStartsAtStart", round.lifecycleStartsAtStart);
+            entry.put("lifecycleStartsAtCompletion", round.lifecycleStartsAtCompletion);
+            entry.put("lifecycleStartsAfterWait", round.lifecycleStartsAfterWait);
+            entry.put("lifecycleBlockedReason", round.lifecycleBlockedReason);
+            entry.put("lifecycleProbe", round.lifecycleProbe);
+            entry.put("activeGesture", round.activeProbe == null
+                    ? null : round.activeProbe.get("activeGesture"));
+            entry.put("gestureElapsedMillis", round.activeProbe == null
+                    ? null : round.activeProbe.get("gestureElapsedMillis"));
+            entry.put("renderBranch", round.activeProbe == null
+                    ? null : round.activeProbe.get("renderBranch"));
+            entry.put("modelId", round.activeProbe == null
+                    ? null : round.activeProbe.get("modelId"));
             entry.put("preProbe", round.preProbe);
             entry.put("activeProbe", round.activeProbe);
+            entry.put("blinkProbe", round.blinkProbe);
             entry.put("afterProbe", round.afterProbe);
             list.add(entry);
         }
@@ -3299,6 +3554,19 @@ public final class MaidCallAnimationAcceptanceDriver {
         scenario.put("part", round.part);
         scenario.put("clipFrameAtActive", round.frameAtActive);
         scenario.put("serverVisualExpression", round.serverExpression);
+        scenario.put("modelId", round.activeProbe == null
+                ? null : round.activeProbe.get("modelId"));
+        scenario.put("renderBranch", round.activeProbe == null
+                ? null : round.activeProbe.get("renderBranch"));
+        scenario.put("activeGesture", round.activeProbe == null
+                ? null : round.activeProbe.get("activeGesture"));
+        scenario.put("gestureElapsedMillis", round.activeProbe == null
+                ? null : round.activeProbe.get("gestureElapsedMillis"));
+        scenario.put("quietGesture", round.quietGesture);
+        scenario.put("yawnMouthApplied", round.yawnMouthApplied);
+        scenario.put("note", "explicit action frame captured from the actual video-page offscreen "
+                + "Gecko feed; model id/action id/render branch/keyframe time are kept in the probe "
+                + "and tts-rounds.json. Point is a visible示意 only and never claims a locked target.");
         List<String> evidence = new ArrayList<>();
         for (String name : List.of("tts-rounds.json", "scene.json", "render-probes.json",
                 round.shotPre + ".png", round.shotActive + ".png", round.shotAfter + ".png")) {
@@ -3308,6 +3576,9 @@ public final class MaidCallAnimationAcceptanceDriver {
         }
         if (evidence.isEmpty()) {
             evidence.add(id + ".json");
+        }
+        if (round.visual == VoiceExpression.Visual.KISS && nonEmpty(outputDirectory().resolve(round.shotBlink + ".png"))) {
+            evidence.add(round.shotBlink + ".png");
         }
         scenario.put("evidence", evidence);
         return check(status, evidence);
@@ -3359,6 +3630,96 @@ public final class MaidCallAnimationAcceptanceDriver {
         return check(status, evidence);
     }
 
+    /** 同一实际播放 cue 内点头自然结束后，剩余音频不得再次启动同一动作。 */
+    private static Map<String, Object> gestureCueLifecycleCheck() {
+        Map<String, Object> scenario = scenario("gesture-cue-lifecycle");
+        TtsRound round = ttsRoundFor(VoiceExpression.Visual.NOD);
+        boolean attempted = round != null && round.lifecycleStarted;
+        boolean sameCue = attempted && round.lifecycleCueAtStart != null
+                && round.lifecycleCueAtStart.equals(round.lifecycleCueStillPlayingAtCompletion)
+                && round.lifecycleCueAtStart.equals(round.lifecycleConsumedCue)
+                && round.lifecycleCueAtStart.equals(round.lifecycleCueAfterWait);
+        boolean noReplay = attempted && !round.lifecycleReplayedWithinCue
+                && round.lifecycleStartsAfterWait == round.lifecycleStartsAtStart;
+        boolean passed = attempted && round.lifecycleCompletedWithinCue && sameCue && noReplay;
+        String status = passed ? "passed"
+                : (round != null && round.lifecycleBlockedReason != null ? "blocked"
+                        : (attempted ? "failed" : "blocked"));
+        scenario.put("ok", passed);
+        scenario.put("status", status);
+        scenario.put("blockedReason", round == null ? "nod round did not run"
+                : round.lifecycleBlockedReason);
+        scenario.put("cueAtStart", round == null ? null : round.lifecycleCueAtStart);
+        scenario.put("cueStillPlayingAtCompletion", round == null
+                ? null : round.lifecycleCueStillPlayingAtCompletion);
+        scenario.put("consumedCue", round == null ? null : round.lifecycleConsumedCue);
+        scenario.put("cueAfterWait", round == null ? null : round.lifecycleCueAfterWait);
+        scenario.put("completedWithinCue", round != null && round.lifecycleCompletedWithinCue);
+        scenario.put("replayedWithinCue", round != null && round.lifecycleReplayedWithinCue);
+        scenario.put("startsAtActive", round == null ? -1L : round.lifecycleStartsAtStart);
+        scenario.put("startsAtCompletion", round == null ? -1L : round.lifecycleStartsAtCompletion);
+        scenario.put("startsAfterWait", round == null ? -1L : round.lifecycleStartsAfterWait);
+        scenario.put("sampledWaitTicks", round == null ? 0 : round.lifecycleWaitTicks);
+        scenario.put("note", "the fixed probe.mp3 is longer than the nod action. After the node "
+                + "finished naturally, the driver keeps sampling the same callId/turn/part; a "
+                + "second start or changed consumed cue fails this check. The cue identity is never "
+                + "the action enum itself.");
+        List<String> evidence = new ArrayList<>();
+        for (String name : List.of("tts-rounds.json", "scene.json", "render-probes.json",
+                "06-tts-nod-active.png", "07-tts-nod-after.png")) {
+            if (nonEmpty(outputDirectory().resolve(name))) {
+                evidence.add(name);
+            }
+        }
+        if (evidence.isEmpty()) {
+            evidence.add("gesture-cue-lifecycle.json");
+        }
+        scenario.put("evidence", evidence);
+        return check(status, evidence);
+    }
+
+    /** 主动打断必须立刻清空正在播放的手势和待播哈欠，不能等下一次渲染帧。 */
+    private static Map<String, Object> gestureInterruptCheck() {
+        Map<String, Object> scenario = scenario("gesture-interrupt-cleanup");
+        TtsRound round = ttsRoundFor(VoiceExpression.Visual.SQUINT_LEAN);
+        boolean attempted = round != null && round.interruptAttempted;
+        boolean activeBefore = attempted && round.wire.equals(round.gestureAtInterrupt);
+        boolean passed = activeBefore && round.gestureAfterInterrupt == null
+                && !round.gestureAwaitingQuietAfterInterrupt
+                && round.gestureStartsAfterInterrupt == round.gestureStartsAtInterrupt
+                && round.interrupted && round.afterProbe != null
+                && Boolean.TRUE.equals(round.afterProbe.get("serverListening"));
+        String status = passed ? "passed" : (attempted ? "failed" : "blocked");
+        scenario.put("ok", passed);
+        scenario.put("status", status);
+        scenario.put("blockedReason", attempted ? null
+                : "gesture interrupt round did not run");
+        scenario.put("gestureAtInterrupt", round == null ? null : round.gestureAtInterrupt);
+        scenario.put("gestureAfterInterrupt", round == null ? null : round.gestureAfterInterrupt);
+        scenario.put("gestureAwaitingQuietAtInterrupt", round != null
+                && round.gestureAwaitingQuietAtInterrupt);
+        scenario.put("gestureAwaitingQuietAfterInterrupt", round != null
+                && round.gestureAwaitingQuietAfterInterrupt);
+        scenario.put("startsAtInterrupt", round == null ? -1L : round.gestureStartsAtInterrupt);
+        scenario.put("startsAfterInterrupt", round == null
+                ? -1L : round.gestureStartsAfterInterrupt);
+        scenario.put("note", "real VoiceCallClient.interrupt() is issued while the gesture is "
+                + "active; the render-layer gesture and any pending quiet gesture must be null in "
+                + "the same client tick, and the call must stay active in LISTENING afterwards.");
+        List<String> evidence = new ArrayList<>();
+        for (String name : List.of("tts-rounds.json", "scene.json", "render-probes.json",
+                "06-tts-squint_lean-active.png", "07-tts-squint_lean-after.png")) {
+            if (nonEmpty(outputDirectory().resolve(name))) {
+                evidence.add(name);
+            }
+        }
+        if (evidence.isEmpty()) {
+            evidence.add("gesture-interrupt-cleanup.json");
+        }
+        scenario.put("evidence", evidence);
+        return check(status, evidence);
+    }
+
     private static Map<String, Object> expressionResetCheck() {
         Map<String, Object> scenario = scenario("expression-reset");
         int attempted = 0;
@@ -3403,6 +3764,7 @@ public final class MaidCallAnimationAcceptanceDriver {
         private final String shotPre;
         private final String shotActive;
         private final String shotAfter;
+        private final String shotBlink;
         private boolean unmuteRequested;
         private boolean transcriptSent;
         private int turn = -1;
@@ -3428,11 +3790,37 @@ public final class MaidCallAnimationAcceptanceDriver {
         private boolean clipRunningAtActive;
         private Map<String, Object> preProbe;
         private Map<String, Object> activeProbe;
+        private Map<String, Object> blinkProbe;
         private Map<String, Object> afterProbe;
         private boolean interrupted;
         private boolean completedNaturally;
         private boolean screenshotsOk;
         private boolean finished;
+        private boolean quietGesture;
+        private boolean yawnCueSeen;
+        private boolean yawnMouthApplied;
+        private boolean interruptAttempted;
+        private String gestureAtInterrupt;
+        private boolean gestureAwaitingQuietAtInterrupt;
+        private long gestureStartsAtInterrupt;
+        private String gestureAfterInterrupt;
+        private boolean gestureAwaitingQuietAfterInterrupt;
+        private long gestureStartsAfterInterrupt;
+        private boolean lifecycleStarted;
+        private boolean lifecycleSawActive;
+        private String lifecycleCueAtStart;
+        private long lifecycleStartsAtStart;
+        private boolean lifecycleCompletedWithinCue;
+        private boolean lifecycleReplayedWithinCue;
+        private long lifecycleCompletedAtMs = -1L;
+        private String lifecycleConsumedCue;
+        private String lifecycleCueStillPlayingAtCompletion;
+        private long lifecycleStartsAtCompletion;
+        private long lifecycleStartsAfterWait = -1L;
+        private String lifecycleCueAfterWait;
+        private int lifecycleWaitTicks;
+        private String lifecycleBlockedReason;
+        private Map<String, Object> lifecycleProbe;
         private String blockedReason;
 
         private TtsRound(VoiceExpression.Visual visual) {
@@ -3442,6 +3830,7 @@ public final class MaidCallAnimationAcceptanceDriver {
             this.shotPre = "05-tts-" + wire + "-pre";
             this.shotActive = "06-tts-" + wire + "-active";
             this.shotAfter = "07-tts-" + wire + "-after";
+            this.shotBlink = "06-tts-" + wire + "-return-blink";
         }
 
         private TtsRound(VoiceExpression.Visual visual, String shotPrefix) {
@@ -3450,6 +3839,7 @@ public final class MaidCallAnimationAcceptanceDriver {
             this.shotPre = shotPrefix + "-pre";
             this.shotActive = shotPrefix + "-active";
             this.shotAfter = shotPrefix + "-after";
+            this.shotBlink = shotPrefix + "-return-blink";
         }
 
         private boolean passed() {
@@ -3462,6 +3852,23 @@ public final class MaidCallAnimationAcceptanceDriver {
                     || serverRefDurationMillis <= 0L) {
                 return false;
             }
+            if (visual == VoiceExpression.Visual.YAWN) {
+                // 哈欠不要求在 SPEAKING 帧出现，而要求真实安静间隙里手势确实激活。
+                if (!quietGesture || activeProbe == null
+                        || !"yawn".equals(activeProbe.get("activeGesture"))
+                        || !Boolean.TRUE.equals(activeProbe.get("yawnMouthChecked"))) {
+                    return false;
+                }
+                if (afterProbe == null
+                        || !Boolean.TRUE.equals(afterProbe.get("expressionCleared"))
+                        || !Boolean.TRUE.equals(afterProbe.get("mouthSourceAbsent"))
+                        || !Boolean.TRUE.equals(afterProbe.get("callActive"))) {
+                    return false;
+                }
+                return completedNaturally
+                        && attachAfter > attachBefore
+                        && attachRejectedAfter == attachRejectedBefore;
+            }
             if (firstFrame <= 0L || frameAtActive <= 0L || lastFrame < firstFrame) {
                 return false;
             }
@@ -3470,12 +3877,17 @@ public final class MaidCallAnimationAcceptanceDriver {
                     || !wire.equals(activeProbe.get("expression"))) {
                 return false;
             }
-            String mouth = String.valueOf(activeProbe.get("mouthPose"));
-            if ("NONE".equals(mouth) || "REST_CHILL".equals(mouth)
-                    || activeProbe.get("mouthBone") == null
-                    || !Boolean.TRUE.equals(
-                            activeProbe.get("mouthBoneUnchangedByExpression"))) {
+            if (visual.isGesture() && !wire.equals(activeProbe.get("activeGesture"))) {
                 return false;
+            }
+            if (!visual.isGesture()) {
+                String mouth = String.valueOf(activeProbe.get("mouthPose"));
+                if ("NONE".equals(mouth) || "REST_CHILL".equals(mouth)
+                        || activeProbe.get("mouthBone") == null
+                        || !Boolean.TRUE.equals(
+                                activeProbe.get("mouthBoneUnchangedByExpression"))) {
+                    return false;
+                }
             }
             if (afterProbe == null
                     || !Boolean.TRUE.equals(afterProbe.get("expressionCleared"))
@@ -3615,6 +4027,8 @@ public final class MaidCallAnimationAcceptanceDriver {
             }
         }
         checks.put("mouth-priority", mouthPriorityCheck());
+        checks.put("gesture-cue-lifecycle", gestureCueLifecycleCheck());
+        checks.put("gesture-interrupt-cleanup", gestureInterruptCheck());
         checks.put("expression-reset", expressionResetCheck());
         checks.put("offhand-thinking-item", offHandThinkingCheck());
         // 上面的检查会补充 status/evidence，回写一次确保单项场景文件与总回执一致。
@@ -3629,6 +4043,8 @@ public final class MaidCallAnimationAcceptanceDriver {
         acceptance.put("checks", checks);
         acceptance.put("stableId", stableId);
         acceptance.put("modelId", SCENE.get("clientModelId"));
+        acceptance.put("requestedModelId", MODEL_ID);
+        acceptance.put("clientModelIdMatchesRequested", modelSyncPassed());
         acceptance.put("callId", voiceCallId);
         acceptance.put("voiceCallId", voiceCallId);
         acceptance.put("videoCallId", videoCallId);
@@ -3908,7 +4324,8 @@ public final class MaidCallAnimationAcceptanceDriver {
         Map<?, ?> feeds = videoFramingProbe != null
                 && videoFramingProbe.get("feeds") instanceof Map<?, ?> map ? map : null;
         boolean pageShot = nonEmpty(outputDirectory().resolve("08-video-page-framing.png"));
-        boolean passed = videoFramingProbe != null
+        boolean passed = modelSyncPassed()
+                && videoFramingProbe != null
                 && Boolean.TRUE.equals(videoFramingProbe.get("videoEnabled"))
                 && Boolean.TRUE.equals(videoFramingProbe.get("realisticLayout"))
                 && Boolean.TRUE.equals(videoFramingProbe.get("showsPlayerVideo"))
@@ -3966,6 +4383,9 @@ public final class MaidCallAnimationAcceptanceDriver {
         scenario.put("call", videoFramingProbe == null
                 ? null : videoFramingProbe.get("call"));
         scenario.put("screenshot", "08-video-page-framing.png");
+        scenario.put("requestedModelId", MODEL_ID);
+        scenario.put("clientModelId", SCENE.get("clientModelId"));
+        scenario.put("clientModelIdMatchesRequested", modelSyncPassed());
         scenario.put("note", "actual visible real-layout VideoCallPage whole frame, not the "
                 + "third-person world screenshot; requires both the maid main feed and the player "
                 + "pip feed to be ready at capture time");
@@ -4114,8 +4534,19 @@ public final class MaidCallAnimationAcceptanceDriver {
     }
 
     private static boolean videoBody() {
-        return nonEmpty(outputDirectory().resolve("03-video-front.png"))
+        return modelSyncPassed()
+                && nonEmpty(outputDirectory().resolve("03-video-front.png"))
                 && probeBody(videoProbe);
+    }
+
+    /** 显式选择的模型必须在客户端真实同步为同一 ID，否则视频取证不能判通过。 */
+    private static boolean modelSyncPassed() {
+        return MODEL_ID.equals(SCENE.get("clientModelId"));
+    }
+
+    private static String modelIdFromProperty() {
+        String configured = System.getProperty(PROP_MODEL);
+        return configured == null || configured.isBlank() ? DEFAULT_MODEL_ID : configured.trim();
     }
 
     private static boolean probeBody(Map<String, Object> probe) {

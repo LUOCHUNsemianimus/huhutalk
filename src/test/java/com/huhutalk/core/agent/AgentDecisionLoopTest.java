@@ -267,6 +267,44 @@ public class AgentDecisionLoopTest {
         assertTrue(run.canRequestPlan(20 + AgentDecisionLoop.RETRY_DELAY_TICKS, false));
     }
 
+    @Test
+    public void explicitKnownLogParsesAndDispatchesOutsideRecommendations() {
+        var run = new AgentDecisionLoop.GoalRun(MAID_A, "ordinary", 0);
+        long token = run.beginPlan(0);
+        run.captureScoutOptions(token, "{\"action_options\":{\"status\":\"empty\",\"options\":[]}}");
+        var decision = AgentBackgroundPlanner.parseDecision(
+                "{\"action\":\"reach_interact\",\"interaction\":\"gather_log\",\"x\":8,\"y\":64,\"z\":2}");
+        assertNotNull(decision);
+        var called = new java.util.concurrent.atomic.AtomicBoolean();
+        run.onDecision(token, decision, 0, (id, request) -> {
+            called.set(true);
+            assertEquals("gather_log", request.interaction());
+            assertEquals(Integer.valueOf(8), request.x());
+            return new AgentDecisionLoop.GoalRun.ExecResult(true, "accepted");
+        }, false);
+        assertTrue(called.get());
+    }
+
+    @Test
+    public void knownIronAndCraftDecisionsParseAndDispatch() {
+        for (String interaction : java.util.List.of("mine", "craft")) {
+            String recipe = interaction.equals("craft") ? ",\"recipe\":\"minecraft:stone_pickaxe\"" : "";
+            var decision = AgentBackgroundPlanner.parseDecision("{\"action\":\"reach_interact\",\"interaction\":\""
+                    + interaction + "\",\"x\":4,\"y\":64,\"z\":2" + recipe + "}");
+            assertNotNull(decision);
+            var run = new AgentDecisionLoop.GoalRun(MAID_A, "ordinary", 0);
+            long token = run.beginPlan(0);
+            var called = new java.util.concurrent.atomic.AtomicBoolean();
+            run.onDecision(token, decision, 0, (id, request) -> {
+                called.set(true);
+                assertEquals(interaction, request.interaction());
+                if (interaction.equals("craft")) assertEquals("minecraft:stone_pickaxe", request.recipe());
+                return new AgentDecisionLoop.GoalRun.ExecResult(true, "accepted");
+            }, false);
+            assertTrue(called.get());
+        }
+    }
+
     private static AgentDecisionLoop.GoalRun run(UUID maidId, String goalId, long created) {
         return new AgentDecisionLoop.GoalRun(maidId, goalId, created);
     }

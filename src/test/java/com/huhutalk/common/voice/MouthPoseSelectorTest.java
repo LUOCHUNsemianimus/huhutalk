@@ -232,6 +232,22 @@ public class MouthPoseSelectorTest {
         Selection<FakeBone> saintWide = MouthPoseSelector.selectForModel(
                 bones, MouthPose.WIDE_SURPRISE, "geckolib:winefox_saint");
         assertEquals("jingya", saintWide.target().boneName());
+
+        // 大正酒狐 geckolib:winefox 复用共享 fox 别名值，但短名仍只按该模型 ID 解析。
+        Selection<FakeBone> taishoRest = MouthPoseSelector.selectForModel(
+                bones, MouthPose.REST_CHILL, "geckolib:winefox");
+        assertEquals("weixiao", taishoRest.target().boneName());
+        assertEquals(4, taishoRest.matches().size());
+        assertFalse(taishoRest.fallback());
+        Selection<FakeBone> taishoOpen = MouthPoseSelector.selectForModel(
+                bones, MouthPose.OPEN_SMILE1, "geckolib:winefox");
+        assertEquals("xiao", taishoOpen.target().boneName());
+        Selection<FakeBone> taishoWide = MouthPoseSelector.selectForModel(
+                bones, MouthPose.WIDE_SURPRISE, "geckolib:winefox");
+        assertEquals("jingya", taishoWide.target().boneName());
+        assertTrue(MouthPoseSelector.isModelMouthBone("geckolib:winefox", "xiao"));
+        assertTrue(MouthPoseSelector.isModelMouthBone("geckolib:winefox", "kongju"));
+        assertFalse(MouthPoseSelector.isModelMouthBone("geckolib:winefox", "yinchang"));
     }
 
     @Test

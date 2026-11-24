@@ -27,7 +27,7 @@ import java.util.function.BiPredicate;
  * 观察方向，避免它只能原地 wait。
  *
  * <p>候选只来自 {@code ServerChunkCache.getChunkNow} 返回的已加载区块，不触发区块加载。
- * 每个候选都要求脚部与头部为空、脚下有实心且无流体的支撑、没有明显危险的底部，并且从
+ * 每个候选都要求脚部与头部无碰撞、脚下有实心且无流体的支撑、没有明显危险的底部，并且从
  * 女仆眼睛到脚部站位之间存在与 {@link AgentOreObservation} 相同的保守空气通道。结果只表示
  * “当前已加载、可见、站得下的少量位置”，不表示可达、可寻路或已被保留；实际移动仍由普通
  * {@code navigate} 按原有距离、路径、预算和回执复核。</p>
@@ -204,10 +204,7 @@ final class AgentScoutObservation {
                             || isNear(feetPos, exploredPlaces, AgentResourceMemory.DEDUPE_DISTANCE)) {
                         continue;
                     }
-                    BlockState feet = chunk.getBlockState(feetPos);
-                    BlockState head = chunk.getBlockState(feetPos.above());
-                    BlockState support = chunk.getBlockState(feetPos.below());
-                    if (!isOpen(feet) || !isOpen(head) || !isSafeSupport(support)) {
+                    if (!isUsableStand(level, feetPos)) {
                         continue;
                     }
                     if (!AgentOreObservation.isVisibleTarget(level, eye, feetPos)) {
@@ -337,18 +334,7 @@ final class AgentScoutObservation {
         if (chunk == null) {
             return false;
         }
-        BlockState state = chunk.getBlockState(pos);
-        return isLocalOpen(state, state.getCollisionShape(level, pos).isEmpty());
-    }
-
-    static boolean isLocalOpen(BlockState state, boolean emptyCollision) {
-        return isLocalOpen(state.isAir() || state.is(Blocks.VINE) || state.is(Blocks.SHORT_GRASS)
-                        || state.is(Blocks.TALL_GRASS) || state.is(Blocks.FERN) || state.is(Blocks.LARGE_FERN),
-                emptyCollision, state.getFluidState().isEmpty());
-    }
-
-    static boolean isLocalOpen(boolean allowed, boolean emptyCollision, boolean emptyFluid) {
-        return allowed && emptyCollision && emptyFluid;
+        return isClearBodyCell(level, pos, chunk.getBlockState(pos));
     }
 
     private static boolean isLocalStand(ServerLevel level, BlockPos pos) {
@@ -479,14 +465,7 @@ final class AgentScoutObservation {
                     || recentArrivals.contains(stand)) {
                 continue;
             }
-            LevelChunk chunk = level.getChunkSource()
-                    .getChunkNow(stand.getX() >> 4, stand.getZ() >> 4);
-            if (chunk == null) {
-                continue;
-            }
-            if (!isOpen(chunk.getBlockState(stand))
-                    || !isOpen(chunk.getBlockState(stand.above()))
-                    || !isSafeSupport(chunk.getBlockState(stand.below()))) {
+            if (!isUsableStand(level, stand)) {
                 continue;
             }
             if (!AgentOreObservation.isVisibleTarget(level, eye, stand)) {
@@ -497,8 +476,10 @@ final class AgentScoutObservation {
                     || standEye.distanceToSqr(Vec3.atCenterOf(resource)) > reachSqr) {
                 continue;
             }
-            String id = BuiltInRegistries.BLOCK.getKey(
-                    chunk.getBlockState(resource).getBlock()).toString();
+            LevelChunk resourceChunk = level.getChunkSource()
+                    .getChunkNow(resource.getX() >> 4, resource.getZ() >> 4);
+            if (resourceChunk == null) return null;
+            String id = BuiltInRegistries.BLOCK.getKey(resourceChunk.getBlockState(resource).getBlock()).toString();
             if (log) seenStands.add(stand.asLong());
             return new Approach(target.jsonName(), id, resource.immutable(), stand.immutable());
         }
@@ -656,36 +637,20 @@ final class AgentScoutObservation {
         return best;
     }
 
-    /** 只读已加载区块：脚/头为空、脚下实心且无流体/明显危险；不触发加载。 */
+    /** Dry supported footing with collision-free body space, including non-colliding vegetation. */
     static boolean isUsableStand(ServerLevel level, BlockPos stand) {
-        if (level == null || stand == null || !level.isInWorldBounds(stand)
-                || !level.isInWorldBounds(stand.above())
-                || !level.getWorldBorder().isWithinBounds(stand)) {
-            return false;
-        }
-        LevelChunk chunk = level.getChunkSource()
-                .getChunkNow(stand.getX() >> 4, stand.getZ() >> 4);
-        if (chunk == null) {
-            return false;
-        }
-        return isOpen(chunk.getBlockState(stand))
-                && isOpen(chunk.getBlockState(stand.above()))
-                && isSafeSupport(chunk.getBlockState(stand.below()));
-    }
-
-    /** A confirmed landing may occupy non-colliding vegetation such as short grass. */
-    static boolean isSafeLandedStand(ServerLevel level, BlockPos stand) {
-        if (!level.isInWorldBounds(stand.below()) || !level.isInWorldBounds(stand.above())
-                || !level.getWorldBorder().isWithinBounds(stand)) return false;
+        if (level == null || stand == null || !level.isInWorldBounds(stand.below())
+                || !level.isInWorldBounds(stand.above()) || !level.getWorldBorder().isWithinBounds(stand)) return false;
         LevelChunk chunk = level.getChunkSource().getChunkNow(stand.getX() >> 4, stand.getZ() >> 4);
         if (chunk == null || !isSafeSupport(chunk.getBlockState(stand.below()))) return false;
-        BlockState feet = chunk.getBlockState(stand);
-        BlockPos above = stand.above();
-        BlockState head = chunk.getBlockState(above);
-        return !isDangerous(feet) && !isDangerous(head)
-                && feet.getFluidState().isEmpty() && head.getFluidState().isEmpty()
-                && feet.getCollisionShape(level, stand).isEmpty()
-                && head.getCollisionShape(level, above).isEmpty();
+        BlockPos head = stand.above();
+        return isClearBodyCell(level, stand, chunk.getBlockState(stand))
+                && isClearBodyCell(level, head, chunk.getBlockState(head));
+    }
+
+    private static boolean isClearBodyCell(ServerLevel level, BlockPos pos, BlockState state) {
+        return !isDangerous(state) && state.getFluidState().isEmpty()
+                && state.getCollisionShape(level, pos).isEmpty();
     }
 
     private static int comparePositions(BlockPos left, BlockPos right) {
@@ -697,11 +662,6 @@ final class AgentScoutObservation {
         return byY != 0 ? byY : Integer.compare(left.getZ(), right.getZ());
     }
 
-    /** 脚部与头部必须是无流体的空气。 */
-    private static boolean isOpen(BlockState state) {
-        return state.isAir() && state.getFluidState().isEmpty();
-    }
-
     /** 支撑必须是实心、无流体且不是明显危险的方块。 */
     private static boolean isSafeSupport(BlockState state) {
         return !state.isAir()
@@ -711,9 +671,13 @@ final class AgentScoutObservation {
     }
 
     /** 只拒绝明确危险的底部；不尝试推断完整伤害或寻路代价。 */
-    private static boolean isDangerous(BlockState state) {
+    static boolean isDangerous(BlockState state) {
         return state.getFluidState().is(FluidTags.LAVA)
-                || state.is(Blocks.MAGMA_BLOCK)
+                || isDangerousTerrain(state);
+    }
+
+    static boolean isDangerousTerrain(BlockState state) {
+        return state.is(Blocks.MAGMA_BLOCK)
                 || state.is(Blocks.CACTUS)
                 || state.is(Blocks.FIRE)
                 || state.is(Blocks.SOUL_FIRE)

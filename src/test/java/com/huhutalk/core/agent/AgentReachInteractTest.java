@@ -1,10 +1,17 @@
 package com.huhutalk.core.agent;
 
 import net.minecraft.core.BlockPos;
+import com.github.tartaricacid.touhoulittlemaid.ai.service.function.schema.parameter.ObjectParameter;
+import com.google.gson.GsonBuilder;
+import com.google.gson.JsonParser;
+import com.mojang.serialization.JsonOps;
 import net.minecraft.world.level.Level;
 import org.junit.Test;
 
 import java.util.List;
+import java.util.Set;
+import java.util.stream.Collectors;
+import java.util.stream.StreamSupport;
 import java.util.UUID;
 
 import static org.junit.Assert.assertEquals;
@@ -19,6 +26,42 @@ import static org.junit.Assert.assertTrue;
  * 仍在服务端适配入口执行，本测试不冒充 GameTest。
  */
 public class AgentReachInteractTest {
+    @Test
+    public void phoneSchemaMakesInteractionInputsConditional() {
+        var tool = new AgentReachInteractTool();
+        var schema = new GsonBuilder().create().toJsonTree(
+                tool.parameters(ObjectParameter.create(), null)).getAsJsonObject();
+        var required = schema.getAsJsonArray("required");
+        assertEquals(Set.of("goal_id", "interaction", "x", "y", "z"),
+                StreamSupport.stream(required.spliterator(), false)
+                        .map(element -> element.getAsString()).collect(Collectors.toSet()));
+        var properties = schema.getAsJsonObject("properties");
+        for (String name : List.of("recipe", "item", "fuel")) {
+            assertEquals("string", properties.getAsJsonObject(name).get("type").getAsString());
+        }
+        assertEquals("huhutalk_agent_reach_interact", tool.id());
+    }
+
+    @Test
+    public void phoneCodecKeepsOldRequestsAndPassesSmeltInputs() {
+        var codec = new AgentReachInteractTool().codec();
+        var mine = codec.parse(JsonOps.INSTANCE, JsonParser.parseString(
+                "{\"goal_id\":\"g\",\"interaction\":\"mine\",\"x\":1,\"y\":2,\"z\":3}" )).getOrThrow();
+        assertEquals("mine", mine.interaction());
+        assertEquals("", mine.recipe());
+        assertEquals("", mine.item());
+        assertEquals("", mine.fuel());
+        var craft = codec.parse(JsonOps.INSTANCE, JsonParser.parseString(
+                "{\"goal_id\":\"g\",\"interaction\":\"craft\",\"x\":1,\"y\":2,\"z\":3,\"recipe\":\"minecraft:stick\"}" )).getOrThrow();
+        assertEquals("minecraft:stick", craft.recipe());
+        assertEquals("", craft.item());
+        assertEquals("", craft.fuel());
+        var smelt = codec.parse(JsonOps.INSTANCE, JsonParser.parseString(
+                "{\"goal_id\":\"g\",\"interaction\":\"smelt\",\"x\":1,\"y\":2,\"z\":3,\"item\":\"minecraft:raw_iron\",\"fuel\":\"minecraft:coal\"}" )).getOrThrow();
+        assertEquals("minecraft:raw_iron", smelt.item());
+        assertEquals("minecraft:coal", smelt.fuel());
+    }
+
     @Test
     public void furnaceReachRequiresBoundInputsAndTheExactKnownFurnace() {
         BlockPos furnace = new BlockPos(8, 64, 0);

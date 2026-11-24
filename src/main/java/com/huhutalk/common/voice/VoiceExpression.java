@@ -27,14 +27,32 @@ public final class VoiceExpression {
     public static final String TURN_INSTRUCTION_SEPARATOR = "本轮表达：";
 
     /**
-     * 通话当前回复可选的显式视觉表情。wire 值只有这四种，大小写敏感；
+     * 通话当前回复可选的显式视觉表情/动作。wire 值大小写敏感；旧四个表情 ID 与顺序
+     * 保持不变，本批在末尾追加点头、摇头、挥手、摊手、指方向、哈欠和眯眼凑近。
      * 缺失或无法识别的值一律回退为无表情，不会改变台词、声音指令或存档。
      */
     public enum Visual {
         CURIOUS("curious"),
         LOOK_AROUND("look_around"),
         SMILE2("smile2"),
-        THINKING("thinking");
+        THINKING("thinking"),
+        /** 头部俯仰的短暂点头。 */
+        NOD("nod"),
+        /** 头部偏航的短暂摇头，和点头使用不同轴，画面可区分。 */
+        SHAKE("shake"),
+        /** 空闲左手举起并摆动。 */
+        WAVE("wave"),
+        /** 空闲左手单向摊手。 */
+        SHRUG("shrug"),
+        /** 空闲左手向一侧伸出示意，不锁定任何游戏内目标。 */
+        POINT("point"),
+        /** 短暂非说话动作：先眯眼、再抬头、自然回落；只在安静间隙执行。 */
+        YAWN("yawn"),
+        /** 眯眼并有限前倾，区别于 smile2 的眯眼笑。 */
+        SQUINT_LEAN("squint_lean"),
+        /** 单眼眨眼并在空闲时抬左手。 */
+        WINK("wink"),
+        KISS("kiss");
 
         private final String wireName;
 
@@ -44,6 +62,38 @@ public final class VoiceExpression {
 
         public String wireName() {
             return wireName;
+        }
+
+        /** 本批追加的显式手势/动作；旧四个表情不算。 */
+        public boolean isGesture() {
+            return this == NOD || this == SHAKE || this == WAVE || this == SHRUG
+                    || this == POINT || this == YAWN || this == SQUINT_LEAN || this == WINK
+                    || this == KISS;
+        }
+
+        /** 需要占用空闲左手的手势；副手有物品时不得应用。 */
+        public boolean usesFreeLeftHand() {
+            return this == WAVE || this == SHRUG || this == POINT || this == WINK;
+        }
+
+        /** 哈欠与 wink 的短标志帧使用指定嘴型。 */
+        public boolean isMouthGesture() {
+            return this == YAWN || this == WINK;
+        }
+
+        /** 只在可确认的安静间隙摆动嘴部；真实语音开始即中止。 */
+        public boolean isQuietGesture() {
+            return this == YAWN;
+        }
+
+        /** 头部俯仰动作（点头），可与摇头在骨骼轴上区分。 */
+        public boolean isPitchGesture() {
+            return this == NOD;
+        }
+
+        /** 头部偏航动作（摇头）。 */
+        public boolean isYawGesture() {
+            return this == SHAKE;
         }
 
         /** 未知/缺失返回 null；调用方据此按无表情处理。 */
@@ -64,7 +114,10 @@ public final class VoiceExpression {
     /** 工具说明共用的视觉表情列表：只描述当前回复的视觉选择，不涉及朗读内容。 */
     public static final String VISUAL_GUIDE = "Optional visual expression for THIS spoken reply only "
             + "(curious = puzzled head tilt; look_around = glances around; smile2 = soft squinting "
-            + "smile; thinking = slight frown and free hand near the mouth). Use it only when the words "
+            + "smile; thinking = slight frown and free hand near the mouth; nod = nods; shake = shakes head; "
+            + "wave = waves; shrug = shrugs; point = gestures to a side; yawn = yawns; "
+            + "squint_lean = squints and leans closer; wink = winks; kiss = leans in for a kiss). "
+            + "Use it only when the words "
             + "clearly fit; omit it or leave it unknown for no expression. It never changes the spoken "
             + "text, voice instruction, archive text, or an ordinary voice message.";
 

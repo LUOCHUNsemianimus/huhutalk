@@ -40,15 +40,6 @@ public class AgentScoutObservationTest {
     }
 
     @Test
-    public void localOpenAllowsOnlyCollisionFreeOrdinaryFoliage() {
-        // Ordinary vines and grass are allowed when collision-free and dry.
-        assertTrue(AgentScoutObservation.isLocalOpen(true, true, true));
-        assertFalse(AgentScoutObservation.isLocalOpen(true, false, true)); // solid
-        assertFalse(AgentScoutObservation.isLocalOpen(true, true, false)); // fluid
-        assertFalse(AgentScoutObservation.isLocalOpen(false, true, true)); // outside whitelist
-    }
-
-    @Test
     public void explorationPrefersOutwardAndCrossingBeforeTruncation() {
         BlockPos homePos = new BlockPos(0, 64, 0);
         AgentGoal.Origin home = new AgentGoal.Origin(net.minecraft.world.level.Level.OVERWORLD, homePos);

@@ -7,7 +7,9 @@
   "mixins": [
     "EntityMaidMixin",
     "ChatBubbleManagerMixin",
-    "MaidFollowOwnerTaskMixin"
+    "MaidFollowOwnerTaskMixin",
+    "MaidNavigationManagerMixin",
+    "PathNavigationMixin"
   ],
   "client": [
     "MouseHandlerMixin",

@@ -30,6 +30,75 @@ import static org.junit.Assert.assertTrue;
  */
 public class AgentNavigationTest {
 
+    @Test
+    public void handoffRequiresExactObjectsAndIsSingleUse() {
+        Object action = new Object();
+        assertTrue(AgentNavigation.currentGeneration(action, action, "goal", "goal"));
+        assertFalse(AgentNavigation.currentGeneration(action, new Object(), "goal", "goal"));
+        assertFalse(AgentNavigation.currentGeneration(action, action, "old", "new"));
+        AgentNavigation.Handoff evidence = new AgentNavigation.Handoff();
+        Object old = new Object(), oldPath = new Object(), nav = new Object(), path = new Object();
+        evidence.record(old, oldPath, 4, nav, path, 8, 10);
+        assertFalse(evidence.consume(old, null, 5, nav, new Object(), 8, 10));
+        evidence.record(old, oldPath, 4, nav, path, 8, 10);
+        assertFalse(evidence.consume(old, null, 5, nav, path, 9, 10));
+        evidence.record(old, oldPath, 4, nav, path, 8, 10);
+        assertFalse(evidence.consume(old, null, 5, nav, path, 8, 12));
+        evidence.record(old, oldPath, 4, nav, path, 8, 10);
+        assertFalse(evidence.consume(old, oldPath, 4, nav, path, 8, 10));
+        evidence.record(old, oldPath, 4, nav, path, 8, 10);
+        assertTrue(evidence.consume(old, null, 5, nav, path, 8, 11));
+        assertFalse(evidence.consume(old, null, 5, nav, path, 8, 11));
+    }
+
+    @Test
+    public void nativeRecoverySharesSurfaceBudgetAndKeepsTerminalDetails() {
+        AgentNavigation action = new AgentNavigation("action", "goal", UUID.randomUUID(),
+                Level.OVERWORLD, new BlockPos(4, 64, 4), 10L, true);
+        action.useSurfaceSwim();
+        action.surfaceAttempt(20, new BlockPos(1, 64, 1));
+        assertEquals(AgentSurfaceSwim.Retry.COOLDOWN, action.nativeRetryState(21));
+        assertEquals(AgentSurfaceSwim.Retry.READY, action.nativeRetryState(40));
+        action.nativeRecoveryAttempt(40, new BlockPos(2, 64, 2), true);
+        assertEquals(AgentSurfaceSwim.Retry.EXHAUSTED, action.nativeRetryState(60));
+        action.nativeRecoveryResult("native_recovery_install_failed", true);
+        action.finish(AgentNavigation.Status.BLOCKED, "native_recovery_install_failed", 41);
+        String json = action.toJson(41);
+        assertTrue(json.contains("\"surface_replans\":2"));
+        assertTrue(json.contains("\"native_recovery\":{\"attempts\":1"));
+        assertTrue(json.contains("native_recovery_install_failed"));
+        assertTrue(json.contains("\"target_safe\":true"));
+    }
+
+    @Test
+    public void intermediateLandingDoesNotReplaceActionTargetOrBudget() {
+        BlockPos target = new BlockPos(8, 64, 0), landing = new BlockPos(7, 64, 3);
+        AgentNavigation action = new AgentNavigation("action", "goal", UUID.randomUUID(),
+                Level.OVERWORLD, target, 10L, true);
+        action.useSurfaceSwim();
+        action.surfaceAttempt(20, new BlockPos(3, 64, 1));
+        action.surfaceExit(landing);
+        assertEquals(landing, action.surfaceSegmentTarget());
+        assertEquals(target, action.target());
+        assertTrue(AgentNavigation.currentGeneration(action, action, "goal", "goal"));
+        action.nativeRecoveryAttempt(40, new BlockPos(4, 64, 2), true);
+        assertEquals(landing, action.surfaceSegmentTarget());
+        assertEquals(10L, action.startGameTime());
+        action.surfaceContinueDry();
+        assertEquals(target, action.surfaceSegmentTarget());
+        assertEquals(10L, action.startGameTime());
+    }
+
+    @Test
+    public void surfaceArrivalRequiresDryGroundedUsableTarget() {
+        BlockPos target = new BlockPos(1, 64, 2);
+        assertTrue(AgentNavigation.landed(true, false, target, target, true));
+        assertFalse(AgentNavigation.landed(false, false, target, target, true));
+        assertFalse(AgentNavigation.landed(true, true, target, target, true));
+        assertFalse(AgentNavigation.landed(true, false, target.east(), target, true));
+        assertFalse(AgentNavigation.landed(true, false, target, target, false));
+    }
+
     private static AgentGoal goal(AgentGoalProgress.Contract contract) {
         return AgentGoal.begin("goal-1", null, "stable-1", null, null, "一个铁锭", 0L,
                 contract, AgentGoalProgress.Baseline.of(Map.of()));
@@ -288,5 +357,18 @@ public class AgentNavigationTest {
             assertNotNull("类文件必须存在于固定依赖/构建产物: " + internalName, in);
             new ClassReader(in).accept(visitor, flags);
         }
+    }
+    @Test
+    public void nativeChangeReceiptIsOptionalAndRetainedAtFinish() {
+        var action = new AgentNavigation("action", "goal", java.util.UUID.randomUUID(),
+                net.minecraft.world.level.Level.OVERWORLD, new net.minecraft.core.BlockPos(1, 2, 3), 1, false);
+        assertFalse(action.toJson(2).contains("native_path_change"));
+        action.recordNativePathChange(new NativePathObservation.Evidence<>(null, null, 2, 1,
+                NativePathObservation.Source.NODE_TIMEOUT, 1), new net.minecraft.core.BlockPos(4, 5, 6));
+        action.finish(AgentNavigation.Status.BLOCKED, "navigation_replaced", 2);
+        String json = action.toJson(2);
+        assertTrue(json.contains("\"source\":\"node_timeout\""));
+        assertTrue(json.contains("\"feet\":{\"x\":4,\"y\":5,\"z\":6}"));
+        assertTrue(json.contains("\"result_empty\":true"));
     }
 }

@@ -29,6 +29,10 @@ def voiceSettingsSmokeEnabled = providers.gradleProperty("voiceSettingsSmoke").m
 def voiceExpressionSmokeEnabled = providers.gradleProperty("voiceExpressionSmoke").map { it.isBlank() || it.toBoolean() }.getOrElse(false)
 def debugSmokeRuntime = rootProject.file('../.workflow/projects/huhutalk/runtime')
 sourceSets {
+    gameTest {
+        compileClasspath += sourceSets.main.output + sourceSets.main.compileClasspath
+        runtimeClasspath += sourceSets.main.output + sourceSets.main.runtimeClasspath + sourceSets.main.compileClasspath
+    }
     debugSmoke {
         compileClasspath += sourceSets.main.output + sourceSets.main.compileClasspath
         runtimeClasspath += sourceSets.main.output + sourceSets.main.runtimeClasspath + sourceSets.main.compileClasspath
@@ -101,6 +105,7 @@ neoForge {
 
     // 驱动源集要使用与 main 相同的 NeoForge/Minecraft 依赖才能编译。
     addModdingDependenciesTo(sourceSets.debugSmoke)
+    addModdingDependenciesTo(sourceSets.gameTest)
 
     parchment {
         mappingsVersion = project.parchment_mappings_version
@@ -261,6 +266,9 @@ neoForge {
     mods {
         "${mod_id}" {
             sourceSet(sourceSets.main)
+            if (gradle.startParameter.taskNames.any { it.tokenize(':').last() == 'runGameTestServer' }) {
+                sourceSet(sourceSets.gameTest)
+            }
             if (debugSmokeEnabled || phoneMemorySmokeEnabled || voiceBubbleSmokeEnabled
                     || voiceConversationSmokeEnabled || voiceSettingsSmokeEnabled
                     || voiceExpressionSmokeEnabled) {
@@ -318,6 +326,7 @@ tasks.withType(JavaCompile).configureEach {
 // 既有行为检查是 main 程序而非 JUnit 类；用 JUnit4 入口逐项调用真实 main。
 // 不关闭 failOnNoDiscoveredTests：若测试未被发现必须失败。
 tasks.named('test') {
+    dependsOn tasks.named('gameTestClasses')
     useJUnit()
 }
 

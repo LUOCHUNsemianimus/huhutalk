@@ -97,7 +97,7 @@ final class AgentScoutRoutes {
 
     static boolean allNodesDry(ServerLevel level, Path path) {
         for (int i = 0; i < path.getNodeCount(); i++) {
-            if (!AgentScoutObservation.isSafeLandedStand(level, path.getNode(i).asBlockPos())) return false;
+            if (!AgentScoutObservation.isUsableStand(level, path.getNode(i).asBlockPos())) return false;
         }
         return true;
     }
@@ -114,9 +114,9 @@ final class AgentScoutRoutes {
     private static boolean safeCavePathSide(ServerLevel level, BlockPos side) {
         if (!level.isInWorldBounds(side) || !AgentNavigation.isChunkLoaded(level, side)) return false;
         return level.getBlockState(side).isCollisionShapeFullBlock(level, side)
-                || AgentScoutObservation.isSafeLandedStand(level, side)
-                || AgentScoutObservation.isSafeLandedStand(level, side.below())
-                || AgentScoutObservation.isSafeLandedStand(level, side.above());
+                || AgentScoutObservation.isUsableStand(level, side)
+                || AgentScoutObservation.isUsableStand(level, side.below())
+                || AgentScoutObservation.isUsableStand(level, side.above());
     }
 
     private static final class TrackedEvaluator extends MaidNodeEvaluator {

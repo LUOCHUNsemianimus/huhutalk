@@ -29,6 +29,7 @@ import java.util.Set;
  */
 public final class MouthPoseSelector {
 
+    private static final String WINE_FOX = "geckolib:winefox";
     private static final String WINE_FOX_SAINT = "geckolib:winefox_saint";
     private static final String WINE_FOX_MINI = "geckolib:winefox_mini";
     private static final String WINE_FOX_MATURED = "geckolib:winefox_matured";
@@ -73,6 +74,10 @@ public final class MouthPoseSelector {
         mini.put(MouthPose.WIDE_SURPRISE, "ww");
 
         Map<String, ModelMouth> models = new HashMap<>();
+        // 大正酒狐 geckolib:winefox 的实际嘴叶：weixiao / xiao / jingya / kongju。
+        // 复用与其余酒狐一致的短名映射，但这些短名仍只在该模型 ID 下解析。
+        models.put(WINE_FOX, new ModelMouth(frozenFox,
+                List.of("weixiao", "xiao", "jingya", "kongju"), false));
         models.put(WINE_FOX_SAINT, new ModelMouth(frozenFox,
                 List.of("weixiao", "xiao", "jingya", "kongju", "yinchang"), false));
         models.put(WINE_FOX_MATURED, new ModelMouth(frozenFox,

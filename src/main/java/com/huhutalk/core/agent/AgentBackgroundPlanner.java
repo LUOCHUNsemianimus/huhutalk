@@ -54,10 +54,12 @@ final class AgentBackgroundPlanner {
             {"action":"reach_interact","interaction":"gather_log","x":<int>,"y":<int>,"z":<int>}
             {"action":"reach_interact","interaction":"gather_stone","x":<int>,"y":<int>,"z":<int>}
             {"action":"reach_interact","interaction":"smelt","x":<int>,"y":<int>,"z":<int>,"item":"<input_item_id>","fuel":"<fuel_item_id>"}
+            {"action":"return_to_owner"}
             {"action":"scaffold_ascent"}
             {"action":"wait","reason":"<short_stable_reason>"}
             {"action":"blocked","reason":"<short_stable_reason>"}
             Rules:
+            - Use return_to_owner when returning to the current owner helps the existing goal; never specify a position or identity. The server checks authorization and availability.
             - For delegation scaffold_ascent choose only the exact scaffold_ascent option if offered, or wait or blocked. Never supply parameters.
             - action_options recommends actions for the current situation. Choose one supported
               action. An empty list can still leave useful known targets or places to investigate.
@@ -186,9 +188,24 @@ final class AgentBackgroundPlanner {
     private AgentBackgroundPlanner() {
     }
 
+    @FunctionalInterface
+    interface Transport {
+        void send(MaidAIChatManager manager, long requestId, java.util.function.Consumer<String> complete,
+                  java.util.function.Consumer<String> fail, LLMCallback callback);
+    }
+
+    static final Transport DEFAULT_TRANSPORT = (manager, requestId, complete, fail, callback) -> {
+        LLMSite site = manager.getLLMSite();
+        if (site == null || !site.enabled()) {
+            fail.accept("ai_unavailable");
+            return;
+        }
+        site.client().chat(callback);
+    };
+
     /** 服务端主线程派发一次后台请求；失败时只回传稳定原因，不写世界。 */
     static void request(MinecraftServer server, AgentGoalService.PlanningSnapshot snapshot,
-                        long requestId, String priorHint) {
+                        long requestId, String priorHint, Transport transport) {
         if (server == null || snapshot == null || !server.isSameThread()) {
             return;
         }
@@ -226,20 +243,13 @@ final class AgentBackgroundPlanner {
             return;
         }
         MaidAIChatManager manager = maid.getAiChatManager();
-        LLMSite site = manager.getLLMSite();
-        if (site == null || !site.enabled()) {
-            AgentDecisionLoop.onPlanFailure(server, snapshot.maidId(), snapshot.goalId(),
-                    requestId, "ai_unavailable");
-            return;
-        }
-
         List<LLMMessage> messages = new ArrayList<>();
         messages.add(LLMMessage.systemChat(maid, SYSTEM_PROMPT));
         messages.add(LLMMessage.userChat(maid, userPrompt(snapshot, priorHint)));
         PlanCallback callback = new PlanCallback(server, snapshot.maidId(), snapshot.goalId(),
                 requestId, manager, messages);
         try {
-            site.client().chat(callback);
+            transport.send(manager, requestId, callback::complete, callback::fail, callback);
         } catch (RuntimeException exception) {
             // 只把派生调用失败折算成一次有界后台失败；不向聊天链路抛异常。
             LOGGER.warn("[HuhuTalk/Agent] 后台规划派发失败 goalId={}", snapshot.goalId(), exception);
@@ -284,6 +294,9 @@ final class AgentBackgroundPlanner {
             }
             String action = actionElement.getAsString().trim().toLowerCase(Locale.ROOT);
             return switch (action) {
+                case "return_to_owner" -> text.trim().matches("\\{\\s*\"action\"\\s*:\\s*\"return_to_owner\"\\s*\\}")
+                        ? new AgentDecisionLoop.GoalRun.Decision(AgentDecisionLoop.GoalRun.Action.RETURN_TO_OWNER,
+                                null, null, null, null, null, null, null, "", null) : null;
                 case "scaffold_ascent" -> object.size() == 1
                         ? new AgentDecisionLoop.GoalRun.Decision(AgentDecisionLoop.GoalRun.Action.SCAFFOLD_ASCENT,
                                 null, null, null, null, null, null, null, "", null) : null;
