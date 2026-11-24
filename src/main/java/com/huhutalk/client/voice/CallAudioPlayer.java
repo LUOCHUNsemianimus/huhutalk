@@ -26,6 +26,10 @@ public final class CallAudioPlayer {
     public interface Listener {
         void onPlayed(int turn, int part);
 
+        default void onPlayed(int turn, int part, VoiceExpression.Visual expression) {
+            onPlayed(turn, part);
+        }
+
         void onFailure();
     }
 
@@ -131,8 +135,9 @@ public final class CallAudioPlayer {
         if (state == VoicePlaybackSession.State.IDLE && wasPlaying) {
             int playedTurn = turn;
             int playedPart = part;
+            VoiceExpression.Visual playedExpression = expression;
             reset();
-            listener.onPlayed(playedTurn, playedPart);
+            listener.onPlayed(playedTurn, playedPart, playedExpression);
         }
     }
 

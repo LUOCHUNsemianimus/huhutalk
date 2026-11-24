@@ -62,6 +62,7 @@ public final class VideoCallView {
     public static void update(DeltaTracker deltaTracker) {
         Minecraft mc = Minecraft.getInstance();
         if (!isVideoCallActive(mc)) {
+            MaidCallExpression.sampleFrame(false);
             reset(mc);
             return;
         }
@@ -72,6 +73,7 @@ public final class VideoCallView {
             currentLevel = mc.level;
         }
 
+        MaidCallExpression.sampleFrame(true);
         boolean realistic = page.usesRealisticVideoLayout();
         int fps = HuhuTalkClientSettings.getVideoCallFps();
         // 模式/档位切换必须发生在限速早退之前：立即释放已禁用画路并清掉旧调度。

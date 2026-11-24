@@ -68,7 +68,12 @@ public final class VoiceCallClient {
     private static final CallAudioPlayer AUDIO = new CallAudioPlayer(new CallAudioPlayer.Listener() {
         @Override
         public void onPlayed(int turn, int part) {
-            onPiecePlayed(turn, part);
+            onPiecePlayed(turn, part, null);
+        }
+
+        @Override
+        public void onPlayed(int turn, int part, VoiceExpression.Visual expression) {
+            onPiecePlayed(turn, part, expression);
         }
 
         @Override
@@ -657,11 +662,15 @@ public final class VoiceCallClient {
         substatus = Substatus.LISTENING;
     }
 
-    private static void onPiecePlayed(int turn, int part) {
-        if (!isActive() || !STATE.canPlay(turn, part)) {
+    private static void onPiecePlayed(int turn, int part, VoiceExpression.Visual expression) {
+        if (!isActive() || STATE.callId() == null || !STATE.canPlay(turn, part)) {
             return;
         }
         if (STATE.markPlayed(turn, part)) {
+            if (expression == VoiceExpression.Visual.YAWN) {
+                MaidCallExpression.onYawnPlayed(STATE.maidId(),
+                        STATE.callId() + "#" + turn + "#" + part);
+            }
             send(VoiceCallProtocol.Request.played(STATE.nonce(), STATE.callId(),
                     STATE.maidId(), turn, part));
         }

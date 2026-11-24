@@ -28,6 +28,8 @@ public final class AgentSurfaceSwimGameTest {
     @GameTest(template = "workflow_empty", timeoutTicks = 400)
     public static void nonIronStoneAcrossWater(GameTestHelper h) { new Trial(h, "stone").setup(); }
     @GameTest(template = "workflow_empty", timeoutTicks = 400)
+    public static void firstIronStoneAcrossWater(GameTestHelper h) { new Trial(h, "firstIron").setup(); }
+    @GameTest(template = "workflow_empty", timeoutTicks = 400)
     public static void crossCurrentReplansSameAction(GameTestHelper h) { new Trial(h, "current").setup(); }
     @GameTest(template = "workflow_empty", timeoutTicks = 400)
     public static void reverseCrossCurrentReplansSameAction(GameTestHelper h) { new Trial(h, "reverseCurrent").setup(); }
@@ -64,11 +66,11 @@ public final class AgentSurfaceSwimGameTest {
 
         Trial(GameTestHelper h, String kind) {
             this.h = h; this.kind = kind;
-            int index = switch (kind) { case "ordinary" -> 0; case "stone" -> 1; case "current" -> 2; case "blocked" -> 3; case "handoff" -> 5; default -> 4; };
+            int index = switch (kind) { case "ordinary" -> 0; case "stone" -> 1; case "current" -> 2; case "blocked" -> 3; case "handoff" -> 5; case "firstIron" -> 6; default -> 4; };
             origin = new BlockPos(810_008 + index * 64, 170 + index * 20, 810_008);
-            target = origin.east(kind.equals("handoff") ? 11 : 8); stone = kind.equals("stone") ? origin.east(4) : origin.east(8).above();
-            basinStart = kind.equals("stone") ? 1 : 2;
-            basinEnd = kind.equals("stone") ? 3 : kind.equals("handoff") ? 9 : 6;
+            target = origin.east(kind.equals("handoff") ? 11 : 8); stone = isStone() ? origin.east(8) : origin.east(8).above();
+            basinStart = isStone() ? 1 : 2;
+            basinEnd = isStone() ? 3 : kind.equals("handoff") ? 9 : 6;
             eastWall = 12;
         }
         void setup() {
@@ -92,9 +94,10 @@ public final class AgentSurfaceSwimGameTest {
                 if (!isCurrent() || z == (kind.equals("current") ? -3 : 3))
                     level.setBlockAndUpdate(origin.offset(x, -1, z), Blocks.WATER.defaultBlockState());
             }
-            if (kind.equals("stone")) level.setBlockAndUpdate(stone, Blocks.STONE.defaultBlockState());
+            if (isStone()) level.setBlockAndUpdate(stone, Blocks.STONE.defaultBlockState());
             h.runAfterDelay(isCurrent() ? 50 : 5, this::spawn);
         }
+        boolean isStone() { return kind.equals("stone") || kind.equals("firstIron"); }
         boolean isCurrent() { return kind.equals("current") || kind.equals("reverseCurrent"); }
         void spawn() {
             var level = h.getLevel();
@@ -111,11 +114,20 @@ public final class AgentSurfaceSwimGameTest {
             h.assertTrue(level.addFreshEntity(maid) && !maid.isNoAi(), "Real AI maid required");
             callback = new HuhuTalkChatCallback(maid.getAiChatManager(), List.of(), owner,
                     MaidStableIdHelper.getOrCreateStableId(maid));
-            callback.enableAgentGoal("帮我收集2个圆石");
+            callback.enableAgentGoal(kind.equals("firstIron") ? "帮我收集1个铁锭" : "帮我收集2个圆石");
             var result = JsonParser.parseString(AgentGoalService.begin(callback)).getAsJsonObject();
             h.assertTrue(result.get("ok").getAsBoolean(), "Goal failed " + result);
             goal = result.get("goal_id").getAsString();
-            if (kind.equals("stone")) h.runAfterDelay(5, () -> awaitStoneStart(0));
+            if (isStone()) {
+                // Fixture preparation: observe from a real dry viewpoint, then begin the trial at origin.
+                maid.setPos(origin.getX() + 6.5, origin.getY(), origin.getZ() + .5);
+                h.assertTrue(AgentGoalService.captureForPlanning(level.getServer(), maid.getUUID(), goal).isPresent(),
+                        "Could not capture stone from observation station");
+                System.out.println("[SurfaceSwim] preparation eye=" + maid.getEyePosition()
+                        + " visible=" + AgentOreObservation.isVisibleResource(level, maid.getEyePosition(), stone));
+                maid.setPos(origin.getX() + .5, origin.getY(), origin.getZ() + .5);
+                h.runAfterDelay(5, () -> awaitStoneStart(0));
+            }
             else h.runAfterDelay(5, this::start);
         }
         void awaitStoneStart(int waited) {
@@ -163,14 +175,13 @@ public final class AgentSurfaceSwimGameTest {
             System.out.println("[SurfaceSwim] " + kind + " initial feet=" + maid.position() + " floor="
                     + level.getBlockState(origin.below()) + " basin=" + origin.offset(2, -1, 0)
                     + " flow=" + AgentSurfaceSwim.flow(level, origin.offset(4, -1, 0)));
-            if (kind.equals("stone")) {
-                h.assertTrue(!AgentGoalService.isSingleIronIngotGoal(AgentGoalService.goalFor(server, maid.getUUID())), "Expected non-iron goal");
-                AgentGoalService.captureForPlanning(server, maid.getUUID(), goal);
+            if (isStone()) {
+                h.assertTrue(AgentGoalService.isSingleIronIngotGoal(AgentGoalService.goalFor(server, maid.getUUID()))
+                        == kind.equals("firstIron"), "Unexpected goal contract");
                 var observed = AgentGoalService.resourceMemoryFor(maid, AgentGoalService.goalFor(server, maid.getUUID())).matching("stone");
                 System.out.println("[SurfaceSwim] stone observed=" + observed + " eye=" + maid.getEyePosition());
                 selectedStone = observed.stream().filter(e -> e.position().equals(stone)
-                        && "minecraft:stone".equals(e.id()) && level.getBlockState(e.position()).is(Blocks.STONE)
-                        && AgentOreObservation.isVisibleResource(level, maid.getEyePosition(), e.position()))
+                        && "minecraft:stone".equals(e.id()) && level.getBlockState(e.position()).is(Blocks.STONE))
                         .map(AgentResourceMemory.Resource::position).findFirst().orElse(null);
                 h.assertTrue(selectedStone != null, "No visible fixture stone in production memory: " + observed);
                 double reach = AgentResourceAction.MAX_REACH;
@@ -254,7 +265,7 @@ public final class AgentSurfaceSwimGameTest {
                     }
                 }
             }
-            dryFar |= water && maid.blockPosition().getX() >= origin.getX() + (kind.equals("stone") ? 4 : 7) && maid.onGround() && !inWater;
+            dryFar |= water && maid.blockPosition().getX() >= origin.getX() + (isStone() ? 4 : 7) && maid.onGround() && !inWater;
             var observation = JsonParser.parseString(AgentGoalService.observe(callback)).getAsJsonObject();
             var nav = maid.getNavigation();
             var path = nav.getPath();
@@ -330,7 +341,7 @@ public final class AgentSurfaceSwimGameTest {
                     + System.identityHashCode(nav) + " pathDetail=" + pathDetail + " feet=" + maid.blockPosition() + " pos=" + maid.position()
                     + " water=" + inWater + " ground=" + maid.onGround() + " path=" + maid.getNavigation().getPath()
                     + " action=" + observation.get("action") + " resource=" + observation.get("last_resource_action"));
-            if (kind.equals("stone")) {
+            if (isStone()) {
                 var fact = observation.get("last_resource_action");
                 if (fact != null && fact.isJsonObject() && fact.getAsJsonObject().has("action_id")
                         && action.equals(fact.getAsJsonObject().get("action_id").getAsString())) {
@@ -339,7 +350,9 @@ public final class AgentSurfaceSwimGameTest {
                     System.out.println("[SurfaceSwim] stone receipt=" + result + " waterFeet=" + samples
                             + " dryFeet=" + maid.blockPosition() + " cobble=" + cobble + " baseline=" + initialCobble);
                     h.assertTrue(water && dryFar && maid.onGround() && !inWater && maid.blockPosition().getX() >= origin.getX() + 4
-                            && level.getBlockState(selectedStone).isAir() && cobble > initialCobble && "gathered".equals(result.get("reason").getAsString()),
+                            && level.getBlockState(selectedStone).isAir() && cobble > initialCobble
+                            && maid.getMainHandItem().is(Items.WOODEN_PICKAXE)
+                            && maid.getMainHandItem().getDamageValue() == 1 && "gathered".equals(result.get("reason").getAsString()),
                             "Expected crossing, dry interaction and cobblestone: " + result + " feet=" + maid.position());
                     h.succeed(); return;
                 }

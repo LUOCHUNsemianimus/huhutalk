@@ -47,12 +47,7 @@ public final class MaidVideoCamera {
     private static final double CUFF_CLEARANCE = 0.21D;
     /** 光心沿屏幕右方向移到手掌侧缘，让手/袖落在画面左下而嘴部居中（格）。 */
     private static final double HAND_EDGE_SHIFT = 0.20D;
-    /** 大正酒狐的袖口比共用参数覆盖的模型更宽（袖口方块约 5.4×4 模型单位），
-     *  沿用共用偏移时袖口仍在视锥内并被近裁剪面切开；模型专用值把光心进一步
-     *  移出手掌侧缘并抬高，其余模型继续使用上面的原值。 */
     private static final String WINE_FOX_MODEL_ID = "geckolib:winefox";
-    private static final double WINE_FOX_CUFF_CLEARANCE = 0.27D;
-    private static final double WINE_FOX_HAND_EDGE_SHIFT = 0.32D;
     /** 头骨 pivot 与脸中心的经验差（模型单位，1 单位 = 1/16 格）。 */
     private static final float HEAD_LIFT_UNITS = 3.0F;
     /** 瞄准点再向脸前方（模型本地 -Z）挪一点，避免视线落在头骨中心。 */
@@ -184,50 +179,56 @@ public final class MaidVideoCamera {
             return;
         }
 
-        // 大正酒狐的宽袖口在共用偏移下仍进入视锥，近裁剪面沿视线切开袖壁露出内衬；
-        // 只对该模型把光心再抬出袖口、移向手掌侧缘，镜头仍从同一 RightHandLocator 求解。
         boolean wineFox = WINE_FOX_MODEL_ID.equals(maid.getModelId());
-        double cuffClearance = wineFox ? WINE_FOX_CUFF_CLEARANCE : CUFF_CLEARANCE;
-        double handEdgeShift = wineFox ? WINE_FOX_HAND_EDGE_SHIFT : HAND_EDGE_SHIFT;
-
         Vec3 target = headVec.add(faceFront.x * FACE_FRONT_OFFSET,
                 faceFront.y * FACE_FRONT_OFFSET, faceFront.z * FACE_FRONT_OFFSET);
-        // 光心从手部挂点出发，沿手臂伸到手机镜头位置，再抬高避开袖口；仍以真实挂点为基准。
-        Vec3 lens = handVec.add(reach.x * HAND_LENS_OFFSET,
-                reach.y * HAND_LENS_OFFSET + cuffClearance, reach.z * HAND_LENS_OFFSET);
-        Vec3 look = target.subtract(lens);
-        double lookHorizontal = Math.sqrt(look.x * look.x + look.z * look.z);
-        if (!(lookHorizontal > 1.0E-6D)) {
-            return;
+        Vec3 camera;
+        Vector3f phoneDirection = null;
+        if (wineFox) {
+            PoseStack phoneStack = new PoseStack();
+            phoneStack.last().pose().set(handMatrix);
+            MaidVideoPhoneRig.apply(phoneStack, headMatrix);
+            Vector3f optical = phoneStack.last().pose().transformPosition(new Vector3f(0.0F, 0.095F, 0.019F));
+            camera = new Vec3(probeOriginX + optical.x, probeOriginY + optical.y, probeOriginZ + optical.z);
+            phoneDirection = phoneStack.last().pose().transformDirection(new Vector3f(0, 0, 1)).normalize();
+        } else {
+            Vec3 lens = handVec.add(reach.x * HAND_LENS_OFFSET,
+                    reach.y * HAND_LENS_OFFSET + CUFF_CLEARANCE, reach.z * HAND_LENS_OFFSET);
+            Vec3 look = target.subtract(lens);
+            double lookHorizontal = Math.sqrt(look.x * look.x + look.z * look.z);
+            if (!(lookHorizontal > 1.0E-6D)) return;
+            Vec3 screenRight = new Vec3(-look.z / lookHorizontal, 0.0D, look.x / lookHorizontal);
+            camera = lens.add(screenRight.x * HAND_EDGE_SHIFT, 0.0D, screenRight.z * HAND_EDGE_SHIFT);
         }
-        // 屏幕右方向 = 水平视线顺时针转 90°；光心侧移到手掌侧缘，使手臂/袖口偏向画面左下。
-        Vec3 screenRight = new Vec3(-look.z / lookHorizontal, 0.0D, look.x / lookHorizontal);
-        Vec3 camera = lens.add(screenRight.x * handEdgeShift, 0.0D,
-                screenRight.z * handEdgeShift);
         if (!Double.isFinite(camera.x) || !Double.isFinite(camera.y) || !Double.isFinite(camera.z)
                 || blocked(maid, headVec, camera)) {
             return;
         }
 
-        double dx = target.x - camera.x;
-        double dy = target.y - camera.y;
-        double dz = target.z - camera.z;
+        double dx = wineFox ? phoneDirection.x : target.x - camera.x;
+        double dy = wineFox ? phoneDirection.y : target.y - camera.y;
+        double dz = wineFox ? phoneDirection.z : target.z - camera.z;
         double horizontal = Math.sqrt(dx * dx + dz * dz);
         float yaw = (float) (Mth.atan2(-dx, dz) * (180.0D / Math.PI));
         float pitch = (float) (-Mth.atan2(dy, horizontal) * (180.0D / Math.PI));
         if (!Float.isFinite(yaw) || !Float.isFinite(pitch)) {
             return;
         }
-        // 手部镜头贴近袖口/手掌：其他模型按相机到脸的实际工作距离取近裁剪面并 clamp，
-        // 大正酒狐的宽袖口仍在近面附近，改用 0.10 格固定近面，让镜头前的袖口和手掌
-        // 保有完整外表面而不被切开；两者都沿用上面的光心与投影。
+        // 酒狐使用物理前摄的近面；其他模型保留原有距离自适应近面。
         float nearPlane = wineFox
-                ? 0.10F
+                ? 0.03F
                 : Mth.clamp(0.42F * (float) camera.distanceTo(target), 0.05F, 0.45F);
 
+        Vec3 metricFace = target;
+        if (wineFox) {
+            Vector3f face = headMatrix.transformPosition(new Vector3f(0.0F, 2.0F / 16.0F, -3.55F / 16.0F));
+            metricFace = new Vec3(probeOriginX + face.x, probeOriginY + face.y, probeOriginZ + face.z);
+        }
         boundSubject = maid;
         boundLevel = maid.level();
-        pose = new Pose(camera.x, camera.y, camera.z, yaw, pitch, nearPlane);
+        pose = new Pose(camera.x, camera.y, camera.z, yaw, pitch, nearPlane,
+                camera.distanceTo(metricFace), camera.subtract(metricFace).normalize().dot(
+                        new Vec3(faceFront.x, faceFront.y, faceFront.z)));
         LOGGER.debug("[HuhuTalk/Video] hand=({}, {}, {}) head=({}, {}, {}) camera=({}, {}, {}) yaw={} pitch={}",
                 handVec.x, handVec.y, handVec.z, headVec.x, headVec.y, headVec.z,
                 camera.x, camera.y, camera.z, yaw, pitch);
@@ -240,17 +241,7 @@ public final class MaidVideoCamera {
                 || subject.level() != boundLevel) {
             return null;
         }
-        float advance = MaidCallExpression.kissCameraAdvance(subject);
-        if (advance <= 0.0F) {
-            return current;
-        }
-        double yawRadians = Math.toRadians(current.yaw());
-        double pitchRadians = Math.toRadians(current.pitch());
-        double horizontal = Math.cos(pitchRadians);
-        return new Pose(current.x() - Math.sin(yawRadians) * horizontal * advance,
-                current.y() - Math.sin(pitchRadians) * advance,
-                current.z() + Math.cos(yawRadians) * horizontal * advance,
-                current.yaw(), current.pitch(), current.nearPlane());
+        return current;
     }
 
     /** 页面/世界/视频关闭时清空，避免下一段通话读到旧手部坐标。 */
@@ -295,5 +286,6 @@ public final class MaidVideoCamera {
     }
 
     /** 世界坐标下的最终相机位置与朝向（yaw/pitch 为 Minecraft 角度）及手部镜头近裁剪面。 */
-    public record Pose(double x, double y, double z, float yaw, float pitch, float nearPlane) {}
+    public record Pose(double x, double y, double z, float yaw, float pitch, float nearPlane,
+                       double opticalFaceDistance, double faceAlignmentCosine) {}
 }

@@ -1,6 +1,9 @@
 package com.huhutalk.core.agent;
 
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.world.InteractionHand;
+import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.Level;
@@ -39,7 +42,8 @@ final class AgentReachInteract {
         SMELT("smelt"),
         MILK("milk"),
         PLACE_BLOCK("place_block"),
-        BREAK_BLOCK("break_block");
+        BREAK_BLOCK("break_block"),
+        USE_ITEM_ON_BLOCK("use_item_on_block");
 
         private final String id;
 
@@ -57,6 +61,15 @@ final class AgentReachInteract {
                 case GATHER_STONE -> AgentResourceAction.Kind.STONE;
                 default -> null;
             };
+        }
+
+        boolean permitsUnboundRequest() {
+            return this != MILK && !singleBlockOrder();
+        }
+
+        static String unboundInteractionIds() {
+            return java.util.Arrays.stream(values()).filter(Interaction::permitsUnboundRequest)
+                    .map(Interaction::id).collect(java.util.stream.Collectors.joining(", "));
         }
 
         boolean needsRecipe() {
@@ -88,6 +101,34 @@ final class AgentReachInteract {
         CANCELLED
     }
 
+    record ToolRequest(InteractionHand hand, Direction face, String expectedItem, String expectedBlock) {
+        ToolRequest(InteractionHand hand, Direction face, String expectedItem) {
+            this(hand, face, expectedItem, null);
+        }
+        static ToolRequest parse(String hand, String face, String item) {
+            return parse(hand, face, item, null);
+        }
+
+        static ToolRequest parse(String hand, String face, String item, String expectedBlock) {
+            if (expectedBlock != null) {
+                var id = net.minecraft.resources.ResourceLocation.tryParse(expectedBlock);
+                if (id == null || !id.toString().equals(expectedBlock)) throw new IllegalArgumentException("invalid_expected_block");
+            }
+            InteractionHand parsedHand = switch (hand == null ? "main_hand" : hand) {
+                case "main_hand" -> InteractionHand.MAIN_HAND;
+                case "off_hand" -> InteractionHand.OFF_HAND;
+                default -> throw new IllegalArgumentException("invalid_hand");
+            };
+            Direction parsedFace = null;
+            if (face != null) {
+                parsedFace = Direction.byName(face);
+                if (parsedFace == null) throw new IllegalArgumentException("invalid_face");
+            }
+            return new ToolRequest(parsedHand, parsedFace, item, expectedBlock);
+        }
+    }
+
+    private final ToolRequest toolRequest;
     private final String actionId;
     private final String goalId;
     private final UUID maidUuid;
@@ -109,6 +150,11 @@ final class AgentReachInteract {
     private int segmentsArrived;
     private String lastSegmentFailure = "";
     private boolean interactionAttempted;
+    private int toolAttempts;
+    private long confirmationStarted = -1L;
+    private long lastToolObservation = -1L;
+    private final List<String> toolObservations = new ArrayList<>();
+    private final List<String> toolResults = new ArrayList<>();
 
     AgentReachInteract(String actionId, String goalId, UUID maidUuid,
                        ResourceKey<Level> dimension, Interaction interaction, BlockPos target,
@@ -125,6 +171,13 @@ final class AgentReachInteract {
     AgentReachInteract(String actionId, String goalId, UUID maidUuid,
                        ResourceKey<Level> dimension, Interaction interaction, BlockPos target,
                        String recipe, String item, String fuel, UUID entityId, long startGameTime) {
+        this(actionId, goalId, maidUuid, dimension, interaction, target, recipe, item, fuel, entityId, null, startGameTime);
+    }
+
+    AgentReachInteract(String actionId, String goalId, UUID maidUuid, ResourceKey<Level> dimension,
+                       Interaction interaction, BlockPos target, String recipe, String item, String fuel,
+                       UUID entityId, ToolRequest toolRequest, long startGameTime) {
+        this.toolRequest = toolRequest;
         this.actionId = actionId;
         this.goalId = goalId;
         this.maidUuid = maidUuid;
@@ -137,6 +190,8 @@ final class AgentReachInteract {
         this.entityId = entityId;
         this.startGameTime = startGameTime;
     }
+
+    ToolRequest toolRequest() { return toolRequest; }
 
     String item() {
         return item;
@@ -283,6 +338,33 @@ final class AgentReachInteract {
         }
         interactionAttempted = true;
         return true;
+    }
+
+    boolean beginToolAttempt() {
+        if (status != Status.RUNNING || toolAttempts >= 2) return false;
+        toolAttempts++;
+        return true;
+    }
+
+    long confirmationStarted() { return confirmationStarted; }
+    void recordToolResult(String json, boolean success, long now) {
+        toolResults.add(json == null ? "null" : json);
+        if (success) {
+            confirmationStarted = now;
+            lastToolObservation = now;
+            toolObservations.add("{\"tick\":" + now + ",\"block\":\""
+                    + AgentGoalJson.escape(toolRequest.expectedBlock()) + "\",\"rollback\":false}");
+        }
+    }
+    void observeToolBlock(String block, long now, boolean rollback) {
+        if (confirmationStarted >= 0 && lastToolObservation >= 0 && now - lastToolObservation > 1) {
+            confirmationStarted = now;
+        }
+        lastToolObservation = now;
+        if (toolObservations.isEmpty() || rollback) {
+            toolObservations.add("{\"tick\":" + now + ",\"block\":\"" + AgentGoalJson.escape(block)
+                    + "\",\"rollback\":" + rollback + "}");
+        }
     }
 
     boolean interactionAttempted() {
@@ -438,10 +520,17 @@ final class AgentReachInteract {
     String terminalJson(long now, String resultJson) {
         String base = toJson(now);
         String targetState = "target_removed".equals(reason) ? "removed"
-                : interactionAttempted ? "confirmed" : "not_reconfirmed";
+                : toolRequest != null && toolRequest.expectedBlock() != null
+                ? (lastToolObservation >= 0 ? "confirmed" : "not_reconfirmed")
+                : interactionAttempted || toolAttempts > 0 ? "confirmed" : "not_reconfirmed";
         return base.substring(0, base.length() - 1)
                 + ",\"target_state\":\"" + targetState + "\""
                 + (status == Status.BLOCKED ? ",\"next_capabilities\":[\"observe\",\"navigate\",\"select_known_target\"]" : "")
+                + (toolRequest != null && toolRequest.expectedBlock() != null
+                ? ",\"expected_block\":\"" + AgentGoalJson.escape(toolRequest.expectedBlock()) + "\",\"tool_attempts\":" + toolAttempts
+                + ",\"confirmation_started\":" + confirmationStarted + ",\"last_observation_tick\":" + lastToolObservation
+                + ",\"tool_observations\":[" + String.join(",", toolObservations) + "]"
+                + ",\"tool_results\":[" + String.join(",", toolResults) + "]" : "")
                 + ",\"result\":" + (resultJson == null ? "null" : resultJson) + "}";
     }
 
@@ -451,6 +540,11 @@ final class AgentReachInteract {
      */
     static List<BlockPos> standCandidates(ServerLevel level, BlockPos target, boolean resourceSight,
                                          double eyeHeight) {
+        return standCandidates(level, target, resourceSight, eyeHeight, null, null);
+    }
+
+    static List<BlockPos> standCandidates(ServerLevel level, BlockPos target, boolean resourceSight,
+                                         double eyeHeight, EntityMaid maid, Direction face) {
         if (level == null || target == null) {
             return List.of();
         }
@@ -468,10 +562,10 @@ final class AgentReachInteract {
                     }
                     Vec3 eye = new Vec3(stand.getX() + 0.5D, stand.getY() + eyeHeight,
                             stand.getZ() + 0.5D);
-                    if (eye.distanceToSqr(target.getCenter()) > reachSqr) {
+                    if (maid == null && eye.distanceToSqr(target.getCenter()) > reachSqr) {
                         continue;
                     }
-                    boolean visible = resourceSight
+                    boolean visible = maid != null ? AgentToolUse.hit(level, maid, eye, target, face, AgentResourceAction.MAX_REACH) != null : resourceSight
                             ? AgentOreObservation.isVisibleResource(level, eye, target)
                             : AgentOreObservation.isVisibleTarget(level, eye, target);
                     if (visible) {

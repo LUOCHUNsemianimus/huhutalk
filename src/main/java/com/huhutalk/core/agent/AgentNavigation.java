@@ -66,15 +66,15 @@ final class AgentNavigation {
     private Object fallMoveControl;
     private long fallWrites, fallStart = -1, fallDescent = -1, fallContact = -1;
     private net.minecraft.world.phys.Vec3 fallPosition;
-    private BlockPos fallColumn;
-    boolean observingFall() { return fallStart >= 0; }
+    private boolean activeFall;
+    boolean observingFall() { return activeFall; }
+    void stopObservingFall() { activeFall = false; clearEvidence(); dropDeparture = null; dropTick = -1; }
     void beginFall(EntityMaid maid, PathNavigation navigation, long writes, long now) {
-        fallNavigation = navigation; fallMoveControl = maid.getMoveControl(); fallWrites = writes;
-        fallStart = now; fallPosition = maid.position(); fallColumn = maid.blockPosition().immutable();
+        activeFall = true; fallNavigation = navigation; fallMoveControl = maid.getMoveControl(); fallWrites = writes;
+        fallStart = now; fallPosition = maid.position(); fallDescent = -1; fallContact = -1;
     }
     boolean fallControlMatches(EntityMaid maid, PathNavigation navigation, long writes) {
-        return navigation == fallNavigation && maid.getMoveControl() == fallMoveControl && writes == fallWrites
-                && maid.blockPosition().getX() == fallColumn.getX() && maid.blockPosition().getZ() == fallColumn.getZ();
+        return navigation == fallNavigation && maid.getMoveControl() == fallMoveControl && writes == fallWrites;
     }
     long fallStart() { return fallStart; }
     boolean fallDescended() { return fallDescent >= 0; }
@@ -105,12 +105,22 @@ final class AgentNavigation {
     private boolean surfaceSwim;
     private boolean fluidEgress;
     private net.neoforged.neoforge.fluids.FluidType egressFluid;
-    private BlockPos egressStart;
+    private BlockPos egressStart, egressTarget, egressContact, egressLanded;
+    private long egressTick;
+    private String egressFailure;
     void useFluidEgress(BlockPos start, net.neoforged.neoforge.fluids.FluidType fluid) {
-        fluidEgress = true; egressStart = start.immutable(); egressFluid = fluid;
+        useFluidEgress(start, target, fluid, startGameTime);
+    }
+    void useFluidEgress(BlockPos start, BlockPos shore, net.neoforged.neoforge.fluids.FluidType fluid, long now) {
+        fluidEgress = true; egressStart = start.immutable(); egressContact = egressStart;
+        egressTarget = shore.immutable(); egressFluid = fluid; egressTick = now;
     }
     boolean fluidEgress() { return fluidEgress; }
     BlockPos egressStart() { return egressStart; }
+    BlockPos egressTarget() { return egressTarget; }
+    long egressTick() { return egressTick; }
+    void egressFailure(BlockPos feet, String reason) { egressContact = feet.immutable(); egressFailure = reason; }
+    void finishEgress(BlockPos feet) { egressLanded = feet.immutable(); fluidEgress = false; clearEvidence(); dropDeparture = null; dropTick = -1; }
     net.neoforged.neoforge.fluids.FluidType egressFluid() { return egressFluid; }
     private BlockPos surfaceSegmentExit;
     private BlockPos surfaceSelectedExit;
@@ -424,6 +434,11 @@ final class AgentNavigation {
         return action != null && action == current && actionGoal != null && actionGoal.equals(currentGoal);
     }
 
+    static boolean useWorkRoute(boolean yieldActive, boolean caveRoute, boolean registeredStand,
+                                boolean followingOwner, boolean ownWork) {
+        return yieldActive && (caveRoute || registeredStand || followingOwner || ownWork);
+    }
+
     void useSurfaceSwim() { surfaceSwim = true; }
     boolean surfaceSwim() { return surfaceSwim; }
     void captureSurfaceTerminal(EntityMaid maid) {
@@ -518,7 +533,13 @@ final class AgentNavigation {
     /** Stop only the direct path or the native walk target installed by this action. */
     boolean stopAtInteractionRange(EntityMaid maid) {
         PathNavigation navigation = maid.getNavigation();
-        if (owns(navigation)) {
+        var current = AgentNativePathBinding.before(navigation);
+        if (nativeBinding != null && current != null && nativeBinding.maid() == maid
+                && nativeBinding.level() == maid.level() && nativeBinding.navigation() == navigation
+                && nativeBinding.path() == path && current.path() == path
+                && current.writes() == nativeBinding.writes()
+                && maid.getBrain().getMemory(MemoryModuleType.WALK_TARGET).isEmpty()
+                && maid.getBrain().getMemory(MemoryModuleType.PATH).isEmpty()) {
             navigation.stop();
             return true;
         }
@@ -705,13 +726,16 @@ final class AgentNavigation {
                         .append(",\"vertical_delta\":").append(evidenceNextNode.getY() - evidenceFeet.getY());
             }
         }
-        if (observingFall()) {
+        if (fallStart >= 0) {
             json.append(",\"fall_observation\":{\"start_tick\":").append(fallStart)
                     .append(",\"x\":").append(fallPosition.x).append(",\"y\":").append(fallPosition.y)
                     .append(",\"z\":").append(fallPosition.z).append(",\"writes\":").append(fallWrites)
                     .append(",\"descent_tick\":").append(fallDescent)
                     .append(",\"contact_tick\":").append(fallContact).append('}');
         }
+        if (egressContact != null) json.append(",\"fluid_egress\":{\"contact\":").append(positionJson(egressContact))
+                .append(",\"shore\":").append(positionJson(egressTarget)).append(",\"landed\":").append(positionJson(egressLanded))
+                .append(",\"failure\":").append(egressFailure == null ? "null" : "\"" + AgentGoalJson.escape(egressFailure) + "\"").append('}');
         if (nativePathChange != null) json.append(",\"native_path_change\":").append(nativePathChange);
         json.append(",\"recovery\":").append(recoverySummary());
         if (nativeRecoveryResult != null) {

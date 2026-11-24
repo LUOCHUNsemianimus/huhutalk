@@ -54,6 +54,8 @@ final class AgentBackgroundPlanner {
             {"action":"reach_interact","interaction":"gather_log","x":<int>,"y":<int>,"z":<int>}
             {"action":"reach_interact","interaction":"gather_stone","x":<int>,"y":<int>,"z":<int>}
             {"action":"reach_interact","interaction":"smelt","x":<int>,"y":<int>,"z":<int>,"item":"<input_item_id>","fuel":"<fuel_item_id>"}
+            {"action":"reach_interact","interaction":"use_item_on_block","x":<int>,"y":<int>,"z":<int>,"item":"<optional held item id>","hand":"<main_hand or off_hand>","face":"<optional block face>","expected_block":"<optional exact resulting block id>"}
+            Use use_item_on_block with a real held item on a known block; hand defaults to main_hand and face may be omitted. Omit expected_block for one use; specify the exact resulting block ID to confirm the effect and retry once after rollback.
             {"action":"return_to_owner"}
             {"action":"scaffold_ascent"}
             {"action":"wait","reason":"<short_stable_reason>"}
@@ -68,8 +70,9 @@ final class AgentBackgroundPlanner {
               Route diagnoses, return stands and relays are clues. The server checks actual paths.
             - Use reach_interact with interaction gather_stone and exact coordinates from actual
               resource observation or memory, even when that target is absent from action_options.
-              The legacy gather by resource kind uses the offered immediate action or a unique
-              bound option for first iron. A wood deficit does not identify a log. Use an observed
+              The legacy gather by resource kind checks currently visible resources within reach;
+              a unique bound first-iron recommendation may instead approach its exact target.
+              A wood deficit does not identify a log. Use an observed
               log or scout for one, with wood_step marking useful recommendations.
             - navigate only to a position in the maid's current dimension that is within 12 blocks,
               inside loaded terrain, and plausibly reachable. Never invent an arrival.
@@ -159,7 +162,7 @@ final class AgentBackgroundPlanner {
             - smelt only a placed furnace that is empty. Give one real input item and one real fuel
               item from the maid backpack. The result only appears in a later observation after
               the vanilla furnace finishes; never claim the ingot early.
-              If a known furnace is out of reach, use the offered reach_interact smelt option.
+              If a known furnace is out of reach, use reach_interact smelt with its known coordinates.
               Its slots are checked on arrival; starting the furnace is only a handoff.
             - reach_interact is the one-submission way to return to an already known exact block.
               Use interaction "craft" with the remembered crafting table position and a legal
@@ -384,8 +387,20 @@ final class AgentBackgroundPlanner {
                     if (kind == null) {
                         yield null;
                     }
-                    if (kind == AgentReachInteract.Interaction.MILK || kind.singleBlockOrder()) {
+                    if (!kind.permitsUnboundRequest()) {
                         yield null; // Server-selected intents from explicitly bound phone requests.
+                    }
+                    if (kind == AgentReachInteract.Interaction.USE_ITEM_ON_BLOCK) {
+                        String hand = stringField(object, "hand");
+                        String face = stringField(object, "face");
+                        String item = stringField(object, "item");
+                        String expectedBlock = stringField(object, "expected_block");
+                        if ((object.has("expected_block") && expectedBlock == null) || (object.has("hand") && hand == null) || (object.has("face") && face == null)
+                                || (object.has("item") && item == null)) yield null;
+                        try {
+                            yield AgentDecisionLoop.GoalRun.Decision.reachTool(x, y, z,
+                                    AgentReachInteract.ToolRequest.parse(hand, face, item, expectedBlock));
+                        } catch (IllegalArgumentException invalid) { yield null; }
                     }
                     String recipe = kind.needsRecipe() ? stringField(object, "recipe") : null;
                     if (kind.needsRecipe() && recipe == null) {

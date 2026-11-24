@@ -73,7 +73,7 @@ public final class MaidMouthRenderer {
             return;
         }
         String modelId = VideoCallView.isMaidCamera(maid) ? maid.getModelId() : null;
-        frame.applyCubesForModel(mouthBones(modelId, model), pose.get(), modelId);
+        frame.applyCubesForModel(mouthBones(modelId, model, VideoCallView.isMaidCamera(maid)), pose.get(), modelId);
     }
 
     /**
@@ -87,8 +87,8 @@ public final class MaidMouthRenderer {
         if (frame == null || maid == null || model == null || desired == null) {
             return false;
         }
-        String modelId = VideoCallView.isMaidCamera(maid) ? maid.getModelId() : null;
-        Map<String, MouthPoseSelector.BoneVisibility> bones = mouthBones(modelId, model);
+        String modelId = maid.getModelId();
+        Map<String, MouthPoseSelector.BoneVisibility> bones = mouthBones(modelId, model, VideoCallView.isMaidCamera(maid));
         if (MouthPoseSelector.selectForModel(bones, desired, modelId) == null) {
             return false;
         }
@@ -97,12 +97,12 @@ public final class MaidMouthRenderer {
     }
 
     private static Map<String, MouthPoseSelector.BoneVisibility> mouthBones(
-            String modelId, AnimatedGeoModel model) {
+            String modelId, AnimatedGeoModel model, boolean video) {
         Map<String, MouthPoseSelector.BoneVisibility> bones = new HashMap<>();
         for (Map.Entry<String, AnimatedGeoBone> entry : model.bones().entrySet()) {
             if (MouthPoseSelector.isMouthBone(entry.getKey())
                     || MouthPoseSelector.isModelMouthBone(modelId, entry.getKey())) {
-                applyMouthDepth(modelId, entry.getKey(), entry.getValue());
+                applyMouthDepth(video ? modelId : null, entry.getKey(), entry.getValue());
                 bones.put(entry.getKey(), new GeckoBone(entry.getValue()));
             }
         }
@@ -157,7 +157,13 @@ public final class MaidMouthRenderer {
                 default -> null;
             };
         }
-        if (WINE_FOX.equals(modelId) || WINE_FOX_SAINT.equals(modelId)) {
+        if (WINE_FOX.equals(modelId)) {
+            return switch (boneName) {
+                case "weixiao", "xiao", "jingya" -> -1.0F;
+                default -> null;
+            };
+        }
+        if (WINE_FOX_SAINT.equals(modelId)) {
             return switch (boneName) {
                 case "weixiao", "xiao", "jingya" -> -0.95F;
                 default -> null;

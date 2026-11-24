@@ -1,6 +1,7 @@
 package com.huhutalk.core.agent;
 
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.world.level.block.Blocks;
@@ -127,7 +128,7 @@ final class AgentResourceMemory {
                 boolean visible = "station".equals(resource.kind())
                         ? AgentOreObservation.isVisibleTarget(level, eye, position)
                         : AgentOreObservation.isVisibleResource(level, eye, position);
-                if (visible && !matches(resource.kind(), position, chunk)) {
+                if (visible && !matches(resource, position, chunk)) {
                     continue;
                 }
                 kept.add(resource);
@@ -275,13 +276,14 @@ final class AgentResourceMemory {
         return level.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
     }
 
-    private static boolean matches(String kind, BlockPos position, LevelChunk chunk) {
+    private static boolean matches(Resource resource, BlockPos position, LevelChunk chunk) {
         BlockState state = chunk.getBlockState(position);
-        return switch (kind) {
+        return switch (resource.kind()) {
             case "iron" -> state.is(BlockTags.IRON_ORES);
             case "log" -> state.is(BlockTags.LOGS);
             case "stone" -> AgentOreObservation.isVanillaStone(state);
             case "station" -> state.is(Blocks.CRAFTING_TABLE) || state.is(Blocks.FURNACE);
+            case "tool_block" -> BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString().equals(resource.id());
             default -> false;
         };
     }

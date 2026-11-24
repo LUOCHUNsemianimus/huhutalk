@@ -148,13 +148,24 @@ public class PhoneInHandLayer<T extends Mob, R extends IGeoEntityRenderer<T>> ex
             return;
         }
 
+        boolean wineFoxVideo = MaidVideoPhoneRig.isWineFox(maid) && isCallVideoPose(maid);
+        PoseStack headStack = null;
+        if (wineFoxVideo) {
+            headStack = new PoseStack();
+            headStack.last().pose().set(poseStack.last().pose());
+            RenderUtils.prepMatrixForLocator(headStack, geoModel.headBones());
+        }
         poseStack.pushPose();
         boolean scaleIsZero = RenderUtils.prepMatrixForLocator(poseStack, geoModel.rightHandBones());
         if (!scaleIsZero) {
-            poseStack.translate(0, BASE_TRANSLATE_Y, BASE_TRANSLATE_Z);
-            poseStack.mulPose(Axis.XP.rotationDegrees(BASE_ROTATE_X));
-            poseStack.scale(SCALE, SCALE, SCALE);
-            this.itemInHandRenderer.renderItem(maid, phone, ItemDisplayContext.THIRD_PERSON_RIGHT_HAND,
+            if (wineFoxVideo) {
+                MaidVideoPhoneRig.apply(poseStack, headStack.last().pose());
+            } else {
+                poseStack.translate(0, BASE_TRANSLATE_Y, BASE_TRANSLATE_Z);
+                poseStack.mulPose(Axis.XP.rotationDegrees(BASE_ROTATE_X));
+                poseStack.scale(SCALE, SCALE, SCALE);
+            }
+            this.itemInHandRenderer.renderItem(maid, phone, wineFoxVideo ? ItemDisplayContext.NONE : ItemDisplayContext.THIRD_PERSON_RIGHT_HAND,
                     false, poseStack, bufferSource, packedLight);
             diag("RENDERED " + phone.getItem() + " bones=" + geoModel.rightHandBones().size() + " SCALE=" + SCALE);
         } else {

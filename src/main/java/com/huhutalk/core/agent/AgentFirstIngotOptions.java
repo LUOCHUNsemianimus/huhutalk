@@ -143,6 +143,18 @@ final class AgentFirstIngotOptions {
                     object.get("y").getAsInt(), object.get("z").getAsInt()));
         });
         direct.addAll(relays);
+        // Keep non-navigation actions in their original slots while preferring known dry routes.
+        List<Option> navigation = direct.stream().filter(option -> "navigate".equals(option.action()))
+                .sorted(Comparator.comparingInt(option -> {
+                    JsonObject object = JsonParser.parseString(option.json()).getAsJsonObject();
+                    BlockPos target = new BlockPos(object.get("x").getAsInt(), object.get("y").getAsInt(),
+                            object.get("z").getAsInt());
+                    return routes.dryRoute(target) ? 0 : 1;
+                })).toList();
+        int navigationIndex = 0;
+        for (int i = 0; i < direct.size(); i++) {
+            if ("navigate".equals(direct.get(i).action())) direct.set(i, navigation.get(navigationIndex++));
+        }
         boolean truncated = result.truncated() || direct.size() > MAX_OPTIONS;
         if (direct.size() > MAX_OPTIONS) direct = new ArrayList<>(direct.subList(0, MAX_OPTIONS));
         String emptyReason = blockedWoodReturn ? "wood_surface_route_unreachable" : "no_executable_action";

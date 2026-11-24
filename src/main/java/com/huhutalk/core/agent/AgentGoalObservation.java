@@ -209,6 +209,8 @@ final class AgentGoalObservation {
                 if (!resourceMemory.isFailed(candidate, origin)
                         && routes.reachable(candidate)) reachableCandidates.add(candidate);
             }
+            reachableApproaches.sort(java.util.Comparator.comparingInt(a -> routes.dryRoute(a.stand()) ? 0 : 1));
+            reachableCandidates.sort(java.util.Comparator.comparingInt(p -> routes.dryRoute(p) ? 0 : 1));
             if (actionOptions.options().isEmpty() && reachableCandidates.isEmpty() && goal.caveRoute() == null) {
                 for (AgentScoutObservation.Foothold foothold : scout.footholds()) {
                     BlockPos candidate = foothold.position();

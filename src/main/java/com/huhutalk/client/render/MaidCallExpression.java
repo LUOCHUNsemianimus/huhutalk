@@ -10,8 +10,8 @@ import com.huhutalk.common.StableIdProvider;
 import com.huhutalk.common.voice.LipSyncController.MouthPose;
 import com.huhutalk.common.voice.VoiceCallClientState;
 import com.huhutalk.common.voice.VoiceExpression;
+import com.huhutalk.common.voice.MouthPoseSelector;
 import net.minecraft.client.Minecraft;
-import net.minecraft.world.entity.Entity;
 
 import java.util.Map;
 import java.util.Objects;
@@ -160,6 +160,17 @@ public final class MaidCallExpression {
     private static long gestureStartCount;
     private static boolean gestureAwaitingQuiet;
     private static boolean yawnMouthAppliedThisFrame;
+    private static YawnMouthReceipt yawnVideoMouthReceipt;
+
+    public record YawnMouthReceipt(String bone, boolean hidden, boolean cubesHidden,
+                                   float scaleX, float scaleY, float scaleZ,
+                                   String cueId, long elapsedMillis) {}
+
+    public static YawnMouthReceipt yawnVideoMouthReceipt() {
+        return yawnVideoMouthReceipt;
+    }
+    private static GestureFrame frameGesture;
+    private static String frameMaidId;
 
     private MaidCallExpression() {}
 
@@ -183,11 +194,8 @@ public final class MaidCallExpression {
         }
         Map<String, AnimatedGeoBone> bones = model.bones();
         VoiceExpression.Visual token = VoiceCallClient.currentExpression();
-        String cueId = VoiceCallClient.currentPlaybackCueId();
-        boolean videoPageActive = VideoCallView.isVideoCallActive(Minecraft.getInstance());
         long elapsedNanos = animationElapsed(token, callMaidId);
-        GestureFrame gesture = advanceGesture(callMaidId, token, cueId, videoPageActive,
-                System.nanoTime());
+        GestureFrame gesture = frameGesture;
         if (gesture != null && gesture.active()) {
             applyGesture(maid, model, bones, gesture);
             return;
@@ -205,6 +213,82 @@ public final class MaidCallExpression {
             return;
         }
         applyVisual(maid, model, bones, token, elapsedNanos);
+    }
+
+    /** Capture the one-shot cue once before the probe and all geometry passes of this frame. */
+    static void sampleFrame(boolean videoActive) {
+        yawnMouthAppliedThisFrame = false;
+        String maidId = VoiceCallClient.maidId();
+        if (!VoiceCallClient.isActive() || maidId == null) {
+            resetGestureState();
+            return;
+        }
+        if (gestureMaidId != null && !gestureMaidId.equals(maidId)) {
+            resetGestureState();
+        }
+        frameMaidId = maidId;
+        frameGesture = advanceGesture(maidId, VoiceCallClient.currentExpression(),
+                VoiceCallClient.currentPlaybackCueId(), videoActive, System.nanoTime());
+    }
+
+    private static GestureFrame frameFor(EntityMaid maid) {
+        return maid instanceof StableIdProvider provider && frameMaidId != null
+                && frameMaidId.equals(provider.getStableId()) ? frameGesture : null;
+    }
+
+    static float handApproach(EntityMaid maid) {
+        GestureFrame frame = frameFor(maid);
+        if (frame == null || !frame.active() || !"geckolib:winefox".equals(maid.getModelId())) {
+            return 0.0F;
+        }
+        return switch (frame.visual()) {
+            case KISS -> kissApproach(frame.elapsedNanos());
+            case SQUINT_LEAN -> gestureEnvelope(frame.elapsedNanos(), SQUINT_LEAN_NANOS);
+            default -> 0.0F;
+        };
+    }
+
+    static float shrugAmount(EntityMaid maid) {
+        GestureFrame frame = frameFor(maid);
+        return frame != null && frame.active() && frame.visual() == VoiceExpression.Visual.SHRUG
+                ? gestureEnvelope(frame.elapsedNanos(), SHRUG_NANOS) : 0.0F;
+    }
+
+    static boolean isSquintLean(EntityMaid maid) {
+        GestureFrame frame = frameFor(maid);
+        return frame != null && frame.active() && frame.visual() == VoiceExpression.Visual.SQUINT_LEAN;
+    }
+
+    /** Geometry only: the probe must not apply eyes, mouth, or advance the cue. */
+    static void applyVideoGeometry(EntityMaid maid, AnimatedGeoModel model) {
+        GestureFrame frame = frameFor(maid);
+        if (frame == null || !frame.active()) return;
+        Map<String, AnimatedGeoBone> bones = model.bones();
+        float amount;
+        float head;
+        float body;
+        if (frame.visual() == VoiceExpression.Visual.SQUINT_LEAN) {
+            amount = gestureEnvelope(frame.elapsedNanos(), SQUINT_LEAN_NANOS);
+            head = SQUINT_LEAN_HEAD_X;
+            body = SQUINT_LEAN_BODY_X;
+        } else if (frame.visual() == VoiceExpression.Visual.KISS) {
+            amount = handApproach(maid);
+            head = (float) Math.toRadians(4.0F);
+            body = (float) Math.toRadians(-5.0F);
+        } else {
+            return;
+        }
+        addRotation(headBone(bones), head * amount, 0.0F, 0.0F);
+        if (MaidVideoPhoneRig.isWineFox(maid)) {
+            AnimatedGeoBone headBone = headBone(bones);
+            if (headBone != null) {
+                float oldZ = headBone.getPositionZ();
+                if (MaidMouthRenderer.restoreAfterRender(() -> headBone.setPositionZ(oldZ))) {
+                    headBone.setPositionZ(oldZ - (frame.visual() == VoiceExpression.Visual.SQUINT_LEAN ? 1.8F : 0.5F) * amount);
+                }
+            }
+        }
+        addRotation(firstPresent(bones, "UpperBody", "UpBody"), body * amount, 0.0F, 0.0F);
     }
 
     /**
@@ -255,7 +339,24 @@ public final class MaidCallExpression {
      */
     public static synchronized void resetGestureState() {
         lastConsumedGestureCue = null;
+        frameGesture = null;
+        frameMaidId = null;
         clearActiveGesture();
+    }
+
+    /** 仅在对应音频自然播放完成并由通话状态确认后排入哈欠。 */
+    public static void onYawnPlayed(String maidId, String cueId) {
+        if (!VideoCallView.isVideoCallActive(Minecraft.getInstance())
+                || maidId == null || cueId == null || cueId.equals(lastConsumedGestureCue)) {
+            return;
+        }
+        if (gestureVisual != null) {
+            if (cueId.equals(gestureCueId)) {
+                return;
+            }
+            completeGestureCue();
+        }
+        startGesture(maidId, VoiceExpression.Visual.YAWN, cueId, System.nanoTime());
     }
 
     private static void clearActiveGesture() {
@@ -266,6 +367,7 @@ public final class MaidCallExpression {
         gesturePendingDeadlineNanos = 0L;
         gestureAwaitingQuiet = false;
         yawnMouthAppliedThisFrame = false;
+        yawnVideoMouthReceipt = null;
     }
 
     /**
@@ -301,7 +403,7 @@ public final class MaidCallExpression {
             completeGestureCue();
         }
         if (gestureVisual == null) {
-            if (token == null || !token.isGesture() || cueId == null
+            if (token == null || !token.isGesture() || token == VoiceExpression.Visual.YAWN || cueId == null
                     || cueId.equals(lastConsumedGestureCue)) {
                 return null;
             }
@@ -394,7 +496,7 @@ public final class MaidCallExpression {
             case SHRUG -> applyShrug(maid, model, bones, elapsed);
             case POINT -> applyPoint(maid, model, bones, elapsed);
             case YAWN -> applyYawn(maid, model, bones, elapsed);
-            case SQUINT_LEAN -> applySquintLean(bones, elapsed);
+            case SQUINT_LEAN -> applySquintLean(maid, bones, elapsed);
             case WINK -> applyWink(maid, model, bones, elapsed);
             case KISS -> applyKiss(maid, bones, elapsed);
             default -> {
@@ -455,8 +557,12 @@ public final class MaidCallExpression {
         double phase = (double) (elapsed % WAVE_SWING_PERIOD_NANOS)
                 / (double) WAVE_SWING_PERIOD_NANOS;
         float swing = (float) Math.sin(phase * Math.PI * 2.0D);
-        blendRotation(arm, WAVE_ARM_X, WAVE_ARM_Y, WAVE_ARM_Z, envelope);
-        blendRotation(foreArm, WAVE_FOREARM_X, swing * WAVE_SWING, 0.0F, envelope);
+        boolean wineFox = MaidVideoPhoneRig.isWineFox(maid);
+        blendRotation(arm, wineFox ? (float) Math.toRadians(92.6) : WAVE_ARM_X,
+                wineFox ? (float) Math.toRadians(58) : WAVE_ARM_Y,
+                wineFox ? (float) Math.toRadians(0.3) : WAVE_ARM_Z, envelope);
+        blendRotation(foreArm, wineFox ? (float) Math.toRadians(118.4) : WAVE_FOREARM_X,
+                wineFox ? 0.0F : swing * WAVE_SWING, 0.0F, envelope);
         blendRotation(bones.get("LeftHand"), 0.0F, swing * WAVE_SWING * 0.5F,
                 swing * WAVE_SWING, envelope);
     }
@@ -473,8 +579,12 @@ public final class MaidCallExpression {
         if (arm == null || foreArm == null) {
             return;
         }
-        blendRotation(arm, SHRUG_ARM_X, 0.0F, SHRUG_ARM_Z, envelope);
-        blendRotation(foreArm, SHRUG_FOREARM_X, SHRUG_FOREARM_Y, 0.0F, envelope);
+        boolean wineFox = MaidVideoPhoneRig.isWineFox(maid);
+        blendRotation(arm, wineFox ? (float) Math.toRadians(73.5) : SHRUG_ARM_X,
+                wineFox ? (float) Math.toRadians(61.7) : 0.0F,
+                wineFox ? (float) Math.toRadians(9.1) : SHRUG_ARM_Z, envelope);
+        blendRotation(foreArm, wineFox ? (float) Math.toRadians(137.7) : SHRUG_FOREARM_X,
+                wineFox ? 0.0F : SHRUG_FOREARM_Y, 0.0F, envelope);
         AnimatedGeoBone head = headBone(bones);
         if (head != null) {
             addRotation(head, 0.0F, 0.0F, SHRUG_HEAD_Z * envelope);
@@ -508,10 +618,9 @@ public final class MaidCallExpression {
         if (envelope <= 0.0F) {
             return;
         }
-        yawnMouthAppliedThisFrame = false;
         float squintAmount = yawnSquintAmount(elapsed);
         if (squintAmount > 0.0F) {
-            squint(bones, YAWN_EYELID_SCALE_Y, squintAmount);
+            squint(maid, bones, YAWN_EYELID_SCALE_Y, squintAmount);
             addBrows(bones, YAWN_BROW_Z * squintAmount);
         }
         AnimatedGeoBone head = headBone(bones);
@@ -521,29 +630,32 @@ public final class MaidCallExpression {
         }
         // 嘴型只在真实安静窗口内、且模型确实有登记嘴叶时应用。
         if (yawnMouthPhase(elapsed) && !MaidLipSyncManager.hasSource(gestureMaidId)) {
-            yawnMouthAppliedThisFrame = MaidMouthRenderer.applyModelMouth(
+            boolean applied = MaidMouthRenderer.applyModelMouth(
                     maid, model, MouthPose.WIDE_SURPRISE);
+            yawnMouthAppliedThisFrame |= applied;
+            if (applied && VideoCallView.isMaidCamera(maid)) {
+                var selection = MouthPoseSelector.selectForModel(bones, MouthPose.WIDE_SURPRISE,
+                        maid.getModelId());
+                if (selection != null) {
+                    AnimatedGeoBone target = selection.target().bone();
+                    yawnVideoMouthReceipt = new YawnMouthReceipt(selection.target().boneName(),
+                            target.isHidden(), target.cubesAreHidden(), target.getScaleX(),
+                            target.getScaleY(), target.getScaleZ(), gestureCueId,
+                            elapsed / 1_000_000L);
+                }
+            }
         }
     }
 
     /** 眯眼凑近：压窄眼睑、眉骨内侧下压并有 5° 的有限前倾，不写口部。 */
-    private static void applySquintLean(Map<String, AnimatedGeoBone> bones, long elapsed) {
+    private static void applySquintLean(EntityMaid maid, Map<String, AnimatedGeoBone> bones, long elapsed) {
         float envelope = gestureEnvelope(elapsed, SQUINT_LEAN_NANOS);
         if (envelope <= 0.0F) {
             return;
         }
-        boolean squinted = squint(bones, SQUINT_LEAN_EYELID_SCALE_Y, envelope);
+        boolean squinted = squint(maid, bones, SQUINT_LEAN_EYELID_SCALE_Y, envelope);
         if (!squinted) {
             addBrows(bones, SQUINT_LEAN_BROW_Z * envelope);
-        }
-        AnimatedGeoBone head = headBone(bones);
-        if (head != null) {
-            addRotation(head, SQUINT_LEAN_HEAD_X * envelope, 0.0F, 0.0F);
-        }
-        // 只倾斜上躯干，不改位置/镜头参数；5° 保留镜头安全间隙。
-        AnimatedGeoBone body = firstPresent(bones, "UpperBody", "UpBody");
-        if (body != null) {
-            addRotation(body, SQUINT_LEAN_BODY_X * envelope, 0.0F, 0.0F);
         }
     }
 
@@ -554,25 +666,29 @@ public final class MaidCallExpression {
         if (envelope <= 0.0F) {
             return;
         }
-        closeEye(bones, "Right", envelope);
+        closeEye(maid, bones, "Right", envelope);
         AnimatedGeoBone head = headBone(bones);
         if (head != null) {
             addRotation(head, 0.0F, (float) Math.toRadians(-3.0F) * envelope,
-                    (float) Math.toRadians(12.0F) * envelope);
+                    (float) Math.toRadians(-12.0F) * envelope);
         }
-        applyFreeHand(maid, model, bones, envelope);
+        if (freeHandAvailable(maid, model)) {
+            blendRotation(bones.get("LeftArm"), WAVE_ARM_X, WAVE_ARM_Y, WAVE_ARM_Z, envelope);
+            blendRotation(bones.get("LeftForeArm"), WAVE_FOREARM_X, 0.0F, 0.0F, envelope);
+        }
         if (elapsed >= WINK_SMILE_START_NANOS && elapsed <= WINK_SMILE_END_NANOS) {
             MaidMouthRenderer.applyModelMouth(maid, model, MouthPose.OPEN_SMILE1);
         }
     }
 
-    private static void closeEye(Map<String, AnimatedGeoBone> bones, String side, float amount) {
+    private static void closeEye(EntityMaid maid, Map<String, AnimatedGeoBone> bones, String side, float amount) {
         scaleY(bones.get(side + "Eyelid"), 1.0F - 0.95F * amount);
+        moveLash(maid, bones, side, amount);
     }
 
     // Original local curve: descendants follow the lid, with a small independent iris/highlight contraction.
-    private static void kissEye(Map<String, AnimatedGeoBone> bones, String side, float amount) {
-        closeEye(bones, side, amount);
+    private static void kissEye(EntityMaid maid, Map<String, AnimatedGeoBone> bones, String side, float amount) {
+        closeEye(maid, bones, side, amount);
         scaleY(bones.get(side + "EyelidBase"), 1.0F - 0.10F * amount);
         scaleY(bones.get(side + "EyePublic"), 1.0F - 0.12F * amount);
         scaleY(bones.get(side + "EyeDot"), 1.0F - 0.15F * amount);
@@ -583,31 +699,13 @@ public final class MaidCallExpression {
         return smooth01((ms - 250.0F) / 350.0F) * (1.0F - smooth01((ms - 800.0F) / 450.0F));
     }
 
-    /** Only the bound winefox video camera may advance; invalid probe falls back to eye animation. */
-    public static synchronized float kissCameraAdvance(Entity subject) {
-        if (gestureVisual != VoiceExpression.Visual.KISS || !(subject instanceof EntityMaid maid)
-                || !"geckolib:winefox".equals(maid.getModelId())
-                || !VoiceCallClient.isActive() || !VideoCallView.isVideoCallActive(Minecraft.getInstance())) {
-            return 0.0F;
-        }
-        return 0.24F * kissApproach(Math.max(0L, System.nanoTime() - gestureStartNanos));
-    }
-
     private static void applyKiss(EntityMaid maid, Map<String, AnimatedGeoBone> bones, long elapsed) {
         float ms = elapsed / 1_000_000.0F;
         float closed = smooth01(ms / 200.0F) * (1.0F - smooth01((ms - 1150.0F) / 180.0F));
         float blink = smooth01((ms - 1450.0F) / 100.0F) * (1.0F - smooth01((ms - 1580.0F) / 140.0F));
         float eye = Math.max(closed, blink);
-        kissEye(bones, "Right", eye);
-        kissEye(bones, "Left", eye);
-        if (!"geckolib:winefox".equals(maid.getModelId()) || !VideoCallView.isMaidCamera(maid)
-                || MaidVideoCamera.cameraPose(maid) == null) {
-            return;
-        }
-        float approach = kissApproach(elapsed);
-        addRotation(headBone(bones), (float) Math.toRadians(-7.0F) * approach, 0.0F, 0.0F);
-        addRotation(firstPresent(bones, "UpperBody", "UpBody"),
-                (float) Math.toRadians(-9.0F) * approach, 0.0F, 0.0F);
+        kissEye(maid, bones, "Right", eye);
+        kissEye(maid, bones, "Left", eye);
     }
 
     private static void applyLightNod(Map<String, AnimatedGeoBone> bones, float envelope) {
@@ -676,7 +774,7 @@ public final class MaidCallExpression {
         switch (visual) {
             case CURIOUS -> applyCurious(bones, ease);
             case LOOK_AROUND -> applyLookAround(bones, elapsedNanos);
-            case SMILE2 -> applySmile(bones, ease);
+            case SMILE2 -> applySmile(maid, bones, ease);
             case THINKING -> applyThinkingToken(maid, model, bones, ease);
             default -> {
                 // 手势走独立时间轴，不会到达这里。
@@ -722,11 +820,11 @@ public final class MaidCallExpression {
      * smile2：压窄眼睑形成眯眼笑。优先左右眼睑，其次公共 Eyelid/眼骨；
      * 都没有时用眉骨和轻微歪头回退，不写任何口部骨骼。
      */
-    private static void applySmile(Map<String, AnimatedGeoBone> bones, float ease) {
+    private static void applySmile(EntityMaid maid, Map<String, AnimatedGeoBone> bones, float ease) {
         if (ease <= 0.0F) {
             return;
         }
-        boolean squinted = squint(bones, SMILE_EYELID_SCALE_Y, ease);
+        boolean squinted = squint(maid, bones, SMILE_EYELID_SCALE_Y, ease);
         if (!squinted) {
             addRotation(bones.get("RightEyebrow"), 0.0F, 0.0F, -SMILE_BROW_Z * ease);
             addRotation(bones.get("LeftEyebrow"), 0.0F, 0.0F, SMILE_BROW_Z * ease);
@@ -838,11 +936,13 @@ public final class MaidCallExpression {
     }
 
     /** 压窄眼睑；有左右眼睑时分别处理，否则退到公共眼睑/眼骨。 */
-    private static boolean squint(Map<String, AnimatedGeoBone> bones, float factor, float ease) {
+    private static boolean squint(EntityMaid maid, Map<String, AnimatedGeoBone> bones, float factor, float ease) {
         float appliedFactor = 1.0F + (factor - 1.0F) * ease;
         boolean applied = scaleY(bones.get("RightEyelid"), appliedFactor);
         applied |= scaleY(bones.get("LeftEyelid"), appliedFactor);
         if (applied) {
+            moveLash(maid, bones, "Right", 1.0F - appliedFactor);
+            moveLash(maid, bones, "Left", 1.0F - appliedFactor);
             return true;
         }
         if (scaleY(bones.get("Eyelid"), appliedFactor)) {
@@ -851,6 +951,18 @@ public final class MaidCallExpression {
         applied = scaleY(bones.get("RightEyesBase"), appliedFactor);
         applied |= scaleY(bones.get("LeftEyesBase"), appliedFactor);
         return applied;
+    }
+
+    private static void moveLash(EntityMaid maid, Map<String, AnimatedGeoBone> bones,
+                                 String side, float amount) {
+        if (!"geckolib:winefox".equals(maid.getModelId()) || amount <= 0.0F) return;
+        AnimatedGeoBone lash = bones.get(side + "Eyebrow");
+        if (lash == null) return;
+        float oldY = lash.getPositionY();
+        float targetY = Math.min(oldY, -1.4F * amount);
+        if (targetY != oldY && MaidMouthRenderer.restoreAfterRender(() -> lash.setPositionY(oldY))) {
+            lash.setPositionY(targetY);
+        }
     }
 
     private static AnimatedGeoBone firstPresent(Map<String, AnimatedGeoBone> bones,

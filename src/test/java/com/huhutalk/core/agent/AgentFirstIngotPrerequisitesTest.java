@@ -19,6 +19,23 @@ import static org.junit.Assert.assertTrue;
 public class AgentFirstIngotPrerequisitesTest {
 
     @Test
+    public void cavePolicyUsesActualProgressAndRouteState() {
+        assertTrue(AgentFirstIngotPrerequisites.shouldStartCave(true, false, false, false, false, false, true));
+        assertFalse(AgentFirstIngotPrerequisites.shouldStartCave(true, true, false, false, false, false, true));
+        assertFalse(AgentFirstIngotPrerequisites.shouldStartCave(true, false, true, false, false, false, true));
+        assertFalse(AgentFirstIngotPrerequisites.shouldStartCave(true, false, false, true, false, false, true));
+        assertFalse(AgentFirstIngotPrerequisites.shouldStartCave(true, false, false, false, true, false, true));
+        assertFalse(AgentFirstIngotPrerequisites.shouldStartCave(true, false, false, false, false, true, true));
+        assertFalse(AgentFirstIngotPrerequisites.shouldStartCave(true, false, false, false, false, false, false));
+        assertFalse(AgentFirstIngotPrerequisites.shouldStartCave(false, false, false, false, false, false, true));
+        assertFalse(AgentFirstIngotPrerequisites.caveControlsPlanning(true, AgentCaveRoute.Phase.REPLANNING));
+        assertFalse(AgentFirstIngotPrerequisites.caveControlsPlanning(true, null));
+        assertTrue(AgentFirstIngotPrerequisites.needsLanding(true, false, false));
+        assertFalse(AgentFirstIngotPrerequisites.needsLanding(true, false, true));
+        assertFalse(AgentFirstIngotPrerequisites.needsLanding(false, false, false));
+    }
+
+    @Test
     public void exhaustedTableRetainsKnowledgeButRestartsWoodChain() {
         BlockPos position = new BlockPos(30, 64, 30);
         var memory = new AgentFirstIngotPrerequisites.TableMemory(true, true, false, false,

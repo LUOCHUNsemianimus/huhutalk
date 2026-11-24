@@ -14,6 +14,7 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.huhutalk.client.render.MaidCallExpression;
 import com.huhutalk.client.render.MaidVideoPose;
+import com.huhutalk.client.render.MaidVideoCamera;
 import com.huhutalk.client.render.PhoneInHandLayer;
 import com.huhutalk.client.render.VideoCallView;
 import com.huhutalk.client.settings.HuhuTalkClientSettings;
@@ -177,8 +178,8 @@ public final class MaidCallAnimationAcceptanceDriver {
             VoiceConversationSmokeBackend.VISUAL_TRANSCRIPT_PREFIX;
     private static final int TTS_STEP_TIMEOUT_TICKS = 400;
     // 哈欠只在确认安静的间隙启动；取抬头峰值附近作为有效帧。
-    private static final long YAWN_PEAK_MIN_MILLIS = 220L;
-    private static final long YAWN_PEAK_MAX_MILLIS = 520L;
+    private static final long YAWN_PEAK_MIN_MILLIS = 400L;
+    private static final long YAWN_PEAK_MAX_MILLIS = 820L;
     private static final long MAX_RUN_NANOS = 300_000_000_000L;
     private static final int CALL_TIMEOUT_TICKS = 250;
     private static final int PHASE_TIMEOUT_TICKS = 180;
@@ -2093,7 +2094,29 @@ public final class MaidCallAnimationAcceptanceDriver {
             AnimatedGeoBone leftForeArmBone = model.bones().get("LeftForeArm");
             List<Float> leftArmBeforeExpression = boneRotation(leftArmBone);
             List<Float> leftForeArmBeforeExpression = boneRotation(leftForeArmBone);
+            Map<String, Float> lashBefore = new LinkedHashMap<>();
+            for (String side : List.of("Left", "Right")) {
+                AnimatedGeoBone lash = model.bones().get(side + "Eyebrow");
+                lashBefore.put(side, lash == null ? null : lash.getPositionY());
+            }
             MaidCallExpression.applyGecko(maid, model);
+            Map<String, Float> lashAfter = new LinkedHashMap<>();
+            for (String side : List.of("Left", "Right")) {
+                AnimatedGeoBone lash = model.bones().get(side + "Eyebrow");
+                lashAfter.put(side, lash == null ? null : lash.getPositionY());
+            }
+            probe.put("lashPositionYBeforeExpression", lashBefore);
+            probe.put("lashPositionYAfterExpression", lashAfter);
+            Map<String, Object> mouthSubtrees = new LinkedHashMap<>();
+            for (String name : List.of("xiao", "weixiao", "jingya", "kongju")) {
+                AnimatedGeoBone root = model.bones().get(name);
+                if (root != null) {
+                    mouthSubtrees.put(name, Map.of("hidden", root.isHidden(),
+                            "cubesHidden", root.cubesAreHidden(),
+                            "childrenHidden", root.childBonesAreHiddenToo()));
+                }
+            }
+            probe.put("mouthRootSubtreesAfterExpression", mouthSubtrees);
             List<Float> leftArmAfterExpression = boneRotation(leftArmBone);
             List<Float> leftForeArmAfterExpression = boneRotation(leftForeArmBone);
             probe.put("leftArmRotationBeforeExpression", leftArmBeforeExpression);
@@ -2148,6 +2171,32 @@ public final class MaidCallAnimationAcceptanceDriver {
                 Matrix4f headMatrix = new Matrix4f(headStack.last().pose());
                 Vector3f hand = handMatrix.getTranslation(new Vector3f());
                 Vector3f head = headMatrix.getTranslation(new Vector3f());
+                MaidVideoCamera.Pose cameraPose = MaidVideoCamera.cameraPose(maid);
+                if (cameraPose != null) {
+                    probe.put("opticalWorld", List.of(cameraPose.x(), cameraPose.y(), cameraPose.z()));
+                    probe.put("opticalFaceDistance", cameraPose.opticalFaceDistance());
+                    probe.put("faceAlignmentCosine", cameraPose.faceAlignmentCosine());
+                    probe.put("opticalMetricSource", "actual captured video camera pose, world coordinates");
+                }
+                int shoulderIndex = model.rightHandBones().indexOf(model.bones().get("RightArm"));
+                int elbowIndex = model.rightHandBones().indexOf(model.bones().get("RightForeArm"));
+                if (shoulderIndex >= 0) {
+                    PoseStack shoulderStack = new PoseStack();
+                    RenderUtils.prepMatrixForLocator(shoulderStack, model.rightHandBones().subList(0, shoulderIndex + 1));
+                    probe.put("rightShoulderRelative", vector(shoulderStack.last().pose().getTranslation(new Vector3f())));
+                }
+                if (elbowIndex >= 0) {
+                    PoseStack elbowStack = new PoseStack();
+                    RenderUtils.prepMatrixForLocator(elbowStack, model.rightHandBones().subList(0, elbowIndex + 1));
+                    probe.put("rightElbowRelative", vector(elbowStack.last().pose().getTranslation(new Vector3f())));
+                }
+                probe.put("rightHandRelative", vector(hand));
+                if (!model.leftHandBones().isEmpty()) {
+                    PoseStack leftHandStack = new PoseStack();
+                    RenderUtils.prepMatrixForLocator(leftHandStack, model.leftHandBones());
+                    probe.put("leftHandRelative", vector(leftHandStack.last().pose().getTranslation(new Vector3f())));
+                }
+                probe.put("limbPositionSource", "recomputed model bone locator matrices, model coordinates");
                 // Same head lift used by MaidVideoCamera so the distance is to the face, not neck.
                 head.y += 3.0F / 16.0F;
                 Vector3f faceFront = headMatrix.transformDirection(new Vector3f(0.0F, 0.0F, -1.0F))
@@ -2272,6 +2321,12 @@ public final class MaidCallAnimationAcceptanceDriver {
     }
 
     private static boolean matchesVideo(Map<String, Object> probe) {
+        if ("geckolib:winefox".equals(probe.get("modelId"))) {
+            return numberNear(probe, "rightArmXRad", Math.toRadians(86))
+                    && numberNear(probe, "rightArmYRad", Math.toRadians(0.2))
+                    && numberNear(probe, "rightArmZRad", Math.toRadians(47))
+                    && numberNear(probe, "rightForeArmXRad", Math.toRadians(31));
+        }
         return numberNear(probe, "rightArmXRad", VIDEO_ARM_X_RAD)
                 && numberNear(probe, "rightArmYRad", VIDEO_ARM_Y_RAD)
                 && numberNear(probe, "rightForeArmXRad", 0.0D)
@@ -2802,8 +2857,12 @@ public final class MaidCallAnimationAcceptanceDriver {
                             || "yawn".equals(MaidCallExpression.activeGestureWire())
                             || VoiceCallClient.currentExpression()
                                     == VoiceExpression.Visual.YAWN;
-                    if (cueSeen) {
+                    if (cueSeen && frame > 0L && VoiceCallClient.currentPlaybackCueId() != null) {
                         ttsRound.yawnCueSeen = true;
+                        ttsRound.yawnPlaybackCue = VoiceCallClient.currentPlaybackCueId();
+                        VoiceCallClient.mute(true);
+                        ttsRound.yawnMuteRequested = true;
+                        recordTransition("ttsYawnMuteRequested");
                         ttsRound.attachAfter =
                                 VoiceConversationSmokeBackend.visualAttachApplied();
                         ttsRound.attachRejectedAfter =
@@ -2822,10 +2881,21 @@ public final class MaidCallAnimationAcceptanceDriver {
                 // 口型仍可并行，但不作为手势有效帧的硬前提。
                 boolean mouthRequired = !ttsRound.visual.isGesture();
                 long gestureMs = MaidCallExpression.activeGestureElapsedMillis();
-                boolean markerReady = ttsRound.visual == VoiceExpression.Visual.WINK
-                        ? "wink".equals(MaidCallExpression.activeGestureWire()) && gestureMs >= 400L && gestureMs <= 550L
-                        : ttsRound.visual != VoiceExpression.Visual.KISS
-                        || ("kiss".equals(MaidCallExpression.activeGestureWire()) && gestureMs >= 620L && gestureMs <= 780L);
+                long markerMin = switch (ttsRound.visual) {
+                    case NOD, SHAKE -> 325L;
+                    case WAVE, SHRUG, POINT, SQUINT_LEAN, WINK -> 400L;
+                    case KISS -> 620L;
+                    default -> 0L;
+                };
+                long markerMax = switch (ttsRound.visual) {
+                    case NOD, SHAKE -> 420L;
+                    case WAVE, SHRUG, POINT, SQUINT_LEAN, WINK -> 550L;
+                    case KISS -> 780L;
+                    default -> Long.MAX_VALUE;
+                };
+                boolean markerReady = !ttsRound.visual.isGesture()
+                        || (ttsRound.wire.equals(MaidCallExpression.activeGestureWire())
+                        && gestureMs >= markerMin && gestureMs <= markerMax);
                 if (frame > 0L && expressionActive && markerReady
                         && (mouthActive || !mouthRequired)) {
                     ttsRound.attachAfter = VoiceConversationSmokeBackend.visualAttachApplied();
@@ -2955,7 +3025,11 @@ public final class MaidCallAnimationAcceptanceDriver {
         }
         if (ttsRound.lifecycleCompletedWithinCue) {
             ttsRound.lifecycleWaitTicks++;
-            if (ttsRound.lifecycleWaitTicks >= 30) {
+            if (starts != ttsRound.lifecycleStartsAtStart
+                    || MaidCallExpression.activeGestureWire() != null) {
+                ttsRound.lifecycleReplayedWithinCue = true;
+            }
+            if (ttsRound.lifecycleWaitTicks >= 16) {
                 ttsRound.lifecycleStartsAfterWait = starts;
                 ttsRound.lifecycleCueAfterWait = cue;
                 finishCueLifecycle();
@@ -2984,6 +3058,8 @@ public final class MaidCallAnimationAcceptanceDriver {
             ttsRound.lastFrame = Math.max(ttsRound.lastFrame, frame);
         }
         if (info == null) {
+            ttsRound.returnFrameArmed = false;
+            ttsRound.returnFramePose = null;
             return;
         }
         boolean expressionClear = VoiceCallClient.currentExpression() == null;
@@ -3001,7 +3077,30 @@ public final class MaidCallAnimationAcceptanceDriver {
                 ttsRound.completedNaturally = true;
             }
         }
-        if (serverReady && expressionClear && mouthClear && audioClear) {
+        boolean freshReturnRequired = clientMaid != null
+                && "geckolib:winefox".equals(clientMaid.getModelId())
+                && (ttsRound.visual == VoiceExpression.Visual.KISS
+                || ttsRound.visual == VoiceExpression.Visual.SQUINT_LEAN);
+        boolean ready = serverReady && expressionClear && mouthClear && audioClear
+                && (!freshReturnRequired || (!MaidLipSyncManager.hasSource(stableId)
+                && MaidCallExpression.activeGestureWire() == null));
+        if (!ready) {
+            ttsRound.returnFrameArmed = false;
+            ttsRound.returnFramePose = null;
+            return;
+        }
+        if (freshReturnRequired) {
+            MaidVideoCamera.Pose pose = MaidVideoCamera.cameraPose(clientMaid);
+            if (!ttsRound.returnFrameArmed) {
+                ttsRound.returnFrameArmed = true;
+                ttsRound.returnFramePose = pose;
+                return;
+            }
+            if (pose == null || pose == ttsRound.returnFramePose) {
+                return;
+            }
+        }
+        if (ready) {
             ttsRound.afterProbe = captureTtsProbe(mc, "after", ttsRound);
             requestShot(ttsRound.shotAfter);
             ttsStep = 5;
@@ -3018,11 +3117,27 @@ public final class MaidCallAnimationAcceptanceDriver {
         if (frame > 0L) {
             ttsRound.lastFrame = Math.max(ttsRound.lastFrame, frame);
         }
+        ttsRound.yawnClientMuted = VoiceCallClient.muted();
+        ttsRound.yawnServerMuted = info != null && info.muted();
+        ttsRound.yawnSourceAbsent |= !MaidLipSyncManager.hasSource(stableId);
+        var receipt = MaidCallExpression.yawnVideoMouthReceipt();
+        if (receipt != null) {
+            ttsRound.yawnLatestReceipt = captureYawnReceipt(receipt);
+        }
         if ("yawn".equals(MaidCallExpression.activeGestureWire())) {
             long elapsed = MaidCallExpression.activeGestureElapsedMillis();
-            if (elapsed >= YAWN_PEAK_MIN_MILLIS && elapsed <= YAWN_PEAK_MAX_MILLIS) {
+            ttsRound.yawnSawActive = true;
+            ttsRound.yawnMaxElapsedMillis = Math.max(ttsRound.yawnMaxElapsedMillis, elapsed);
+            if (elapsed >= YAWN_PEAK_MIN_MILLIS && elapsed <= YAWN_PEAK_MAX_MILLIS
+                    && receipt != null && receipt.cueId() != null
+                    && receipt.cueId().equals(MaidCallExpression.activeGestureCueId())
+                    && receipt.cueId().equals(ttsRound.yawnPlaybackCue)
+                    && elapsed >= receipt.elapsedMillis() && elapsed - receipt.elapsedMillis() <= 120L
+                    && "jingya".equals(receipt.bone()) && !receipt.hidden()
+                    && !receipt.cubesHidden() && receipt.scaleX() != 0.0F
+                    && receipt.scaleY() != 0.0F && receipt.scaleZ() != 0.0F) {
                 ttsRound.quietGesture = true;
-                ttsRound.yawnMouthApplied = MaidCallExpression.yawnMouthApplied();
+                ttsRound.yawnMouthApplied = true;
                 ttsRound.activeProbe = captureTtsProbe(mc, "active", ttsRound);
                 ttsRound.frameAtActive = frame > 0L ? frame : ttsRound.lastFrame;
                 recordTransition("ttsQuietGestureActive:yawn");
@@ -3036,7 +3151,11 @@ public final class MaidCallAnimationAcceptanceDriver {
                 && !MaidLipSyncManager.hasSource(stableId)
                 && !MaidCallExpression.gestureAwaitingQuiet()
                 && ttsStepTicks > 100) {
-            ttsRound.blockedReason = "yawn cue was seen but no quiet-gap gesture became active";
+            ttsRound.blockedReason = !ttsRound.yawnSawActive
+                    ? "yawn cue was seen but no quiet-gap gesture became active"
+                    : ttsRound.yawnLatestReceipt == null
+                    ? "yawn became active but no offscreen mouth frame was recorded"
+                    : "yawn became active but no recent visible jingya frame met the capture window";
             ttsTimeout(mc);
         }
     }
@@ -3310,7 +3429,16 @@ public final class MaidCallAnimationAcceptanceDriver {
 
     private static Map<String, Object> captureTtsProbe(
             Minecraft mc, String label, TtsRound round) {
+        var yawnReceipt = MaidCallExpression.yawnVideoMouthReceipt();
         Map<String, Object> probe = capturePose(mc, clientMaid, label);
+        probe.put("yawnVideoMouthElapsedMillis", yawnReceipt == null ? null : yawnReceipt.elapsedMillis());
+        probe.put("yawnVideoMouthCueId", yawnReceipt == null ? null : yawnReceipt.cueId());
+        probe.put("clientMuted", VoiceCallClient.muted());
+        probe.put("yawnVideoMouthBone", yawnReceipt == null ? null : yawnReceipt.bone());
+        probe.put("yawnVideoMouthHidden", yawnReceipt == null ? null : yawnReceipt.hidden());
+        probe.put("yawnVideoMouthCubesHidden", yawnReceipt == null ? null : yawnReceipt.cubesHidden());
+        probe.put("yawnVideoMouthScale", yawnReceipt == null ? null : List.of(
+                yawnReceipt.scaleX(), yawnReceipt.scaleY(), yawnReceipt.scaleZ()));
         probe.put("ttsLabel", label);
         probe.put("expectedVisual", round.wire);
         // 显式动作证据：模型 ID、动作 ID、渲染分支和关键帧时刻在同一条探针里。
@@ -3321,7 +3449,9 @@ public final class MaidCallAnimationAcceptanceDriver {
         probe.put("lastConsumedGestureCue", MaidCallExpression.lastConsumedGestureCue());
         probe.put("gestureStartCount", MaidCallExpression.gestureStartCount());
         probe.put("playbackCueId", VoiceCallClient.currentPlaybackCueId());
-        probe.put("yawnMouthApplied", MaidCallExpression.yawnMouthApplied());
+        probe.put("yawnMouthApplied", yawnReceipt != null
+                && yawnReceipt.cueId() != null
+                && yawnReceipt.cueId().equals(MaidCallExpression.activeGestureCueId()));
         probe.put("yawnMouthChecked", true);
         probe.put("renderBranch", "gecko video offscreen feed: MaidMouthRenderer.applyGecko -> "
                 + "MaidVideoPose.applyGecko -> MaidCallExpression.applyGecko");
@@ -3348,6 +3478,17 @@ public final class MaidCallAnimationAcceptanceDriver {
                 && info.phase() == VoiceCallState.Phase.LISTENING);
         probe.put("callActive", VoiceCallClient.isActive());
         return probe;
+    }
+
+    private static Map<String, Object> captureYawnReceipt(MaidCallExpression.YawnMouthReceipt receipt) {
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("bone", receipt.bone());
+        result.put("hidden", receipt.hidden());
+        result.put("cubesHidden", receipt.cubesHidden());
+        result.put("scale", List.of(receipt.scaleX(), receipt.scaleY(), receipt.scaleZ()));
+        result.put("cueId", receipt.cueId());
+        result.put("elapsedMillis", receipt.elapsedMillis());
+        return result;
     }
 
     private static Map<String, Object> callInfoMap(VoiceCallSmokeBackend.CallInfo info) {
@@ -3501,6 +3642,14 @@ public final class MaidCallAnimationAcceptanceDriver {
             entry.put("screenshotsOk", round.screenshotsOk);
             entry.put("quietGesture", round.quietGesture);
             entry.put("yawnCueSeen", round.yawnCueSeen);
+            entry.put("yawnPlaybackCue", round.yawnPlaybackCue);
+            entry.put("yawnMuteRequested", round.yawnMuteRequested);
+            entry.put("yawnClientMuted", round.yawnClientMuted);
+            entry.put("yawnServerMuted", round.yawnServerMuted);
+            entry.put("yawnSourceAbsent", round.yawnSourceAbsent);
+            entry.put("yawnSawActive", round.yawnSawActive);
+            entry.put("yawnMaxElapsedMillis", round.yawnMaxElapsedMillis);
+            entry.put("yawnLatestReceipt", round.yawnLatestReceipt);
             entry.put("yawnMouthApplied", round.yawnMouthApplied);
             entry.put("interruptAttempted", round.interruptAttempted);
             entry.put("gestureAtInterrupt", round.gestureAtInterrupt);
@@ -3542,7 +3691,7 @@ public final class MaidCallAnimationAcceptanceDriver {
     private static Map<String, Object> ttsVisualCheck(TtsRound round) {
         String id = "tts-visual-" + round.wire;
         Map<String, Object> scenario = scenario(id);
-        boolean passed = round.passed();
+        boolean passed = round.passed() && approachReceiptPasses(round) && limbReceiptPasses(round);
         String status = passed ? "passed"
                 : (round.blockedReason != null ? "blocked" : "failed");
         scenario.put("ok", passed);
@@ -3562,6 +3711,11 @@ public final class MaidCallAnimationAcceptanceDriver {
                 ? null : round.activeProbe.get("activeGesture"));
         scenario.put("gestureElapsedMillis", round.activeProbe == null
                 ? null : round.activeProbe.get("gestureElapsedMillis"));
+        scenario.put("preProbe", round.preProbe);
+        scenario.put("activeProbe", round.activeProbe);
+        scenario.put("afterProbe", round.afterProbe);
+        scenario.put("approachReceiptPassed", approachReceiptPasses(round));
+        scenario.put("limbReceiptPassed", limbReceiptPasses(round));
         scenario.put("quietGesture", round.quietGesture);
         scenario.put("yawnMouthApplied", round.yawnMouthApplied);
         scenario.put("note", "explicit action frame captured from the actual video-page offscreen "
@@ -3582,6 +3736,67 @@ public final class MaidCallAnimationAcceptanceDriver {
         }
         scenario.put("evidence", evidence);
         return check(status, evidence);
+    }
+
+    private static boolean approachReceiptPasses(TtsRound round) {
+        if (round.visual != VoiceExpression.Visual.KISS
+                && round.visual != VoiceExpression.Visual.SQUINT_LEAN) return true;
+        if (round.activeProbe == null) return false;
+        double pre = number(round.preProbe, "handHeadDistance");
+        double active = number(round.activeProbe, "handHeadDistance");
+        double after = number(round.afterProbe, "handHeadDistance");
+        double preArm = number(round.preProbe, "rightForeArmXRad");
+        double activeArm = number(round.activeProbe, "rightForeArmXRad");
+        double afterArm = number(round.afterProbe, "rightForeArmXRad");
+        if ("geckolib:winefox".equals(round.activeProbe.get("modelId"))) {
+            double opticalPre = number(round.preProbe, "opticalFaceDistance");
+            double opticalActive = number(round.activeProbe, "opticalFaceDistance");
+            double opticalAfter = number(round.afterProbe, "opticalFaceDistance");
+            return Double.isFinite(pre) && Double.isFinite(active) && Double.isFinite(after)
+                    && opticalPre - opticalActive > 0.055D && Math.abs(opticalAfter - opticalPre) < 0.08D
+                    && number(round.activeProbe, "faceAlignmentCosine") > 0.85D
+                    && active < pre && activeArm - preArm > Math.toRadians(45)
+                    && (coordinate(round.activeProbe, "rightElbowRelative", 0)
+                    - coordinate(round.activeProbe, "rightShoulderRelative", 0))
+                    - (coordinate(round.preProbe, "rightElbowRelative", 0)
+                    - coordinate(round.preProbe, "rightShoulderRelative", 0)) >= 0.07D
+                    && Math.abs(after - pre) < 0.08D && Math.abs(afterArm - preArm) < 0.1D;
+        }
+        TtsRound kiss = ttsRoundFor(VoiceExpression.Visual.KISS);
+        TtsRound squint = ttsRoundFor(VoiceExpression.Visual.SQUINT_LEAN);
+        double kissReduction = kiss == null ? Double.NaN
+                : number(kiss.preProbe, "handHeadDistance") - number(kiss.activeProbe, "handHeadDistance");
+        double squintReduction = squint == null ? Double.NaN
+                : number(squint.preProbe, "handHeadDistance") - number(squint.activeProbe, "handHeadDistance");
+        return Double.isFinite(pre) && Double.isFinite(active) && Double.isFinite(after)
+                && Double.isFinite(preArm) && Double.isFinite(activeArm) && Double.isFinite(afterArm)
+                && active < pre && activeArm > preArm
+                && Math.abs(after - pre) < 0.08D && Math.abs(afterArm - preArm) < 0.1D
+                && squintReduction > 0.0D && kissReduction > squintReduction;
+    }
+
+    private static boolean limbReceiptPasses(TtsRound round) {
+        if (round.visual != VoiceExpression.Visual.WAVE
+                && round.visual != VoiceExpression.Visual.SHRUG) return true;
+        if (round.activeProbe == null) return false;
+        if (!"geckolib:winefox".equals(round.activeProbe.get("modelId"))) return true;
+        if (round.visual == VoiceExpression.Visual.WAVE) {
+            return coordinate(round.activeProbe, "leftHandRelative", 1)
+                    >= coordinate(round.activeProbe, "headRelative", 1) - 0.06D
+                    && Math.abs(coordinate(round.activeProbe, "leftHandRelative", 0)) >= 0.20D;
+        }
+        return coordinate(round.activeProbe, "rightHandRelative", 1)
+                - coordinate(round.preProbe, "rightHandRelative", 1) > 0.05D
+                && coordinate(round.activeProbe, "leftHandRelative", 1)
+                - coordinate(round.preProbe, "leftHandRelative", 1) > 0.20D;
+    }
+
+    private static double coordinate(Map<String, Object> probe, String key, int index) {
+        if (probe == null || !(probe.get(key) instanceof List<?> values)
+                || values.size() <= index || !(values.get(index) instanceof Number value)) {
+            return Double.NaN;
+        }
+        return value.doubleValue();
     }
 
     private static Map<String, Object> mouthPriorityCheck() {
@@ -3641,7 +3856,9 @@ public final class MaidCallAnimationAcceptanceDriver {
                 && round.lifecycleCueAtStart.equals(round.lifecycleCueAfterWait);
         boolean noReplay = attempted && !round.lifecycleReplayedWithinCue
                 && round.lifecycleStartsAfterWait == round.lifecycleStartsAtStart;
-        boolean passed = attempted && round.lifecycleCompletedWithinCue && sameCue && noReplay;
+        boolean passed = attempted && round.lifecycleCompletedWithinCue && sameCue && noReplay
+                && round.lifecycleWaitTicks >= 16
+                && round.lifecycleStartsAtCompletion == round.lifecycleStartsAtStart;
         String status = passed ? "passed"
                 : (round != null && round.lifecycleBlockedReason != null ? "blocked"
                         : (attempted ? "failed" : "blocked"));
@@ -3792,12 +4009,22 @@ public final class MaidCallAnimationAcceptanceDriver {
         private Map<String, Object> activeProbe;
         private Map<String, Object> blinkProbe;
         private Map<String, Object> afterProbe;
+        private boolean returnFrameArmed;
+        private MaidVideoCamera.Pose returnFramePose;
         private boolean interrupted;
         private boolean completedNaturally;
         private boolean screenshotsOk;
         private boolean finished;
         private boolean quietGesture;
         private boolean yawnCueSeen;
+        private String yawnPlaybackCue;
+        private boolean yawnMuteRequested;
+        private boolean yawnClientMuted;
+        private boolean yawnServerMuted;
+        private boolean yawnSourceAbsent;
+        private boolean yawnSawActive;
+        private long yawnMaxElapsedMillis = -1L;
+        private Map<String, Object> yawnLatestReceipt;
         private boolean yawnMouthApplied;
         private boolean interruptAttempted;
         private String gestureAtInterrupt;
@@ -3856,7 +4083,13 @@ public final class MaidCallAnimationAcceptanceDriver {
                 // 哈欠不要求在 SPEAKING 帧出现，而要求真实安静间隙里手势确实激活。
                 if (!quietGesture || activeProbe == null
                         || !"yawn".equals(activeProbe.get("activeGesture"))
-                        || !Boolean.TRUE.equals(activeProbe.get("yawnMouthChecked"))) {
+                        || !Boolean.TRUE.equals(activeProbe.get("yawnMouthApplied"))
+                        || !"jingya".equals(activeProbe.get("yawnVideoMouthBone"))
+                        || !Boolean.FALSE.equals(activeProbe.get("yawnVideoMouthHidden"))
+                        || !Boolean.FALSE.equals(activeProbe.get("yawnVideoMouthCubesHidden"))
+                        || !(activeProbe.get("yawnVideoMouthScale") instanceof List<?> scale)
+                        || scale.size() != 3 || scale.stream().anyMatch(
+                                value -> !(value instanceof Number n) || n.floatValue() == 0.0F)) {
                     return false;
                 }
                 if (afterProbe == null

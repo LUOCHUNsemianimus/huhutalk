@@ -251,6 +251,54 @@ public class MouthPoseSelectorTest {
     }
 
     @Test
+    public void taishoYawnRestoresSelectedLeafScaleWithinFrame() {
+        Map<String, FakeScalableBone> bones = new LinkedHashMap<>();
+        FakeScalableBone smile = new FakeScalableBone(0.0F);
+        FakeScalableBone yawn = new FakeScalableBone(0.0F);
+        bones.put("weixiao", smile);
+        bones.put("jingya", yawn);
+        try (Frame frame = new Frame()) {
+            frame.applyCubesForModel(bones, MouthPose.WIDE_SURPRISE, "geckolib:winefox");
+            assertEquals(1.0F, yawn.scale, 0.0F);
+            assertEquals(0.0F, smile.scale, 0.0F);
+            assertFalse(((FakeBone) yawn).cubesHidden);
+            assertTrue(((FakeBone) smile).cubesHidden);
+        }
+        assertEquals(0.0F, yawn.scale, 0.0F);
+        assertFalse(((FakeBone) smile).cubesHidden);
+    }
+
+    @Test
+    public void taishoMouthSubtreesAreExclusiveAcrossSequentialSelections() {
+        Map<String, FakeBone> bones = new LinkedHashMap<>();
+        FakeBone xiao = new FakeBone();
+        FakeBone weixiao = new FakeBone();
+        FakeBone jingya = new FakeBone();
+        bones.put("xiao", xiao);
+        bones.put("weixiao", weixiao);
+        bones.put("jingya", jingya);
+        try (Frame frame = new Frame()) {
+            frame.applyCubesForModel(bones, MouthPose.WIDE_SURPRISE, "geckolib:winefox");
+            assertTrue(xiao.childHidden);
+            assertFalse(jingya.childHidden);
+            frame.applyCubesForModel(bones, MouthPose.SOFT_SMILE2, "geckolib:winefox");
+            assertTrue(xiao.childHidden);
+            assertFalse(weixiao.childHidden);
+            frame.applyCubesForModel(bones, MouthPose.OPEN_SMILE1, "geckolib:winefox");
+            assertFalse(xiao.childHidden);
+            assertTrue(xiao.visible);
+            assertFalse(xiao.cubesHidden);
+            assertTrue(weixiao.childHidden);
+            assertTrue(jingya.childHidden);
+        }
+        for (FakeBone bone : bones.values()) {
+            assertTrue(bone.visible);
+            assertFalse(bone.childHidden);
+            assertFalse(bone.cubesHidden);
+        }
+    }
+
+    @Test
     public void miniModelMapsLevelsAndRestoresOnlySelectedScale() {
         Map<String, FakeScalableBone> bones = new LinkedHashMap<>();
         FakeScalableBone w = new FakeScalableBone(0.0F);

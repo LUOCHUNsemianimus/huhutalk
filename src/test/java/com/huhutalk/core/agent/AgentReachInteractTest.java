@@ -26,6 +26,15 @@ import static org.junit.Assert.assertTrue;
  * 仍在服务端适配入口执行，本测试不冒充 GameTest。
  */
 public class AgentReachInteractTest {
+
+    @Test
+    public void unboundInteractionsSharePhoneAndBackgroundEligibility() {
+        for (var interaction : AgentReachInteract.Interaction.values()) {
+            boolean bound = interaction == AgentReachInteract.Interaction.MILK || interaction.singleBlockOrder();
+            assertEquals(!bound, interaction.permitsUnboundRequest());
+            assertEquals(!bound, AgentReachInteract.Interaction.unboundInteractionIds().contains(interaction.id()));
+        }
+    }
     @Test
     public void phoneSchemaMakesInteractionInputsConditional() {
         var tool = new AgentReachInteractTool();

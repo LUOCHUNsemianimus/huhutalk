@@ -15,6 +15,7 @@ import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.LiquidBlock;
 import net.minecraft.world.entity.ai.memory.MemoryModuleType;
 import net.neoforged.neoforge.gametest.GameTestHolder;
 import net.neoforged.neoforge.gametest.PrefixGameTestTemplate;
@@ -26,11 +27,15 @@ public final class AgentFluidEgressGameTest {
     public static void leavesContactedLavaForAdjacentDryStand(GameTestHelper h) { new Trial(h).setup(); }
 
     @GameTest(template = "workflow_empty", timeoutTicks = 400)
-    public static void dynamicSupportLossLavaTimeline(GameTestHelper h) { new FallTimeline(h).setup(); }
+    public static void dynamicSupportLossLavaTimeline(GameTestHelper h) { new FallTimeline(h, false).setup(); }
+
+    @GameTest(template = "workflow_empty", timeoutTicks = 400)
+    public static void dynamicSupportLossNoShore(GameTestHelper h) { new FallTimeline(h, true).setup(); }
 
     private static final class FallTimeline {
         final GameTestHelper h;
-        final BlockPos origin = new BlockPos(813_000, 230, 813_000), target = origin.east(10);
+        final boolean enclosed;
+        final BlockPos origin, target;
         EntityMaid maid;
         net.minecraft.server.level.ServerPlayer owner;
         net.minecraft.world.phys.Vec3 ownerPos, previous, start;
@@ -38,13 +43,18 @@ public final class AgentFluidEgressGameTest {
         String goal, action;
         Object originalNav, originalPath;
         BlockPos removed, shore;
+        net.neoforged.neoforge.fluids.FluidType contactedFluid;
         int stable, contactSamples;
         boolean identityKnown = true;
         long acceptedTick, removedTick, contactTick = -1, physicalDescentTick = -1, observedWrites = -1;
         double removalY;
-        boolean sawWindow, sawDescent;
+        boolean sawWindow, sawDescent, sawShore;
 
-        FallTimeline(GameTestHelper h) { this.h = h; }
+        FallTimeline(GameTestHelper h, boolean enclosed) {
+            this.h = h; this.enclosed = enclosed;
+            origin = new BlockPos(enclosed ? 813_100 : 813_000, 230, 813_000);
+            target = origin.east(10);
+        }
         void setup() {
             var level = h.getLevel();
             int cx = origin.getX() >> 4, cz = origin.getZ() >> 4;
@@ -57,8 +67,18 @@ public final class AgentFluidEgressGameTest {
                 level.setBlockAndUpdate(origin.offset(x, -1, z), Blocks.DIRT.defaultBlockState());
                 for (int y = 0; y <= 3; y++) level.setBlockAndUpdate(origin.offset(x, y, z), Blocks.AIR.defaultBlockState());
             }
-            for (int x = 1; x <= 8; x++) for (int z = -1; z <= 1; z++)
-                level.setBlockAndUpdate(origin.offset(x, -2, z), Blocks.LAVA.defaultBlockState());
+            for (int x = 1; x <= 8; x++) for (int z = enclosed ? -1 : -3; z <= (enclosed ? 1 : 0); z++)
+                level.setBlockAndUpdate(origin.offset(x, -2, z), Blocks.LAVA.defaultBlockState()
+                        .setValue(LiquidBlock.LEVEL, enclosed ? 0 : (z + 3) * 2));
+            if (!enclosed) for (int x = 1; x <= 8; x++) {
+                level.setBlockAndUpdate(origin.offset(x, -2, 1), Blocks.STONE.defaultBlockState());
+                level.setBlockAndUpdate(origin.offset(x, -2, 2), Blocks.STONE.defaultBlockState());
+                level.setBlockAndUpdate(origin.offset(x, -1, 2), Blocks.AIR.defaultBlockState());
+            }
+            if (enclosed) for (int x = 1; x <= 8; x++) for (int z : new int[] {-2, 2}) {
+                level.setBlockAndUpdate(origin.offset(x, -1, z), Blocks.STONE.defaultBlockState());
+                level.setBlockAndUpdate(origin.offset(x, 0, z), Blocks.STONE.defaultBlockState());
+            }
             h.runAfterDelay(5, this::spawn);
         }
         void spawn() {
@@ -102,22 +122,31 @@ public final class AgentFluidEgressGameTest {
         void sample(int left) {
             var level = h.getLevel();
             trace("tick");
+            if (!enclosed) for (int x = 1; x <= 8; x++) {
+                BlockPos candidate = origin.offset(x, -1, 1);
+                if (!level.getFluidState(candidate).isEmpty()) {
+                    traceShore(candidate, "flooded");
+                    h.assertTrue(false, "Prebuilt shore flooded at " + candidate);
+                }
+            }
             h.assertTrue(owner.position().equals(ownerPos) && maid.isAlive() && !maid.isNoAi()
                     && owner.getUUID().equals(maid.getOwnerUUID()), "Owner or normal maid changed");
             var feet = maid.blockPosition().immutable();
             if (removed == null && maid.onGround() && maid.position().distanceToSqr(start) > .25
                     && AgentGoalService.hasRunningNavigation(level.getServer(), maid.getUUID(), goal)
-                    && feet.getX() >= origin.getX() + 1 && feet.getX() <= origin.getX() + 8
-                    && feet.getZ() == origin.getZ() && Math.abs(maid.getX() - (feet.getX() + .5)) < .18
-                    && Math.abs(maid.getZ() - (feet.getZ() + .5)) < .18) {
-                removed = feet.below(); shore = feet.south();
+                    && feet.getX() >= origin.getX() + 2 && feet.getX() <= origin.getX() + 6
+                    && feet.getZ() == origin.getZ()) {
+                removed = feet.below(); shore = feet.south().below();
+
                 h.assertTrue(level.getBlockState(removed).is(Blocks.DIRT)
                         && level.getFluidState(removed.below()).is(FluidTags.LAVA)
-                        && AgentScoutObservation.isUsableStand(level, shore), "Expected buried lava and adjacent dry stand");
+                        , "Expected buried lava under cover");
                 removedTick = level.getGameTime(); removalY = maid.getY();
                 h.assertTrue(removedTick > acceptedTick, "Support changed before dry acceptance");
                 trace("before-removal");
-                level.setBlockAndUpdate(removed, Blocks.AIR.defaultBlockState());
+                for (int x = 1; x <= 8; x++) for (int z = -1; z <= 1; z++)
+                    level.setBlockAndUpdate(origin.offset(x, -1, z), Blocks.AIR.defaultBlockState());
+                h.assertTrue(enclosed || AgentScoutObservation.isUsableStand(level, shore), "Expected prebuilt dry shore");
                 trace("after-removal");
             }
             if (removed != null && physicalDescentTick < 0 && !maid.onGround() && maid.getY() < removalY)
@@ -125,7 +154,13 @@ public final class AgentFluidEgressGameTest {
             boolean contact = AgentFluidEgress.touching(level, maid) != null
                     && level.getFluidState(feet).is(FluidTags.LAVA);
             if (contact) {
-                if (contactTick < 0) contactTick = level.getGameTime();
+                if (contactTick < 0) {
+                    contactTick = level.getGameTime();
+                    contactedFluid = AgentFluidEgress.touching(level, maid);
+                    float height = level.getFluidState(feet).getHeight(level, feet);
+                    System.out.println("[FluidFall] contactFluid=" + feet + " height=" + height);
+                    h.assertTrue(enclosed || height > 0 && height < 1, "Expected actual shallow flow height, got " + height);
+                }
                 contactSamples++;
             }
             var receipt = JsonParser.parseString(AgentGoalService.observe(callback)).getAsJsonObject().getAsJsonObject("action");
@@ -137,23 +172,57 @@ public final class AgentFluidEgressGameTest {
                         && originalNav == maid.getNavigation(), "Fall lost action or navigation identity " + receipt);
                 if (observedWrites < 0) observedWrites = writes;
                 h.assertTrue(writes == observedWrites, "Fall write generation changed " + receipt);
-                if ("running".equals(receipt.get("status").getAsString())) {
+                if ("running".equals(receipt.get("status").getAsString()) && recordedContact < 0) {
                     var actual = AgentNativePathBinding.before(maid.getNavigation());
                     h.assertTrue(actual != null && actual.path() == null && actual.writes() == writes,
                             "Fall did not retain empty path and write generation");
                     sawWindow = true;
                     if (descent >= 0) sawDescent = true;
-                } else {
+                } else if (recordedContact >= 0) {
                     h.assertTrue(sawWindow && sawDescent && physicalDescentTick > removedTick
-                            && contactTick >= physicalDescentTick && descent > loss
-                            && recordedContact >= descent && recordedContact >= contactTick
-                            && "blocked".equals(receipt.get("status").getAsString())
-                            && "native_recovery_unsafe_route".equals(receipt.get("reason").getAsString())
-                            && AgentScoutObservation.isUsableStand(level, shore), "Invalid fall receipt timeline " + receipt);
-                    System.out.println("[FluidFall] complete accepted=" + acceptedTick + " removed=" + removedTick
-                            + " contact=" + contactTick + " receipt=" + receipt);
-                    h.succeed(); return;
+                            && contactTick >= physicalDescentTick && descent > loss && recordedContact >= descent,
+                            "Invalid fall timeline " + receipt);
+                    if (receipt.has("fluid_egress")) {
+                        var egress = receipt.getAsJsonObject("fluid_egress");
+                        if (!sawShore && egress.has("landed") && egress.get("landed").isJsonObject()) {
+                            var selected = egress.getAsJsonObject("shore");
+                            var landed = egress.getAsJsonObject("landed");
+                            BlockPos selectedFeet = new BlockPos(selected.get("x").getAsInt(), selected.get("y").getAsInt(), selected.get("z").getAsInt());
+                            BlockPos landedFeet = new BlockPos(landed.get("x").getAsInt(), landed.get("y").getAsInt(), landed.get("z").getAsInt());
+                            h.assertTrue(!enclosed && selectedFeet.equals(landedFeet) && feet.equals(selectedFeet)
+                                    && maid.onGround() && AgentFluidEgress.dry(level, maid), "Shore must be dry and stable at the selected position");
+                            System.out.println("[FluidFall] shore=" + selectedFeet + " landedTick=" + level.getGameTime());
+                            sawShore = true;
+                        }
+                    }
+                    if (!"running".equals(receipt.get("status").getAsString())) {
+                        double dx = maid.getX() - (target.getX() + .5), dz = maid.getZ() - (target.getZ() + .5);
+                        double dy = maid.getY() - target.getY();
+                        boolean ordinaryArrival = dx * dx + dz * dz <= 1.5 * 1.5 && Math.abs(dy) <= 1.5
+                                && AgentScoutObservation.isUsableStand(level, target)
+                                && AgentScoutObservation.isUsableStand(level, feet)
+                                && maid.onGround() && AgentFluidEgress.dry(level, maid)
+                                && level.getGameTime() - acceptedTick <= AgentNavigation.TIMEOUT_TICKS;
+                        if (!enclosed && !(sawShore && "arrived".equals(receipt.get("status").getAsString())
+                                && ordinaryArrival))
+                            diagnoseTerminal();
+                        h.assertTrue(identityKnown && (enclosed
+                                ? "blocked".equals(receipt.get("status").getAsString())
+                                  && "fluid_egress_no_reachable_shore".equals(receipt.get("reason").getAsString())
+                                  && receipt.has("fluid_egress")
+                                : sawShore && "arrived".equals(receipt.get("status").getAsString())
+                                  && ordinaryArrival),
+                                "Unexpected fall outcome " + receipt);
+                        System.out.println("[FluidFall] complete accepted=" + acceptedTick + " removed=" + removedTick
+                                + " contact=" + contactTick + " feet=" + feet + " receipt=" + receipt);
+                        h.succeed(); return;
+                    }
                 }
+            }
+            if (receipt != null && !"running".equals(receipt.get("status").getAsString())) {
+                trace("unexpected-terminal");
+                if (!enclosed) diagnoseTerminal();
+                h.assertTrue(false, "Unexpected terminal before complete timeline: " + receipt);
             }
             h.assertTrue(left > 0, "Fluid fall timeout removed=" + removed + " contactTick=" + contactTick);
             h.runAfterDelay(1, () -> sample(left - 1));
@@ -187,6 +256,36 @@ public final class AgentFluidEgressGameTest {
                     + " externalBusy=" + AgentGoalService.externalNavigationBusy(level.getServer(), maid.getUUID(), goal)
                     + " underwater=" + maid.isUnderWater() + " breathing=" + maid.getSwimManager().isGoingToBreath()
                     + " receipt=" + receipt);
+            if (!enclosed && shore != null) traceShore(shore, phase);
+        }
+        void traceShore(BlockPos candidate, String phase) {
+            var level = h.getLevel();
+            System.out.println("[FluidFall] shoreCandidate phase=" + phase + " tick=" + level.getGameTime()
+                    + " pos=" + candidate + " below=" + level.getBlockState(candidate.below())
+                    + " body=" + level.getBlockState(candidate) + " bodyFluid=" + level.getFluidState(candidate)
+                    + " head=" + level.getBlockState(candidate.above()) + " headFluid=" + level.getFluidState(candidate.above())
+                    + " usable=" + AgentScoutObservation.isUsableStand(level, candidate));
+        }
+        void diagnoseTerminal() {
+            var level = h.getLevel();
+            BlockPos feet = maid.blockPosition();
+            var contact = contactedFluid;
+            for (int z = -3; z <= 1; z++) {
+                BlockPos p = new BlockPos(feet.getX(), origin.getY() - 2, origin.getZ() + z);
+                var fluid = level.getFluidState(p);
+                System.out.println("[FluidFall] terminalFluid pos=" + p + " state=" + fluid
+                        + " height=" + fluid.getHeight(level, p));
+            }
+            for (int x = -1; x <= 1; x++) for (int y = -1; y <= 1; y++) for (int z = -1; z <= 1; z++) {
+                BlockPos candidate = feet.offset(x, y, z);
+                if (!AgentFluidEgress.eligible(feet, candidate, contact, AgentScoutObservation.isUsableStand(level, candidate))) continue;
+                var path = maid.getNavigation().createPath(candidate, 0);
+                System.out.println("[FluidFall] terminalCandidate=" + candidate + " path=" + identity(path)
+                        + " canReach=" + (path != null && path.canReach()) + " inspect="
+                        + AgentFluidEgress.inspect(level, path, feet, candidate, contact));
+                if (path != null) for (int i = 0; i < path.getNodeCount(); i++)
+                    System.out.println("[FluidFall] terminalNode[" + i + "]=" + path.getNode(i).asBlockPos());
+            }
         }
         String identity(Object value) { return value == null ? "null" : value.getClass().getName() + "@" + System.identityHashCode(value); }
     }

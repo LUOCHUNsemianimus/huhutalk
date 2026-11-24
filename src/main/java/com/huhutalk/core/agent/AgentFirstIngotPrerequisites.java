@@ -36,6 +36,19 @@ import java.util.TreeSet;
  */
 final class AgentFirstIngotPrerequisites {
 
+    static boolean shouldStartCave(boolean firstIron, boolean hasRoute, boolean hasRawIron,
+                                   boolean rawIronClaimed, boolean busy, boolean complete, boolean hasTool) {
+        return firstIron && !hasRoute && !hasRawIron && !rawIronClaimed && !busy && !complete && hasTool;
+    }
+
+    static boolean caveControlsPlanning(boolean firstIron, AgentCaveRoute.Phase phase) {
+        return firstIron && phase != null && phase != AgentCaveRoute.Phase.REPLANNING;
+    }
+
+    static boolean needsLanding(boolean firstIron, boolean onGround, boolean inWater) {
+        return firstIron && !onGround && !inWater;
+    }
+
     static final String TARGET_ITEM = "minecraft:iron_ingot";
     static final String FURNACE_RECIPE = "minecraft:furnace";
     static final String WOODEN_PICKAXE_RECIPE = "minecraft:wooden_pickaxe";

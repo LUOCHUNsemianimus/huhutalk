@@ -105,6 +105,16 @@ public class AgentNavigationTest {
     }
 
     @Test
+    public void workRouteRequiresActiveYieldAndAConcreteReason() {
+        assertFalse(AgentNavigation.useWorkRoute(true, false, false, false, false));
+        assertFalse(AgentNavigation.useWorkRoute(false, true, true, true, true));
+        assertTrue(AgentNavigation.useWorkRoute(true, true, false, false, false));
+        assertTrue(AgentNavigation.useWorkRoute(true, false, true, false, false));
+        assertTrue(AgentNavigation.useWorkRoute(true, false, false, true, false));
+        assertTrue(AgentNavigation.useWorkRoute(true, false, false, false, true));
+    }
+
+    @Test
     public void onlySingleIronIngotContractMayYieldFollow() {
         assertTrue(AgentGoalService.isSingleIronIngotGoal(goal(
                 AgentGoalProgress.Contract.verified(List.of(

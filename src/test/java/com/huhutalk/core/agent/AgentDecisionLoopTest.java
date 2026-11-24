@@ -221,13 +221,14 @@ public class AgentDecisionLoopTest {
                   {"action":"navigate","x":-16,"y":64,"z":-12,"scout_purpose":true,"wood_step":"search_for_logs"}
                 ]}}
                 """);
+        var coordinate = AgentDecisionLoop.GoalRun.Decision.gather(2, 64, 3);
+        assertEquals(coordinate, run.resolveOfferedGather(coordinate));
         var exact = run.resolveOfferedGather(stone);
         assertEquals("gather_stone", exact.interaction());
         assertEquals(Integer.valueOf(-35), exact.x());
         assertEquals(Integer.valueOf(71), exact.y());
         assertEquals(Integer.valueOf(-53), exact.z());
-        assertNull(run.resolveOfferedGather(log));
-        assertEquals("gather_log_needs_search_for_logs", run.gatherOptionMiss(log.resource()));
+        assertEquals(log, run.resolveOfferedGather(log));
 
         run.onModelFailure(token, "failed", 0);
         long next = run.beginPlan(20);
@@ -235,8 +236,8 @@ public class AgentDecisionLoopTest {
         run.captureScoutOptions(token, """
                 {"action_options":{"options":[{"action":"gather","resource":"log"}]}}
                 """);
-        assertNull(run.resolveOfferedGather(log));
-        assertNull(run.resolveOfferedGather(stone));
+        assertEquals(log, run.resolveOfferedGather(log));
+        assertEquals(stone, run.resolveOfferedGather(stone));
         run.captureScoutOptions(next, """
                 {"action_options":{"options":[
                   {"action":"reach_interact","interaction":"gather_stone","x":0,"y":64,"z":1},
@@ -244,9 +245,8 @@ public class AgentDecisionLoopTest {
                   {"action":"navigate","x":1,"y":65,"z":0,"wood_step":"return_to_surface"}
                 ]}}
                 """);
-        assertNull(run.resolveOfferedGather(stone));
-        assertNull(run.resolveOfferedGather(log));
-        assertEquals("gather_log_needs_return_to_surface", run.gatherOptionMiss(log.resource()));
+        assertEquals(stone, run.resolveOfferedGather(stone));
+        assertEquals(log, run.resolveOfferedGather(log));
     }
 
     @Test

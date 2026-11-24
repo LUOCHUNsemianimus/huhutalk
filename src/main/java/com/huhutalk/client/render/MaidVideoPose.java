@@ -6,6 +6,10 @@ import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
 import com.github.tartaricacid.touhoulittlemaid.geckolib3.geo.animated.AnimatedGeoBone;
 import com.github.tartaricacid.touhoulittlemaid.geckolib3.geo.animated.AnimatedGeoModel;
 import com.huhutalk.client.voice.MaidMouthRenderer;
+import com.github.tartaricacid.touhoulittlemaid.geckolib3.util.RenderUtils;
+import com.mojang.blaze3d.vertex.PoseStack;
+import org.joml.Matrix4f;
+import org.joml.Vector3f;
 
 /** Camera-facing pose applied after the base maid animations and restored after that entity render. */
 public final class MaidVideoPose {
@@ -54,14 +58,14 @@ public final class MaidVideoPose {
     public static void applyGecko(EntityMaid maid, AnimatedGeoModel model) {
         if (VideoCallView.isMaidCamera(maid)) {
             // 离屏主体/探针沿用此前的完整相机姿势，保留头部清除与手臂构图。
-            applyGeckoVideo(model);
+            applyGeckoVideo(maid, model);
             return;
         }
         if (!canApplyWorldCallPose(maid, model)) {
             return;
         }
         if (PhoneInHandLayer.isCallVideoPose(maid)) {
-            applyGeckoWorldVideo(model);
+            applyGeckoWorldVideo(maid, model);
         } else if (PhoneInHandLayer.isCallVoicePose(maid)) {
             applyGeckoVoice(model);
         }
@@ -79,26 +83,76 @@ public final class MaidVideoPose {
     }
 
     /** 既有离屏视频/探针构图，参数保持不变。 */
-    private static void applyGeckoVideo(AnimatedGeoModel model) {
+    private static void applyGeckoVideo(EntityMaid maid, AnimatedGeoModel model) {
         var bones = model.bones();
-        rotate(bones.get("RightArm"), GECKO_ARM_FORWARD, GECKO_ARM_INWARD, 0.0F);
-        rotate(bones.get("RightForeArm"), 0.0F, 0.0F, 0.0F);
-        // Clear sitting/pose leftovers on the hand so the palm faces the camera too.
-        rotate(bones.get("RightHand"), 0.0F, 0.0F, 0.0F);
+        applyGeckoVideoArm(maid, model);
         rotate(bones.get("AllHead"), 0.0F, 0.0F, 0.0F);
         rotate(bones.get("MHead"), 0.0F, 0.0F, 0.0F);
         rotate(bones.get("Head"), 0.0F, 0.0F, 0.0F);
+        MaidCallExpression.applyVideoGeometry(maid, model);
+        alignWineFoxHead(maid, model);
     }
 
     /**
      * 正常世界视频：与离屏构图共用前举方向，但只更新右臂/前臂/手，
-     * 头部继续由原世界动画驱动，避免覆盖转头。
+     * 大正使用共享的手机对视校准，其余模型保留原世界头部动画。
      */
-    private static void applyGeckoWorldVideo(AnimatedGeoModel model) {
+    private static void applyGeckoWorldVideo(EntityMaid maid, AnimatedGeoModel model) {
+        applyGeckoVideoArm(maid, model);
+        if (MaidVideoPhoneRig.isWineFox(maid)) {
+            rotate(model.bones().get("AllHead"), 0, 0, 0);
+            rotate(model.bones().get("MHead"), 0, 0, 0);
+            rotate(model.bones().get("Head"), 0, 0, 0);
+        }
+        MaidCallExpression.applyVideoGeometry(maid, model);
+        alignWineFoxHead(maid, model);
+    }
+
+    private static void alignWineFoxHead(EntityMaid maid, AnimatedGeoModel model) {
+        if (!MaidVideoPhoneRig.isWineFox(maid) || model.headBones().isEmpty()
+                || model.rightHandBones().isEmpty()) return;
+        AnimatedGeoBone head = model.bones().get("Head");
+        if (head == null) return;
+        PoseStack headStack = new PoseStack();
+        PoseStack handStack = new PoseStack();
+        if (RenderUtils.prepMatrixForLocator(headStack, model.headBones())
+                || RenderUtils.prepMatrixForLocator(handStack, model.rightHandBones())) return;
+        Matrix4f headMatrix = new Matrix4f(headStack.last().pose());
+        MaidVideoPhoneRig.apply(handStack, headMatrix);
+        Vector3f lens = handStack.last().pose().transformPosition(new Vector3f(0, 0.095F, 0.019F));
+        Vector3f local = new Matrix4f(headMatrix).invert().transformPosition(lens)
+                .sub(0, 2.0F / 16.0F, -3.55F / 16.0F);
+        float yaw = (float) Math.atan2(-local.x, -local.z);
+        float pitch = (float) Math.atan2(local.y, Math.sqrt(local.x * local.x + local.z * local.z));
+        if (Float.isFinite(yaw) && Float.isFinite(pitch)) {
+            rotate(head, head.getRotationX() + Math.max(-0.45F, Math.min(0.45F, pitch)),
+                    head.getRotationY() + Math.max(-0.6F, Math.min(0.6F, yaw)), head.getRotationZ());
+        }
+    }
+
+    private static void applyGeckoVideoArm(EntityMaid maid, AnimatedGeoModel model) {
         var bones = model.bones();
-        rotate(bones.get("RightArm"), GECKO_ARM_FORWARD, GECKO_ARM_INWARD, 0.0F);
-        rotate(bones.get("RightForeArm"), 0.0F, 0.0F, 0.0F);
-        rotate(bones.get("RightHand"), 0.0F, 0.0F, 0.0F);
+        float approach = MaidCallExpression.handApproach(maid);
+        if (MaidVideoPhoneRig.isWineFox(maid)) {
+            boolean squint = MaidCallExpression.isSquintLean(maid);
+            float shrug = MaidCallExpression.shrugAmount(maid);
+            float x = 86 + ((squint ? 54 : 52) - 86) * approach;
+            float y = 0.2F + ((squint ? 1.6F : 3) - 0.2F) * approach;
+            float z = 47 + ((squint ? 51 : 48) - 47) * approach;
+            float bend = 31 + ((squint ? 97 : 103) - 31) * approach;
+            x += (86 - x) * shrug; y += (-11.4F - y) * shrug;
+            z += (68 - z) * shrug; bend += (33.3F - bend) * shrug;
+            rotate(bones.get("RightArm"), rad(x), rad(y), rad(z));
+            rotate(bones.get("RightForeArm"), rad(bend), 0.0F, 0.0F);
+            rotate(bones.get("RightHand"), -rad(bend), 0.0F, 0.0F);
+            return;
+        }
+        boolean squintLean = MaidCallExpression.isSquintLean(maid);
+        float forearmBend = squintLean ? 0.88F : 1.10F;
+        rotate(bones.get("RightArm"), GECKO_ARM_FORWARD + (squintLean ? -0.12F : -0.33F) * approach,
+                GECKO_ARM_INWARD + (squintLean ? 0.10F : -0.15F) * approach, 0.0F);
+        rotate(bones.get("RightForeArm"), forearmBend * approach, 0.0F, 0.0F);
+        rotate(bones.get("RightHand"), -forearmBend * approach, (squintLean ? -0.10F : 0.12F) * approach, 0.0F);
     }
 
     /** 语音贴耳：只驱动右臂/右前臂，手机仍由 RightHandLocator 挂点绘制。 */
@@ -108,6 +162,8 @@ public final class MaidVideoPose {
         rotate(bones.get("RightForeArm"), GECKO_VOICE_FOREARM_X,
                 GECKO_VOICE_FOREARM_Y, GECKO_VOICE_FOREARM_Z);
     }
+
+    private static float rad(float degrees) { return (float) Math.toRadians(degrees); }
 
     private static void rotate(BedrockPart bone, float x, float y, float z) {
         if (bone == null) {

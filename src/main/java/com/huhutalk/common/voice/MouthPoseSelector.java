@@ -77,7 +77,7 @@ public final class MouthPoseSelector {
         // 大正酒狐 geckolib:winefox 的实际嘴叶：weixiao / xiao / jingya / kongju。
         // 复用与其余酒狐一致的短名映射，但这些短名仍只在该模型 ID 下解析。
         models.put(WINE_FOX, new ModelMouth(frozenFox,
-                List.of("weixiao", "xiao", "jingya", "kongju"), false));
+                List.of("weixiao", "xiao", "jingya", "kongju"), true));
         models.put(WINE_FOX_SAINT, new ModelMouth(frozenFox,
                 List.of("weixiao", "xiao", "jingya", "kongju", "yinchang"), false));
         models.put(WINE_FOX_MATURED, new ModelMouth(frozenFox,
@@ -329,7 +329,7 @@ public final class MouthPoseSelector {
                 apply(bones, desired, false);
                 return;
             }
-            applySelection(selection, false, modelResetTargetScale(modelId));
+            applySelection(selection, false, modelResetTargetScale(modelId), WINE_FOX.equals(modelId));
         }
 
         private boolean modelResetTargetScale(String modelId) {
@@ -347,12 +347,12 @@ public final class MouthPoseSelector {
             if (selection == null) {
                 return;
             }
-            applySelection(selection, visibleMode, false);
+            applySelection(selection, visibleMode, false, false);
         }
 
         private <T extends BoneVisibility> void applySelection(Selection<T> selection,
                                                                boolean visibleMode,
-                                                               boolean resetTargetScale) {
+                                                               boolean resetTargetScale, boolean wholeSubtree) {
             Set<BoneVisibility> seen = Collections.newSetFromMap(new IdentityHashMap<>());
             BoneVisibility target = selection.target().bone();
             for (Entry<T> entry : selection.matches()) {
@@ -373,12 +373,15 @@ public final class MouthPoseSelector {
                     // cubesHidden 无法显示原本 hidden=true 的目标。选中目标同时解除自身
                     // hidden（保留原子骨骼状态），非选中只隐藏自身方块并保留子树。
                     if (show) {
-                        bone.setHidden(false, bone.childBonesHidden());
+                        bone.setHidden(false, wholeSubtree ? false : bone.childBonesHidden());
                         bone.setCubesHidden(false);
                         if (resetTargetScale && bone instanceof ScalableBone scalable) {
                             scaleRestores.add(scalable.resetScaleToInitial());
                         }
                     } else {
+                        if (wholeSubtree) {
+                            bone.setHidden(true, true);
+                        }
                         bone.setCubesHidden(true);
                     }
                 }

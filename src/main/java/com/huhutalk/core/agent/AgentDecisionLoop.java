@@ -125,9 +125,8 @@ public final class AgentDecisionLoop {
         long now = context.now();
 
         run.onTick(now);
-        if (context.goal().caveRoute() != null
-                && context.goal().caveRoute().phase() != AgentCaveRoute.Phase.REPLANNING
-                && AgentGoalService.isSingleIronIngotGoal(context.goal())) {
+        if (AgentFirstIngotPrerequisites.caveControlsPlanning(AgentGoalService.isSingleIronIngotGoal(context.goal()),
+                context.goal().caveRoute() == null ? null : context.goal().caveRoute().phase())) {
             return;
         }
         boolean navigationRunning = AgentGoalService.hasRunningNavigation(server, run.maidId, run.goalId);
@@ -147,7 +146,7 @@ public final class AgentDecisionLoop {
         } else {
             run.onNavigationIdle(now);
         }
-        if (!run.canRequestPlan(now, navigationRunning || isBusy(context) || needsLanding(run, context.maid())
+        if (!run.canRequestPlan(now, navigationRunning || isBusy(context)
                 || AgentGoalService.hasRunningReachInteraction(server, run.maidId, run.goalId))) {
             return;
         }
@@ -170,10 +169,6 @@ public final class AgentDecisionLoop {
         AgentGoalService.persistPlanningBudget(server, run.maidId, run.goalId,
                 run.planningBudget());
         AgentBackgroundPlanner.request(server, snapshot.get(), requestId, prior, transport);
-    }
-
-    private static boolean needsLanding(GoalRun run, EntityMaid maid) {
-        return run.firstIron && !maid.onGround() && !maid.isInWater();
     }
 
     /** 普通手机聊天/语音通话优先：后台规划在它们结束前不派发。 */
@@ -206,9 +201,8 @@ public final class AgentDecisionLoop {
         }
         AgentGoalService.BackgroundContext context = maybe.get();
         long now = context.now();
-        if (context.goal().caveRoute() != null
-                && context.goal().caveRoute().phase() != AgentCaveRoute.Phase.REPLANNING
-                && AgentGoalService.isSingleIronIngotGoal(context.goal())) {
+        if (AgentFirstIngotPrerequisites.caveControlsPlanning(AgentGoalService.isSingleIronIngotGoal(context.goal()),
+                context.goal().caveRoute() == null ? null : context.goal().caveRoute().phase())) {
             run.onDeferred(requestId, now);
             return;
         }
@@ -228,7 +222,7 @@ public final class AgentDecisionLoop {
             run.onNavigationOutcome(outcome, now, navigationRunning);
             return;
         }
-        boolean busy = navigationRunning || isBusy(context) || needsLanding(run, context.maid())
+        boolean busy = navigationRunning || isBusy(context)
                 || AgentGoalService.hasRunningReachInteraction(server, maidId, goalId);
         // 只有外部/原生导航在占用：本次决策不执行、不记真实动作失败，进入有界的
         // 等待；空闲后按同一目标与代次重新规划。晚到的旧决策由代次校验丢弃。
@@ -249,10 +243,6 @@ public final class AgentDecisionLoop {
         if (!busy && decision != null && decision.action() == GoalRun.Action.GATHER
                 && AgentGoalService.isSingleIronIngotGoal(context.goal())) {
             checkedDecision = run.resolveOfferedGather(decision);
-            if (checkedDecision == null) {
-                run.onLocallyRejected(requestId, run.gatherOptionMiss(decision.resource()), now);
-                return;
-            }
         }
         GoalRun.ActionExecutor executor = (id, requested) -> {
             switch (requested.action()) {
@@ -318,8 +308,9 @@ public final class AgentDecisionLoop {
                     return new GoalRun.ExecResult(attempt.ok(), attempt.reason());
                 }
                 case REACH_INTERACT -> {
-                    AgentGoalService.ResourceAttempt attempt =
-                            AgentGoalService.reachInteractForGoal(server, maidId, id,
+                    AgentGoalService.ResourceAttempt attempt = requested.toolRequest() != null
+                            ? AgentGoalService.reachToolForGoal(server, maidId, id, requested.x(), requested.y(), requested.z(), requested.toolRequest())
+                            : AgentGoalService.reachInteractForGoal(server, maidId, id,
                                     requested.interaction(), requested.x(), requested.y(),
                                     requested.z(), requested.recipe(), requested.item(), requested.fuel(), requested.entityId());
                     return new GoalRun.ExecResult(attempt.ok(), attempt.reason());
@@ -526,7 +517,11 @@ public final class AgentDecisionLoop {
         /** 模型一次结构化决策；各动作只携带自己需要的字段，缺失由解析层拒绝。 */
         record Decision(Action action, Integer x, Integer y, Integer z, String item,
                         String fuel, String recipe, AgentResourceAction.Kind resource, String reason,
-                        String interaction, UUID entityId) {
+                        String interaction, UUID entityId, AgentReachInteract.ToolRequest toolRequest) {
+            Decision(Action action, Integer x, Integer y, Integer z, String item, String fuel,
+                     String recipe, AgentResourceAction.Kind resource, String reason, String interaction, UUID entityId) {
+                this(action, x, y, z, item, fuel, recipe, resource, reason, interaction, entityId, null);
+            }
             Decision(Action action, Integer x, Integer y, Integer z, String item, String fuel,
                      String recipe, AgentResourceAction.Kind resource, String reason, String interaction) {
                 this(action, x, y, z, item, fuel, recipe, resource, reason, interaction, null);
@@ -578,6 +573,11 @@ public final class AgentDecisionLoop {
                                           String item, String fuel) {
                 return new Decision(Action.REACH_INTERACT, x, y, z, item, fuel, recipe, null,
                         "", interaction);
+            }
+
+            static Decision reachTool(int x, int y, int z, AgentReachInteract.ToolRequest request) {
+                return new Decision(Action.REACH_INTERACT, x, y, z, null, null, null, null, "",
+                        AgentReachInteract.Interaction.USE_ITEM_ON_BLOCK.id(), null, request);
             }
 
             static Decision milk(BlockPos position, UUID entityId) {
@@ -707,7 +707,6 @@ public final class AgentDecisionLoop {
             scoutRequestId = activeRequestId;
             offeredGatherKinds = Set.of();
             offeredBoundGathers = Map.of();
-            offeredWoodStep = null;
             scoutOptions = Set.of();
             recoveryOptions = Set.of();
             scaffoldOffered = false;
@@ -719,18 +718,11 @@ public final class AgentDecisionLoop {
 
         private Set<AgentResourceAction.Kind> offeredGatherKinds = Set.of();
         private Map<AgentResourceAction.Kind, Decision> offeredBoundGathers = Map.of();
-        private AgentFirstIngotOptions.WoodStep offeredWoodStep;
 
         Decision resolveOfferedGather(Decision request) {
             AgentResourceAction.Kind kind = request.resource();
-            if (kind == null) return null;
-            return offeredGatherKinds.contains(kind) ? request : offeredBoundGathers.get(kind);
-        }
-
-        String gatherOptionMiss(AgentResourceAction.Kind kind) {
-            if (kind != AgentResourceAction.Kind.LOG) return "gather_not_offered";
-            return offeredWoodStep == null ? "gather_log_requires_confirmed_target_or_route"
-                    : "gather_log_needs_" + offeredWoodStep.id();
+            if (kind == null) return request;
+            return offeredGatherKinds.contains(kind) ? request : offeredBoundGathers.getOrDefault(kind, request);
         }
 
         /** Capture only explicitly marked options present in the observation sent for this request. */
@@ -741,7 +733,6 @@ public final class AgentDecisionLoop {
             Set<AgentResourceAction.Kind> gathers = EnumSet.noneOf(AgentResourceAction.Kind.class);
             var boundGathers = new EnumMap<AgentResourceAction.Kind, Decision>(AgentResourceAction.Kind.class);
             var ambiguousGathers = EnumSet.noneOf(AgentResourceAction.Kind.class);
-            offeredWoodStep = null;
             Set<BlockPos> positions = new HashSet<>();
             Set<BlockPos> recoveries = new HashSet<>();
             try {
@@ -778,9 +769,6 @@ public final class AgentDecisionLoop {
                         }
                         continue;
                     }
-                    if (offeredWoodStep == null && "navigate".equals(option.get("action").getAsString())) {
-                        offeredWoodStep = AgentFirstIngotOptions.WoodStep.from(option);
-                    }
                     JsonElement purpose = option.get("scout_purpose");
                     if (purpose == null || !purpose.isJsonPrimitive()
                             || !purpose.getAsJsonPrimitive().isBoolean() || !purpose.getAsBoolean()
@@ -793,8 +781,7 @@ public final class AgentDecisionLoop {
             } catch (RuntimeException ignored) {
                 gathers.clear();
                 boundGathers.clear();
-                offeredWoodStep = null;
-                positions.clear();
+                    positions.clear();
                 recoveries.clear();
                 scaffoldOffered = false;
             }

@@ -472,11 +472,30 @@ public final class AgentGoalService {
     }
 
     public static String reachKnownTarget(HuhuTalkChatCallback callback, String goalId, int x, int y, int z, String interaction, String recipe, String item, String fuel) {
-        if (!"mine".equals(interaction) && !"craft".equals(interaction) && !"smelt".equals(interaction)) return AgentGoalJson.error("invalid_interaction");
+        var kind = AgentReachInteract.Interaction.fromId(interaction);
+        if (kind == null || !kind.permitsUnboundRequest() || kind == AgentReachInteract.Interaction.USE_ITEM_ON_BLOCK) return AgentGoalJson.error("invalid_interaction");
         return phoneReachInteract(callback, goalId, x, y, z, interaction, recipe, item, fuel);
     }
 
+    static String reachKnownTarget(HuhuTalkChatCallback callback, String goalId, int x, int y, int z, String interaction, String recipe, String item, String fuel, String hand, String face) {
+        return reachKnownTarget(callback, goalId, x, y, z, interaction, recipe, item, fuel, hand, face, null);
+    }
+
+    static String reachKnownTarget(HuhuTalkChatCallback callback, String goalId, int x, int y, int z, String interaction, String recipe, String item, String fuel, String hand, String face, String expectedBlock) {
+        if (AgentReachInteract.Interaction.fromId(interaction) != AgentReachInteract.Interaction.USE_ITEM_ON_BLOCK) {
+            return reachKnownTarget(callback, goalId, x, y, z, interaction, recipe, item, fuel);
+        }
+        AgentReachInteract.ToolRequest request;
+        try { request = AgentReachInteract.ToolRequest.parse(hand, face, item, expectedBlock); }
+        catch (IllegalArgumentException e) { return AgentGoalJson.error(e.getMessage()); }
+        return phoneReachInteract(callback, goalId, x, y, z, interaction, recipe, item, fuel, request);
+    }
+
     private static String phoneReachInteract(HuhuTalkChatCallback callback, String goalId, int x, int y, int z, String interaction, String recipe, String item, String fuel) {
+        return phoneReachInteract(callback, goalId, x, y, z, interaction, recipe, item, fuel, null);
+    }
+
+    private static String phoneReachInteract(HuhuTalkChatCallback callback, String goalId, int x, int y, int z, String interaction, String recipe, String item, String fuel, AgentReachInteract.ToolRequest toolRequest) {
         return runWithActiveSession(callback, () -> {
             Validation validation = validate(callback);
             if (!validation.ok()) return AgentGoalJson.error(validation.reason());
@@ -488,8 +507,9 @@ public final class AgentGoalService {
                 if (goal == null) return AgentGoalJson.error("no_active_goal");
                 String binding = goalBindingReason(goal, validation);
                 if (binding != null) return AgentGoalJson.error(binding);
-                ResourceAttempt attempt = reachInteractForGoal(validation.server(), validation.maid().getUUID(),
-                        goalId, interaction, x, y, z, recipe, item, fuel);
+                ResourceAttempt attempt = toolRequest == null
+                        ? reachInteractForGoal(validation.server(), validation.maid().getUUID(), goalId, interaction, x, y, z, recipe, item, fuel)
+                        : reachToolForGoal(validation.server(), validation.maid().getUUID(), goalId, x, y, z, toolRequest);
                 return attempt.ok() ? attempt.json() : AgentGoalJson.error(attempt.reason(), goalId);
             }
         });
@@ -652,36 +672,52 @@ public final class AgentGoalService {
         }
 
         boolean yieldFollow = AgentWorkWalk.workYieldActive(level.getServer(), goal, maid);
-        boolean workWalkRoute = isSingleIronIngotGoal(goal) || goal.caveRoute() != null;
         PathNavigation navigation = maid.getNavigation();
         AgentNavigation existing = state.actions.get(maid.getUUID());
-        if (!workWalkRoute && (!AgentWorkWalk.highPriorityAllowsYield(maid)
-                || maid.isUnderWater() || maid.getSwimManager().isGoingToBreath()
-                || maid.getBrain().getMemory(MemoryModuleType.WALK_TARGET).isPresent()
-                || maid.getBrain().getMemory(MemoryModuleType.PATH).isPresent())) {
+        boolean registeredStand = !internalReachSegment && (AgentNavigation.requiresExactStand(
+                isSingleIronIngotGoal(goal), goal.id(), goal.prospectStair(), target)
+                || isSingleIronIngotGoal(goal) && goal.prospectStair() != null
+                && goal.id().equals(goal.prospectStair().goalId())
+                && target.equals(goal.prospectStair().previousStand(maid.blockPosition())));
+        boolean ownWork = existing != null && existing.running() && existing.usesWalkTarget()
+                && goal.id().equals(existing.goalId()) && existing.ownsWalkTarget(maid);
+        boolean followPrivilege = isSingleIronIngotGoal(goal) || goal.caveRoute() != null;
+        boolean followingOwner = followPrivilege && AgentNavigation.isFollowingOwner(maid);
+        boolean workWalkRoute = AgentNavigation.useWorkRoute(
+                yieldFollow, goal.caveRoute() != null, registeredStand, followingOwner, ownWork);
+        Path currentPath = navigation.getPath();
+        var initialWalk = maid.getBrain().getMemory(MemoryModuleType.WALK_TARGET).orElse(null);
+        var initialBrainPath = maid.getBrain().getMemory(MemoryModuleType.PATH).orElse(null);
+        boolean ownPath = existing != null && existing.running() && existing.owns(navigation);
+        boolean permittedMemory = workWalkRoute && (ownWork || followingOwner);
+        if (!AgentWorkWalk.highPriorityAllowsYield(maid)
+                || maid.getBrain().getMemory(MemoryModuleType.WALK_TARGET).isPresent() && !permittedMemory
+                || maid.getBrain().getMemory(MemoryModuleType.PATH).isPresent()
+                && !(permittedMemory && maid.getBrain().getMemory(MemoryModuleType.PATH).orElse(null) == currentPath)) {
             return NavigationAttempt.fail("external_navigation");
         }
-        Path currentPath = navigation.getPath();
         if (currentPath != null && !navigation.isDone()) {
-            boolean own = existing != null && existing.running() && existing.owns(navigation);
-            // 已授权的首铁只让“普通跟随主人”这一条原生路径让路；前台 move_to 或其他
-            // 原生任务仍按 external_navigation 原样拒绝，不抢占、不停止别人的路径。
-            if (!own && !(workWalkRoute && yieldFollow && AgentNavigation.isFollowingOwner(maid))) {
+            if (!ownPath && !(permittedMemory
+                    && maid.getBrain().getMemory(MemoryModuleType.PATH).orElse(null) == currentPath)) {
                 return NavigationAttempt.fail("external_navigation");
             }
         }
         // 每女仆只保留一个活动动作；旧动作被新动作取代时给实际终止原因，
         // 并且只停止本动作仍拥有的路径/工作目标。
+        var oldBinding = existing == null ? null : existing.nativeBinding();
         cancelActiveAction(state, maid.getUUID(), "superseded", maid, now);
+        var postCancelPath = AgentNativePathBinding.before(navigation);
+        Path plannedAgainstPath = navigation.getPath();
+        var plannedAgainstWalk = maid.getBrain().getMemory(MemoryModuleType.WALK_TARGET).orElse(null);
+        var plannedAgainstBrainPath = maid.getBrain().getMemory(MemoryModuleType.PATH).orElse(null);
+        AgentGoal plannedAgainstGoal = state.goals.get(maid.getUUID());
+        var plannedAgainstTask = maid.getTask();
 
         boolean exactStand = fullApproachPath || !internalReachSegment && (goal.caveRoute() != null
                 && goal.caveRoute().phase() != AgentCaveRoute.Phase.REPLANNING
-                || AgentNavigation.requiresExactStand(isSingleIronIngotGoal(goal), goal.id(), goal.prospectStair(), target)
-                || isSingleIronIngotGoal(goal) && goal.prospectStair() != null
-                && goal.id().equals(goal.prospectStair().goalId())
-                && target.equals(goal.prospectStair().previousStand(maid.blockPosition())));
-        var egressFluid = !workWalkRoute ? AgentFluidEgress.touching(level, maid) : null;
-        boolean egressCandidate = !workWalkRoute && AgentFluidEgress.eligible(maid.blockPosition(), target,
+                || registeredStand);
+        var egressFluid = goal.caveRoute() == null ? AgentFluidEgress.touching(level, maid) : null;
+        boolean egressCandidate = goal.caveRoute() == null && AgentFluidEgress.eligible(maid.blockPosition(), target,
                 egressFluid, AgentScoutObservation.isUsableStand(level, target));
         if (egressCandidate) exactStand = true;
         if (exactStand && !internalReachSegment && goal.dimension().equals(level.dimension())
@@ -703,8 +739,7 @@ public final class AgentGoalService {
                 && caveRoute.revisitsLanding(maid.blockPosition(), target);
         boolean surfaceSearch = !internalReachSegment && caveRoute != null
                 && caveRoute.phase() == AgentCaveRoute.Phase.SEARCHING;
-        boolean drySurface = surfaceSearch || !internalReachSegment && !exactStand
-                && caveRoute == null && isSingleIronIngotGoal(goal);
+        boolean drySurface = surfaceSearch;
         if (reverseLanding && !AgentScoutRoutes.allNodesDry(level, route.path())
                 || drySurface && !AgentScoutRoutes.safeSurfacePath(level, route.path())) {
             String reason = surfaceSearch || reverseLanding ? "cave_path_unsafe" : "surface_path_unsafe";
@@ -717,7 +752,7 @@ public final class AgentGoalService {
             rememberNavigationFailure(state, goal, maid, target, "fluid_egress_unsafe_path", now);
             return NavigationAttempt.fail("fluid_egress_unsafe_path");
         }
-        if (caveRoute == null && !isSingleIronIngotGoal(goal) && !fluidEgress) {
+        if (caveRoute == null && !fluidEgress) {
             AgentSurfaceSwim.Result surface = AgentSurfaceSwim.inspect(level, route.path(), target);
             if (AgentSurfaceSwim.retryExact(surface, route.path(), target, exactStand)) {
                 route = AgentNavigation.createPath(maid, level, target, true);
@@ -749,17 +784,44 @@ public final class AgentGoalService {
         if (exactStand && (yieldFollow || reverseLanding)) {
             action.captureLandingSupport(level.getBlockState(target.below()));
         }
-        if (workWalkRoute && yieldFollow && !reverseLanding && !plannedWater) {
+        if (workWalkRoute && !reverseLanding && !plannedWater && !fluidEgress) {
             // 先停掉被让路的普通跟随路径，再用同一份 WALK_TARGET 让原生移动接管；
             // 不反复重设路径，也不传送或伪造到达。
-            navigation.stop();
+            var currentWalk = maid.getBrain().getMemory(MemoryModuleType.WALK_TARGET).orElse(null);
+            var currentBrainPath = maid.getBrain().getMemory(MemoryModuleType.PATH).orElse(null);
+            AgentGoal currentGoal = state.goals.get(maid.getUUID());
+            boolean stillFollowing = followingOwner && AgentNavigation.isFollowingOwner(maid);
+            boolean stillOwnWork = ownWork && existing.ownsWalkTarget(maid);
+            var currentNative = AgentNativePathBinding.before(navigation);
+            boolean boundOldPath = oldBinding != null && currentNative != null
+                    && oldBinding.maid() == maid && oldBinding.level() == level
+                    && oldBinding.navigation() == navigation && oldBinding.path() == existing.path()
+                    && oldBinding.path() == currentNative.path() && oldBinding.writes() == currentNative.writes();
+            if (maid.level() != level || maid.getNavigation() != navigation || maid.getTask() != plannedAgainstTask
+                    || currentGoal == null || currentGoal != plannedAgainstGoal
+                    || !goal.id().equals(currentGoal.id()) || currentGoal.status().terminal()
+                    || state.actions.get(maid.getUUID()) != null
+                    || !AgentWorkWalk.highPriorityAllowsYield(maid) || navigation.getPath() != plannedAgainstPath
+                    || postCancelPath != null && (currentNative == null || currentNative.writes() != postCancelPath.writes())
+                    || currentWalk != plannedAgainstWalk || currentBrainPath != plannedAgainstBrainPath
+                    || currentWalk != null && (currentWalk != initialWalk || !(stillFollowing || stillOwnWork))
+                    || currentBrainPath != null && (currentBrainPath != initialBrainPath
+                    || currentBrainPath != navigation.getPath() || !(stillFollowing || stillOwnWork))) {
+                return NavigationAttempt.fail("external_navigation");
+            }
+            if (navigation.getPath() != null && !navigation.isDone()) {
+                if (!(boundOldPath || (stillFollowing || stillOwnWork) && currentBrainPath == navigation.getPath())) {
+                    return NavigationAttempt.fail("external_navigation");
+                }
+                navigation.stop();
+            }
             action.useWalkTarget();
             AgentWorkWalk.setTarget(level.getServer(), maid, goal, target, exactStand);
             action.captureEvidenceWalkTarget(maid.getBrain().getMemory(MemoryModuleType.WALK_TARGET).orElse(null));
             state.actions.put(maid.getUUID(), action);
         } else {
             var before = AgentNativePathBinding.before(navigation);
-            if (!workWalkRoute && !plannedWater && (before == null
+            if (caveRoute == null && !plannedWater && (before == null
                     || before.path() != null && !navigation.isDone()
                     || !AgentWorkWalk.highPriorityAllowsYield(maid) || maid.isUnderWater()
                     || maid.getSwimManager().isGoingToBreath()
@@ -769,7 +831,7 @@ public final class AgentGoalService {
             }
             boolean started = navigation.moveTo(route.path(), NAVIGATION_SPEED);
             Path actualPath = navigation.getPath();
-            if (!workWalkRoute && !plannedWater) {
+            if (caveRoute == null && !plannedWater) {
                 var after = AgentNativePathBinding.before(navigation);
                 boolean clear = maid.level() == level && maid.getNavigation() == navigation
                         && AgentWorkWalk.highPriorityAllowsYield(maid) && !maid.isUnderWater()
@@ -800,7 +862,7 @@ public final class AgentGoalService {
                 navigation.stop();
                 return NavigationAttempt.fail("fluid_egress_unsafe_path");
             }
-            if (caveRoute == null && !isSingleIronIngotGoal(goal) && !fluidEgress) {
+            if (caveRoute == null && !fluidEgress) {
                 AgentSurfaceSwim.Result installed = AgentSurfaceSwim.inspect(level, actualPath, target);
                 String failure = installed.failure();
                 if (failure == null && installed.water() != plannedWater) failure = "surface_path_changed";
@@ -814,7 +876,7 @@ public final class AgentGoalService {
                 }
             }
             action.attachPath(actualPath);
-            if (caveRoute == null && !isSingleIronIngotGoal(goal)) {
+            if (caveRoute == null) {
                 action.bindNativePath(AgentNativePathBinding.installed(maid, level, navigation, route.path(), before, started));
             }
             state.actions.put(maid.getUUID(), action);
@@ -1054,6 +1116,20 @@ public final class AgentGoalService {
     static ResourceAttempt reachInteractForGoal(MinecraftServer server, UUID maidId, String goalId,
                                                 String interactionId, int x, int y, int z,
                                                 String recipeId, String item, String fuel, UUID entityId) {
+        return reachInteractForGoal(server, maidId, goalId, interactionId, x, y, z, recipeId, item, fuel, entityId, null);
+    }
+
+    static ResourceAttempt reachToolForGoal(MinecraftServer server, UUID maidId, String goalId,
+                                                int x, int y, int z,
+                                                AgentReachInteract.ToolRequest toolRequest) {
+        return reachInteractForGoal(server, maidId, goalId, AgentReachInteract.Interaction.USE_ITEM_ON_BLOCK.id(),
+                x, y, z, null, null, null, null, toolRequest);
+    }
+
+    private static ResourceAttempt reachInteractForGoal(MinecraftServer server, UUID maidId, String goalId,
+                                                String interactionId, int x, int y, int z,
+                                                String recipeId, String item, String fuel, UUID entityId,
+                                                AgentReachInteract.ToolRequest toolRequest) {
         if (server == null || maidId == null || goalId == null || goalId.isBlank()
                 || !server.isSameThread()) {
             return ResourceAttempt.fail("not_server_thread");
@@ -1082,6 +1158,8 @@ public final class AgentGoalService {
             if (interaction == null) {
                 return ResourceAttempt.fail("invalid_interaction");
             }
+            if (interaction == AgentReachInteract.Interaction.USE_ITEM_ON_BLOCK
+                    && (toolRequest == null || toolRequest.hand() == null)) return ResourceAttempt.fail("tool_request_required");
             if (interaction == AgentReachInteract.Interaction.SMELT
                     && (item == null || item.isBlank() || fuel == null || fuel.isBlank())) {
                 return ResourceAttempt.fail("smelt_inputs_required");
@@ -1110,6 +1188,20 @@ public final class AgentGoalService {
                 if (!AgentAnimalAction.isMilkGoal(goal.contract())
                         || cow == null || !target.equals(cow.blockPosition())) {
                     return ResourceAttempt.fail("entity_not_known");
+                }
+            } else if (interaction == AgentReachInteract.Interaction.USE_ITEM_ON_BLOCK) {
+                var memory = resourceMemoryFor(context.maid(), goal);
+                boolean known = memory != null && memory.resources().stream().anyMatch(r -> target.equals(r.position()));
+                var hit = AgentToolUse.hit(context.level(), context.maid(), context.maid().getEyePosition(),
+                        target, null, 8.0D);
+                if (!known && hit == null) return ResourceAttempt.fail("target_not_known");
+                if (hit != null && memory.resources().stream().noneMatch(r -> target.equals(r.position())
+                        && !"tool_block".equals(r.kind()))) {
+                    long observedTick = server.overworld().getGameTime();
+                    String blockId = BuiltInRegistries.BLOCK.getKey(context.level().getBlockState(hit.getBlockPos()).getBlock()).toString();
+                    memory = memory.observeResources(List.of(new AgentResourceMemory.Resource("tool_block", blockId,
+                            hit.getBlockPos(), context.maid().blockPosition(), observedTick)), observedTick);
+                    state.resourceMemories.put(maidId, memory);
                 }
             } else {
                 AgentOreObservation.ResourceScan visible = AgentOreObservation.scanResources(
@@ -1146,7 +1238,7 @@ public final class AgentGoalService {
             long now = Math.max(server.overworld().getGameTime(), context.now());
             AgentReachInteract action = new AgentReachInteract(UUID.randomUUID().toString(),
                     goal.id(), maidId, context.level().dimension(), interaction, target,
-                    recipeId == null ? "" : recipeId.trim(), item, fuel, entityId, now);
+                    recipeId == null ? "" : recipeId.trim(), item, fuel, entityId, toolRequest, now);
             state.reachActions.put(maidId, action);
             return new ResourceAttempt(true, "", action.acceptedJson());
         }
@@ -1185,7 +1277,8 @@ public final class AgentGoalService {
             return AgentCraftAction.canCraft(level, handler, recipe, true)
                     ? null : "missing_ingredients";
         }
-        if (interaction.singleBlockOrder() || interaction == AgentReachInteract.Interaction.MILK
+        if (interaction == AgentReachInteract.Interaction.USE_ITEM_ON_BLOCK
+                || interaction.singleBlockOrder() || interaction == AgentReachInteract.Interaction.MILK
                 || interaction.gatherKind() != null
                 || interaction == AgentReachInteract.Interaction.SMELT) {
             return null; // Gather verifies the observed block and its tool before execution.
@@ -1276,7 +1369,8 @@ public final class AgentGoalService {
         AgentNavigation segment = action.segment();
         boolean inReach = cow != null ? AgentAnimalAction.inReach(maid, cow) : canInteractNow(level, maid, action);
         if (segment != null && segment.running()) {
-            if (segment.surfaceSwim() || !inReach || maid.getTask() != TaskAutonomousWork.INSTANCE || !maid.onGround()
+            if (!inReach || maid.getTask() != TaskAutonomousWork.INSTANCE || !maid.onGround()
+                    || AgentFluidEgress.touching(level, maid) != null || maid.getAirSupply() <= 100
                     || !AgentWorkWalk.highPriorityAllowsYield(maid)
                     || state.actions.get(maid.getUUID()) != segment || !segment.stopAtInteractionRange(maid)) {
                 return;
@@ -1287,18 +1381,26 @@ public final class AgentGoalService {
         } else if (segment != null) {
             action.detachSegment();
             action.segmentFinished(segment.status(), segment.outcome().reason());
-            if ((segment.surfaceSwim() || segment.hasNativeRecovery()) && segment.status() == AgentNavigation.Status.BLOCKED) {
-                finishReach(state, maid, goal, action, AgentReachInteract.Status.BLOCKED,
-                        segment.outcome().reason(), now, segment.toJson(now));
-                return;
-            }
             if (segment.status() == AgentNavigation.Status.CANCELLED) {
                 finishReach(state, maid, goal, action, AgentReachInteract.Status.CANCELLED,
                         segment.outcome().reason(), now, null);
                 return;
             }
         }
+        if (!AgentWorkWalk.highPriorityAllowsYield(maid) || maid.getAirSupply() <= 100
+                || AgentFluidEgress.touching(level, maid) != null) {
+            return;
+        }
+        // Do not consume a stand or a segment while another path or Brain activity owns movement.
+        if (!maid.getNavigation().isDone()
+                || maid.getBrain().getMemory(MemoryModuleType.WALK_TARGET).isPresent()
+                || maid.getBrain().getMemory(MemoryModuleType.PATH).isPresent()) {
+            return;
+        }
         if (inReach) {
+            if (action.interaction().singleBlockOrder() && !maid.onGround()) {
+                return;
+            }
             String exclusive = actionExclusiveError(state, maid);
             if (exclusive != null) {
                 finishReach(state, maid, goal, action, AgentReachInteract.Status.BLOCKED,
@@ -1308,7 +1410,8 @@ public final class AgentGoalService {
             // 只有当前真实视线和触及都成立后才读取目标方块；此前记忆坐标只用于走回去，
             // 不能远程查询它现在是什么或是否已被移除。
             BlockState targetState = cow == null ? level.getBlockState(action.target()) : null;
-            if (cow == null && !reachTargetStillValid(action, targetState)) {
+            if (cow == null && !reachTargetStillValid(action, targetState)
+                    && !(action.toolRequest() != null && action.toolRequest().expectedBlock() != null)) {
                 if (action.interaction().gatherKind() != null) {
                     state.resourceMemories.put(maid.getUUID(), mutableMemory(state, goal, maid.getUUID())
                             .withoutResource(action.target(), action.interaction().gatherKind().id()));
@@ -1318,6 +1421,17 @@ public final class AgentGoalService {
                 return;
             }
             executeReachInteraction(state, level, maid, goal, action, targetState, cow, now);
+            return;
+        }
+        if (action.interaction() == AgentReachInteract.Interaction.USE_ITEM_ON_BLOCK
+                && maid.getEyePosition().distanceToSqr(action.target().getCenter()) <= AgentResourceAction.MAX_REACH * AgentResourceAction.MAX_REACH
+                && AgentOreObservation.isVisibleResource(level, maid.getEyePosition(), action.target())
+                && level.getBlockState(action.target()).isAir()) {
+            if (action.toolRequest() != null && action.toolRequest().expectedBlock() != null
+                    && action.confirmationStarted() >= 0) {
+                action.observeToolBlock(BuiltInRegistries.BLOCK.getKey(level.getBlockState(action.target()).getBlock()).toString(), now, true);
+            }
+            finishReach(state, maid, goal, action, AgentReachInteract.Status.BLOCKED, "target_removed", now, null);
             return;
         }
         if (!action.canStartSegment()) {
@@ -1343,6 +1457,7 @@ public final class AgentGoalService {
             case SMELT -> state.is(Blocks.FURNACE);
             case PLACE_BLOCK -> state.isAir();
             case BREAK_BLOCK -> action.item().equals(BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString());
+            case USE_ITEM_ON_BLOCK -> !state.isAir();
             case MILK -> false;
         };
     }
@@ -1353,6 +1468,13 @@ public final class AgentGoalService {
      */
     private static boolean canInteractNow(ServerLevel level, EntityMaid maid,
                                           AgentReachInteract action) {
+        if (action.interaction() == AgentReachInteract.Interaction.USE_ITEM_ON_BLOCK) {
+            var request = action.toolRequest();
+            if (AgentToolUse.hit(level, maid, action.target(), request.face()) != null) return true;
+            return request.expectedBlock() != null
+                    && AgentToolUse.hit(level, maid, action.target(), null) != null
+                    && BuiltInRegistries.BLOCK.getKey(level.getBlockState(action.target()).getBlock()).toString().equals(request.expectedBlock());
+        }
         return AgentNavigation.isChunkLoaded(level, action.target())
                 && maid.getEyePosition().distanceToSqr(action.target().getCenter())
                 <= AgentResourceAction.MAX_REACH * AgentResourceAction.MAX_REACH
@@ -1371,8 +1493,10 @@ public final class AgentGoalService {
         boolean anyCandidate = false;
         boolean resourceApproach = action.interaction() == AgentReachInteract.Interaction.GATHER_STONE
                 || action.interaction() == AgentReachInteract.Interaction.GATHER_LOG;
+        boolean toolUse = action.interaction() == AgentReachInteract.Interaction.USE_ITEM_ON_BLOCK;
         for (BlockPos stand : AgentReachInteract.standCandidates(level, target, resourceApproach,
-                resourceApproach ? maid.getEyeHeight() : 1.62D)) {
+                resourceApproach || toolUse ? maid.getEyeHeight() : 1.62D,
+                toolUse ? maid : null, toolUse ? action.toolRequest().face() : null)) {
             if (action.triedStand(stand) || memory.isFailed(stand, maidPos)
                     || cow != null && !AgentAnimalAction.standInReach(stand, cow.position())) {
                 continue;
@@ -1403,7 +1527,7 @@ public final class AgentGoalService {
             // An ordinary arrival radius can stop the maid on the hidden side of a corner.
             // Plan the direct leg through to its viewpoint, with early completion on real reach.
             NavigationAttempt attempt = navigateValidated(state, level, maid, goal, navTarget,
-                    now, true, direct && resourceApproach);
+                    now, true, direct && (resourceApproach || toolUse));
             if (attempt.ok()) {
                 action.segmentDispatched();
                 AgentNavigation navigation = state.actions.get(maid.getUUID());
@@ -1449,12 +1573,51 @@ public final class AgentGoalService {
         return null;
     }
 
+    private static void executeToolEffect(PerServer state, ServerLevel level, EntityMaid maid,
+                                          AgentGoal goal, AgentReachInteract action, BlockState targetState, long now) {
+        var request = action.toolRequest();
+        String block = BuiltInRegistries.BLOCK.getKey(targetState.getBlock()).toString();
+        boolean matches = block.equals(request.expectedBlock());
+        boolean confirming = action.confirmationStarted() >= 0;
+        action.observeToolBlock(block, now, confirming && !matches);
+        if (matches) {
+            if (!confirming || now - action.confirmationStarted() >= 40L) {
+                finishReach(state, maid, goal, action, AgentReachInteract.Status.SUCCEEDED,
+                        confirming ? "effect_confirmed" : "already_satisfied", now, null);
+            }
+            return;
+        }
+        if (!action.beginToolAttempt()) {
+            finishReach(state, maid, goal, action, AgentReachInteract.Status.BLOCKED,
+                    "effect_reverted", now, null);
+            return;
+        }
+        var outcome = AgentToolUse.use(level, maid, goal, action.target(), request.hand(), request.face(),
+                request.expectedItem(), request.expectedBlock());
+        action.recordToolResult(outcome.json(), outcome.ok(), now);
+        if (!outcome.ok()) {
+            finishReach(state, maid, goal, action, AgentReachInteract.Status.BLOCKED, outcome.reason(), now, outcome.json());
+        }
+    }
+
     private static void executeReachInteraction(PerServer state, ServerLevel level, EntityMaid maid,
                                                 AgentGoal goal, AgentReachInteract action,
                                                 BlockState targetState, Cow cow, long now) {
+        if (action.interaction() == AgentReachInteract.Interaction.USE_ITEM_ON_BLOCK
+                && action.toolRequest().expectedBlock() != null) {
+            executeToolEffect(state, level, maid, goal, action, targetState, now);
+            return;
+        }
         if (!action.beginInteraction()) {
             finishReach(state, maid, goal, action, AgentReachInteract.Status.BLOCKED,
                     "interaction_state_lost", now, null);
+            return;
+        }
+        if (action.interaction() == AgentReachInteract.Interaction.USE_ITEM_ON_BLOCK) {
+            var request = action.toolRequest();
+            var outcome = AgentToolUse.use(level, maid, goal, action.target(), request.hand(), request.face(), request.expectedItem());
+            finishReach(state, maid, goal, action, outcome.ok() ? AgentReachInteract.Status.SUCCEEDED
+                    : AgentReachInteract.Status.BLOCKED, outcome.ok() ? "used_item" : outcome.reason(), now, outcome.json());
             return;
         }
         if (cow != null || action.interaction().singleBlockOrder()) {
@@ -1592,7 +1755,7 @@ public final class AgentGoalService {
         }
         if (segment != null && segment.running()
                 && state.actions.get(action.maidUuid()) == segment) {
-            finishAction(state, segment, AgentNavigation.Status.CANCELLED, reason, now, maid, false);
+            stopReachSegment(state, segment, reason, now, maid);
         }
         action.finish(status, reason, now);
         AgentGoal current = state.goals.get(action.maidUuid());
@@ -1641,9 +1804,19 @@ public final class AgentGoalService {
         AgentNavigation segment = action.detachSegment();
         if (segment != null && segment.running()
                 && state.actions.get(maidUuid) == segment) {
-            finishAction(state, segment, AgentNavigation.Status.CANCELLED, reason, now, maid, false);
+            stopReachSegment(state, segment, reason, now, maid);
         }
         action.finish(AgentReachInteract.Status.CANCELLED, reason, now);
+    }
+
+    private static void stopReachSegment(PerServer state, AgentNavigation segment, String reason,
+                                         long now, EntityMaid maid) {
+        if (maid != null && maid.level() instanceof ServerLevel level
+                && AgentFluidEgress.touching(level, maid) == null && maid.getAirSupply() > 100
+                && AgentWorkWalk.highPriorityAllowsYield(maid)) {
+            segment.stopAtInteractionRange(maid);
+        }
+        finishAction(state, segment, AgentNavigation.Status.CANCELLED, reason, now, maid, false, true);
     }
 
     private record ReachMove(boolean started, String reason) {
@@ -2693,14 +2866,21 @@ public final class AgentGoalService {
         synchronized (state) {
             AgentGoal goal = state.goals.get(maidId);
             EntityMaid maid = context.maid();
-            if (goal == null || !goal.id().equals(goalId) || !isSingleIronIngotGoal(goal)
-                    || goal.caveRoute() != null || countAvailableItem(maid, Items.RAW_IRON) > 0
-                    || goal.planningBudget().claimed().contains(AgentFirstIngotBudget.Milestone.RAW_IRON)
-                    || state.furnaceJobs.containsKey(maidId) || state.reachActions.containsKey(maidId)
-                    || state.actions.containsKey(maidId) || evaluateProgress(goal, maid).complete()) return false;
+            if (goal == null || !goal.id().equals(goalId)) return false;
+            boolean firstIron = isSingleIronIngotGoal(goal);
+            boolean hasRoute = goal.caveRoute() != null;
+            boolean claimed = goal.planningBudget().claimed().contains(AgentFirstIngotBudget.Milestone.RAW_IRON);
+            boolean busy = state.furnaceJobs.containsKey(maidId) || state.reachActions.containsKey(maidId)
+                    || state.actions.containsKey(maidId);
+            if (!firstIron || hasRoute || claimed || busy
+                    || AgentFirstIngotPrerequisites.needsLanding(firstIron, maid.onGround(), maid.isInWater())) return false;
+            boolean hasRawIron = countAvailableItem(maid, Items.RAW_IRON) > 0;
+            if (hasRawIron || evaluateProgress(goal, maid).complete()) return false;
             BlockState iron = Blocks.IRON_ORE.defaultBlockState();
-            if (!mainHandCanMineIron(maid, iron) && AgentResourceAction.compatibleBackpackTool(
-                    maid, AgentResourceAction.Kind.IRON_ORE, iron) == null) return false;
+            boolean hasTool = mainHandCanMineIron(maid, iron) || AgentResourceAction.compatibleBackpackTool(
+                    maid, AgentResourceAction.Kind.IRON_ORE, iron) != null;
+            if (!AgentFirstIngotPrerequisites.shouldStartCave(firstIron, hasRoute, hasRawIron,
+                    claimed, busy, false, hasTool)) return false;
             AgentGoal next = goal.withCaveRoute(AgentCaveRoute.fresh(maid.blockPosition()));
             state.goals.put(maidId, next);
             persist(server, next);
@@ -3426,7 +3606,7 @@ public final class AgentGoalService {
             boolean clear = nativePriorityClear(maid) && nativeRecoveryContextClear(state, level, maid, goal, action, nav)
                     && current != null && current.path() == null
                     && action.fallControlMatches(maid, nav, current.writes())
-                    && maid.getAirSupply() > 100 && maid.hurtTime == 0;
+                    && maid.getAirSupply() > 100;
             if (!clear) {
                 finishAction(state, action, AgentNavigation.Status.BLOCKED, "native_activity_in_progress", now, maid, true, true);
                 return;
@@ -3435,27 +3615,32 @@ public final class AgentGoalService {
                 finishAction(state, action, AgentNavigation.Status.BLOCKED, "timeout", now, maid, true, true);
                 return;
             }
-            if (now <= action.fallStart() || now - action.fallStart() > 8
-                    || !AgentFallSupport.unsupported(level, maid)) {
+            if (now - action.fallStart() > 8) {
                 finishAction(state, action, AgentNavigation.Status.BLOCKED, "native_recovery_unsafe_route", now, maid, true, true);
                 return;
             }
             if (!action.fallDescended()) {
-                if (maid.onGround() || maid.getY() >= action.fallY()) {
-                    finishAction(state, action, AgentNavigation.Status.BLOCKED, "native_recovery_unsafe_route", now, maid, true, true);
-                    return;
-                }
-                action.recordFallDescent(now);
+                if (maid.getY() < action.fallY()) action.recordFallDescent(now);
             }
-            if (AgentFluidEgress.touching(level, maid) != null) {
+            if (action.fallDescended() && AgentFluidEgress.touching(level, maid) != null) {
                 action.recordFallContact(now);
-                finishAction(state, action, AgentNavigation.Status.BLOCKED, "native_recovery_unsafe_route", now, maid, true, true);
+                action.stopObservingFall();
+                String failure = startFallEgress(state, level, maid, goal, action, nav, now);
+                if (failure != null) {
+                    action.egressFailure(maid.blockPosition(), failure);
+                    finishAction(state, action, AgentNavigation.Status.BLOCKED, failure, now, maid, true, true);
+                }
+                return;
+            }
+            if (maid.onGround() && !AgentFallSupport.unsupported(level, maid)) {
+                action.stopObservingFall();
+                resumeAfterVerticalRecovery(state, level, maid, goal, action, nav, now);
             }
             return;
         }
         BlockPos target = action.target();
         if (!action.surfaceSwim() && !action.usesWalkTarget()
-                && goal.caveRoute() == null && !isSingleIronIngotGoal(goal)
+                && goal.caveRoute() == null
                 && (maid.getBrain().getMemory(MemoryModuleType.WALK_TARGET).isPresent()
                 || maid.getBrain().getMemory(MemoryModuleType.PATH).isPresent()
                 || !AgentWorkWalk.highPriorityAllowsYield(maid) || maid.isUnderWater()
@@ -3624,8 +3809,10 @@ public final class AgentGoalService {
             }
             return;
         }
-        if (goal.caveRoute() == null && !isSingleIronIngotGoal(goal)
-                && action.usesWalkTarget() && action.ownsWalkTarget(maid)) {
+        if (goal.caveRoute() == null && action.usesWalkTarget() && action.ownsWalkTarget(maid)
+                && state.actions.get(maid.getUUID()) == action && goal.id().equals(action.goalId())
+                && AgentWorkWalk.workYieldActive(server, goal, maid) && maid.getAirSupply() > 100
+                && AgentFluidEgress.touching(level, maid) == null) {
             PathNavigation nav = maid.getNavigation();
             Path actual = nav.getPath();
             if (actual != null && !nav.isDone()
@@ -3666,7 +3853,7 @@ public final class AgentGoalService {
         }
         Path currentPath = maid.getNavigation().getPath();
         if ((action.ownsWalkTarget(maid) || action.owns(maid.getNavigation()))
-                && action.unsafeSurfacePath(level, currentPath) && action.stopAtInteractionRange(maid)) {
+                && !action.fluidEgress() && action.unsafeSurfacePath(level, currentPath) && action.stopAtInteractionRange(maid)) {
             String reason = caveOwned ? "cave_path_unsafe" : "surface_path_unsafe";
             finishAction(state, action, AgentNavigation.Status.BLOCKED, reason, now, maid, !caveOwned, true);
             return;
@@ -3779,28 +3966,67 @@ public final class AgentGoalService {
                 && (activeReach == null || !activeReach.ownsNavigation(action));
         boolean nativePriorityClear = nativePriorityClear(maid);
         if (action.fluidEgress()) {
-            boolean owned = action.owns(navigation);
+            var binding = action.nativeBinding();
+            var current = AgentNativePathBinding.before(navigation);
+            boolean owned = binding != null && current != null && binding.maid() == maid && binding.level() == level
+                    && binding.navigation() == navigation && binding.path() == action.path()
+                    && current.path() == binding.path() && current.writes() == binding.writes()
+                    && nativeRecoveryContextClear(state, level, maid, goal, action, navigation);
             boolean clear = nativePriorityClear && AgentWorkWalk.highPriorityAllowsYield(maid)
                     && maid.getBrain().getMemory(MemoryModuleType.WALK_TARGET).isEmpty()
-                    && maid.getBrain().getMemory(MemoryModuleType.PATH).isEmpty();
+                    && maid.getBrain().getMemory(MemoryModuleType.PATH).isEmpty() && maid.getAirSupply() > 100;
+            if (!owned && clear && current != null && binding != null && current.writes() == binding.writes()
+                    && nativeRecoveryContextClear(state, level, maid, goal, action, navigation)) {
+                var evidence = verifiedNativePathChange(state, action, maid);
+                if (evidence != null && evidence.newPath() != null
+                        && AgentFluidEgress.inspect(level, evidence.newPath(), action.egressStart(),
+                        action.egressTarget(), action.egressFluid())
+                        && verifiedNativePathChange(state, action, maid) == evidence) {
+                    action.recordNativePathChange(evidence, maid.blockPosition());
+                    action.attachPath(evidence.newPath());
+                    action.bindNativePath(new AgentNativePathBinding(maid, level, navigation, evidence.newPath(), current.writes()));
+                    owned = true;
+                } else if (evidence != null) {
+                    var candidate = AgentNativePathBinding.before(navigation);
+                    if (candidate != null && verifiedNativePathChange(state, action, maid) == evidence
+                            && AgentNativePathBinding.canClearInstallation(evidence.newPath(), candidate.path(),
+                            current.writes(), candidate.writes(), clear && nativePriorityClear(maid)
+                                    && maid.getAirSupply() > 100
+                                    && nativeRecoveryContextClear(state, level, maid, goal, action, navigation))) {
+                        navigation.stop();
+                    }
+                    finishAction(state, action, AgentNavigation.Status.BLOCKED, "fluid_egress_unsafe_path", now, maid, true, true);
+                    return;
+                }
+            }
             if (!owned || !clear) {
                 finishAction(state, action, AgentNavigation.Status.BLOCKED, "native_activity_in_progress", now, maid, true, true);
                 return;
             }
-            if (!AgentFluidEgress.inspect(level, navigation.getPath(), action.egressStart(), target, action.egressFluid())) {
+            if (!AgentFluidEgress.inspect(level, navigation.getPath(), action.egressStart(), action.egressTarget(), action.egressFluid())) {
                 finishAction(state, action, AgentNavigation.Status.BLOCKED, "fluid_egress_unsafe_path", now, maid);
                 return;
             }
-            if (maid.onGround() && target.equals(maid.blockPosition()) && AgentFluidEgress.dry(level, maid)) {
-                finishAction(state, action, AgentNavigation.Status.ARRIVED, "arrived", now, maid);
+            if (now - action.startGameTime() > AgentNavigation.TIMEOUT_TICKS) {
+                finishAction(state, action, AgentNavigation.Status.BLOCKED, "timeout", now, maid);
                 return;
             }
-            long elapsed = now - action.startGameTime();
-            if (elapsed < 0 || elapsed >= 80 || navigation.isDone()) {
+            if (maid.onGround() && action.egressTarget().equals(maid.blockPosition()) && AgentFluidEgress.dry(level, maid)
+                    && AgentScoutObservation.isUsableStand(level, action.egressTarget())) {
+                action.finishEgress(maid.blockPosition());
+                if (!surfaceStopOwned(state, level, maid, goal, action, navigation)) {
+                    finishAction(state, action, AgentNavigation.Status.BLOCKED, "native_activity_in_progress", now, maid, true, true);
+                } else {
+                    resumeAfterVerticalRecovery(state, level, maid, goal, action, navigation, now);
+                }
+                return;
+            }
+            long elapsed = now - action.egressTick();
+            if (elapsed < 0 || elapsed >= 80 || now - action.startGameTime() > AgentNavigation.TIMEOUT_TICKS || navigation.isDone()) {
                 finishAction(state, action, AgentNavigation.Status.BLOCKED, "fluid_egress_ended", now, maid);
                 return;
             }
-            if (AgentFluidEgress.jumpEligible(maid.blockPosition(), target,
+            if (AgentFluidEgress.jumpEligible(maid.blockPosition(), action.egressTarget(),
                     AgentFluidEgress.touching(level, maid) == action.egressFluid(), owned, clear,
                     AgentFluidEgress.clearAbove(level, maid), elapsed)) maid.getJumpControl().jump();
             return;
@@ -3817,6 +4043,20 @@ public final class AgentGoalService {
             state.resourceMemories.put(maid.getUUID(), mutableMemory(state, goal, maid.getUUID())
                     .withDrop(drop.from(), drop.to(), drop.tick()));
         }
+        if (!action.surfaceSwim() && goal.caveRoute() == null && !action.usesWalkTarget()
+                && nativePriorityClear && maid.getAirSupply() > 100
+                && now - action.startGameTime() <= AgentNavigation.TIMEOUT_TICKS
+                && fallObservationEligible(level, maid)
+                && fallPathUnsuitable(level, navigation.getPath())
+                && surfaceStopOwned(state, level, maid, goal, action, navigation)) {
+            var stopped = AgentNativePathBinding.before(navigation);
+            if (stopped != null && stopped.path() == null) {
+                action.beginFall(maid, navigation, stopped.writes(), now);
+                return;
+            }
+        }
+        if (!action.surfaceSwim() && !action.usesWalkTarget() && !action.owns(navigation)
+                && fallObservationEligible(level, maid) && tryNativeRecovery(state, level, maid, goal, action, now)) return;
         double dx = maid.getX() - (target.getX() + 0.5D);
         double dz = maid.getZ() - (target.getZ() + 0.5D);
         double dy = maid.getY() - target.getY();
@@ -3824,7 +4064,7 @@ public final class AgentGoalService {
                 target, dx * dx + dz * dz, dy) && (!action.fluidEgress()
                 || AgentFluidEgress.dry(level, maid)
                 && AgentScoutObservation.isUsableStand(level, target))) {
-            boolean awaitingGround = ordinaryEvidence && isSingleIronIngotGoal(goal)
+            boolean awaitingGround = action.usesWalkTarget() && ordinaryEvidence
                     && !maid.onGround() && !maid.isInWater();
             if (!awaitingGround) {
                 finishAction(state, action, AgentNavigation.Status.ARRIVED, "arrived", now, maid);
@@ -3984,7 +4224,7 @@ public final class AgentGoalService {
         }
         if (!walk) {
             action.attachPath(actual);
-            if (goal.caveRoute() == null && !isSingleIronIngotGoal(goal)) {
+            if (goal.caveRoute() == null) {
                 action.bindNativePath(AgentNativePathBinding.installed(maid, level, recoveryNavigation, route.path(), before, started));
             }
         }
@@ -4027,12 +4267,31 @@ public final class AgentGoalService {
     /** Recover only a synchronously attributed change of the direct installation. */
     private static boolean tryNativeRecovery(PerServer state, ServerLevel level, EntityMaid maid,
                                              AgentGoal goal, AgentNavigation action, long now) {
-        if (goal.caveRoute() != null || isSingleIronIngotGoal(goal)) return false;
+        if (goal.caveRoute() != null || action.nativeBinding() == null) return false;
         var evidence = verifiedNativePathChange(state, action, maid);
         if (evidence == null) return false;
         BlockPos feet = maid.blockPosition().immutable();
         BlockPos target = action.surfaceSwim() ? action.surfaceSegmentTarget() : action.target();
         action.recordNativePathChange(evidence, feet);
+        PathNavigation observedNav = maid.getNavigation();
+        if (!action.surfaceSwim() && !action.fluidEgress() && !action.usesWalkTarget()
+                && now - action.startGameTime() <= AgentNavigation.TIMEOUT_TICKS
+                && nativePriorityClear(maid) && maid.getAirSupply() > 100
+                && fallObservationEligible(level, maid)
+                && fallPathUnsuitable(level, evidence.newPath())
+                && nativeRecoveryContextClear(state, level, maid, goal, action, observedNav)
+                && verifiedNativePathChange(state, action, maid) == evidence) {
+            if (evidence.newPath() != null) observedNav.stop();
+            var stopped = AgentNativePathBinding.before(observedNav);
+            if (stopped != null && stopped.path() == null
+                    && stopped.writes() == evidence.writesBefore() + (evidence.newPath() == null ? 0 : 1)
+                    && nativeRecoveryContextClear(state, level, maid, goal, action, observedNav)) {
+                action.beginFall(maid, observedNav, stopped.writes(), now);
+                return true;
+            }
+            finishAction(state, action, AgentNavigation.Status.BLOCKED, "native_recovery_external_replacement", now, maid, true, true);
+            return true;
+        }
         boolean targetSafe = AgentScoutObservation.isUsableStand(level, target);
         AgentSurfaceSwim.Retry retry = action.nativeRetryState(now);
         String failure = null;
@@ -4082,19 +4341,6 @@ public final class AgentGoalService {
                         failure = "surface_exit_unsafe";
                 } else if (!AgentScoutRoutes.safeSurfacePath(level, candidate)) {
                     failure = "native_recovery_unsafe_route";
-                    // The synchronously attributed recomputation is consumed here, never retained for replay.
-                    if (!action.fluidEgress() && !action.usesWalkTarget()
-                            && nativePriorityClear(maid)
-                            && evidence.source() == NativePathObservation.Source.RECOMPUTE && evidence.tick() == now
-                            && maid.getAirSupply() > 100 && maid.hurtTime == 0
-                            && AgentFallSupport.unsupported(level, maid)
-                            && nativeRecoveryContextClear(state, level, maid, goal, action, nav)
-                            && afterPlan.path() == null && afterPlan.writes() == evidence.writesBefore()
-                                    + (evidence.newPath() == null ? 0 : 1)) {
-                        action.nativeRecoveryResult(failure, targetSafe);
-                        action.beginFall(maid, nav, afterPlan.writes(), now);
-                        return true;
-                    }
                 }
                 if (failure == null) {
                     boolean started = nav.moveTo(candidate, NAVIGATION_SPEED);
@@ -4141,6 +4387,79 @@ public final class AgentGoalService {
         return true;
     }
 
+    private static boolean fallObservationEligible(ServerLevel level, EntityMaid maid) {
+        return maid.getDeltaMovement().y <= 0 && AgentFluidEgress.touching(level, maid) == null
+                && AgentFallSupport.unsupported(level, maid);
+    }
+
+    private static boolean fallPathUnsuitable(ServerLevel level, Path path) {
+        return path == null || path.isDone()
+                || !AgentScoutObservation.isUsableStand(level, path.getNextNode().asBlockPos());
+    }
+
+    private static void resumeAfterVerticalRecovery(PerServer state, ServerLevel level, EntityMaid maid,
+                                                     AgentGoal goal, AgentNavigation action, PathNavigation nav, long now) {
+        BlockPos target = action.target();
+        double dx = maid.getX() - (target.getX() + 0.5D), dz = maid.getZ() - (target.getZ() + 0.5D);
+        if (AgentNavigation.arrived(action.exactStand(), maid.blockPosition(), maid.onGround(), target,
+                dx * dx + dz * dz, maid.getY() - target.getY())) {
+            finishAction(state, action, AgentNavigation.Status.ARRIVED, "arrived", now, maid, true, true);
+            return;
+        }
+        var before = AgentNativePathBinding.before(nav);
+        var route = AgentNavigation.createPath(maid, level, target, true);
+        if (!route.ok() || !surfaceInstall(state, level, maid, goal, action, nav, before, route.path(), target, true, null, null))
+            finishAction(state, action, AgentNavigation.Status.BLOCKED, "native_recovery_unsafe_route", now, maid, true, true);
+    }
+
+    private static String startFallEgress(PerServer state, ServerLevel level, EntityMaid maid,
+                                           AgentGoal goal, AgentNavigation action, PathNavigation nav, long now) {
+        var fluid = AgentFluidEgress.touching(level, maid);
+        BlockPos feet = maid.blockPosition().immutable();
+        var before = AgentNativePathBinding.before(nav);
+        if (fluid == null || before == null || before.path() != null) return "native_activity_in_progress";
+        java.util.List<BlockPos> shores = new java.util.ArrayList<>();
+        for (int x = -1; x <= 1; x++) for (int z = -1; z <= 1; z++) for (int y = -1; y <= 1; y++) {
+            BlockPos shore = feet.offset(x, y, z);
+            if (level.isInWorldBounds(shore) && level.getWorldBorder().isWithinBounds(shore)
+                    && AgentNavigation.isChunkLoaded(level, shore)
+                    && AgentFluidEgress.eligible(feet, shore, fluid, AgentScoutObservation.isUsableStand(level, shore))) shores.add(shore);
+        }
+        shores.sort(java.util.Comparator.comparingDouble((BlockPos p) -> p.distSqr(action.target()))
+                .thenComparingInt(BlockPos::getY).thenComparingInt(BlockPos::getX).thenComparingInt(BlockPos::getZ));
+        for (BlockPos shore : shores) {
+            var route = AgentNavigation.createPath(maid, level, shore, true);
+            var afterPlan = AgentNativePathBinding.before(nav);
+            if (afterPlan == null || afterPlan.path() != null || afterPlan.writes() != before.writes()
+                    || !nativeRecoveryContextClear(state, level, maid, goal, action, nav)
+                    || !nativePriorityClear(maid) || maid.getAirSupply() <= 100) return "native_activity_in_progress";
+            if (!route.ok() || !AgentFluidEgress.inspect(level, route.path(), feet, shore, fluid)) continue;
+            boolean started = nav.moveTo(route.path(), NAVIGATION_SPEED);
+            var after = AgentNativePathBinding.before(nav);
+            boolean clear = nativeRecoveryContextClear(state, level, maid, goal, action, nav)
+                    && nativePriorityClear(maid) && maid.getAirSupply() > 100;
+            var installation = after == null ? AgentNativePathBinding.Installation.EXTERNAL
+                    : AgentNativePathBinding.classifyInstallation(before.path(), before.writes(), route.path(),
+                    after.path(), after.writes(), started, clear);
+            var binding = installation == AgentNativePathBinding.Installation.OWNED
+                    ? AgentNativePathBinding.installed(maid, level, nav, route.path(), before, started) : null;
+            if (binding != null && AgentFluidEgress.inspect(level, after.path(), feet, shore, fluid)
+                    && nativeRecoveryContextClear(state, level, maid, goal, action, nav)) {
+                action.attachPath(after.path()); action.bindNativePath(binding);
+                action.useFluidEgress(feet, shore, fluid, now);
+                return null;
+            }
+            if (installation == AgentNativePathBinding.Installation.OWNED && after != null) {
+                var current = AgentNativePathBinding.before(nav);
+                if (current != null && AgentNativePathBinding.canClearInstallation(after.path(), current.path(),
+                        after.writes(), current.writes(), nativeRecoveryContextClear(state, level, maid, goal, action, nav))) nav.stop();
+            }
+            return installation == AgentNativePathBinding.Installation.EXTERNAL
+                    ? "native_activity_in_progress" : "fluid_egress_unsafe_path";
+        }
+        return "fluid_egress_no_reachable_shore";
+    }
+
     private static boolean surfaceStopOwned(PerServer state, ServerLevel level, EntityMaid maid,
                                             AgentGoal goal, AgentNavigation action, PathNavigation nav) {
         var binding = action.nativeBinding();
@@ -4148,7 +4467,7 @@ public final class AgentGoalService {
         if (!nativeRecoveryContextClear(state, level, maid, goal, action, nav) || binding == null || current == null
                 || binding.maid() != maid || binding.level() != level || binding.navigation() != nav
                 || binding.path() != action.path() || current.path() != binding.path() || current.writes() != binding.writes()) return false;
-        nav.stop();
+        if (current.path() != null) nav.stop();
         return true;
     }
 
