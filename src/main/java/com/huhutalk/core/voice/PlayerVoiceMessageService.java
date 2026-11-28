@@ -62,6 +62,7 @@ public final class PlayerVoiceMessageService {
                 PlayerVoiceMessage message;
                 boolean delivered = false;
                 if (upload == null) {
+                    if (!rate(state, player, C2SPlayerVoiceMessagePacket.Commit.class)) { error(player, packet, ErrorCode.RATE_LIMITED); return; }
                     message = store.voiceByRequest(owner, peer, packet.requestId());
                     store.readVoice(owner, peer, message.messageId());
                 } else {
@@ -84,13 +85,17 @@ public final class PlayerVoiceMessageService {
                     reply(player, packet.requestId(), peer, new S2CPlayerVoiceMessagePacket.PlaybackChunk(message, i, count, Arrays.copyOfRange(audio, start, start + VoiceProtocol.chunkLength(audio.length, i))));
                 }
             }
-        } catch (NoSuchFileException e) { error(player, packet, ErrorCode.NOT_FOUND); }
-        catch (VoiceException e) { error(player, packet, e.code() == VoiceException.Code.AUDIO_TOO_LARGE ? ErrorCode.AUDIO_TOO_LARGE : ErrorCode.AUDIO_INVALID); }
-        catch (IllegalArgumentException e) { error(player, packet, ErrorCode.AUDIO_INVALID); }
-        catch (IllegalStateException e) { error(player, packet, ErrorCode.CONFLICT); }
-        catch (IOException e) { error(player, packet, ErrorCode.INTERNAL); }
+        } catch (NoSuchFileException e) { releaseFailed(state, player, packet); error(player, packet, ErrorCode.NOT_FOUND); }
+        catch (VoiceException e) { releaseFailed(state, player, packet); error(player, packet, e.code() == VoiceException.Code.AUDIO_TOO_LARGE ? ErrorCode.AUDIO_TOO_LARGE : ErrorCode.AUDIO_INVALID); }
+        catch (IllegalArgumentException e) { releaseFailed(state, player, packet); error(player, packet, ErrorCode.AUDIO_INVALID); }
+        catch (IllegalStateException e) { releaseFailed(state, player, packet); error(player, packet, ErrorCode.CONFLICT); }
+        catch (IOException e) { releaseFailed(state, player, packet); error(player, packet, ErrorCode.INTERNAL); }
     }
 
+    private static void releaseFailed(State state, ServerPlayer player, C2SPlayerVoiceMessagePacket packet) {
+        if ((packet.operation() instanceof C2SPlayerVoiceMessagePacket.Chunk || packet.operation() instanceof C2SPlayerVoiceMessagePacket.Commit)
+                && matching(state, player, packet) != null) state.uploads.remove(player.getUUID());
+    }
     private static Upload matching(State state, ServerPlayer player, C2SPlayerVoiceMessagePacket p) {
         Upload u = state.uploads.get(player.getUUID());
         return u != null && u.player == player && u.peer.equals(p.peer()) && u.request.equals(p.requestId()) ? u : null;

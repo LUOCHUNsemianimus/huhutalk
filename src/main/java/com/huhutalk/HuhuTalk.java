@@ -130,6 +130,11 @@ public class HuhuTalk {
                 e -> VoiceSettingsController.onPlayerGone(e.getEntity().getUUID()));
         NeoForge.EVENT_BUS.addListener(ServerStoppingEvent.class,
                 e -> VoiceSettingsController.onServerStopping(e.getServer()));
+        NeoForge.EVENT_BUS.addListener(ServerTickEvent.Post.class, e -> com.huhutalk.core.voice.PlayerVoiceMessageService.tick(e.getServer()));
+        NeoForge.EVENT_BUS.addListener(PlayerEvent.PlayerLoggedOutEvent.class, e -> {
+            if (e.getEntity() instanceof net.minecraft.server.level.ServerPlayer player) com.huhutalk.core.voice.PlayerVoiceMessageService.onPlayerGone(player);
+        });
+        NeoForge.EVENT_BUS.addListener(ServerStoppingEvent.class, e -> com.huhutalk.core.voice.PlayerVoiceMessageService.onServerStopping(e.getServer()));
         // 玩家原声分块上传：每 tick 清 60 秒过期会话；登出/停服释放 buffer。
         NeoForge.EVENT_BUS.addListener(ServerTickEvent.Post.class,
                 e -> PlayerVoiceService.tick(e.getServer()));
@@ -156,6 +161,7 @@ public class HuhuTalk {
 
     private void setupPackets(RegisterPayloadHandlersEvent event) {
         var registrar = event.registrar(NETWORK_VERSION);
+        com.huhutalk.network.PlayerVoiceMessagePayloadRegistration.register(registrar);
         com.huhutalk.network.PlayerTextPayloadRegistration.register(registrar);
         com.huhutalk.network.PlayerContactPayloadRegistration.register(registrar);
         if (com.huhutalk.integration.maid.MaidModPresence.isLoaded()) {
