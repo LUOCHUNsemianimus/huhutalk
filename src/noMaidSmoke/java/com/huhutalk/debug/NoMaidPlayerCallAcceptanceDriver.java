@@ -4,6 +4,7 @@ import com.google.gson.GsonBuilder;
 import com.huhutalk.client.voice.PlayerCallClient;
 import com.huhutalk.client.voice.PlayerIncomingCallUi;
 import com.huhutalk.client.voice.VoiceCallHud;
+import com.huhutalk.client.render.PhoneStatusBanner;
 import com.huhutalk.common.voice.PlayerCallState;
 import com.huhutalk.phone.PhoneOverlay;
 import com.huhutalk.phone.pages.ChatPage;
@@ -102,7 +103,7 @@ public final class NoMaidPlayerCallAcceptanceDriver {
             try (var image = Screenshot.takeScreenshot(target)) {
                 image.writeToFile(output.resolve("incoming-call-banner.png"));
             }
-            voiceId = s.callId(); click(PhoneOverlay.getPhoneWidth() - com.huhutalk.api.phone.ui.PhoneText.px(38), com.huhutalk.api.phone.ui.PhoneText.px(22)); next("ringtone playing; clicked accept " + voiceId);
+            voiceId = s.callId(); clickIncoming(true); next("ringtone playing; clicked accept " + voiceId);
         } else if (phase == 1 && matches(s, PlayerCallState.Kind.VOICE, PlayerCallState.Phase.CONNECTED)
                 && s.callId().equals(voiceId) && PhoneOverlay.getCurrentPage() instanceof ChatPage chat && ready()) {
             require(mc.screen == null && PhoneOverlay.isVisible() && chat.matchesPlayer(peer), "connected peer chat not visible");
@@ -115,7 +116,7 @@ public final class NoMaidPlayerCallAcceptanceDriver {
                 && mc.screen == null) {
             if (!PhoneOverlay.isVisible()) { PhoneOverlay.toggle(); return; }
             if (!ready() || !bannerReady(s.callId())) return;
-            videoId = s.callId(); click(PhoneOverlay.getPhoneWidth() - com.huhutalk.api.phone.ui.PhoneText.px(20), com.huhutalk.api.phone.ui.PhoneText.px(22)); next("banner rejected video " + videoId);
+            videoId = s.callId(); clickIncoming(false); next("banner rejected video " + videoId);
         } else if (phase == 4 && ended(s, videoId, PlayerCallState.EndReason.REJECTED)
                 && mc.screen == null) {
             videoOk = true; finish(mc, "completed");
@@ -145,6 +146,13 @@ public final class NoMaidPlayerCallAcceptanceDriver {
                     || name.equals("containerAnim") && !v.toString().equals("IDLE")) return false;
         }
         return true;
+    }
+    private static void clickIncoming(boolean accept) throws Exception {
+        double x = PhoneOverlay.getPhoneWidth() - 2 * PhoneStatusBanner.margin() - PhoneStatusBanner.button() / 2.0;
+        if (accept) x -= PhoneStatusBanner.button() + PhoneStatusBanner.gap();
+        Field visible = VoiceCallHud.class.getDeclaredField("visibleY");
+        visible.setAccessible(true);
+        click(x, visible.getInt(null) + PhoneStatusBanner.height() / 2.0);
     }
     private static void click(double x, double y) {
         trace.add("phone click " + x + "," + y);

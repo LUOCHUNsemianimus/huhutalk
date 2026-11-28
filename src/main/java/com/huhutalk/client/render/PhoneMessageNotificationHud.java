@@ -103,29 +103,29 @@ public final class PhoneMessageNotificationHud {
         } else if (animate && visibleNanos >= HOLD_NANOS) {
             visibility = 1f - AnimEasing.easeIn((float) (visibleNanos - HOLD_NANOS) / animationNanos);
         }
-        int margin = PhoneText.px(5);
+        int margin = PhoneStatusBanner.margin();
         int width = Math.max(1, phoneWidth - margin * 2);
-        int height = PhoneText.px(34);
+        int height = PhoneStatusBanner.height();
         int x = phoneX + margin;
         int y = phoneY + margin - Math.round((1f - visibility) * (height + margin));
         var colors = ThemeManager.getActive();
         g.enableScissor(phoneX, phoneY, phoneX + phoneWidth, phoneY + phoneHeight);
         PhoneStatusBanner.render(g, x, y, width, height, colors);
-        int inset = PhoneText.px(5), avatar = PhoneText.px(24);
+        int inset = PhoneStatusBanner.margin(), avatar = PhoneStatusBanner.avatar();
         int avatarX = x + inset, avatarY = y + (height - avatar) / 2;
         if (current.type() == NotificationManager.ContactType.PLAYER) {
             PhoneImages.drawPlayerHead(g, UUID.fromString(current.contactId()), avatarX, avatarY, avatar);
         } else {
             PhoneStatusBanner.drawMaidAvatar(g, current.contactId(), currentName, avatarX, avatarY, avatar, colors);
         }
-        float scale = PhoneText.scale(0.75f);
+        float scale = PhoneStatusBanner.textScale(0.70f);
         int lineH = Math.max(1, PhoneText.height(mc.font, scale));
         int textX = avatarX + avatar + inset, textWidth = Math.max(1, x + width - inset - textX);
-        PhoneText.draw(g, mc.font, PhoneText.truncate(mc.font, currentName, textWidth, scale), textX, y + PhoneText.px(5), colors.textPrimary(), scale);
+        PhoneText.draw(g, mc.font, PhoneText.truncate(mc.font, currentName, textWidth, scale), textX, y + PhoneStatusBanner.margin(), colors.textPrimary(), scale);
         String preview = current.preview() == null ? "" : current.preview().lines().filter(line -> !line.isBlank())
                 .findFirst().orElse("").strip();
         if (preview.isEmpty()) preview = PhoneText.tr("gui.huhutalk.notification.new_message");
-        PhoneText.draw(g, mc.font, PhoneText.truncate(mc.font, preview, textWidth, scale), textX, y + PhoneText.px(6) + lineH, colors.textSecondary(), scale);
+        PhoneText.draw(g, mc.font, PhoneText.truncate(mc.font, preview, textWidth, scale), textX, y + PhoneStatusBanner.px(5) + lineH, colors.textSecondary(), scale);
         g.disableScissor();
     }
 

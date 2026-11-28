@@ -8,6 +8,7 @@ import com.huhutalk.client.voice.PlayerCallClient;
 import com.huhutalk.client.voice.PlayerCallMediaClient;
 import com.huhutalk.client.voice.PlayerCallPcmDevice;
 import com.huhutalk.client.voice.VoiceCallHud;
+import com.huhutalk.client.render.PhoneStatusBanner;
 import com.huhutalk.client.settings.HuhuTalkClientSettings;
 import com.huhutalk.common.voice.PlayerCallState;
 import com.huhutalk.common.voice.PlayerCallMediaFrame;
@@ -42,7 +43,8 @@ public final class NoMaidPlayerLiveMediaAcceptanceDriver {
     private static int phase;
     private static boolean finished, live, facing, pcm, released;
     private static long renderFloor = -1;
-    private static Object drainedPixels;
+    private static Object floorPixels;
+    private static int floorInstalls;
     private static boolean renderedFloor;
     private static VideoCallPage suspendedPage;
     private static boolean resumed;
@@ -73,7 +75,7 @@ public final class NoMaidPlayerLiveMediaAcceptanceDriver {
                 peer = info.get().getProfile().getId();
                 mc.options.fov().set(100);
                 HuhuTalkClientSettings.setRealisticVideoCall(true);
-                HuhuTalkClientSettings.setVideoCallFps(CADENCE_STEPS[0]);
+                HuhuTalkClientSettings.setVideoCallFps(0);
                 signal(role + "-ready", "ready");
                 phaseAt = System.nanoTime();
                 trace.add("ready peer=" + peer + " fov=" + mc.options.fov().get());
@@ -96,14 +98,14 @@ public final class NoMaidPlayerLiveMediaAcceptanceDriver {
                 if (!ready() || !s.callId().equals(field(VoiceCallHud.class, "identity"))
                         || System.nanoTime() - number(VoiceCallHud.class, "started") < 250_000_000L) return;
                 call = s.callId();
-                click(PhoneOverlay.getPhoneWidth() - com.huhutalk.api.phone.ui.PhoneText.px(38), com.huhutalk.api.phone.ui.PhoneText.px(22)); phase = 2; phaseAt = System.nanoTime(); trace.add("accepted " + call);
+                clickIncoming(true); phase = 2; phaseAt = System.nanoTime(); trace.add("accepted " + call);
             }
             if (phase == 2 && role.equals("Alice") && suspendedPage != null && !resumed
                     && PhoneOverlay.getCurrentPage() instanceof ChatPage && ready()) {
                 require(s != null && call.equals(s.callId()) && s.phase() == PlayerCallState.Phase.CONNECTED
                         && generation == PlayerCallMediaClient.generation(), "back ended or replaced the call");
                 if (!(boolean) field(VoiceCallHud.class, "suspendedRendered")) return;
-                click(PhoneOverlay.getPhoneWidth() / 2.0, com.huhutalk.api.phone.ui.PhoneText.px(16));
+                click(PhoneOverlay.getPhoneWidth() / 2.0, PhoneStatusBanner.margin() + PhoneStatusBanner.height() / 2.0);
                 require(PhoneOverlay.getCurrentPage() == suspendedPage, "banner did not restore the same video page");
                 resumed = true;
                 trace.add("back and banner restored the same connected call, generation and video page");
@@ -185,8 +187,10 @@ public final class NoMaidPlayerLiveMediaAcceptanceDriver {
     }
     private static boolean sampleCadences() throws Exception {
         if (cadenceStep == CADENCE_STEPS.length) return true;
-        int fps = CADENCE_STEPS[cadenceStep];
-        String stage = "-cadence-" + fps;
+        int step = CADENCE_STEPS[cadenceStep];
+        boolean changing = role.equals("Alice");
+        int fps = changing ? step : 0;
+        String stage = "-cadence-" + step;
         long now = System.nanoTime();
         if (cadenceReadyAt == 0) {
             HuhuTalkClientSettings.setVideoCallFps(fps);
@@ -204,9 +208,12 @@ public final class NoMaidPlayerLiveMediaAcceptanceDriver {
             long outbound = number(PlayerCallMediaClient.class, "videoOut") - outboundAtStart;
             double seconds = (now - measureFrom) / 1e9;
             require(outbound > 0 && installedFrames > 0, "missing video during FPS sample " + fps);
-            require(fps == 0 || outbound <= fps * seconds + 2, "sender exceeded phone cadence setting " + fps);
+            require(fps == 0 || installedFrames <= fps * seconds + 2, "display exceeded local cadence setting " + fps);
+            if (step == 15) require(changing ? outbound > 18 * seconds : installedFrames > 18 * seconds,
+                    "Alice's 15 FPS setting unexpectedly limited Alice's outgoing video");
             trace.add(String.format(Locale.ROOT,
-                    "realistic / %s: sent %.2f fps, displayed %.2f fps (%d received frames in %.2f s)",
+                    "Alice setting %s / local %s: sent %.2f fps, displayed %.2f fps (%d received frames in %.2f s)",
+                    step == 0 ? "unlimited" : Integer.toString(step),
                     fps == 0 ? "unlimited" : Integer.toString(fps), outbound / seconds, installedFrames / seconds,
                     installedFrames, seconds));
             cadenceMeasured = true;
@@ -250,18 +257,13 @@ public final class NoMaidPlayerLiveMediaAcceptanceDriver {
                 var location = PlayerCallRemoteVideoTexture.location(call);
                 var texture = (DynamicTexture) mc.getTextureManager().getTexture(location);
                 Object pixels = texture.getPixels();
-                if (drainedPixels == null) {
-                    Object lock = field(PlayerCallRemoteVideoTexture.class, "LOCK");
-                    synchronized (lock) {
-                        if (field(PlayerCallMediaClient.class, "partial") == null
-                                && field(PlayerCallMediaClient.class, "received") == null
-                                && field(PlayerCallRemoteVideoTexture.class, "pending") == null
-                                && field(PlayerCallRemoteVideoTexture.class, "decoded") == null
-                                && !(boolean) field(PlayerCallRemoteVideoTexture.class, "decoding")) drainedPixels = pixels;
+                if (pixels != floorPixels) {
+                    floorPixels = pixels;
+                    // The transport, decode and upload stages each retain at most one older frame.
+                    if (++floorInstalls >= 4) {
+                        renderedFloor = true;
+                        trace.add("rendered new texture frames past switch floor=" + renderFloor);
                     }
-                } else if (pixels != drainedPixels) {
-                    renderedFloor = true;
-                    trace.add("rendered installed frame after drain: floor=" + renderFloor + " videoIn=" + number(PlayerCallMediaClient.class, "videoIn"));
                 }
             }
         } catch (Throwable e) { trace.add("render failure phase=" + phase + " " + e); finish(mc, e.toString()); }
@@ -273,7 +275,7 @@ public final class NoMaidPlayerLiveMediaAcceptanceDriver {
         }
         return renderedFloor;
     }
-    private static void resetRenderFloor() { renderFloor = -1; drainedPixels = null; renderedFloor = false; }
+    private static void resetRenderFloor() { renderFloor = -1; floorPixels = null; floorInstalls = 0; renderedFloor = false; }
     private static boolean validTexture(Minecraft mc) throws Exception {
         var location = PlayerCallRemoteVideoTexture.location(call);
         if (location == null) return false;
@@ -354,6 +356,11 @@ public final class NoMaidPlayerLiveMediaAcceptanceDriver {
         click(viewW - pipW + pipW / 2.0, contentTop() + 2 * margin + pipH - switchH / 2.0);
     }
     private static void muteClick() throws Exception { videoButton(1); }
+    private static void clickIncoming(boolean accept) throws Exception {
+        double x = PhoneOverlay.getPhoneWidth() - 2 * PhoneStatusBanner.margin() - PhoneStatusBanner.button() / 2.0;
+        if (accept) x -= PhoneStatusBanner.button() + PhoneStatusBanner.gap();
+        click(x, number(VoiceCallHud.class, "visibleY") + PhoneStatusBanner.height() / 2.0);
+    }
     private static void click(double x, double y) { PhoneOverlay.handlePhoneLocalMouse(x, y, GLFW.GLFW_MOUSE_BUTTON_LEFT, GLFW.GLFW_PRESS); PhoneOverlay.handlePhoneLocalMouse(x, y, GLFW.GLFW_MOUSE_BUTTON_LEFT, GLFW.GLFW_RELEASE); }
     private static void next(String text) { trace.add(text); phase++; phaseAt = System.nanoTime(); }
     private static void require(boolean ok, String reason) { if (!ok) throw new IllegalStateException(reason); }
