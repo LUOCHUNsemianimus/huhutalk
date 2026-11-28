@@ -99,10 +99,8 @@ public final class PhoneMessageNotificationHud {
         int x = phoneX + margin;
         int y = phoneY + margin - Math.round((1f - visibility) * (height + margin));
         var colors = ThemeManager.getActive();
-        int background = current.type() == NotificationManager.ContactType.MAID ? colors.maidBubble() : colors.playerBubble();
-        int foreground = current.type() == NotificationManager.ContactType.MAID ? colors.maidText() : colors.playerText();
         g.enableScissor(phoneX, phoneY, phoneX + phoneWidth, phoneY + phoneHeight);
-        PhoneStatusBanner.render(g, x, y, width, height, background);
+        PhoneStatusBanner.render(g, x, y, width, height, colors);
         int inset = PhoneText.px(5), avatar = PhoneText.px(24);
         int avatarX = x + inset, avatarY = y + (height - avatar) / 2;
         if (current.type() == NotificationManager.ContactType.PLAYER) {
@@ -120,8 +118,11 @@ public final class PhoneMessageNotificationHud {
         float scale = PhoneText.scale(0.75f);
         int lineH = Math.max(1, PhoneText.height(mc.font, scale));
         int textX = avatarX + avatar + inset, textWidth = Math.max(1, x + width - inset - textX);
-        PhoneText.draw(g, mc.font, PhoneText.truncate(mc.font, currentName, textWidth, scale), textX, y + PhoneText.px(5), foreground, scale);
-        PhoneText.draw(g, mc.font, PhoneText.truncate(mc.font, PhoneText.tr("gui.huhutalk.notification.new_message"), textWidth, scale), textX, y + PhoneText.px(6) + lineH, foreground, scale);
+        PhoneText.draw(g, mc.font, PhoneText.truncate(mc.font, currentName, textWidth, scale), textX, y + PhoneText.px(5), colors.textPrimary(), scale);
+        String preview = current.preview() == null ? "" : current.preview().lines().filter(line -> !line.isBlank())
+                .findFirst().orElse("").strip();
+        if (preview.isEmpty()) preview = PhoneText.tr("gui.huhutalk.notification.new_message");
+        PhoneText.draw(g, mc.font, PhoneText.truncate(mc.font, preview, textWidth, scale), textX, y + PhoneText.px(6) + lineH, colors.textSecondary(), scale);
         g.disableScissor();
     }
 

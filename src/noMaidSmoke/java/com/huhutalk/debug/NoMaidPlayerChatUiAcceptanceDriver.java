@@ -11,7 +11,6 @@ import com.huhutalk.client.settings.HuhuTalkClientSettings;
 import com.huhutalk.client.chat.PlayerConversationClient;
 import com.huhutalk.common.contact.PlayerContactProtocol.Entry;
 import com.huhutalk.phone.PhoneOverlay;
-import com.huhutalk.phone.PhoneTextCaptureScreen;
 import com.huhutalk.phone.PhoneInputScreen;
 import com.huhutalk.phone.pages.*;
 import java.lang.reflect.Field;
@@ -44,7 +43,6 @@ public final class NoMaidPlayerChatUiAcceptanceDriver {
     private static boolean bobHandsCleared, bobCloseRequested, bobReady, unreadObserved, aliceReadyLogged;
     private static long noticeQueuedAt;
     private static String role;
-    private static String pickerState = "";
     private static UUID self, peer;
     private static ContactListPage aliceContacts;
 
@@ -102,9 +100,10 @@ public final class NoMaidPlayerChatUiAcceptanceDriver {
                 int raise = Math.round(mc.font.lineHeight * PhoneText.scale(.25f));
                 click(PhoneOverlay.getPhoneWidth() / 2.0, PhoneOverlay.getStatusBarHeight() + PhoneOverlay.getPhoneHeight() - raise - navH / 2.0, "contact tab"); next();
             } else if (phase == 3 && PhoneOverlay.getCurrentPage() instanceof ContactListPage p && ready()) {
-                if (!contactsReady(p)) return;
-                if (contactGroup(p, peer) == null) return;
-                require(contactGroup(p, peer).endsWith("strangers"), "untouched peer is not a stranger");
+                if (!PlayerConversationClient.discoveryComplete()) return;
+                String group = contactGroup(p, peer);
+                if (group == null) return;
+                require(group.endsWith("strangers"), "untouched peer is not a stranger");
                 if (!contactClick(p, peer)) return;
                 aliceContacts = p; contactOk = true; phase = 8; frameAt = frames;
             } else if (phase == 8 && PhoneOverlay.getCurrentPage() instanceof ChatPage p && ready()) {
@@ -134,9 +133,6 @@ public final class NoMaidPlayerChatUiAcceptanceDriver {
                 chatOk = true; trace.add("returned page=" + page()); finish(mc, "completed");
             }
         } catch (Throwable e) {
-            if (PhoneOverlay.getCurrentPage() instanceof PlayerContactPickerPage p) {
-                try { recordPickerState(p); } catch (ReflectiveOperationException diagnostic) { trace.add("picker diagnostic failed: " + diagnostic); }
-            }
             trace.add("failure phase=" + phase + " page=" + page() + " " + e); finish(mc, e.toString());
         }
     }
@@ -192,7 +188,7 @@ public final class NoMaidPlayerChatUiAcceptanceDriver {
                 click(PhoneOverlay.getPhoneWidth() / 2.0, PhoneOverlay.getStatusBarHeight() + PhoneOverlay.getPhoneHeight() - raise - navH / 2.0, "Bob contact tab"); next(); return;
             }
             if (phase == 3 && PhoneOverlay.getCurrentPage() instanceof ContactListPage p && ready()) {
-                if (!contactsReady(p)) return;
+                if (!PlayerConversationClient.discoveryComplete()) return;
                 if (contactClick(p, peer)) { phase = 7; frameAt = frames; }
                 return;
             }
@@ -213,10 +209,6 @@ public final class NoMaidPlayerChatUiAcceptanceDriver {
     private static Object staticField(Class<?> type, String name) throws ReflectiveOperationException {
         Field f = type.getDeclaredField(name); f.setAccessible(true); return f.get(null);
     }
-    private static int indexOf(List<?> rows, UUID id) {
-        for (int i = 0; i < rows.size(); i++) if (rows.get(i) instanceof Entry e && e.id().equals(id)) return i;
-        return -1;
-    }
     private static Object call(Object obj, String name, Class<?>[] types, Object... args) throws ReflectiveOperationException {
         var method = obj.getClass().getDeclaredMethod(name, types); method.setAccessible(true); return method.invoke(obj, args);
     }
@@ -231,9 +223,6 @@ public final class NoMaidPlayerChatUiAcceptanceDriver {
     private static void chatSend(ChatPage p) throws ReflectiveOperationException {
         click(layout(p, "sendX") + 1, PhoneOverlay.getStatusBarHeight() + layout(p, "sendY") + 1, "send");
     }
-    private static boolean contactsReady(ContactListPage p) throws ReflectiveOperationException {
-        return PlayerConversationClient.discoveryComplete();
-    }
     private static String contactGroup(ContactListPage page, UUID peer) throws ReflectiveOperationException {
         String group = null;
         for (Object row : (List<?>) field(page, "rows")) {
@@ -246,25 +235,15 @@ public final class NoMaidPlayerChatUiAcceptanceDriver {
         List<?> rows = (List<?>) field(p, "rows"); PhoneList<?> list = (PhoneList<?>) field(p, "list");
         for (int i = 0; i < rows.size(); i++) {
             Object row = rows.get(i); Entry player = (Entry) call(row, "player");
-            boolean target = id == null ? !(boolean) call(row, "header") && call(row, "group") == null && call(row, "maid") == null && player == null : player != null && player.id().equals(id);
-            if (!target) continue;
+            if (player == null || !player.id().equals(id)) continue;
             int height = (int) call(list, "itemHeight", new Class<?>[] { int.class }, i);
-            click(id == null ? PhoneOverlay.getPhoneWidth() - PhoneText.px(10) : PhoneText.px(10), contentTop() + list.itemY(i) + height / 2.0, id == null ? "add contact" : "saved contact UUID=" + id);
+            click(PhoneText.px(10), contentTop() + list.itemY(i) + height / 2.0, "contact UUID=" + id);
             return true;
         }
         return false;
     }
     private static Object field(Object instance, String name) throws ReflectiveOperationException {
         Field f = instance.getClass().getDeclaredField(name); f.setAccessible(true); return f.get(instance);
-    }
-    private static String pickerState(PlayerContactPickerPage p) throws ReflectiveOperationException {
-        return "target=" + field(p, "addTarget") + " request=" + field(p, "addRequest")
-            + " attempts=" + field(p, "addAttempts") + " retryAt=" + field(p, "addRetryAt")
-            + " onlineRequest=" + field(p, "onlineRequest") + " searchAt=" + field(p, "searchAt") + " error=" + field(p, "error");
-    }
-    private static void recordPickerState(PlayerContactPickerPage p) throws ReflectiveOperationException {
-        String state = pickerState(p);
-        if (!state.equals(pickerState)) { pickerState = state; trace.add("picker " + state); }
     }
     private static int contentTop() throws ReflectiveOperationException {
         var method = PhonePage.class.getDeclaredMethod("contentTop"); method.setAccessible(true);
@@ -281,11 +260,6 @@ public final class NoMaidPlayerChatUiAcceptanceDriver {
         trace.add(action + " page=" + page() + " local=" + x + "," + y);
         PhoneOverlay.handlePhoneLocalMouse(x, y, GLFW.GLFW_MOUSE_BUTTON_LEFT, GLFW.GLFW_PRESS);
         PhoneOverlay.handlePhoneLocalMouse(x, y, GLFW.GLFW_MOUSE_BUTTON_LEFT, GLFW.GLFW_RELEASE);
-    }
-    private static void type(Minecraft mc, String text) {
-        require(mc.screen instanceof PhoneTextCaptureScreen, "text capture screen missing");
-        for (char ch : text.toCharArray()) require(mc.screen.charTyped(ch, 0), "character rejected: " + ch);
-        mc.screen.keyPressed(GLFW.GLFW_KEY_ENTER, 0, 0); trace.add("typed and committed=" + text);
     }
     private static void require(boolean ok, String why) { if (!ok) throw new IllegalStateException(why); }
     private static void finish(Minecraft mc, String reason) {

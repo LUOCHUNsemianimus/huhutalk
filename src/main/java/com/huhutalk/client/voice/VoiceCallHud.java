@@ -51,9 +51,8 @@ public final class VoiceCallHud {
         visibleY = margin - Math.round((1f - AnimEasing.easeOut(progress)) * (h + margin));
         int y = py + visibleY, inset = PhoneText.px(5), avatar = PhoneText.px(24), ax = x + inset, ay = y + (h - avatar) / 2;
         var colors = ThemeManager.getActive();
-        int fg = playerCall ? colors.playerText() : colors.maidText();
         g.enableScissor(px, py, px + width, py + height);
-        PhoneStatusBanner.render(g, x, y, w, h, playerCall ? colors.playerBubble() : colors.maidBubble());
+        PhoneStatusBanner.render(g, x, y, w, h, colors);
         String name;
         if (playerCall) {
             PhoneImages.drawPlayerHead(g, peer, ax, ay, avatar);
@@ -80,8 +79,8 @@ public final class VoiceCallHud {
         boolean video = playerCall ? (s == null ? pending.kind() : s.kind()) == PlayerCallState.Kind.VIDEO
                 : MaidCallClientHooks.isConnectedVideoPage();
         String status = PhoneText.tr(video ? "gui.huhutalk.chat.tool_video_call" : "gui.huhutalk.maid_info.action.voice_call");
-        PhoneText.draw(g, mc.font, PhoneText.truncate(mc.font, name == null ? "" : name, tw, scale), tx, y + PhoneText.px(5), fg, scale);
-        PhoneText.draw(g, mc.font, PhoneText.truncate(mc.font, status, tw, scale), tx, y + PhoneText.px(6) + line, fg, scale);
+        PhoneText.draw(g, mc.font, PhoneText.truncate(mc.font, name == null ? "" : name, tw, scale), tx, y + PhoneText.px(5), colors.textPrimary(), scale);
+        PhoneText.draw(g, mc.font, PhoneText.truncate(mc.font, status, tw, scale), tx, y + PhoneText.px(6) + line, colors.textSecondary(), scale);
         g.disableScissor();
     }
     public static boolean handleClick(double x, double y, int width, int button, int action) {

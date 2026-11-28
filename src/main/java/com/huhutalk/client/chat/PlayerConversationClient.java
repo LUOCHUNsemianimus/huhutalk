@@ -233,8 +233,8 @@ public final class PlayerConversationClient {
             } else if (event.kind() == S2CPlayerTextPacket.Kind.SEND) {
                 handleSendEvent(event.peer(), event.requestId(), event.status());
             } else if (event.kind() == S2CPlayerTextPacket.Kind.DELIVERY) {
-                if (event.status() == S2CPlayerTextPacket.Status.OK && !event.peer().equals(displayed))
-                    NotificationManager.addPlayerUnread(event.peer(), event.messages().size());
+                if (event.status() == S2CPlayerTextPacket.Status.OK && !event.peer().equals(displayed) && !event.messages().isEmpty())
+                    NotificationManager.addPlayerUnread(event.peer(), event.messages().size(), event.messages().getLast().text());
                 for (var listener : List.copyOf(listeners)) listener.accept(event);
             }
         }

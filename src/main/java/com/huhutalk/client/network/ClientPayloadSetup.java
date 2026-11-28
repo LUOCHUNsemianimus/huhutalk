@@ -192,7 +192,7 @@ public class ClientPayloadSetup {
         if (!(PhoneOverlay.isVisible() && current instanceof ChatPage chatPage && chatPage.matchesMaid(stableId))) {
             // 未读按断句分段数累加，与聊天页逐条气泡显示保持一致；有附件表情再 +1
             NotificationManager.addUnread(stableId,
-                    MessageSplitter.split(text).size() + (hasEmote ? 1 : 0));
+                    MessageSplitter.split(text).size() + (hasEmote ? 1 : 0), text);
         }
     }
 

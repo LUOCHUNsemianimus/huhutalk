@@ -14,7 +14,11 @@ public class NotificationManager {
     public enum ContactType { MAID, PLAYER }
 
     /** contactId 为女仆 stableId 或玩家 UUID 字符串。 */
-    public record NewNotification(ContactType type, String contactId) {}
+    public record NewNotification(ContactType type, String contactId, String preview) {
+        public NewNotification(ContactType type, String contactId) {
+            this(type, contactId, "");
+        }
+    }
 
     private static String currentWorldKey = "default";
     private static final Map<String, Map<String, Integer>> UNREAD_BY_WORLD = new HashMap<>();
@@ -53,9 +57,17 @@ public class NotificationManager {
     }
 
     static void addUnread(String stableId, int count, Runnable sound) {
+        addUnread(stableId, count, "", sound);
+    }
+
+    public static void addUnread(String stableId, int count, String preview) {
+        addUnread(stableId, count, preview, HuhuTalkSounds::playMsgReceiveOuter);
+    }
+
+    private static void addUnread(String stableId, int count, String preview, Runnable sound) {
         if (stableId == null || stableId.isBlank() || count <= 0 || HuhuTalkClientSettings.isDndEnabled()) return;
         current().merge(stableId, count, NotificationManager::saturatingAdd);
-        notifyNew(ContactType.MAID, stableId, sound);
+        notifyNew(ContactType.MAID, stableId, preview, sound);
     }
 
     public static void addPlayerUnread(UUID playerId) {
@@ -67,14 +79,22 @@ public class NotificationManager {
     }
 
     static void addPlayerUnread(UUID playerId, int count, Runnable sound) {
-        if (playerId == null || count <= 0 || HuhuTalkClientSettings.isDndEnabled()) return;
-        currentPlayers().merge(playerId, count, NotificationManager::saturatingAdd);
-        notifyNew(ContactType.PLAYER, playerId.toString(), sound);
+        addPlayerUnread(playerId, count, "", sound);
     }
 
-    private static void notifyNew(ContactType type, String contactId, Runnable sound) {
+    public static void addPlayerUnread(UUID playerId, int count, String preview) {
+        addPlayerUnread(playerId, count, preview, HuhuTalkSounds::playMsgReceiveOuter);
+    }
+
+    private static void addPlayerUnread(UUID playerId, int count, String preview, Runnable sound) {
+        if (playerId == null || count <= 0 || HuhuTalkClientSettings.isDndEnabled()) return;
+        currentPlayers().merge(playerId, count, NotificationManager::saturatingAdd);
+        notifyNew(ContactType.PLAYER, playerId.toString(), preview, sound);
+    }
+
+    private static void notifyNew(ContactType type, String contactId, String preview, Runnable sound) {
         sound.run();
-        NewNotification notification = new NewNotification(type, contactId);
+        NewNotification notification = new NewNotification(type, contactId, preview);
         for (Consumer<NewNotification> listener : LISTENERS) listener.accept(notification);
     }
 
