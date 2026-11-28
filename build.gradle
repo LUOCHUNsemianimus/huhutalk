@@ -129,6 +129,11 @@ neoForge {
                 systemProperty 'huhutalk.noMaidSmokeOutput', providers.gradleProperty('noMaidSmokeOutput').getOrElse(
                         debugSmokeRuntime.toPath().resolve('no-maid-results').toString())
             }
+            noMaidPeerSmoke {
+                client()
+                gameDirectory = file(providers.gradleProperty('noMaidPeerSmokeGameDir').getOrElse(
+                        debugSmokeRuntime.toPath().resolve('no-maid-peer-client').toString()))
+            }
         }
         client {
             client()
