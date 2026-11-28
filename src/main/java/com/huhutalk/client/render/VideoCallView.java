@@ -5,6 +5,7 @@ import com.huhutalk.common.StableIdProvider;
 import com.huhutalk.common.voice.MaidSelfieFraming;
 import com.huhutalk.common.voice.VideoCameraAngles;
 import com.huhutalk.client.settings.HuhuTalkClientSettings;
+import com.huhutalk.client.voice.VoiceCallClient;
 import com.huhutalk.phone.PhoneInputScreen;
 import com.huhutalk.phone.PhoneOverlay;
 import com.huhutalk.phone.pages.VideoCallPage;
@@ -217,6 +218,13 @@ public final class VideoCallView {
             }
         }
 
+        boolean maidRear = VoiceCallClient.maidRearCamera();
+        boolean playerRear = page.playerRearCamera();
+        if (MAID.setFacing(maidRear) | PLAYER.setFacing(playerRear)) {
+            nextFrame = 0L;
+            PhoneOverlay.requestRedraw();
+        }
+
         long frameStart = System.nanoTime();
         // 异常退避先于正常限速：所有档位（含无限制）共用同一个截止时刻；
         // 上面的档位切换只复位 nextFrame，不清除这里的期限，因此切画面/帧率也不会提前重试。
@@ -257,7 +265,8 @@ public final class VideoCallView {
                 missingMaid = true;
             } else {
                 // 前置挂点探针在计时之外；maidRenderMs 只包住本 Feed 的实际离屏出图。
-                MaidVideoCamera.probe(mc, subject, deltaTracker);
+                if (!maidRear) MaidVideoCamera.probe(mc, subject, deltaTracker);
+                else MaidVideoCamera.reset();
                 renderingMaid = true;
                 long maidStart = VideoCallMetrics.beginMaidFrame();
                 boolean maidRendered = false;
@@ -321,7 +330,7 @@ public final class VideoCallView {
     }
 
     public static boolean isMaidCamera(Entity entity) {
-        if (entity == null) {
+        if (entity == null || SelfieCameraTarget.isRearVideoPass()) {
             return false;
         }
         // 探针也要应用同一份手臂/头部姿势；它不进行世界绘制，只用于读挂点。
@@ -333,11 +342,11 @@ public final class VideoCallView {
     }
 
     public static boolean drawMaid(VideoCallPage page, GuiGraphics graphics, int x, int y, int w, int h) {
-        return page == currentPage && MAID.draw(graphics, x, y, w, h, false, true);
+        return page == currentPage && MAID.rear == VoiceCallClient.maidRearCamera() && MAID.draw(graphics, x, y, w, h, false, true);
     }
 
     public static boolean drawPlayer(VideoCallPage page, GuiGraphics graphics, int x, int y, int w, int h) {
-        return page == currentPage && PLAYER.draw(graphics, x, y, w, h, true, false);
+        return page == currentPage && PLAYER.rear == page.playerRearCamera() && PLAYER.draw(graphics, x, y, w, h, !PLAYER.rear, false);
     }
 
     /**
@@ -370,6 +379,14 @@ public final class VideoCallView {
         /** 诊断创建/释放对账序号；创建时由 VideoCallMetrics 分配，关闭时原样传回。 */
         private long targetSerial;
         private boolean ready;
+        private boolean rear;
+
+        boolean setFacing(boolean value) {
+            if (rear == value) return false;
+            rear = value;
+            ready = false;
+            return true;
+        }
 
         Feed(String name, int width, int height) {
             this.name = name;
@@ -390,7 +407,7 @@ public final class VideoCallView {
                 });
             }
             boolean rendered = SelfieCameraTarget.renderVideoFrame(
-                    target, entity, deltaTracker, metricsSegment, playerPreview, name);
+                    target, entity, deltaTracker, metricsSegment, playerPreview, name, rear);
             if (rendered) {
                 ready = true;
             }
@@ -420,6 +437,8 @@ public final class VideoCallView {
         }
 
         boolean close(Minecraft mc) {
+            rear = false;
+            ready = false;
             if (target == null) {
                 return false;
             }

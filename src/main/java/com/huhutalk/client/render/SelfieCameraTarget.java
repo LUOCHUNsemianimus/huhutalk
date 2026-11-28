@@ -137,7 +137,9 @@ public final class SelfieCameraTarget {
         }
     }
 
-    public static boolean isRearPhotoPass() { return rearPhotoPass; }
+    public static boolean isRearCameraPass() {
+        return rendering && (rearPhotoPass || rearVideoPass);
+    }
 
     public static void setOrientation(com.huhutalk.api.phone.camera.PhotoOrientation value) {
         if (orientation != value) {
@@ -189,6 +191,7 @@ public final class SelfieCameraTarget {
     private static volatile boolean hasRendered;
     /** 重入守卫：自拍 pass 期间为 true，Mixin 全部据此判断（渲染线程写/读） */
     private static volatile boolean rendering;
+    private static boolean rearVideoPass;
     private static volatile Consumer<byte[]> pendingCapture;
     /** 本次女仆 pass 的取景实体；只在 {@link #renderSelfie} 内非空，结束前务必清空。 */
     private static volatile Entity passSubject;
@@ -206,12 +209,16 @@ public final class SelfieCameraTarget {
         return rendering;
     }
 
+    public static boolean isRearVideoPass() {
+        return rendering && rearVideoPass;
+    }
+
     /**
      * 当前是否正在渲染<b>本地玩家</b>的自拍 pass。玩家专用的手臂姿势/隐藏手机 mixin
      * 必须用它判断，不能只看 {@link #isRendering()}，否则女仆自拍里也会改到本地玩家。
      */
     public static boolean isPlayerSelfiePass() {
-        return rendering && !rearPhotoPass && passSubject == null;
+        return rendering && !isRearCameraPass() && passSubject == null;
     }
 
     /**
@@ -503,6 +510,11 @@ public final class SelfieCameraTarget {
      */
     static boolean renderVideoFrame(TextureTarget output, Entity subject, DeltaTracker deltaTracker,
                                     String metricsSegment, boolean playerPreview, String feedName) {
+        return renderVideoFrame(output, subject, deltaTracker, metricsSegment, playerPreview, feedName, false);
+    }
+
+    static boolean renderVideoFrame(TextureTarget output, Entity subject, DeltaTracker deltaTracker,
+                                    String metricsSegment, boolean playerPreview, String feedName, boolean rear) {
         Minecraft mc = Minecraft.getInstance();
         configureShaderCrop(mc, IMAGE_WIDTH, IMAGE_HEIGHT);
         // 女仆自拍快照传 feedName=null：不是视频 Feed，完全跳过 video 诊断窗口与逐路记账。
@@ -544,6 +556,7 @@ public final class SelfieCameraTarget {
             cropHeight = 0;
         }
         try {
+            rearVideoPass = rear;
             renderSelfie(mc, deltaTracker, subject == mc.player ? null : subject, output);
             if (metrics) {
                 // 只有离屏 pass 正常完成才记该路实际尺寸；异常/未出图的窗口不被当成有效出图。
@@ -553,6 +566,7 @@ public final class SelfieCameraTarget {
             }
             return true;
         } finally {
+            rearVideoPass = false;
             shaderPathActive = false;
             shaderProjectionScaleX = 1.0F;
             shaderProjectionScaleY = 1.0F;
@@ -625,7 +639,7 @@ public final class SelfieCameraTarget {
     /** 自拍固定 70° FOV，避免玩家设置的广角/长焦把构图拉变形 */
     @SubscribeEvent
     public static void onComputeFov(ViewportEvent.ComputeFov event) {
-        if (rendering) {
+        if (rendering && !isRearCameraPass()) {
             // 手部相机有效时用女仆视频日常广角；挂点不可用则回退到原来的安全镜头/FOV。
             boolean maidVideo = MaidModPresence.isLoaded() && VideoCallView.isMaidCamera(passSubject)
                     && MaidVideoCamera.cameraPose(passSubject) != null;
@@ -654,7 +668,7 @@ public final class SelfieCameraTarget {
     public static void onVideoCameraAngles(ViewportEvent.ComputeCameraAngles event) {
         // 手部相机有效时 Camera.setup TAIL 已写入真实取景 yaw/pitch，此处不能再改回身体朝向；
         // 仅在探针不可用、走旧安全镜头时才做身体朝向修正。
-        if (passSubject instanceof LivingEntity subject && MaidModPresence.isLoaded()
+        if (!rearVideoPass && passSubject instanceof LivingEntity subject && MaidModPresence.isLoaded()
                 && VideoCallView.isMaidCamera(subject)
                 && MaidVideoCamera.cameraPose(subject) == null) {
             event.setYaw(Mth.rotLerp((float) event.getPartialTick(), subject.yBodyRotO, subject.yBodyRot));
@@ -770,7 +784,7 @@ public final class SelfieCameraTarget {
         // 仅活跃女仆视频且手部位姿有效时使用手部镜头近裁剪面；玩家自拍、普通拍照和
         // 探针回退都保持 0.05F，不改变原有安全镜头的裁剪行为。
         float nearPlane = 0.05F;
-        if (MaidModPresence.isLoaded() && VideoCallView.isMaidCamera(passSubject)) {
+        if (!rearVideoPass && MaidModPresence.isLoaded() && VideoCallView.isMaidCamera(passSubject)) {
             MaidVideoCamera.Pose cameraPose = MaidVideoCamera.cameraPose(passSubject);
             if (cameraPose != null) {
                 nearPlane = cameraPose.nearPlane();

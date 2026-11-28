@@ -61,11 +61,10 @@ public abstract class CameraSelfieMixin {
             at = @At(value = "INVOKE", target = "Lnet/minecraft/util/Mth;lerp(FFF)F"))
     private float huhutalk$selfieEyeHeight(float original) {
         Entity subject = SelfieCameraTarget.selfiePassSubject();
-        if (SelfieCameraTarget.isRearPhotoPass()) {
-            return net.minecraft.client.Minecraft.getInstance().player.getEyeHeight();
+        if (SelfieCameraTarget.isRearCameraPass()) {
+            return subject != null ? subject.getEyeHeight() : original;
         }
         if (MaidModPresence.isLoaded() && VideoCallView.isMaidCamera(subject)) {
-            // 在脸和伸出的持机手之间取景，保留上半身。
             return subject.getEyeHeight() - subject.getBbHeight() * 0.19F;
         }
         return subject != null ? subject.getEyeHeight() : original;
@@ -74,13 +73,13 @@ public abstract class CameraSelfieMixin {
     /** {@code setup} 的第 1 个 boolean 实参：detached */
     @ModifyVariable(method = "setup", at = @At("HEAD"), argsOnly = true, ordinal = 0)
     private boolean huhutalk$selfieDetached(boolean detached) {
-        return !SelfieCameraTarget.isRearPhotoPass() && (SelfieCameraTarget.isRendering() || detached);
+        return SelfieCameraTarget.isRendering() ? !SelfieCameraTarget.isRearCameraPass() : detached;
     }
 
     /** {@code setup} 的第 2 个 boolean 实参：thirdPersonReverse（正面/镜像） */
     @ModifyVariable(method = "setup", at = @At("HEAD"), argsOnly = true, ordinal = 1)
     private boolean huhutalk$selfieFlipped(boolean thirdPersonReverse) {
-        return !SelfieCameraTarget.isRearPhotoPass() && (SelfieCameraTarget.isRendering() || thirdPersonReverse);
+        return SelfieCameraTarget.isRendering() ? !SelfieCameraTarget.isRearCameraPass() : thirdPersonReverse;
     }
 
     /**
@@ -93,7 +92,7 @@ public abstract class CameraSelfieMixin {
     private void huhutalk$applyMaidVideoCamera(BlockGetter level, Entity entity, boolean detached,
                                                boolean thirdPersonReverse, float partialTick,
                                                CallbackInfo ci) {
-        if (!SelfieCameraTarget.isRendering()) {
+        if (!SelfieCameraTarget.isRendering() || SelfieCameraTarget.isRearCameraPass()) {
             return;
         }
         Entity subject = SelfieCameraTarget.selfiePassSubject();

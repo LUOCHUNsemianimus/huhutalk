@@ -604,6 +604,7 @@
   "gui.huhutalk.call.video.fps.60": "60 FPS",
   "gui.huhutalk.call.video.fps.30": "30 FPS",
   "gui.huhutalk.call.video.fps.15": "15 FPS",
+  "gui.huhutalk.call.video.switch_camera": "翻转",
   "gui.huhutalk.call.video.title": "%s · 视频通话",
   "gui.huhutalk.call.video.interrupt": "打断",
   "gui.huhutalk.call.video.unavailable": "画面不可用",

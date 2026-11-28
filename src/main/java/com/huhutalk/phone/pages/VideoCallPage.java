@@ -15,6 +15,9 @@ import org.lwjgl.glfw.GLFW;
 public final class VideoCallPage extends PhonePage {
     private final String stableId;
     private final String maidName;
+    private boolean playerRearCamera;
+
+    public boolean playerRearCamera() { return playerRearCamera; }
 
     public VideoCallPage(String stableId, String maidName) {
         this.stableId = stableId;
@@ -103,6 +106,7 @@ public final class VideoCallPage extends PhonePage {
         int left = x + margin;
         int top = y + margin;
         boolean connected = hasActiveVideo();
+        if (!connected) playerRearCamera = false;
         boolean realistic = usesRealisticVideoLayout();
         String error = VoiceCallClient.localizedErrorKey();
         String state = PhoneText.tr(!VoiceCallClient.isActive() && error != null
@@ -125,6 +129,9 @@ public final class VideoCallPage extends PhonePage {
             graphics.fill(pipX - 1, pipY - 1, pipX + pipW + 1, pipY + pipH + 1, 0xFFFFFFFF);
             graphics.fill(pipX, pipY, pipX + pipW, pipY + pipH, 0xFF050506);
             VideoCallView.drawPlayer(this, graphics, pipX, pipY, pipW, pipH);
+            int switchH = Math.min(pipH, px(18));
+            PhoneShapes.fillRoundedRect(graphics, pipX, pipY + pipH - switchH, pipW, switchH, px(4), 0xB0545561);
+            centerText(graphics, PhoneText.tr("gui.huhutalk.call.video.switch_camera"), pipX, pipY + pipH - switchH, pipW, switchH, 0.7F);
         }
         PhoneShapes.drawViewfinderCorners(graphics, left, top, viewW, viewH);
 
@@ -156,6 +163,22 @@ public final class VideoCallPage extends PhonePage {
             return false;
         }
         boolean ownCall = ownsActiveCall();
+        if (hasActiveVideo() && usesRealisticVideoLayout()) {
+            int margin = px(8);
+            int viewW = Math.max(1, width() - 2 * margin);
+            int viewH = Math.max(1, contentViewHeight() - controlsHeight() - margin);
+            int pipW = Math.max(1, Math.min(viewW / 4, viewH / 3));
+            int pipH = Math.max(1, pipW * 3 / 2);
+            int pipX = margin + viewW - pipW - margin;
+            int pipY = margin + margin;
+            int switchH = Math.min(pipH, px(18));
+            if (hit(pipX, pipY + pipH - switchH, pipW, switchH, x, y)) {
+                playerRearCamera = !playerRearCamera;
+                PhoneOverlay.requestRedraw();
+                return true;
+            }
+        }
+        if (!VoiceCallClient.isActive()) playerRearCamera = false;
         if (VoiceCallClient.isActive() && !ownCall) {
             return false;
         }
