@@ -9,6 +9,7 @@ import net.minecraft.client.Minecraft;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
+import java.util.function.Function;
 
 /**
  * 一个手机聊天页的语音播放器。复用 02a 的纯 Java 状态机，真实解码/Clip 由
@@ -25,6 +26,7 @@ public final class PhoneVoicePlayer {
     private final IPhonePage owner;
     private final String maidId;
     private final boolean demoIsolated;
+    private final Function<VoiceMessageRef, CompletableFuture<byte[]>> audioSource;
     private final VoicePlaybackSession session;
     private VoiceMessageRef currentRef;
 
@@ -32,6 +34,18 @@ public final class PhoneVoicePlayer {
         this.owner = Objects.requireNonNull(owner, "owner");
         this.maidId = Objects.requireNonNull(maidId, "maidId");
         this.demoIsolated = demoIsolated;
+        this.audioSource = ref -> VoiceMessageClient.read(this.maidId, ref);
+        Executor callbacks = command -> Minecraft.getInstance().execute(command);
+        this.session = new VoicePlaybackSession(callbacks);
+    }
+
+    /** 玩家会话使用独立音频来源，不绑定女仆口型。 */
+    public PhoneVoicePlayer(IPhonePage owner,
+                            Function<VoiceMessageRef, CompletableFuture<byte[]>> audioSource) {
+        this.owner = Objects.requireNonNull(owner, "owner");
+        this.maidId = null;
+        this.demoIsolated = false;
+        this.audioSource = Objects.requireNonNull(audioSource, "audioSource");
         Executor callbacks = command -> Minecraft.getInstance().execute(command);
         this.session = new VoicePlaybackSession(callbacks);
     }
@@ -109,7 +123,7 @@ public final class PhoneVoicePlayer {
             return;
         }
         VoicePlaybackSession.State state = player.session.tick();
-        if (state == VoicePlaybackSession.State.PLAYING) {
+        if (state == VoicePlaybackSession.State.PLAYING && player.maidId != null) {
             // 只发布当前真实播放源；暂停/失败/自然结束的下一 tick 会立即 clear。
             MaidLipSyncManager.publish(player, player.maidId,
                     player.session.levelDbfs(), player.positionMillis());
@@ -138,7 +152,7 @@ public final class PhoneVoicePlayer {
      * 若发现 future 已取消，会立即 close。worker 开始前 future 已完成则直接不工作。
      */
     private CompletableFuture<VoicePlaybackSession.AudioHandle> open(VoiceMessageRef ref) {
-        return openSource(VoiceMessageClient.read(maidId, ref));
+        return openSource(audioSource.apply(ref));
     }
 
     /** 已持有的本地预览 bytes 与聊天 READ 共用同一条取消/解码/close 流程。 */
