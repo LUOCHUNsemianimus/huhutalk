@@ -25,6 +25,7 @@ public final class PlayerCallClient {
     private static Pending pending;
     private static Code lastCode;
     private static boolean timedOut;
+    private static long connectedAt;
     private PlayerCallClient() {}
 
     public static boolean available() {
@@ -38,6 +39,10 @@ public final class PlayerCallClient {
     public static Pending pending() { return pending; }
     public static Code lastCode() { return lastCode; }
     public static boolean timedOut() { return timedOut; }
+    public static long elapsedMillis() {
+        return state != null && state.phase() == PlayerCallState.Phase.CONNECTED
+                ? TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - connectedAt) : 0L;
+    }
     private static UUID self() { return Minecraft.getInstance().player.getUUID(); }
     private static boolean active() { return state != null && state.phase() != PlayerCallState.Phase.ENDED; }
     public static boolean dial(UUID target, PlayerCallState.Kind kind) {
@@ -84,6 +89,7 @@ public final class PlayerCallClient {
     }
     public static void onConnectionReset() {
         canceled.clear(); retired.clear(); state = null; pending = null; lastCode = null; timedOut = false;
+        connectedAt = 0L;
         VoiceAudioFocus.releasePlayer();
         PlayerCallMediaClient.reset();
     }
@@ -136,6 +142,7 @@ public final class PlayerCallClient {
             if (request == null && incoming.caller().uuid().equals(self)) return;
             if (state != null) retire(state.callId());
         }
+        connectedAt = incoming.phase() == PlayerCallState.Phase.CONNECTED ? System.nanoTime() : 0L;
         state = incoming;
         if (incoming.phase() == PlayerCallState.Phase.CONNECTED && audio) {
             VoiceAudioFocus.acquirePlayer();
@@ -166,5 +173,5 @@ public final class PlayerCallClient {
         };
     }
     static void setPendingForTest(Pending value) { pending = value; }
-    static void resetForTest() { canceled.clear(); retired.clear(); state = null; pending = null; lastCode = null; timedOut = false; }
+    static void resetForTest() { canceled.clear(); retired.clear(); state = null; pending = null; lastCode = null; timedOut = false; connectedAt = 0L; }
 }

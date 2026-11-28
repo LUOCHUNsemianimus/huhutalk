@@ -64,7 +64,7 @@ public final class VideoCallPage extends PhonePage {
 
     /** 玩家小窗是否显示（只有真实布局有主画面之外的玩家小窗）。 */
     public boolean showsPlayerVideo() {
-        return !isPlayerCall() && usesRealisticVideoLayout();
+        return usesRealisticVideoLayout();
     }
 
     /**
@@ -151,15 +151,18 @@ public final class VideoCallPage extends PhonePage {
             int pipY = top + margin;
             graphics.fill(pipX - 1, pipY - 1, pipX + pipW + 1, pipY + pipH + 1, 0xFFFFFFFF);
             graphics.fill(pipX, pipY, pipX + pipW, pipY + pipH, 0xFF050506);
-            VideoCallView.drawPlayer(this, graphics, pipX, pipY, pipW, pipH);
+            if (isPlayerCall()) PlayerCallVideoCapture.drawLocalPreview(graphics, pipX, pipY, pipW, pipH);
+            else VideoCallView.drawPlayer(this, graphics, pipX, pipY, pipW, pipH);
+            if (!isPlayerCall() || PlayerCallMediaClient.available()) {
             int switchH = Math.min(pipH, px(18));
             PhoneShapes.fillRoundedRect(graphics, pipX, pipY + pipH - switchH, pipW, switchH, px(4), 0xB0545561);
             centerText(graphics, PhoneText.tr("gui.huhutalk.call.video.switch_camera"), pipX, pipY + pipH - switchH, pipW, switchH, 0.7F);
+            }
         }
         PhoneShapes.drawViewfinderCorners(graphics, left, top, viewW, viewH);
 
         if (connected) {
-            String timer = isPlayerCall() ? "" : VoiceCallPage.formatElapsed(VoiceCallClient.elapsedMillis()) + "  ";
+            String timer = VoiceCallPage.formatElapsed(isPlayerCall() ? PlayerCallClient.elapsedMillis() : VoiceCallClient.elapsedMillis()) + "  ";
             centerText(graphics, timer + state, x, y + height - controlsHeight() + margin,
                     width, px(14), 0.85F);
         }
@@ -186,7 +189,7 @@ public final class VideoCallPage extends PhonePage {
             return false;
         }
         boolean ownCall = ownsActiveCall();
-        if (hasActiveVideo() && showsPlayerVideo()) {
+        if (hasActiveVideo() && showsPlayerVideo() && (!isPlayerCall() || PlayerCallMediaClient.available())) {
             int margin = px(8);
             int viewW = Math.max(1, width() - 2 * margin);
             int viewH = Math.max(1, contentViewHeight() - controlsHeight() - margin);
@@ -196,7 +199,8 @@ public final class VideoCallPage extends PhonePage {
             int pipY = margin + margin;
             int switchH = Math.min(pipH, px(18));
             if (hit(pipX, pipY + pipH - switchH, pipW, switchH, x, y)) {
-                playerRearCamera = !playerRearCamera;
+                if (isPlayerCall()) PlayerCallVideoCapture.toggleFacing();
+                else playerRearCamera = !playerRearCamera;
                 PhoneOverlay.requestRedraw();
                 return true;
             }
@@ -274,7 +278,11 @@ public final class VideoCallPage extends PhonePage {
 
     private int controlCount() {
         if (!ownsActiveCall()) return 1;
-        return isPlayerCall() && !hasActiveVideo() ? 1 : 3;
+        if (isPlayerCall()) {
+            if (!hasActiveVideo()) return 1;
+            return showsPlayerVideo() || !PlayerCallMediaClient.available() ? 2 : 3;
+        }
+        return 3;
     }
 
     private String playerStatus() {

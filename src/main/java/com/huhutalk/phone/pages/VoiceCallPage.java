@@ -286,9 +286,12 @@ public final class VoiceCallPage extends PhonePage {
         int maxW = Math.max(1, w - PhoneText.px(16));
         PhoneText.draw(g, font, PhoneText.truncate(font, state, maxW, s),
                 x + PhoneText.px(8), y + PhoneText.px(5), c.textPrimary(), s);
-        String timer = playerId == null && snapshot.active() && snapshot.elapsedMillis() > 0L
-                ? PhoneText.tr("gui.huhutalk.call.elapsed", formatElapsed(snapshot.elapsedMillis()))
-                : "";
+        boolean playerConnected = playerId != null && playerState() != null
+                && playerState().phase() == PlayerCallState.Phase.CONNECTED;
+        String timer = playerConnected
+                ? PhoneText.tr("gui.huhutalk.call.elapsed", formatElapsed(PlayerCallClient.elapsedMillis()))
+                : playerId == null && snapshot.active() && snapshot.elapsedMillis() > 0L
+                ? PhoneText.tr("gui.huhutalk.call.elapsed", formatElapsed(snapshot.elapsedMillis())) : "";
         PhoneText.draw(g, font, timer, x + PhoneText.px(8),
                 y + PhoneText.px(5) + lineH + PhoneText.px(2), c.textSecondary(), s);
         if (playerId == null && snapshot.active() && snapshot.muted() || playerId != null && playerState() != null

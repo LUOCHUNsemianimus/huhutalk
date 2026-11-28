@@ -18,6 +18,11 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.DeltaTracker;
+import net.minecraft.client.gui.GuiGraphics;
+import net.minecraft.client.renderer.texture.AbstractTexture;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.packs.resources.ResourceManager;
+import com.huhutalk.phone.PhoneOverlay;
 import org.lwjgl.BufferUtils;
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL15;
@@ -40,6 +45,9 @@ public final class PlayerCallVideoCapture {
     private static long lastFrame, facingRevision;
     private static UUID callId;
     private static boolean rear;
+    private static ResourceLocation previewTexture;
+    private static long textureSequence, previewRevision = -1;
+    private static UUID previewCall;
 
     private PlayerCallVideoCapture() { }
 
@@ -56,6 +64,7 @@ public final class PlayerCallVideoCapture {
             callId = current;
             rear = false;
             facingRevision++;
+            previewCall = null;
             lastFrame = 0;
         }
     }
@@ -70,6 +79,7 @@ public final class PlayerCallVideoCapture {
         if (callId != null) {
             rear = !rear;
             facingRevision++;
+            previewCall = null;
             lastFrame = 0;
         }
     }
@@ -79,9 +89,15 @@ public final class PlayerCallVideoCapture {
         reconcileFacing();
         if (callId == null) {
             TextureTarget old = target, oldSelfie = selfieTarget;
+            ResourceLocation oldTexture = previewTexture;
             target = null;
             selfieTarget = null;
-            if (old != null) RenderSystem.recordRenderCall(old::destroyBuffers);
+            previewTexture = null;
+            previewCall = null;
+            if (old != null) RenderSystem.recordRenderCall(() -> {
+                if (oldTexture != null) Minecraft.getInstance().getTextureManager().release(oldTexture);
+                old.destroyBuffers();
+            });
             if (oldSelfie != null) RenderSystem.recordRenderCall(oldSelfie::destroyBuffers);
         }
     }
@@ -116,6 +132,9 @@ public final class PlayerCallVideoCapture {
             int width = source.viewWidth, height = source.viewHeight;
             if (width <= 0 || height <= 0) return;
             ByteBuffer pixels = readFrame(source, width, height);
+            previewCall = capturedCall;
+            previewRevision = revision;
+            PhoneOverlay.requestRedraw();
             lastFrame = now;
             ENCODER.execute(() -> encode(pixels, generation, revision, capturedCall));
             submitted = true;
@@ -137,7 +156,16 @@ public final class PlayerCallVideoCapture {
         GL11.glGetIntegerv(GL11.GL_VIEWPORT, viewport);
         boolean scissor = GL11.glIsEnabled(GL11.GL_SCISSOR_TEST);
         try {
-            if (target == null) target = new TextureTarget(WIDTH, HEIGHT, false, Minecraft.ON_OSX);
+            if (target == null) {
+                target = new TextureTarget(WIDTH, HEIGHT, false, Minecraft.ON_OSX);
+                TextureTarget registeredTarget = target;
+                previewTexture = ResourceLocation.fromNamespaceAndPath("huhutalk", "player_call/local_" + (++textureSequence));
+                Minecraft.getInstance().getTextureManager().register(previewTexture, new AbstractTexture() {
+                    @Override public int getId() { return registeredTarget.getColorTextureId(); }
+                    @Override public void load(ResourceManager manager) {}
+                    @Override public void close() {}
+                });
+            }
             int cropWidth = Math.min(width, Math.max(1, height * WIDTH / HEIGHT));
             int cropHeight = Math.min(height, Math.max(1, width * HEIGHT / WIDTH));
             int x = (width - cropWidth) / 2, y = (height - cropHeight) / 2;
@@ -168,6 +196,17 @@ public final class PlayerCallVideoCapture {
             if (scissor) GL11.glEnable(GL11.GL_SCISSOR_TEST);
             else GL11.glDisable(GL11.GL_SCISSOR_TEST);
         }
+    }
+
+    public static boolean drawLocalPreview(GuiGraphics graphics, int x, int y, int w, int h) {
+        reconcileFacing();
+        if (callId == null || !callId.equals(previewCall) || previewRevision != facingRevision
+                || previewTexture == null || target == null || w <= 0 || h <= 0) return false;
+        int drawW = Math.min(w, Math.max(1, h * WIDTH / HEIGHT));
+        int drawH = Math.min(h, Math.max(1, w * HEIGHT / WIDTH));
+        graphics.blit(previewTexture, x + (w - drawW) / 2, y + (h - drawH) / 2, drawW, drawH,
+                rear ? 0F : WIDTH, HEIGHT, rear ? WIDTH : -WIDTH, -HEIGHT, WIDTH, HEIGHT);
+        return true;
     }
 
     private static void encode(ByteBuffer pixels, long generation, long revision, UUID capturedCall) {
