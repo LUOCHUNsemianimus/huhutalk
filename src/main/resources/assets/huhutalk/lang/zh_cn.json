@@ -242,6 +242,8 @@
   "gui.huhutalk.gallery.delete": "删除",
   "gui.huhutalk.file_transfer.title": "传文件",
   "gui.huhutalk.file_transfer.backpack": "我的背包",
+  "gui.huhutalk.file_transfer.to_player": "发送给玩家",
+  "gui.huhutalk.player_chat.inventory_full": "背包已满",
   "gui.huhutalk.file_transfer.to_maid": "发送给女仆",
   "gui.huhutalk.file_transfer.pending": "%s个文件待发送",
   "gui.huhutalk.coming_soon": "🚧 敬请期待",

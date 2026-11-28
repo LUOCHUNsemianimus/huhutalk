@@ -293,6 +293,7 @@ public class MessageListPage extends PhonePage {
         var latest = PlayerConversationClient.latest(player.peer());
         String preview;
         if (latest == null) preview = PhoneText.tr("gui.huhutalk.messages.no_content");
+        else if (latest.item() != null) preview = PhoneText.tr("gui.huhutalk.chat.preview.file_pending");
         else if (latest.voice() != null) preview = PhoneText.tr("gui.huhutalk.player_chat.voice_message");
         else if (latest.image() != null) {
             preview = PhoneText.tr(latest.image().kind() == com.huhutalk.common.chat.PlayerImageMessage.Kind.STICKER

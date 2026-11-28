@@ -91,6 +91,7 @@ public class ChatPage implements PhoneCameraHost {
     private final String stableId;
     private final UUID playerId;
     private List<PlayerConversationClient.TimelineRow> playerRows = List.of();
+    private long playerItemAck;
     private final String maidName;
     private final List<ChatMessage> messages = new ArrayList<>();
     /**
@@ -359,12 +360,15 @@ public class ChatPage implements PhoneCameraHost {
         this.demoIsolated = false;
         this.voicePlayer = new PhoneVoicePlayer(this, ref -> PlayerVoiceMessageClient.read(this.playerId, UUID.fromString(ref.messageId())));
         java.util.Arrays.fill(transferQueue, -1);
+        playerItemAck = PlayerConversationClient.itemAck(playerId);
     }
 
     public boolean matchesMaid(String id) { return stableId != null && stableId.equals(id); }
     public boolean matchesPlayer(UUID id) { return playerId != null && playerId.equals(id); }
 
     private void refreshPlayerMessages() {
+        long ack = PlayerConversationClient.itemAck(playerId);
+        if (ack != playerItemAck) { transferClearAll(); playerItemAck = ack; }
         var imageState = PlayerConversationClient.imageState(playerId);
         if (imageSending && imageState != PlayerConversationClient.SendState.SENDING) {
             if (imageState == PlayerConversationClient.SendState.IDLE && java.util.Objects.equals(selectedImageKey, submittedImageKey)
@@ -404,11 +408,13 @@ public class ChatPage implements PhoneCameraHost {
                 var text = row.text();
                 var voice = row.voice();
                 var image = row.image();
-                UUID sender = text != null ? text.sender() : voice != null ? voice.sender() : image.sender();
-                long timestamp = text != null ? text.timestampMillis() : voice != null ? voice.timestampMillis() : image.createdAtMillis();
+                var item = row.item();
+                UUID sender = text != null ? text.sender() : voice != null ? voice.sender() : image != null ? image.sender() : item.sender();
+                long timestamp = text != null ? text.timestampMillis() : voice != null ? voice.timestampMillis() : image != null ? image.createdAtMillis() : item.timestampMillis();
                 long ticks = currentGameTime() - Math.max(0, (System.currentTimeMillis() - timestamp) / 50);
                 VoiceMessageRef ref = voice == null ? null : new VoiceMessageRef(voice.messageId().toString(), voice.contentHash(), voice.byteSize(), voice.durationMillis(), "player");
-                if (image != null) {
+                if (item != null) messages.add(new ChatMessage("", sender.equals(local), false, false, ticks, null, null, item.payload()));
+                else if (image != null) {
                     if (!image.caption().isBlank()) messages.add(new ChatMessage(image.caption(), sender.equals(local), false, false, ticks, null, null));
                     String imageKey = playerImageKeys.getOrDefault(image.messageId(), "player_loading_" + image.messageId());
                     String sticker = image.kind() == com.huhutalk.common.chat.PlayerImageMessage.Kind.STICKER ? imageKey : null;
@@ -1184,7 +1190,11 @@ public class ChatPage implements PhoneCameraHost {
     }
 
     /** 把某背包源槽位放入指定发送格。若该源已在队列或格子越界则不放入。 */
+    public boolean isPlayerTransfer() { return playerId != null; }
+    public boolean transferLocked() { return playerId != null && PlayerConversationClient.itemLocked(playerId); }
+
     public boolean transferSet(int cell, int srcSlot) {
+        if (transferLocked()) return false;
         if (cell < 0 || cell >= TRANSFER_CELLS) return false;
         if (transferSourceUsed(srcSlot)) return false;
         transferQueue[cell] = srcSlot;
@@ -1193,6 +1203,7 @@ public class ChatPage implements PhoneCameraHost {
 
     /** 把某背包源槽位放进队列的第一个空格。该源已在队列或队列满则失败。 */
     public boolean transferAdd(int srcSlot) {
+        if (transferLocked()) return false;
         if (transferSourceUsed(srcSlot)) return false;
         for (int i = 0; i < TRANSFER_CELLS; i++) {
             if (transferQueue[i] < 0) {
@@ -1205,6 +1216,7 @@ public class ChatPage implements PhoneCameraHost {
 
     /** 移除某发送格。 */
     public void transferRemove(int cell) {
+        if (transferLocked()) return;
         if (cell >= 0 && cell < TRANSFER_CELLS) {
             transferQueue[cell] = -1;
         }
@@ -1223,7 +1235,11 @@ public class ChatPage implements PhoneCameraHost {
     private void routeChatSend() {
         if (playerId != null) {
             saveDraft(currentInput);
-            if (selectedImageKey != null) {
+            if (hasPendingTransfers()) {
+                var slots = new java.util.ArrayList<Integer>();
+                for (int slot : transferQueue) if (slot >= 0) slots.add(slot);
+                PlayerConversationClient.sendItems(playerId, slots);
+            } else if (selectedImageKey != null) {
                 byte[] bytes = selectedImageBytes != null ? selectedImageBytes : PhotoLibrary.readBytes(selectedImageKey);
                 byte[] scaled = PhotoLibrary.downscalePng(bytes, 512);
                 submittedImageKey = selectedImageKey; submittedImageBytes = selectedImageBytes;
@@ -2551,7 +2567,7 @@ public class ChatPage implements PhoneCameraHost {
     private static final int EXTRA_TOOL_AUDIO_CALL = 2;
     private static final int EXTRA_TOOL_VIDEO_CALL = 3;
     private static final int[] MAID_EXTRA_TOOLS = {0, 1, 2, 3};
-    private static final int[] PLAYER_EXTRA_TOOLS = {EXTRA_TOOL_AUDIO_CALL, EXTRA_TOOL_VIDEO_CALL};
+    private static final int[] PLAYER_EXTRA_TOOLS = {EXTRA_TOOL_FILE_TRANSFER, EXTRA_TOOL_AUDIO_CALL, EXTRA_TOOL_VIDEO_CALL};
 
     private int[] visibleExtraTools() {
         return playerId == null ? MAID_EXTRA_TOOLS : PLAYER_EXTRA_TOOLS;
@@ -2696,7 +2712,9 @@ public class ChatPage implements PhoneCameraHost {
      */
     private void openExtraTool(int index) {
         if (playerId != null) {
-            if (index == EXTRA_TOOL_AUDIO_CALL || index == EXTRA_TOOL_VIDEO_CALL) {
+            if (index == EXTRA_TOOL_FILE_TRANSFER) {
+                PhoneOverlay.pushPage(new FileTransferPage(this)); bottomPanelOpen = false; extPanelIcon = -1;
+            } else if (index == EXTRA_TOOL_AUDIO_CALL || index == EXTRA_TOOL_VIDEO_CALL) {
                 bottomPanelOpen = false;
                 extPanelIcon = -1;
                 openPlayerCall(index == EXTRA_TOOL_VIDEO_CALL ? PlayerCallState.Kind.VIDEO : PlayerCallState.Kind.VOICE);
@@ -4047,7 +4065,8 @@ public class ChatPage implements PhoneCameraHost {
         if (transferId == null || transferId.isEmpty()) {
             return;
         }
-        PacketDistributor.sendToServer(new C2SClaimTransferPacket(stableId, transferId));
+        if (playerId != null) PlayerConversationClient.claimItem(playerId, UUID.fromString(transferId));
+        else PacketDistributor.sendToServer(new C2SClaimTransferPacket(stableId, transferId));
     }
 
     /**

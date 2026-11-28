@@ -242,6 +242,8 @@
   "gui.huhutalk.gallery.delete": "Delete",
   "gui.huhutalk.file_transfer.title": "Send Files",
   "gui.huhutalk.file_transfer.backpack": "My Backpack",
+  "gui.huhutalk.file_transfer.to_player": "Send to Player",
+  "gui.huhutalk.player_chat.inventory_full": "Inventory full",
   "gui.huhutalk.file_transfer.to_maid": "Send to Maid",
   "gui.huhutalk.file_transfer.pending": "Pending files: %s",
   "gui.huhutalk.coming_soon": "🚧 Coming Soon",

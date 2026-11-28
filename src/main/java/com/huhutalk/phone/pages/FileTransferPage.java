@@ -264,7 +264,7 @@ public class FileTransferPage extends PhonePage {
 
         // 底部横栏：发送给女仆 + 右侧计数
         drawHeaderBar(g, originX, originY + queueBarTop(), w,
-                PhoneText.tr("gui.huhutalk.file_transfer.to_maid"),
+                PhoneText.tr(owner.isPlayerTransfer() ? "gui.huhutalk.file_transfer.to_player" : "gui.huhutalk.file_transfer.to_maid"),
                 PhoneText.tr("gui.huhutalk.file_transfer.pending", owner.transferCount()), 0.75f);
 
         queueGrid.setViewport(0, queueGridTop(), w, 2 * cell() + gap());
