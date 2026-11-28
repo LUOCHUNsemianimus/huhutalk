@@ -19,6 +19,8 @@ import java.nio.file.Path;
 import java.util.*;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.item.ItemStack;
 import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.ModList;
@@ -38,6 +40,7 @@ public final class NoMaidPlayerChatUiAcceptanceDriver {
     private static int phase;
     private static boolean finished, contactOk, chatOk, peerOk, bobSent, notificationOk;
     private static boolean entered, held, exited, disappeared;
+    private static boolean bobHandsCleared, bobCloseRequested, bobReady, unreadObserved, aliceReadyLogged;
     private static String role;
     private static String pickerState = "";
     private static UUID self, peer;
@@ -66,7 +69,8 @@ public final class NoMaidPlayerChatUiAcceptanceDriver {
         Minecraft mc = Minecraft.getInstance();
         if (started == 0) started = System.nanoTime();
         try {
-            require(System.nanoTime() - started < 180_000_000_000L, "timeout phase=" + phase + " page=" + page());
+            require(System.nanoTime() - started < 180_000_000_000L, "timeout role=" + role + " phase=" + phase + " page=" + page()
+                + " visible=" + PhoneOverlay.isVisible() + " bobReady=" + bobReady + " unreadWait=" + unreadObserved);
             if (role == null) {
                 role = System.getProperty("huhutalk.playerChatSmokeRole");
                 require("Alice".equals(role) || "Bob".equals(role), "invalid role=" + role);
@@ -128,6 +132,8 @@ public final class NoMaidPlayerChatUiAcceptanceDriver {
                 require(peer.equals(field(p, "peer")), "chat peer mismatch");
                 click(10, contentTop() + (int) field(p, "inputTop") + 4, "chat input"); type(mc, ALICE); next();
             } else if (phase == 9 && PhoneOverlay.getCurrentPage() instanceof PlayerChatPage p && ready()) {
+                if (notificationProfile() && !Files.exists(readinessSignal())) return;
+                if (notificationProfile() && !aliceReadyLogged) { trace.add("Bob closed-phone readiness signal received"); aliceReadyLogged = true; }
                 click((int) field(p, "sendX") + 1, contentTop() + (int) field(p, "sendY") + 1, "send"); next();
             } else if (phase == 10 && PhoneOverlay.getCurrentPage() instanceof PlayerChatPage p && ready()) {
                 List<?> rows = (List<?>) field(p, "rows");
@@ -149,13 +155,41 @@ public final class NoMaidPlayerChatUiAcceptanceDriver {
             trace.add("failure phase=" + phase + " page=" + page() + " " + e); finish(mc, e.toString());
         }
     }
-    private static void bob(Minecraft mc) throws ReflectiveOperationException {
+    private static void bob(Minecraft mc) throws Exception {
+        if (notificationProfile() && !bobReady) {
+            if (!bobHandsCleared) {
+                mc.player.setItemInHand(InteractionHand.MAIN_HAND, ItemStack.EMPTY);
+                mc.player.setItemInHand(InteractionHand.OFF_HAND, ItemStack.EMPTY);
+                bobHandsCleared = true; frameAt = frames;
+                trace.add("Bob cleared held items; waiting for holder state");
+                return;
+            }
+            if (!bobCloseRequested) {
+                if (frames <= frameAt) return;
+                if (PhoneOverlay.isVisible()) {
+                    KeyMapping.click(ClientModEvents.TOGGLE_PHONE.getKey());
+                    trace.add("Bob requested phone close");
+                } else trace.add("Bob phone already closed after clearing hands");
+                bobCloseRequested = true; frameAt = frames;
+                return;
+            }
+            if (PhoneOverlay.isVisible() || !ready()) return;
+            Files.createDirectories(readinessSignal().getParent());
+            Files.writeString(readinessSignal(), "closed\n");
+            bobReady = true; trace.add("Bob phone invisible and animation idle; readiness signal written");
+        }
         var messages = PlayerConversationClient.messages(peer);
         boolean received = messages.stream().anyMatch(m -> m.sender().equals(peer) && m.text().equals(ALICE));
         if (notificationProfile() && received && !bobSent) {
             if (phase == 0) {
                 require(!PhoneOverlay.isVisible(), "Bob phone should be closed on receipt");
-                require(NotificationManager.getPlayerUnread(peer) == 1, "Bob expected one unread on receipt");
+                int unread = NotificationManager.getPlayerUnread(peer);
+                require(unread <= 1, "Bob expected one unread on receipt, got " + unread);
+                if (unread == 0) {
+                    if (!unreadObserved) { trace.add("message received; waiting for unread=1"); unreadObserved = true; }
+                    return;
+                }
+                require(unread == 1, "Bob expected one unread on receipt");
                 if (!disappeared) return;
                 trace.add("received with phone closed unread=1; bubble entered, held, exited and disappeared");
                 KeyMapping.click(ClientModEvents.TOGGLE_PHONE.getKey()); next(); return;
@@ -191,6 +225,7 @@ public final class NoMaidPlayerChatUiAcceptanceDriver {
         }
     }
     private static boolean notificationProfile() { return NOTIFICATION_PROFILE.equals(System.getProperty("huhutalk.playerChatSmokeProfile")); }
+    private static Path readinessSignal() { return Path.of(System.getProperty("huhutalk.playerChatSmokeOutput")).getParent().resolve("bob-phone-ready.signal"); }
     private static boolean enabled() { return PROFILE.equals(System.getProperty("huhutalk.playerChatSmokeProfile")) || notificationProfile(); }
     private static Object staticField(Class<?> type, String name) throws ReflectiveOperationException {
         Field f = type.getDeclaredField(name); f.setAccessible(true); return f.get(null);
