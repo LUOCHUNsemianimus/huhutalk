@@ -41,6 +41,11 @@ public final class PlayerTextMessageClient {
     public static List<S2CPlayerConversationListPacket> drainConversationEvents() {
         var result = List.copyOf(listEvents); listEvents.clear(); return result;
     }
+    static void cancelHistory(UUID id, UUID peer) {
+        Pending request = pending.get(id);
+        if (request != null && request.kind() == S2CPlayerTextPacket.Kind.HISTORY && request.peer().equals(peer)) pending.remove(id);
+    }
+    static void cancelDiscovery(UUID id) { listPending.remove(id); }
     public static void onConnectionReset() { pending.clear(); messages.clear(); events.clear(); listPending.clear(); listEvents.clear(); }
     private static boolean available(CustomPacketPayload.Type<?> type) {
         var connection = Minecraft.getInstance().getConnection();

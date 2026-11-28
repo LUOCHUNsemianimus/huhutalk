@@ -652,5 +652,11 @@
   "message.huhutalk.voice_call.recognition_failed": "语音识别失败，请再说一次。",
   "message.huhutalk.voice_call.recognition_timeout": "识别超时，请再说一次。",
   "message.huhutalk.voice_call.recognition_empty": "没有识别到语音，请再说一次。",
-  "fml.menu.mods.info.description.huhutalk": "狐狐Talk（huhutalk）是一款车万女仆（Touhou Little Maid）的附属模组。\n\n它为女仆补充了无法远程聊天的空缺，提供了专属于手机 UI 的聊天方式、新的消息接收路径、以及隐私模式的开关。\n你可以通过手机随时与女仆保持联系，还支持用自然语言指挥女仆前往指定坐标、驻留或回到身边（move to / come / stay）。\n\n本模组由罗春使用 AI 工作流协助开发。感谢下载与体验！"
+  "fml.menu.mods.info.description.huhutalk": "狐狐Talk（huhutalk）是一款车万女仆（Touhou Little Maid）的附属模组。\n\n它为女仆补充了无法远程聊天的空缺，提供了专属于手机 UI 的聊天方式、新的消息接收路径、以及隐私模式的开关。\n你可以通过手机随时与女仆保持联系，还支持用自然语言指挥女仆前往指定坐标、驻留或回到身边（move to / come / stay）。\n\n本模组由罗春使用 AI 工作流协助开发。感谢下载与体验！",
+  "gui.huhutalk.player_chat.placeholder": "输入消息",
+  "gui.huhutalk.player_chat.send": "发送",
+  "gui.huhutalk.player_chat.sending": "发送中…",
+  "gui.huhutalk.player_chat.send_failed": "发送失败，点击发送重试。",
+  "gui.huhutalk.player_chat.send_timeout": "发送超时，点击发送重试。",
+  "gui.huhutalk.player_chat.history_failed": "无法加载历史消息。"
 }

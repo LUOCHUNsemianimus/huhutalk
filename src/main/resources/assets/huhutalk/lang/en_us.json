@@ -652,5 +652,11 @@
   "message.huhutalk.voice_call.recognition_failed": "Speech recognition failed. Please say that again.",
   "message.huhutalk.voice_call.recognition_timeout": "Recognition timed out. Please say that again.",
   "message.huhutalk.voice_call.recognition_empty": "No speech was recognized. Please say that again.",
-  "fml.menu.mods.info.description.huhutalk": "Huhutalk is an add-on mod for Touhou Little Maid.\n\nIt fills the gap that maids could not chat remotely, adding a phone-UI-exclusive chat style, a new message reception path, and a privacy-mode toggle.\nYou can stay in touch with your maid anytime through the phone, and can use natural language to order her to a specific coordinate, stay put, or come back to you (move to / come / stay).\n\nThis mod was developed by Luochun with the help of an AI workflow. Thanks for downloading and playing!"
+  "fml.menu.mods.info.description.huhutalk": "Huhutalk is an add-on mod for Touhou Little Maid.\n\nIt fills the gap that maids could not chat remotely, adding a phone-UI-exclusive chat style, a new message reception path, and a privacy-mode toggle.\nYou can stay in touch with your maid anytime through the phone, and can use natural language to order her to a specific coordinate, stay put, or come back to you (move to / come / stay).\n\nThis mod was developed by Luochun with the help of an AI workflow. Thanks for downloading and playing!",
+  "gui.huhutalk.player_chat.placeholder": "Type a message",
+  "gui.huhutalk.player_chat.send": "Send",
+  "gui.huhutalk.player_chat.sending": "Sending…",
+  "gui.huhutalk.player_chat.send_failed": "Send failed. Tap Send to retry.",
+  "gui.huhutalk.player_chat.send_timeout": "Send timed out. Tap Send to retry.",
+  "gui.huhutalk.player_chat.history_failed": "Could not load history."
 }

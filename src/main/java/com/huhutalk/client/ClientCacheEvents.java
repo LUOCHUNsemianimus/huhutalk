@@ -44,6 +44,7 @@ public class ClientCacheEvents {
         MaidStatusCache.clear();
         // 档案读取按连接代次隔离：登录即作废旧世界/旧连接的迟到响应。
         com.huhutalk.client.chat.PlayerTextMessageClient.onConnectionReset();
+        com.huhutalk.client.chat.PlayerConversationClient.reset();
         com.huhutalk.client.contact.PlayerContactClient.onConnectionReset();
         ArchiveHistoryClient.onConnectionReset();
         ArchiveAssetClient.onConnectionReset();
@@ -102,6 +103,7 @@ public class ClientCacheEvents {
     @SubscribeEvent
     public static void onClientTick(ClientTickEvent.Post event) {
         WaypointSync.tickSync();
+        com.huhutalk.client.chat.PlayerConversationClient.tick();
         // 逐条打字显示按真实时间推进。⚠ 这里【不能】再判 `getCurrentPage() instanceof ChatPage`：
         // 玩家在等回复时切到别的页面（或收起手机），推进就会停 —— 短句不落屏、"正在输入…"不解除、
         // C2SPhoneTypingDonePacket 迟迟不发，服务端只能等 30s 兜底关窗（女仆一直举着手机），
@@ -126,6 +128,7 @@ public class ClientCacheEvents {
         ChatHistoryStorage.saveCurrentWorld();
         // 登出后旧连接的档案响应不得再落到任何页面。
         com.huhutalk.client.chat.PlayerTextMessageClient.onConnectionReset();
+        com.huhutalk.client.chat.PlayerConversationClient.reset();
         com.huhutalk.client.contact.PlayerContactClient.onConnectionReset();
         ArchiveHistoryClient.onConnectionReset();
         ArchiveAssetClient.onConnectionReset();
