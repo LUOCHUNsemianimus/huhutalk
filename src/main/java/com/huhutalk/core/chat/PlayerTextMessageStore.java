@@ -98,7 +98,7 @@ public final class PlayerTextMessageStore {
             Path temp = Files.createTempFile(root, ".player-voice-", ".tmp");
             try {
                 Files.write(temp, bytes);
-                Files.move(temp, audioPath);
+                Files.move(temp, audioPath, StandardCopyOption.ATOMIC_MOVE);
             } finally { Files.deleteIfExists(temp); }
         }
         entries.add(new Entry(requestId, null, message));
