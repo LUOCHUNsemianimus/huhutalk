@@ -1,6 +1,9 @@
 package com.huhutalk.api.phone.ui;
 
+import java.util.UUID;
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
+import net.minecraft.client.resources.DefaultPlayerSkin;
 import net.minecraft.resources.ResourceLocation;
 
 /**
@@ -43,6 +46,16 @@ import net.minecraft.resources.ResourceLocation;
 public final class PhoneImages {
 
     private PhoneImages() {
+    }
+
+    /** Draw the front of the player's skin with its outer head layer. */
+    public static void drawPlayerHead(GuiGraphics graphics, UUID playerId, int x, int y, int size) {
+        var connection = Minecraft.getInstance().getConnection();
+        var info = connection == null ? null : connection.getPlayerInfo(playerId);
+        ResourceLocation skin = info == null
+                ? DefaultPlayerSkin.get(playerId).texture() : info.getSkin().texture();
+        drawRegion(graphics, skin, x, y, size, size, 8, 8, 8, 8, 64, 64);
+        drawRegion(graphics, skin, x, y, size, size, 40, 8, 8, 8, 64, 64);
     }
 
     /**

@@ -2386,12 +2386,7 @@ public class ChatPage implements PhoneCameraHost {
         Minecraft mc = Minecraft.getInstance();
         if (playerId != null) {
             UUID id = isPlayer && mc.player != null ? mc.player.getUUID() : playerId;
-            var info = mc.getConnection() == null ? null : mc.getConnection().getPlayerInfo(id);
-            if (info != null) {
-                ResourceLocation skin = info.getSkin().texture();
-                g.blit(skin, x, y, AVATAR, AVATAR, 8.0f, 8.0f, 8, 8, 64, 64);
-                g.blit(skin, x, y, AVATAR, AVATAR, 40.0f, 8.0f, 8, 8, 64, 64);
-            } else g.fill(x, y, x + AVATAR, y + AVATAR, 0xFFB0BEC5);
+            PhoneImages.drawPlayerHead(g, id, x, y, AVATAR);
             return;
         }
         if (isPlayer) {

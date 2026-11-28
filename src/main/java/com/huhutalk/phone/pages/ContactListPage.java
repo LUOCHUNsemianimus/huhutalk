@@ -9,7 +9,6 @@ import com.huhutalk.client.contact.PlayerContactClient;
 import com.huhutalk.common.contact.PlayerContactProtocol.Entry;
 import com.huhutalk.common.contact.PlayerContactProtocol.Kind;
 import com.huhutalk.common.contact.PlayerContactProtocol.Status;
-import net.minecraft.client.resources.DefaultPlayerSkin;
 import java.util.UUID;
 import com.huhutalk.client.MaidGroupHelper;
 import com.huhutalk.client.MaidListCache;
@@ -494,11 +493,7 @@ public class ContactListPage extends PhonePage {
 
     private void renderPlayerItem(GuiGraphics g, int x, int y, int w, Entry player) {
         int avatar = avatarSize(), ax = x + PhoneText.px(10), ay = y + (itemH() - avatar) / 2;
-        var connection = Minecraft.getInstance().getConnection();
-        var info = connection == null ? null : connection.getPlayerInfo(player.id());
-        ResourceLocation skin = info == null ? DefaultPlayerSkin.get(player.id()).texture() : info.getSkin().texture();
-        PhoneImages.drawRegion(g, skin, ax, ay, avatar, avatar, 8, 8, 8, 8, 64, 64);
-        PhoneImages.drawRegion(g, skin, ax, ay, avatar, avatar, 40, 8, 8, 8, 64, 64);
+        PhoneImages.drawPlayerHead(g, player.id(), ax, ay, avatar);
         int nameX = ax + avatar + PhoneText.px(8), deleteWidth = PhoneText.px(55);
         float scale = PhoneText.scale(NAME_SCALE);
         PhoneText.draw(g, font(), PhoneText.truncate(font(), player.name(), Math.max(0, w - (nameX - x) - deleteWidth), scale), nameX, y + (itemH() - PhoneText.height(font(), scale)) / 2f, TEXT_COLOR, scale);

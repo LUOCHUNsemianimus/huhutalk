@@ -286,14 +286,7 @@ public class MessageListPage extends PhonePage {
         int avatar = avatarSize(font), top = y + (itemH() - avatar) / 2;
         int avatarX = x + PhoneText.px(6), textX = avatarX + avatar + PhoneText.px(6);
         int textW = Math.max(1, w - avatar - PhoneText.px(14));
-        var connection = Minecraft.getInstance().getConnection();
-        var info = connection == null ? null : connection.getPlayerInfo(player.peer());
-        if (info == null) g.fill(avatarX, top, avatarX + avatar, top + avatar, AVATAR_PLACEHOLDER);
-        else {
-            var skin = info.getSkin().texture();
-            PhoneImages.drawRegion(g, skin, avatarX, top, avatar, avatar, 8, 8, 8, 8, 64, 64);
-            PhoneImages.drawRegion(g, skin, avatarX, top, avatar, avatar, 40, 8, 8, 8, 64, 64);
-        }
+        PhoneImages.drawPlayerHead(g, player.peer(), avatarX, top, avatar);
         renderUnread(g, font, avatarX, top, avatar, NotificationManager.getPlayerUnread(player.peer()));
         int nameH = PhoneText.height(font, PhoneText.scale(NAME_SCALE));
         PhoneText.drawLeftIn(g, font, playerName(player), textX, top, textW, nameH, 0, colors().textPrimary(), PhoneText.scale(NAME_SCALE));

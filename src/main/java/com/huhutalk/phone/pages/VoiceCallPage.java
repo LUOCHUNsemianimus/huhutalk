@@ -255,12 +255,9 @@ public final class VoiceCallPage extends PhonePage {
                               VoiceCallClient.Snapshot snapshot, int originX, int originY, float s) {
         int x = originX + L.avatarX;
         int y = originY + scrollY(L.avatarY);
-        var connection = Minecraft.getInstance().getConnection();
-        var info = playerId == null || connection == null ? null : connection.getPlayerInfo(playerId);
         ResourceLocation texture = playerId == null ? avatarTexture() : null;
-        if (info != null) {
-            PhoneImages.drawRegion(g, info.getSkin().texture(), x, y, L.avatarSize, L.avatarSize, 8, 8, 8, 8, 64, 64);
-            PhoneImages.drawRegion(g, info.getSkin().texture(), x, y, L.avatarSize, L.avatarSize, 40, 8, 8, 8, 64, 64);
+        if (playerId != null) {
+            PhoneImages.drawPlayerHead(g, playerId, x, y, L.avatarSize);
         } else if (texture != null && avatarDims != null) {
             g.blit(texture, x, y, L.avatarSize, L.avatarSize, 0.0f, 0.0f,
                     avatarDims[0], avatarDims[1], avatarDims[0], avatarDims[1]);
