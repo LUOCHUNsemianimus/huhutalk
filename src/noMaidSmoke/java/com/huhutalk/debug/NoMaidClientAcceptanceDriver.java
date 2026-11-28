@@ -105,6 +105,13 @@ public final class NoMaidClientAcceptanceDriver {
                 phase = 4;
             } else if (phase == 5 || phase == 6) {
                 exerciseDrawer(mc, phase == 6);
+            } else if (phase == 7 && idle() && frames > frameBaseline) {
+                if (!(PhoneOverlay.getCurrentPage() instanceof MainPage) || !PhoneOverlay.isFloatingScreen())
+                    throw new IllegalStateException("floating desktop missing after Talk return");
+                drawerEvidence.put("desktopAfterTalkReturn", observations());
+                record("settings-drawer-floating", true, "", drawerEvidence);
+                KeyMapping.click(ClientModEvents.TOGGLE_PHONE.getKey());
+                phase = 3;
             }
         } catch (Throwable error) {
             failPending("client tick error: " + error);
@@ -233,12 +240,18 @@ public final class NoMaidClientAcceptanceDriver {
             if (PhoneOverlay.getCurrentPage() != originalPage) throw new IllegalStateException("original page missing after return render");
             drawerEvidence.put("returnedPage", observations());
             drawerEvidence.put("returnInput", "drawer top-bar back");
-            record(held ? "settings-drawer-held" : "settings-drawer-floating", true, "", drawerEvidence);
             drawerStep = 0;
-            if (held) finish(mc);
+            if (held) {
+                record("settings-drawer-held", true, "", drawerEvidence);
+                finish(mc);
+            }
             else {
-                KeyMapping.click(ClientModEvents.TOGGLE_PHONE.getKey());
-                phase = 3;
+                double x = 1;
+                double y = PhoneOverlay.getStatusBarHeight() + topBar(originalPage) / 2.0;
+                drawerEvidence.put("desktopReturnInput", List.of(x, y, "right click"));
+                click(x, y, GLFW.GLFW_MOUSE_BUTTON_RIGHT);
+                frameBaseline = frames;
+                phase = 7;
             }
         }
     }
