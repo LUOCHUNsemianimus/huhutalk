@@ -63,6 +63,9 @@ public class ClientModEvents {
     public static final KeyMapping PHONE_CAMERA_FACING = new KeyMapping(
             "key.huhutalk.camera_facing", GLFW.GLFW_KEY_V, "key.category.huhutalk");
 
+    public static final KeyMapping PHONE_CAMERA_ORIENTATION = new KeyMapping(
+            "key.huhutalk.camera_orientation", GLFW.GLFW_KEY_B, "key.category.huhutalk");
+
     /** 正在按住 H 说话的聊天页（用于松手时停止录音） */
     private static ChatPage quickVoicePage = null;
 
@@ -73,6 +76,7 @@ public class ClientModEvents {
         event.register(PHONE_CLICK);
         event.register(PHONE_BACK);
         event.register(PHONE_CAMERA_FACING);
+        event.register(PHONE_CAMERA_ORIENTATION);
     }
 
     /**
@@ -200,6 +204,9 @@ public class ClientModEvents {
         while (PHONE_CAMERA_FACING.consumeClick()) {
             PhoneOverlay.toggleCameraFacing();
         }
+        while (PHONE_CAMERA_ORIENTATION.consumeClick()) {
+            PhoneOverlay.toggleCameraOrientation();
+        }
         // 掏出即渲染：主手开始举着 Pro 手机的那一刻自动打开手机 UI
         PhoneOverlay.onHolderTick();
         // 相机模式长按侧键 4 = 存相册（需在按住期间逐 tick 检查是否到达阈值）
@@ -260,6 +267,7 @@ public class ClientModEvents {
                 && PhoneOverlay.isModelScreen();
         SelfieCameraTarget.setActive(selfie);
         if (selfie) {
+            SelfieCameraTarget.setOrientation(PhoneOverlay.selfieOrientation());
             SelfieCameraTarget.update(event.getPartialTick());
             // 自拍靶刚更新（或至少这一帧有有效画面）：标脏模型屏，
             // 让稍后 PhoneScreenTarget.update 把最新一帧镜像预览复制进手机屏纹理。

@@ -176,6 +176,11 @@ public interface PhoneCameraHost extends IPhonePage {
      * <p>
      * <b>默认 {@code false}</b>：既有相机页没有切换概念，按 V 键不做任何事。
      */
+    /** Optional front-camera framing; older hosts retain portrait behavior. */
+    default PhotoOrientation cameraOrientation() { return PhotoOrientation.PORTRAIT; }
+    default boolean supportsCameraOrientation() { return false; }
+    default void cameraToggleOrientation() {}
+
     default boolean supportsCameraFacingSwitch() {
         return false;
     }

@@ -123,6 +123,18 @@ public final class SelfieCameraTarget {
     /** 竖屏 aspect（= 2:3），投影矩阵与预览都用它 */
     private static final float ASPECT = (float) IMAGE_WIDTH / (float) IMAGE_HEIGHT;
 
+    private static com.huhutalk.api.phone.camera.PhotoOrientation orientation = com.huhutalk.api.phone.camera.PhotoOrientation.PORTRAIT;
+    private static float renderAspect = ASPECT;
+
+    public static void setOrientation(com.huhutalk.api.phone.camera.PhotoOrientation value) {
+        if (orientation != value) {
+            orientation = value;
+            failPending();
+            hasRendered = false;
+            lastRenderAt = 0L;
+        }
+    }
+
     /** 自拍固定 FOV（度） */
     private static final double SELFIE_FOV = 70.0D;
     /** 女仆视频日常广角：约 88° 竖向自然透视，只用于视频通话支路。 */
@@ -354,7 +366,7 @@ public final class SelfieCameraTarget {
         lastRenderAt = now;
 
         try {
-            ensureTarget(mc);
+            ensureTarget(mc, orientation.width, orientation.height);
         } catch (Exception e) {
             failed = true;
             failPending();
@@ -443,7 +455,7 @@ public final class SelfieCameraTarget {
             destroyTargets();
         }
         try {
-            ensureTarget(mc);
+            ensureTarget(mc, IMAGE_WIDTH, IMAGE_HEIGHT);
         } catch (Exception e) {
             LOGGER.warn("[HuhuTalk/Selfie] 女仆自拍离屏靶创建失败", e);
             return null;
@@ -474,7 +486,7 @@ public final class SelfieCameraTarget {
     static boolean renderVideoFrame(TextureTarget output, Entity subject, DeltaTracker deltaTracker,
                                     String metricsSegment, boolean playerPreview, String feedName) {
         Minecraft mc = Minecraft.getInstance();
-        configureShaderCrop(mc);
+        configureShaderCrop(mc, IMAGE_WIDTH, IMAGE_HEIGHT);
         // 女仆自拍快照传 feedName=null：不是视频 Feed，完全跳过 video 诊断窗口与逐路记账。
         final boolean metrics = VideoCallMetrics.isEnabled() && feedName != null;
         // 只在诊断开启时读取本帧真实分支；关闭时不构造标签、不留额外状态。
@@ -561,12 +573,13 @@ public final class SelfieCameraTarget {
         float rectAspect = (float) w / (float) h;
         int drawW;
         int drawH;
-        if (rectAspect > ASPECT) {
+        float previewAspect = fbo == null ? ASPECT : (float) fbo.width / fbo.height;
+        if (rectAspect > previewAspect) {
             drawH = h;
-            drawW = Math.max(1, Math.round(h * ASPECT));
+            drawW = Math.max(1, Math.round(h * previewAspect));
         } else {
             drawW = w;
-            drawH = Math.max(1, Math.round(w / ASPECT));
+            drawH = Math.max(1, Math.round(w / previewAspect));
         }
         renderPreview(graphics, x + (w - drawW) / 2, y + (h - drawH) / 2, drawW, drawH);
     }
@@ -639,11 +652,15 @@ public final class SelfieCameraTarget {
      * 窗口像素少于输出靶（宽 &lt; {@link #IMAGE_WIDTH} 或高 &lt; {@link #IMAGE_HEIGHT}）时
      * 不做裁切放大，回退既有 400x600 独立渲染路径以保证画质。
      */
-    private static void ensureTarget(Minecraft mc) {
+    private static void ensureTarget(Minecraft mc, int width, int height) {
         if (fbo == null) {
-            TextureTarget target = new TextureTarget(IMAGE_WIDTH, IMAGE_HEIGHT, true, Minecraft.ON_OSX);
+            TextureTarget target = new TextureTarget(width, height, true, Minecraft.ON_OSX);
             target.setClearColor(0.0F, 0.0F, 0.0F, 0.0F);
             fbo = target;
+        }
+        if (fbo.width != width || fbo.height != height) {
+            fbo.resize(width, height, Minecraft.ON_OSX);
+            hasRendered = false;
         }
         if (textureLocation == null) {
             ResourceLocation path = ResourceLocation.fromNamespaceAndPath("huhutalk", "selfie_camera_dynamic");
@@ -651,15 +668,16 @@ public final class SelfieCameraTarget {
             textureLocation = path;
         }
 
-        configureShaderCrop(mc);
+        configureShaderCrop(mc, width, height);
     }
 
-    private static void configureShaderCrop(Minecraft mc) {
+    private static void configureShaderCrop(Minecraft mc, int width, int height) {
+        renderAspect = (float) width / height;
         final RenderTarget main = mc.getMainRenderTarget();
         // 极小窗口保画质回退：宽或高低于照片像素数时不走裁切放大，仍用 400x600 独立渲染；
         // 这不是全场景性能保证。先做便宜的尺寸判断，再查询 Iris API。
         final boolean enoughPixels = main != null
-                && main.width >= IMAGE_WIDTH && main.height >= IMAGE_HEIGHT;
+                && main.width >= width && main.height >= height;
         final boolean irisActive = enoughPixels && IrisShaderCompat.isShaderPackInUse();
         if (!irisActive) {
             shaderPathActive = false;
@@ -670,7 +688,7 @@ public final class SelfieCameraTarget {
             return;
         }
 
-        updateShaderCrop(main.width, main.height);
+        updateShaderCrop(main.width, main.height, width, height);
         shaderPathActive = true;
         videoRenderPath = "iris/crop";
     }
@@ -681,17 +699,17 @@ public final class SelfieCameraTarget {
      * 宽屏保留全高、横向取约 2:3；窄屏保留全宽、纵向取约 2:3。宽高取整后仍近似 2:3，
      * 由 {@code glBlitFramebuffer} 的 LINEAR 缩放补齐到 400x600。
      */
-    private static void updateShaderCrop(int fullWidth, int fullHeight) {
+    private static void updateShaderCrop(int fullWidth, int fullHeight, int width, int height) {
         final int cropWidth;
         final int cropHeight;
-        if ((long) fullWidth * IMAGE_HEIGHT >= (long) fullHeight * IMAGE_WIDTH) {
+        if ((long) fullWidth * height >= (long) fullHeight * width) {
             // 宽屏 / 等比：cropH = fullH，cropW ≈ fullH * 2/3
             cropHeight = fullHeight;
-            cropWidth = Math.min(fullWidth, Math.max(1, Math.round((float) fullHeight * ASPECT)));
+            cropWidth = Math.min(fullWidth, Math.max(1, Math.round((float) fullHeight * renderAspect)));
         } else {
             // 窄屏：cropW = fullW，cropH ≈ fullW / (2/3)
             cropWidth = fullWidth;
-            cropHeight = Math.min(fullHeight, Math.max(1, Math.round((float) fullWidth / ASPECT)));
+            cropHeight = Math.min(fullHeight, Math.max(1, Math.round((float) fullWidth / renderAspect)));
         }
         shaderCropWidth = cropWidth;
         shaderCropHeight = cropHeight;
@@ -741,7 +759,7 @@ public final class SelfieCameraTarget {
             }
         }
         Matrix4f matrix = new Matrix4f().perspective(
-                (float) Math.toRadians(fovDegrees), ASPECT, nearPlane, depthFar);
+                (float) Math.toRadians(fovDegrees), renderAspect, nearPlane, depthFar);
         if (shaderPathActive) {
             matrix.m00(matrix.m00() * shaderProjectionScaleX);
             matrix.m11(matrix.m11() * shaderProjectionScaleY);

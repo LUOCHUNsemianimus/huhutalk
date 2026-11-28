@@ -81,6 +81,7 @@ public class PhoneCameraPage implements PhoneCameraHost {
 
     /** 当前是否使用前摄（自拍）。默认 false = 后摄。 */
     private boolean frontCamera = false;
+    private com.huhutalk.api.phone.camera.PhotoOrientation orientation = com.huhutalk.api.phone.camera.PhotoOrientation.PORTRAIT;
     /** 前摄抓图请求是否在途（防重复按快门）。 */
     private boolean selfieShotPending = false;
     /** 前摄抓图请求序号：切后摄 / 离开页面 / 重新按下都会自增，旧回调据此作废。 */
@@ -122,6 +123,22 @@ public class PhoneCameraPage implements PhoneCameraHost {
     }
 
     /** 切换前摄/后摄；切换作废任何在途的前摄抓图。 */
+    @Override
+    public boolean supportsCameraOrientation() { return true; }
+
+    @Override
+    public com.huhutalk.api.phone.camera.PhotoOrientation cameraOrientation() { return orientation; }
+
+    @Override
+    public void cameraToggleOrientation() {
+        if (!isSelfieMode()) return;
+        orientation = orientation.toggle();
+        selfieRequestSeq++;
+        selfieShotPending = false;
+        SelfieCameraTarget.setOrientation(orientation);
+        PhoneOverlay.requestRedraw();
+    }
+
     @Override
     public void cameraToggleFacing() {
         frontCamera = !frontCamera;
@@ -234,6 +251,7 @@ public class PhoneCameraPage implements PhoneCameraHost {
         if (selfieShotPending) {
             return;
         }
+        SelfieCameraTarget.setOrientation(orientation);
         selfieShotPending = true;
         long request = ++selfieRequestSeq;
         SelfieCameraTarget.requestCapture(png -> {
@@ -390,6 +408,7 @@ public class PhoneCameraPage implements PhoneCameraHost {
         // 简短状态 + 切换键名，单行自适应：极窄 GUI 下缩小，不换行、不溢出、不撞中央快门
         String label = PhoneText.tr(frontCamera ? "gui.huhutalk.camera.front" : "gui.huhutalk.camera.back",
                 facingKeyHint());
+        if (frontCamera) label += "  " + PhoneText.tr(orientation == com.huhutalk.api.phone.camera.PhotoOrientation.PORTRAIT ? "gui.huhutalk.camera.portrait" : "gui.huhutalk.camera.landscape", ClientModEvents.PHONE_CAMERA_ORIENTATION.getTranslatedKeyMessage().getString());
         float ts = Math.min(PhoneText.scale(0.8f),
                 (tw - PhoneText.px(6)) / Math.max(1f, (float) font.width(label)));
         ts = Math.max(0.20f, ts);

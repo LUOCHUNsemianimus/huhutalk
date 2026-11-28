@@ -155,6 +155,7 @@ public class ChatPage implements PhoneCameraHost {
      * 于是"重拍"回到自拍取景时仍是前摄，而"退出相机"会把它重置回后摄。
      */
     private boolean frontCamera = false;
+    private com.huhutalk.api.phone.camera.PhotoOrientation orientation = com.huhutalk.api.phone.camera.PhotoOrientation.PORTRAIT;
     /** 相机已拍下的 PNG 字节（null=还没拍） */
     private byte[] cameraShot = null;
     /**
@@ -394,6 +395,8 @@ public class ChatPage implements PhoneCameraHost {
 
     @Override
     public void onClose() {
+        selfieRequestSeq++;
+        selfieShotPending = false;
         voicePlayer.reset();
         // 只取消本页仍在按住录音的会话；已松手的识别/上传继续，不依赖本页继续存在。
         if (voiceActive) {
@@ -506,6 +509,22 @@ public class ChatPage implements PhoneCameraHost {
      * 切换前/后摄。<b>只在取景中可切</b>：确认页是"这张照片的处置"页面，不该换镜头；
      * 切换会作废任何在途的前摄抓图请求（避免旧照片在切换后才落屏）。
      */
+    @Override
+    public boolean supportsCameraOrientation() { return true; }
+
+    @Override
+    public com.huhutalk.api.phone.camera.PhotoOrientation cameraOrientation() { return orientation; }
+
+    @Override
+    public void cameraToggleOrientation() {
+        if (!isSelfieMode()) return;
+        orientation = orientation.toggle();
+        selfieRequestSeq++;
+        selfieShotPending = false;
+        SelfieCameraTarget.setOrientation(orientation);
+        PhoneOverlay.requestRedraw();
+    }
+
     @Override
     public void cameraToggleFacing() {
         if (!cameraActive || cameraShot != null) {
@@ -2596,6 +2615,7 @@ public class ChatPage implements PhoneCameraHost {
         }
         voicePlayer.reset();
         cameraActive = true;
+        orientation = com.huhutalk.api.phone.camera.PhotoOrientation.PORTRAIT;
         cameraShot = null;
         frontCamera = false;
         selfieShotPending = false;
@@ -2933,6 +2953,7 @@ public class ChatPage implements PhoneCameraHost {
         // 简短状态 + 切换键名，单行自适应：极窄 GUI 下按宽度缩小，不换行、不溢出、更不撞中央快门
         String label = PhoneText.tr(frontCamera ? "gui.huhutalk.camera.front" : "gui.huhutalk.camera.back",
                 cameraFacingKeyHint());
+        if (frontCamera) label += "  " + PhoneText.tr(orientation == com.huhutalk.api.phone.camera.PhotoOrientation.PORTRAIT ? "gui.huhutalk.camera.portrait" : "gui.huhutalk.camera.landscape", ClientModEvents.PHONE_CAMERA_ORIENTATION.getTranslatedKeyMessage().getString());
         float ts = Math.min(PhoneText.scale(0.8f),
                 (tw - PhoneText.px(6)) / Math.max(1f, (float) font.width(label)));
         ts = Math.max(0.20f, ts);
@@ -3123,6 +3144,7 @@ public class ChatPage implements PhoneCameraHost {
         if (selfieShotPending) {
             return;
         }
+        SelfieCameraTarget.setOrientation(orientation);
         selfieShotPending = true;
         long request = ++selfieRequestSeq;
         SelfieCameraTarget.requestCapture(png -> {
