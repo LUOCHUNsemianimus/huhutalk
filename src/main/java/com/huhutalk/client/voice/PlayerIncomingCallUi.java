@@ -4,6 +4,7 @@ import com.huhutalk.common.voice.PlayerCallState;
 import com.huhutalk.phone.PlayerIncomingCallScreen;
 import com.huhutalk.phone.PhoneOverlay;
 import com.huhutalk.phone.pages.PlayerCallPage;
+import com.huhutalk.phone.pages.VoiceCallPage;
 import java.util.UUID;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.resources.sounds.SimpleSoundInstance;
@@ -34,7 +35,9 @@ public final class PlayerIncomingCallUi {
                     var info = mc.getConnection().getPlayerInfo(state.caller().uuid());
                     if (info != null) name = info.getProfile().getName();
                     screen.closeForStateChange();
-                    PhoneOverlay.openIncomingCallPage(new PlayerCallPage(state.caller().uuid(), name, state.kind()));
+                    PhoneOverlay.openIncomingCallPage(state.kind() == PlayerCallState.Kind.VOICE
+                            ? new VoiceCallPage(state.caller().uuid(), name)
+                            : new PlayerCallPage(state.caller().uuid(), name, state.kind()));
                 } else screen.closeForStateChange();
             }
             return;

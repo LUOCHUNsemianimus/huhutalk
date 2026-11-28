@@ -1,6 +1,14 @@
 package com.huhutalk.phone.pages;
 
 import com.huhutalk.api.phone.ui.PhonePage;
+import com.huhutalk.api.phone.ui.PhoneImages;
+import com.huhutalk.client.voice.PlayerCallClient;
+import com.huhutalk.client.voice.PlayerCallMediaClient;
+import com.huhutalk.common.voice.PlayerCallState;
+import com.huhutalk.network.C2SPlayerCallPacket;
+import net.minecraft.client.Minecraft;
+import java.util.Locale;
+import java.util.UUID;
 import com.huhutalk.api.phone.ui.PhoneShapes;
 import com.huhutalk.api.phone.ui.PhoneText;
 import com.huhutalk.client.MaidAvatarManager;
@@ -34,6 +42,7 @@ public final class VoiceCallPage extends PhonePage {
     private static final int AVATAR = 46;
     private static final int BTN_H = 24;
 
+    private final UUID playerId;
     private final String stableId;
     private final String maidName;
 
@@ -61,8 +70,16 @@ public final class VoiceCallPage extends PhonePage {
     }
 
     public VoiceCallPage(String stableId, String maidName) {
+        this.playerId = null;
         this.stableId = stableId == null ? "" : stableId;
         this.maidName = maidName == null ? "" : maidName;
+    }
+
+    /** Player voice entry for the shared chat page; opening does not initiate a call. */
+    public VoiceCallPage(UUID playerId, String displayName) {
+        this.playerId = java.util.Objects.requireNonNull(playerId);
+        this.stableId = "";
+        this.maidName = displayName == null ? "" : displayName;
     }
 
     @Override
@@ -109,7 +126,7 @@ public final class VoiceCallPage extends PhonePage {
         L.statusH = PhoneText.px(34);
         y += L.statusH + PhoneText.px(4);
         L.roundHintY = y;
-        y += lineH + GAP;
+        if (playerId == null) y += lineH + GAP;
 
         List<Action> actions = actions(snapshot);
         int count = actions.size();
@@ -120,11 +137,15 @@ public final class VoiceCallPage extends PhonePage {
                     y, btnW, PhoneText.px(BTN_H)));
         }
         y += PhoneText.px(BTN_H) + GAP;
-        if (!isOtherCall(snapshot)) {
+        if (playerId == null && !isOtherCall(snapshot)) {
             L.buttons.add(new Button(Action.VIDEO, PhoneText.px(OUTER), y, innerW, PhoneText.px(BTN_H)));
             y += PhoneText.px(BTN_H) + GAP;
         }
 
+        if (playerId != null) {
+            L.contentH = Math.max(0, y - PhoneText.px(6) + PhoneText.px(4));
+            return L;
+        }
         L.transcriptTitleY = y;
         y += lineH + PhoneText.px(3);
         L.transcriptTop = y;
@@ -146,6 +167,24 @@ public final class VoiceCallPage extends PhonePage {
     }
 
     private List<Action> actions(VoiceCallClient.Snapshot snapshot) {
+        if (playerId != null) {
+            var pending = PlayerCallClient.pending();
+            PlayerCallState state = playerState();
+            if (pending != null && pending.operation() == C2SPlayerCallPacket.Operation.DIAL
+                    && playerId.equals(pending.subject())) return List.of(Action.HANGUP);
+            if (pending != null) return List.of();
+            if (state != null && state.phase() == PlayerCallState.Phase.CONNECTED)
+                return List.of(Action.HANGUP, PlayerCallMediaClient.isMuted() ? Action.UNMUTE : Action.MUTE);
+            if (state != null && state.phase() == PlayerCallState.Phase.RINGING) {
+                var self = Minecraft.getInstance().player;
+                return self != null && state.caller().uuid().equals(self.getUUID())
+                        ? List.of(Action.HANGUP) : List.of();
+            }
+            PlayerCallState current = PlayerCallClient.snapshot();
+            if (current != null && current.phase() != PlayerCallState.Phase.ENDED) return List.of();
+            return List.of(state != null || PlayerCallClient.timedOut() || PlayerCallClient.lastCode() != null
+                    ? Action.REDIAL : Action.DIAL);
+        }
         if (!snapshot.active()) {
             return List.of(snapshot.errorKey() == null ? Action.DIAL : Action.REDIAL);
         }
@@ -158,7 +197,7 @@ public final class VoiceCallPage extends PhonePage {
 
     /** 当前通话是否属于本页女仆；不同女仆时只显示忙与返回入口。 */
     private boolean isOtherCall(VoiceCallClient.Snapshot snapshot) {
-        return snapshot.active() && !stableId.equals(snapshot.maidId());
+        return playerId == null && snapshot.active() && !stableId.equals(snapshot.maidId());
     }
 
     // ==================== 渲染 ====================
@@ -176,11 +215,13 @@ public final class VoiceCallPage extends PhonePage {
 
         renderHeader(g, font, c, L, snapshot, originX, originY, s);
         renderStatus(g, font, c, L, snapshot, originX, originY, s);
-        String roundHint = PhoneText.truncate(font, PhoneText.tr("gui.huhutalk.call.round_hint"),
-                Math.max(1, width() - PhoneText.px(OUTER) * 2), s);
-        PhoneText.draw(g, font, roundHint,
-                originX + PhoneText.px(OUTER), originY + scrollY(L.roundHintY),
-                c.textMuted(), s);
+        if (playerId == null) {
+            String roundHint = PhoneText.truncate(font, PhoneText.tr("gui.huhutalk.call.round_hint"),
+                    Math.max(1, width() - PhoneText.px(OUTER) * 2), s);
+            PhoneText.draw(g, font, roundHint,
+                    originX + PhoneText.px(OUTER), originY + scrollY(L.roundHintY),
+                    c.textMuted(), s);
+        }
 
         for (Button button : L.buttons) {
             int x = originX + button.x();
@@ -198,13 +239,15 @@ public final class VoiceCallPage extends PhonePage {
                     y + (button.h() - lineH) / 2f + 1, 0xFFFFFFFF, s);
         }
 
-        PhoneText.draw(g, font, PhoneText.tr("gui.huhutalk.call.transcripts.title"),
-                originX + PhoneText.px(OUTER), originY + scrollY(L.transcriptTitleY), c.textMuted(), s);
-        int listY = originY + scrollY(L.transcriptTop);
-        for (String line : L.transcriptLines) {
-            PhoneText.draw(g, font, line, originX + PhoneText.px(OUTER) + PhoneText.px(6),
-                    listY, c.textSecondary(), s);
-            listY += lineH + PhoneText.px(2);
+        if (playerId == null) {
+            PhoneText.draw(g, font, PhoneText.tr("gui.huhutalk.call.transcripts.title"),
+                    originX + PhoneText.px(OUTER), originY + scrollY(L.transcriptTitleY), c.textMuted(), s);
+            int listY = originY + scrollY(L.transcriptTop);
+            for (String line : L.transcriptLines) {
+                PhoneText.draw(g, font, line, originX + PhoneText.px(OUTER) + PhoneText.px(6),
+                        listY, c.textSecondary(), s);
+                listY += lineH + PhoneText.px(2);
+            }
         }
     }
 
@@ -212,8 +255,13 @@ public final class VoiceCallPage extends PhonePage {
                               VoiceCallClient.Snapshot snapshot, int originX, int originY, float s) {
         int x = originX + L.avatarX;
         int y = originY + scrollY(L.avatarY);
-        ResourceLocation texture = avatarTexture();
-        if (texture != null && avatarDims != null) {
+        var connection = Minecraft.getInstance().getConnection();
+        var info = playerId == null || connection == null ? null : connection.getPlayerInfo(playerId);
+        ResourceLocation texture = playerId == null ? avatarTexture() : null;
+        if (info != null) {
+            PhoneImages.drawRegion(g, info.getSkin().texture(), x, y, L.avatarSize, L.avatarSize, 8, 8, 8, 8, 64, 64);
+            PhoneImages.drawRegion(g, info.getSkin().texture(), x, y, L.avatarSize, L.avatarSize, 40, 8, 8, 8, 64, 64);
+        } else if (texture != null && avatarDims != null) {
             g.blit(texture, x, y, L.avatarSize, L.avatarSize, 0.0f, 0.0f,
                     avatarDims[0], avatarDims[1], avatarDims[0], avatarDims[1]);
         } else {
@@ -223,7 +271,7 @@ public final class VoiceCallPage extends PhonePage {
         String name = PhoneText.truncate(font, displayNameFor(snapshot), nameMaxW, s);
         PhoneText.draw(g, font, name, originX + L.nameX, originY + scrollY(L.nameY),
                 c.textPrimary(), s);
-        PhoneText.draw(g, font, PhoneText.tr("gui.huhutalk.call.subtitle"),
+        PhoneText.draw(g, font, PhoneText.tr(playerId == null ? "gui.huhutalk.call.subtitle" : "gui.huhutalk.player_call.voice"),
                 originX + L.nameX, originY + scrollY(L.stateY), c.textSecondary(), s);
     }
 
@@ -238,12 +286,13 @@ public final class VoiceCallPage extends PhonePage {
         int maxW = Math.max(1, w - PhoneText.px(16));
         PhoneText.draw(g, font, PhoneText.truncate(font, state, maxW, s),
                 x + PhoneText.px(8), y + PhoneText.px(5), c.textPrimary(), s);
-        String timer = snapshot.active() && snapshot.elapsedMillis() > 0L
+        String timer = playerId == null && snapshot.active() && snapshot.elapsedMillis() > 0L
                 ? PhoneText.tr("gui.huhutalk.call.elapsed", formatElapsed(snapshot.elapsedMillis()))
                 : "";
         PhoneText.draw(g, font, timer, x + PhoneText.px(8),
                 y + PhoneText.px(5) + lineH + PhoneText.px(2), c.textSecondary(), s);
-        if (snapshot.active() && snapshot.muted()) {
+        if (playerId == null && snapshot.active() && snapshot.muted() || playerId != null && playerState() != null
+                && playerState().phase() == PlayerCallState.Phase.CONNECTED && PlayerCallMediaClient.isMuted()) {
             String muted = PhoneText.tr("gui.huhutalk.call.mic_muted");
             PhoneText.draw(g, font, muted, x + w - PhoneText.px(8) - PhoneText.width(font, muted, s),
                     y + PhoneText.px(5) + lineH + PhoneText.px(2), 0xFFE05252, s);
@@ -251,6 +300,7 @@ public final class VoiceCallPage extends PhonePage {
     }
 
     private String stateText(VoiceCallClient.Snapshot snapshot) {
+        if (playerId != null) return playerStatus();
         if (isOtherCall(snapshot)) {
             String name = friendlyName(snapshot.displayName(), snapshot.maidId());
             return PhoneText.tr("gui.huhutalk.call.busy_other", name);
@@ -299,6 +349,21 @@ public final class VoiceCallPage extends PhonePage {
             if (!hit(b.x(), b.y(), b.w(), b.h(), localX, logical)) {
                 continue;
             }
+            if (playerId != null) {
+                switch (b.action()) {
+                    case DIAL, REDIAL -> PlayerCallClient.dial(playerId, PlayerCallState.Kind.VOICE);
+                    case HANGUP -> {
+                        PlayerCallState state = playerState();
+                        if (state != null && state.phase() == PlayerCallState.Phase.CONNECTED) PlayerCallClient.hangup();
+                        else PlayerCallClient.cancel();
+                    }
+                    case MUTE -> PlayerCallMediaClient.setMuted(true);
+                    case UNMUTE -> PlayerCallMediaClient.setMuted(false);
+                    default -> { }
+                }
+                PhoneOverlay.requestRedraw();
+                return true;
+            }
             switch (b.action()) {
                 case DIAL, REDIAL -> VoiceCallClient.dial(stableId, maidName);
                 case HANGUP -> VoiceCallClient.hangup();
@@ -322,10 +387,32 @@ public final class VoiceCallPage extends PhonePage {
      * 空名或等于 stableId 时回退本地化通用名，任何显示路径都不落回 UUID。
      */
     private String displayNameFor(VoiceCallClient.Snapshot snapshot) {
-        if (snapshot.active() && stableId.equals(snapshot.maidId())) {
+        if (playerId == null && snapshot.active() && stableId.equals(snapshot.maidId())) {
             return friendlyName(snapshot.displayName(), snapshot.maidId());
         }
         return friendlyName(maidName, stableId);
+    }
+
+    private PlayerCallState playerState() {
+        PlayerCallState state = PlayerCallClient.snapshot();
+        return state != null && state.kind() == PlayerCallState.Kind.VOICE
+                && (state.caller().uuid().equals(playerId) || state.recipient().uuid().equals(playerId))
+                ? state : null;
+    }
+
+    private String playerStatus() {
+        var pending = PlayerCallClient.pending();
+        PlayerCallState state = playerState();
+        String key;
+        if (pending != null) key = pending.operation() == C2SPlayerCallPacket.Operation.DIAL ? "dialing" : "pending";
+        else if (PlayerCallClient.timedOut()) key = "timeout";
+        else if (PlayerCallClient.lastCode() != null && PlayerCallClient.lastCode() != com.huhutalk.core.voice.PlayerCallSessions.Code.OK)
+            key = "error." + PlayerCallClient.lastCode().name().toLowerCase(Locale.ROOT);
+        else if (state == null) key = PlayerCallClient.available() ? "unavailable" : "unsupported";
+        else if (state.phase() == PlayerCallState.Phase.RINGING) key = "ringing";
+        else if (state.phase() == PlayerCallState.Phase.CONNECTED) key = "connected";
+        else key = state.endReason().name().toLowerCase(Locale.ROOT);
+        return PhoneText.tr("gui.huhutalk.player_call." + key);
     }
 
     private static String friendlyName(String name, String stableId) {
