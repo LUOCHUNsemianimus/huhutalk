@@ -5,6 +5,10 @@ import com.huhutalk.common.voice.PlayerVoiceMessageProtocol;
 import com.huhutalk.common.voice.PlayerVoiceMessageProtocol.ErrorCode;
 import com.huhutalk.common.voice.PlayerVoiceMessageProtocol.UploadStage;
 import com.huhutalk.common.voice.VoiceProtocol;
+import com.huhutalk.common.voice.VoiceChunkAssembler;
+import com.huhutalk.common.voice.VoiceMessageRef;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeoutException;
 import com.huhutalk.common.voice.VoiceUploadProtocol;
 import com.huhutalk.network.C2SPlayerVoiceMessagePacket;
 import com.huhutalk.network.S2CPlayerVoiceMessagePacket;
@@ -24,6 +28,74 @@ public final class PlayerVoiceMessageClient {
     private static final List<UploadResult> results = new ArrayList<>();
     private static final List<NewVoice> events = new ArrayList<>();
     private static Upload active;
+    private static final Map<UUID, HistoryRequest> histories = new HashMap<>();
+    private static Download download;
+    public record HistoryResult(long nextCursor, int inserted, boolean end) {}
+    private static final class HistoryRequest {
+        final UUID request = UUID.randomUUID(), peer, owner;
+        final Object connection; final long cursor, deadline = System.nanoTime() + TIMEOUT;
+        final int limit; final CompletableFuture<HistoryResult> future = new CompletableFuture<>();
+        HistoryRequest(UUID peer, UUID owner, Object connection, long cursor, int limit) {
+            this.peer = peer; this.owner = owner; this.connection = connection; this.cursor = cursor; this.limit = limit;
+        }
+    }
+    private static final class Download {
+        final UUID request = UUID.randomUUID(), peer, owner;
+        final Object connection; final PlayerVoiceMessage message; final VoiceMessageRef ref;
+        final VoiceChunkAssembler assembler; final CompletableFuture<byte[]> future = new CompletableFuture<>();
+        final long deadline = System.nanoTime() + TIMEOUT;
+        Download(UUID peer, UUID owner, Object connection, PlayerVoiceMessage message) {
+            this.peer = peer; this.owner = owner; this.connection = connection; this.message = message;
+            ref = new VoiceMessageRef(message.messageId().toString(), message.contentHash(), message.byteSize(), message.durationMillis(), "player");
+            assembler = new VoiceChunkAssembler(ref);
+        }
+    }
+    private static boolean current(Object connection, UUID owner) {
+        var mc = Minecraft.getInstance();
+        return mc.getConnection() == connection && mc.player != null && mc.player.getUUID().equals(owner);
+    }
+    private static boolean available(UUID peer) {
+        var mc = Minecraft.getInstance(); var connection = mc.getConnection();
+        return peer != null && mc.player != null && !peer.equals(mc.player.getUUID()) && connection != null
+                && NetworkRegistry.hasChannel(connection, C2SPlayerVoiceMessagePacket.TYPE.id())
+                && NetworkRegistry.hasChannel(connection, S2CPlayerVoiceMessagePacket.TYPE.id());
+    }
+    /** Client-thread API. Cursor is the previous raw page cursor, not the displayed count. */
+    public static CompletableFuture<HistoryResult> history(UUID peer, long cursor, int limit) {
+        if (!available(peer) || cursor < 0 || limit < 1 || limit > PlayerVoiceMessageProtocol.MAX_HISTORY || histories.size() >= 4 || histories.containsKey(peer))
+            return CompletableFuture.failedFuture(new IllegalStateException("History request unavailable"));
+        var mc = Minecraft.getInstance();
+        var h = new HistoryRequest(peer, mc.player.getUUID(), mc.getConnection(), cursor, limit);
+        histories.put(peer, h);
+        h.future.whenComplete((v, e) -> { if (h.future.isCancelled()) mc.execute(() -> histories.remove(peer, h)); });
+        try { PacketDistributor.sendToServer(new C2SPlayerVoiceMessagePacket(h.request, peer, new C2SPlayerVoiceMessagePacket.History(cursor, limit))); }
+        catch (RuntimeException e) { histories.remove(peer, h); h.future.completeExceptionally(e); }
+        return h.future;
+    }
+    /** One bounded read at a time; cancel the future or call cancelPeer on leaving the page. */
+    public static CompletableFuture<byte[]> read(UUID peer, UUID messageId) {
+        var cached = messages.get(peer);
+        var message = cached == null ? null : cached.get(messageId);
+        if (!available(peer) || message == null || download != null)
+            return CompletableFuture.failedFuture(new IllegalStateException("Voice read unavailable"));
+        var mc = Minecraft.getInstance(); var d = new Download(peer, mc.player.getUUID(), mc.getConnection(), message);
+        download = d;
+        d.future.whenComplete((v, e) -> { if (d.future.isCancelled()) mc.execute(() -> { if (download == d) download = null; }); });
+        try { PacketDistributor.sendToServer(new C2SPlayerVoiceMessagePacket(d.request, peer, new C2SPlayerVoiceMessagePacket.Read(messageId))); }
+        catch (RuntimeException e) { if (download == d) download = null; d.future.completeExceptionally(e); }
+        return d.future;
+    }
+    /** Cancel pending page and audio work when leaving a conversation. */
+    public static void cancelPeer(UUID peer) {
+        var h = histories.remove(peer); if (h != null) h.future.cancel(false);
+        var d = download; if (d != null && d.peer.equals(peer)) { download = null; d.future.cancel(false); }
+    }
+    private static boolean participant(PlayerVoiceMessage m, UUID owner, UUID peer) {
+        return m.sender().equals(owner) || m.sender().equals(peer);
+    }
+    private static void failDownload(Download d, Throwable error) {
+        if (download == d) { download = null; d.future.completeExceptionally(error); }
+    }
     private PlayerVoiceMessageClient() {}
     private static final class Upload {
         final UUID request, peer, owner; final Object connection; final byte[] wav; final String hash;
@@ -59,6 +131,19 @@ public final class PlayerVoiceMessageClient {
     }
     public static void tick() {
         Upload u = active;
+        for (var h : List.copyOf(histories.values())) {
+            if (h.future.isDone()) histories.remove(h.peer, h);
+            else if (!current(h.connection, h.owner) || System.nanoTime() >= h.deadline) {
+                histories.remove(h.peer, h);
+                h.future.completeExceptionally(new TimeoutException("History disconnected or timed out"));
+            }
+        }
+        var d = download;
+        if (d != null) {
+            if (d.future.isDone()) download = null;
+            else if (!current(d.connection, d.owner) || System.nanoTime() >= d.deadline)
+                failDownload(d, new TimeoutException("Voice read disconnected or timed out"));
+        }
         if (u == null) return;
         if (!current(u)) finish(u, Status.DISCONNECTED, null, null);
         else if (System.nanoTime() >= u.deadline) {
@@ -68,6 +153,10 @@ public final class PlayerVoiceMessageClient {
     }
     public static void onConnectionReset() {
         Upload u = active;
+        var pendingHistories = List.copyOf(histories.values());
+        histories.clear();
+        for (var h : pendingHistories) h.future.completeExceptionally(new IllegalStateException("Disconnected"));
+        var d = download; if (d != null) failDownload(d, new IllegalStateException("Disconnected"));
         messages.clear(); events.clear(); results.clear();
         if (u != null) finish(u, Status.DISCONNECTED, null, null);
     }
@@ -82,6 +171,45 @@ public final class PlayerVoiceMessageClient {
         if (packet.peer().equals(owner)) return;
         if (packet.result() instanceof S2CPlayerVoiceMessagePacket.Delivery delivery) {
             if (delivery.message().sender().equals(packet.peer())) add(packet.peer(), delivery.message());
+            return;
+        }
+        var h = histories.get(packet.peer());
+        if (h != null && h.request.equals(packet.requestId()) && current(h.connection, h.owner) && !h.future.isDone()) {
+            if (packet.result() instanceof S2CPlayerVoiceMessagePacket.Error error) {
+                histories.remove(h.peer, h); h.future.completeExceptionally(new IllegalStateException("History: " + error.code()));
+            } else if (packet.result() instanceof S2CPlayerVoiceMessagePacket.HistoryPage page) {
+                var rows = page.messages();
+                boolean valid = rows.size() <= h.limit;
+                var pageIds = new HashMap<UUID, PlayerVoiceMessage>();
+                for (var m : rows) {
+                    var previous = pageIds.putIfAbsent(m.messageId(), m);
+                    if (previous != null && !previous.equals(m)) valid = false;
+                    var known = messages.get(h.peer);
+                    if (m.sequence() <= h.cursor || !participant(m, h.owner, h.peer)
+                            || (known != null && known.containsKey(m.messageId()) && !known.get(m.messageId()).equals(m))) valid = false;
+                }
+                histories.remove(h.peer, h);
+                if (!valid) h.future.completeExceptionally(new IllegalArgumentException("Invalid history metadata"));
+                else {
+                    int before = messages.getOrDefault(h.peer, new LinkedHashMap<>()).size();
+                    for (var m : rows) add(h.peer, m);
+                    int inserted = messages.getOrDefault(h.peer, new LinkedHashMap<>()).size() - before;
+                    h.future.complete(new HistoryResult(rows.isEmpty() ? h.cursor : rows.get(rows.size() - 1).sequence(), inserted, rows.isEmpty()));
+                }
+            }
+            return;
+        }
+        var d = download;
+        if (d != null && d.request.equals(packet.requestId()) && d.peer.equals(packet.peer()) && current(d.connection, d.owner) && !d.future.isDone()) {
+            if (packet.result() instanceof S2CPlayerVoiceMessagePacket.Error error) failDownload(d, new IllegalStateException("Voice read: " + error.code()));
+            else if (packet.result() instanceof S2CPlayerVoiceMessagePacket.PlaybackChunk chunk) {
+                if (!d.message.equals(chunk.message())) { failDownload(d, new IllegalArgumentException("Voice metadata mismatch")); return; }
+                try {
+                    if (d.assembler.accept(chunk.index(), chunk.count(), d.ref, chunk.data()) == VoiceChunkAssembler.Result.COMPLETE) {
+                        download = null; d.future.complete(d.assembler.audio());
+                    }
+                } catch (IllegalArgumentException e) { failDownload(d, e); }
+            }
             return;
         }
         Upload u = active;
