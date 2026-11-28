@@ -1,6 +1,9 @@
 package com.huhutalk.client.render;
 
 import com.huhutalk.init.HuhuTalkItems;
+import com.huhutalk.client.voice.PlayerCallClient;
+import com.huhutalk.common.voice.PlayerCallState;
+import com.huhutalk.integration.maid.client.MaidCallClientHooks;
 import com.huhutalk.mixin.ItemInHandRendererAccessor;
 import com.huhutalk.phone.PhoneOverlay;
 import com.mojang.blaze3d.vertex.PoseStack;
@@ -269,11 +272,17 @@ public final class ProPhoneHandRenderer {
         referencePose.last().pose().set(poseStack.last().pose());
 
         boolean camera = PhoneOverlay.isCameraMode();
+        PlayerCallState call = PlayerCallClient.snapshot();
+        boolean videoHold = !camera && ((call != null
+                && call.phase() == PlayerCallState.Phase.CONNECTED
+                && call.kind() == PlayerCallState.Kind.VIDEO)
+                || MaidCallClientHooks.isConnectedVideoPage());
         // 前摄取景：右手单手持机（屏朝玩家）。模型右臂在自拍 pass 里由核心摆好，
         // 这里只管第一人称"自己手里那台"的持握，不复用原版 ItemRenderer（那会让屏幕熄灭）。
         boolean selfie = PhoneOverlay.isSelfieMode();
         // 「常规地图式双手持握」：非相机态本就如此；前摄的确认页也走它，把手机放下看照片。
-        boolean mapPose = !camera || PhoneOverlay.cameraUseDefaultHoldPose();
+        boolean mapPose = !videoHold && (!camera || PhoneOverlay.cameraUseDefaultHoldPose());
+        boolean raisedPose = !mapPose;
 
         float f = Mth.sqrt(swingProgress);
         float f1 = -0.2F * Mth.sin(swingProgress * (float) Math.PI);
@@ -286,10 +295,10 @@ public final class ProPhoneHandRenderer {
         //
         // ⚠ 相机模式的 tilt 用**另一个参考俯仰**（见 CAM_TILT_REF_PITCH）：
         // 取 +90 时，正常俯仰范围内 tilt 恒为 0 = 手机始终垂直于视线，先天就没有"随俯仰打转"。
-        float tilt = (camera && !mapPose)
+        float tilt = raisedPose
                 ? calculateMapTilt(pitch + CAM_TILT_REF_PITCH)
                 : calculateMapTilt(pitch);
-        if (camera && !mapPose) {
+        if (raisedPose) {
             poseStack.translate(CAM_OFFSET_X, CAM_OFFSET_Y, CAM_OFFSET_Z);
             referencePose.translate(CAM_OFFSET_X, CAM_OFFSET_Y, CAM_OFFSET_Z);
         } else {
@@ -314,7 +323,7 @@ public final class ProPhoneHandRenderer {
         float f4 = Mth.sin(f * (float) Math.PI);
         poseStack.mulPose(Axis.XP.rotationDegrees(f4 * 20.0F));
 
-        if (camera && !mapPose) {
+        if (raisedPose) {
             applyCameraPose(poseStack, tilt);
             applyCameraPose(referencePose, tilt);
             camDiag(player.getXRot(), pitch, tilt);
@@ -322,7 +331,7 @@ public final class ProPhoneHandRenderer {
 
         // 相机取景姿态需要完整对齐；地图姿态从 30° 到 40° 平滑启用，
         // 40° 及更深全部生效，30° 及更浅保持原放平姿态，避免阈值突跳。
-        float alignWeight = (camera && !mapPose)
+        float alignWeight = raisedPose
                 ? 1.0F
                 : Mth.clamp((pitch - 30.0F) / 10.0F, 0.0F, 1.0F);
         renderPhoneBody(mc, player, poseStack, referencePose, buffer, packedLight, stack, alignWeight);

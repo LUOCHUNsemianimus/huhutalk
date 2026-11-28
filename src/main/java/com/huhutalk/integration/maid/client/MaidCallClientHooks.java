@@ -2,6 +2,9 @@ package com.huhutalk.integration.maid.client;
 
 import com.huhutalk.client.voice.VoiceCallClient;
 import com.huhutalk.integration.maid.MaidModPresence;
+import com.huhutalk.common.voice.VoiceCallClientState;
+import com.huhutalk.phone.PhoneOverlay;
+import com.huhutalk.phone.pages.VideoCallPage;
 
 public final class MaidCallClientHooks {
     private MaidCallClientHooks() {
@@ -17,5 +20,12 @@ public final class MaidCallClientHooks {
         if (MaidModPresence.isLoaded()) {
             VoiceCallClient.tick();
         }
+    }
+
+    public static boolean isConnectedVideoPage() {
+        return MaidModPresence.isLoaded()
+                && PhoneOverlay.getCurrentPage() instanceof VideoCallPage page
+                && VoiceCallClient.status() == VoiceCallClientState.Status.ACTIVE
+                && page.hasActiveVideo();
     }
 }
