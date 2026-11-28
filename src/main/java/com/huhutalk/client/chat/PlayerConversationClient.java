@@ -1,6 +1,8 @@
 package com.huhutalk.client.chat;
 
 import com.huhutalk.common.chat.PlayerTextMessage;
+import com.huhutalk.common.chat.PlayerImageMessage;
+import net.minecraft.client.Minecraft;
 import com.huhutalk.client.NotificationManager;
 import com.huhutalk.common.chat.PlayerVoiceMessage;
 import com.huhutalk.client.voice.PlayerVoiceMessageClient;
@@ -18,7 +20,7 @@ import java.util.function.Consumer;
 public final class PlayerConversationClient {
     public record Conversation(UUID peer, String name, PlayerTextMessage latest) {}
     /** Exactly one message is non-null; sequence is shared by both message types. */
-    public record TimelineRow(long sequence, PlayerTextMessage text, PlayerVoiceMessage voice) {}
+    public record TimelineRow(long sequence, PlayerTextMessage text, PlayerVoiceMessage voice, PlayerImageMessage image) {}
     public enum SendState { IDLE, SENDING, FAILED }
     private static final class State {
         String name = "", draft = "", error = "", historyError = "";
@@ -29,6 +31,8 @@ public final class PlayerConversationClient {
         boolean more = true;
         long voiceCursor;
         boolean voiceMore = true, voicePending;
+        long imageCursor; boolean imageMore = true, imagePending;
+        UUID imageRequest; byte[] imageBytes; String imageCaption; long imageGeneration; SendState imageState = SendState.IDLE;
         SendState sendState = SendState.IDLE;
     }
     private record Send(String text, long generation, long sentAt) {}
@@ -37,6 +41,8 @@ public final class PlayerConversationClient {
     private static final List<Consumer<PlayerVoiceMessageClient.NewVoice>> voiceListeners = new ArrayList<>();
     private static final LinkedHashSet<UUID> voiceQueue = new LinkedHashSet<>();
     private static long voiceNext;
+    private static final LinkedHashSet<UUID> imageQueue = new LinkedHashSet<>();
+    private static long imageNext;
     public enum VoiceState { IDLE, RECORDING, PROCESSING, SENDING, FAILED }
     private static final PlayerVoiceRecorder recorder = new PlayerVoiceRecorder();
     private static VoiceState voiceState = VoiceState.IDLE;
@@ -75,7 +81,7 @@ public final class PlayerConversationClient {
     private static final long TIMEOUT = 10000;
     private PlayerConversationClient() {}
     private static State state(UUID peer) { return states.computeIfAbsent(peer, k -> new State()); }
-    public static void open(UUID peer, String name) { active = peer; NotificationManager.clearPlayerUnread(peer); State s = state(peer); if (name != null && !name.isEmpty()) s.name = name; requestHistory(peer, s); queueVoice(peer, s); }
+    public static void open(UUID peer, String name) { active = peer; NotificationManager.clearPlayerUnread(peer); State s = state(peer); if (name != null && !name.isEmpty()) s.name = name; requestHistory(peer, s); queueVoice(peer, s); queueImage(peer, s); }
     public static void close(UUID peer) { if (peer.equals(active)) active = null; if (peer.equals(voicePeer) && voiceState == VoiceState.RECORDING) cancelVoice(peer); }
     public static UUID activePeer() {
         return com.huhutalk.phone.PhoneOverlay.isVisible()
@@ -91,8 +97,9 @@ public final class PlayerConversationClient {
     public static List<PlayerVoiceMessage> voiceMessages(UUID peer) { return PlayerVoiceMessageClient.messages(peer); }
     public static List<TimelineRow> timeline(UUID peer) {
         List<TimelineRow> rows = new ArrayList<>();
-        for (var m : messages(peer)) rows.add(new TimelineRow(m.sequence(), m, null));
-        for (var m : voiceMessages(peer)) rows.add(new TimelineRow(m.sequence(), null, m));
+        for (var m : messages(peer)) rows.add(new TimelineRow(m.sequence(), m, null, null));
+        for (var m : voiceMessages(peer)) rows.add(new TimelineRow(m.sequence(), null, m, null));
+        for (var m : PlayerImageMessageClient.messages(peer)) rows.add(new TimelineRow(m.sequence(), null, null, m));
         rows.sort(Comparator.comparingLong(TimelineRow::sequence));
         return List.copyOf(rows);
     }
@@ -112,6 +119,38 @@ public final class PlayerConversationClient {
             s.voiceCursor = page.nextCursor(); s.voiceMore = !page.end();
             queueVoice(peer, s);
         });
+    }
+    private static void queueImage(UUID peer, State s) {
+        if (s.imageMore && !s.imagePending) imageQueue.add(peer);
+    }
+    private static void pumpImage() {
+        long now = System.nanoTime();
+        if (imageQueue.isEmpty() || now < imageNext || states.values().stream().anyMatch(s -> s.imagePending)) return;
+        UUID peer = imageQueue.iterator().next(); imageQueue.remove(peer);
+        State s = states.get(peer);
+        if (s == null || !s.imageMore || s.imagePending) return;
+        imageNext = now + 300_000_000L;
+        if (!PlayerImageMessageClient.available(peer)) { queueImage(peer, s); return; }
+        var mc = Minecraft.getInstance();
+        var connection = mc.getConnection();
+        s.imagePending = true;
+        PlayerImageMessageClient.history(peer, s.imageCursor, com.huhutalk.common.chat.PlayerImageMessageProtocol.MAX_HISTORY)
+            .whenComplete((page, error) -> mc.execute(() -> {
+                if (Minecraft.getInstance() != mc || mc.getConnection() != connection || states.get(peer) != s) return;
+                s.imagePending = false;
+                if (error == null) { s.imageCursor = page.nextCursor(); s.imageMore = !page.end(); }
+                queueImage(peer, s);
+            }));
+    }
+    public static SendState imageState(UUID peer) { return state(peer).imageState; }
+    public static void sendImage(UUID peer, String caption, byte[] bytes) {
+        State s = state(peer);
+        if (s.imageState == SendState.SENDING) return;
+        if (s.imageRequest == null || s.imageGeneration != s.generation || !Objects.equals(s.imageCaption, caption) || !Arrays.equals(s.imageBytes, bytes)) {
+            s.imageRequest = UUID.randomUUID(); s.imageCaption = caption; s.imageBytes = bytes; s.imageGeneration = s.generation;
+        }
+        s.imageState = PlayerImageMessageClient.upload(s.imageRequest, peer, caption, bytes) ? SendState.SENDING : SendState.FAILED;
+        s.error = s.imageState == SendState.FAILED ? "gui.huhutalk.player_chat.send_failed" : "";
     }
     public static String draft(UUID peer) { return state(peer).draft; }
     public static void draft(UUID peer, String value) { State s = state(peer); s.draft = value; s.generation++; }
@@ -137,6 +176,18 @@ public final class PlayerConversationClient {
     }
     /** Called once per client tick, including while no phone page is open. */
     public static void tick() {
+        for (var result : PlayerImageMessageClient.drainResults()) {
+            State s = states.get(result.peer());
+            if (s == null || !result.requestId().equals(s.imageRequest)) continue;
+            if (result.status() == PlayerImageMessageClient.Status.SUCCESS) {
+                if (s.generation == s.imageGeneration && s.draft.equals(s.imageCaption)) { s.draft = ""; s.generation++; }
+                s.imageState = SendState.IDLE; s.imageRequest = null; s.imageBytes = null; s.error = "";
+            } else { s.imageState = SendState.FAILED; s.error = "gui.huhutalk.player_chat.send_failed"; }
+        }
+        for (var event : PlayerImageMessageClient.drainEvents()) {
+            State s = state(event.peer()); queueImage(event.peer(), s);
+            if (!event.peer().equals(activePeer())) NotificationManager.addPlayerUnread(event.peer(), 1);
+        }
         long now = System.currentTimeMillis();
         UUID displayed = activePeer();
         if (displayed != null && !displayed.equals(visiblePeer)) NotificationManager.clearPlayerUnread(displayed);
@@ -172,7 +223,7 @@ public final class PlayerConversationClient {
         for (var packet : PlayerTextMessageClient.drainConversationEvents()) {
             if (!packet.requestId().equals(discoveryRequest)) continue;
             discoveryRequest = null; discoveryNext = now + PlayerTextMessageClient.DISCOVERY_RETRY_DELAY_MILLIS;
-            if (packet.success()) { for (var entry : packet.entries()) { State s = state(entry.peer()); if (!entry.name().isEmpty()) s.name = entry.name(); requestHistory(entry.peer(), s); queueVoice(entry.peer(), s); } discoveryMore = packet.entries().size() == 20; if (discoveryMore) discoveryCursor = packet.entries().get(packet.entries().size()-1).peer().toString(); }
+            if (packet.success()) { for (var entry : packet.entries()) { State s = state(entry.peer()); if (!entry.name().isEmpty()) s.name = entry.name(); requestHistory(entry.peer(), s); queueVoice(entry.peer(), s); queueImage(entry.peer(), s); } discoveryMore = packet.entries().size() == 20; if (discoveryMore) discoveryCursor = packet.entries().get(packet.entries().size()-1).peer().toString(); }
         }
         if (discoveryRequest != null && now - discoveryAt >= TIMEOUT) { PlayerTextMessageClient.cancelDiscovery(discoveryRequest); discoveryRequest = null; discoveryNext = now + 1000; }
         if (discoveryMore && discoveryRequest == null && now >= discoveryNext) { UUID id = UUID.randomUUID(); if (PlayerMessageDiscover(id)) { discoveryRequest = id; discoveryAt = now; } else discoveryNext = now + 1000; }
@@ -182,6 +233,7 @@ public final class PlayerConversationClient {
             if (s.historyRequest != null && now - s.historyAt >= TIMEOUT) { PlayerTextMessageClient.cancelHistory(s.historyRequest, e.getKey()); s.historyRequest = null; s.historyError = "gui.huhutalk.player_chat.history_failed"; }
         }
         pumpVoice();
+        pumpImage();
     }
     static void handleSendEvent(UUID peer, UUID id, S2CPlayerTextPacket.Status status) {
         State s = state(peer); Send sent = s.sends.get(id);
@@ -194,5 +246,5 @@ public final class PlayerConversationClient {
         else s.sends.remove(id);
     }
     private static boolean PlayerMessageDiscover(UUID id) { return PlayerTextMessageClient.discover(id, discoveryCursor, 20); }
-    public static void reset() { if (voicePeer != null) cancelVoice(voicePeer); states.clear(); listeners.clear(); voiceListeners.clear(); voiceQueue.clear(); voiceNext = 0; active = visiblePeer = null; discoveryRequest = null; discoveryCursor = ""; discoveryMore = true; discoveryAt = discoveryNext = 0; }
+    public static void reset() { if (voicePeer != null) cancelVoice(voicePeer); states.clear(); listeners.clear(); voiceListeners.clear(); voiceQueue.clear(); voiceNext = 0; imageQueue.clear(); imageNext = 0; active = visiblePeer = null; discoveryRequest = null; discoveryCursor = ""; discoveryMore = true; discoveryAt = discoveryNext = 0; }
 }

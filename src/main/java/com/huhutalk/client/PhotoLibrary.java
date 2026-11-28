@@ -65,6 +65,13 @@ public final class PhotoLibrary {
         }
     }
 
+    public static String persistPlayerChatImage(UUID messageId, String hash, byte[] bytes) {
+        if (messageId == null || hash == null || !hash.matches("[0-9a-f]{64}") || bytes == null) return null;
+        String name = "player_" + messageId + "_" + hash + ".png";
+        try { Files.createDirectories(chatImageDir()); Files.write(chatImageDir().resolve(name), bytes); return name; }
+        catch (IOException e) { LOGGER.error("Failed to save player chat image {}", name, e); return null; }
+    }
+
     /** 手机内置手册（设置 APP）的图片目录：放入 PNG，条目按文件名引用 */
     public static Path manualDir() {
         return Minecraft.getInstance().gameDirectory.toPath().resolve("huhutalk").resolve("manual");

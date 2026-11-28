@@ -33,8 +33,8 @@ public final class PlayerImageMessageClient {
     private static UUID sessionOwner;
     private static void syncConnection() {
         var mc = Minecraft.getInstance();
-        Object connection = mc.getConnection();
-        UUID owner = mc.player == null ? null : mc.player.getUUID();
+        Object connection = mc == null ? null : mc.getConnection();
+        UUID owner = mc == null || mc.player == null ? null : mc.player.getUUID();
         if (sessionConnection != connection || !Objects.equals(sessionOwner, owner)) {
             reset();
             sessionConnection = connection; sessionOwner = owner;

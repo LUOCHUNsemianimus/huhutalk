@@ -186,6 +186,14 @@ public class ChatPage implements PhoneCameraHost {
     private String lastCamShotKey = null;
     /** 当前选中待发送的图片 key（图库文件名或 captured id；null=未选） */
     private String selectedImageKey = null;
+    private final java.util.Set<UUID> playerImageRequested = new java.util.HashSet<>();
+    private final java.util.Map<UUID, String> playerImageKeys = new java.util.HashMap<>();
+    private java.util.concurrent.CompletableFuture<byte[]> playerImageRead;
+    private long playerImageNext;
+    private String submittedImageKey, submittedCaption;
+    private byte[] submittedImageBytes;
+    private boolean imageSending;
+
     /** 选中图片的 PNG 字节（发送用） */
     private byte[] selectedImageBytes = null;
     /** 已发送、等待识图结果的图片 key（用于灰滤镜与错误红!标记）；null=无待识图 */
@@ -357,7 +365,37 @@ public class ChatPage implements PhoneCameraHost {
     public boolean matchesPlayer(UUID id) { return playerId != null && playerId.equals(id); }
 
     private void refreshPlayerMessages() {
+        var imageState = PlayerConversationClient.imageState(playerId);
+        if (imageSending && imageState != PlayerConversationClient.SendState.SENDING) {
+            if (imageState == PlayerConversationClient.SendState.IDLE && java.util.Objects.equals(selectedImageKey, submittedImageKey)
+                    && java.util.Arrays.equals(selectedImageBytes, submittedImageBytes)) {
+                selectedImageKey = null; selectedImageBytes = null;
+            }
+            imageSending = false;
+        }
         var rows = PlayerConversationClient.timeline(playerId);
+        if ((playerImageRead == null || playerImageRead.isDone()) && System.nanoTime() >= playerImageNext) {
+            for (var row : rows) {
+                var image = row.image();
+                if (image == null || !playerImageRequested.add(image.messageId())) continue;
+                String key = "player_" + image.messageId() + "_" + image.contentHash() + ".png";
+                if (java.nio.file.Files.isRegularFile(PhotoLibrary.chatImageDir().resolve(key))) { playerImageKeys.put(image.messageId(), key); continue; }
+                var mc = Minecraft.getInstance();
+                var connection = mc.getConnection();
+                playerImageNext = System.nanoTime() + 300_000_000L;
+                playerImageRead = com.huhutalk.client.chat.PlayerImageMessageClient.read(playerId, image.messageId());
+                var request = playerImageRead;
+                request.whenComplete((bytes, error) -> mc.execute(() -> {
+                    if (Minecraft.getInstance() != mc || mc.getConnection() != connection || playerImageRead != request) return;
+                    if (error == null && playerImageRequested.contains(image.messageId())) {
+                        String saved = PhotoLibrary.persistPlayerChatImage(image.messageId(), image.contentHash(), bytes);
+                        if (saved != null) { playerImageKeys.put(image.messageId(), saved); playerRows = List.of(); PhoneOverlay.requestRedraw(); }
+                        else playerImageRequested.remove(image.messageId());
+                    } else playerImageRequested.remove(image.messageId());
+                }));
+                break;
+            }
+        }
         if (!rows.equals(playerRows)) {
             playerRows = rows;
             messages.clear();
@@ -365,11 +403,15 @@ public class ChatPage implements PhoneCameraHost {
             for (var row : rows) {
                 var text = row.text();
                 var voice = row.voice();
-                UUID sender = text != null ? text.sender() : voice.sender();
-                long timestamp = text != null ? text.timestampMillis() : voice.timestampMillis();
+                var image = row.image();
+                UUID sender = text != null ? text.sender() : voice != null ? voice.sender() : image.sender();
+                long timestamp = text != null ? text.timestampMillis() : voice != null ? voice.timestampMillis() : image.createdAtMillis();
                 long ticks = currentGameTime() - Math.max(0, (System.currentTimeMillis() - timestamp) / 50);
                 VoiceMessageRef ref = voice == null ? null : new VoiceMessageRef(voice.messageId().toString(), voice.contentHash(), voice.byteSize(), voice.durationMillis(), "player");
-                messages.add(new ChatMessage(text == null ? "" : text.text(), sender.equals(local), false, false, ticks, null, null, null, null, ref));
+                if (image != null) {
+                    if (!image.caption().isBlank()) messages.add(new ChatMessage(image.caption(), sender.equals(local), false, false, ticks, null, null));
+                    messages.add(new ChatMessage("", sender.equals(local), false, false, ticks, null, playerImageKeys.getOrDefault(image.messageId(), "player_loading_" + image.messageId())));
+                } else messages.add(new ChatMessage(text == null ? "" : text.text(), sender.equals(local), false, false, ticks, null, null, null, null, ref));
             }
             scrollOffset = 0;
         }
@@ -447,7 +489,7 @@ public class ChatPage implements PhoneCameraHost {
 
     @Override
     public void onClose() {
-        if (playerId != null) PlayerConversationClient.close(playerId);
+        if (playerId != null) { PlayerConversationClient.close(playerId); if (playerImageRead != null) playerImageRead.cancel(false); playerImageRequested.clear(); playerImageKeys.clear(); playerImageRead = null; playerRows = List.of(); }
         selfieRequestSeq++;
         selfieShotPending = false;
         voicePlayer.reset();
@@ -1179,7 +1221,13 @@ public class ChatPage implements PhoneCameraHost {
     private void routeChatSend() {
         if (playerId != null) {
             saveDraft(currentInput);
-            PlayerConversationClient.send(playerId);
+            if (selectedImageKey != null) {
+                byte[] bytes = selectedImageBytes != null ? selectedImageBytes : PhotoLibrary.readBytes(selectedImageKey);
+                byte[] scaled = PhotoLibrary.downscalePng(bytes, 512);
+                submittedImageKey = selectedImageKey; submittedImageBytes = selectedImageBytes; submittedCaption = currentInput;
+                PlayerConversationClient.sendImage(playerId, currentInput, scaled);
+                imageSending = PlayerConversationClient.imageState(playerId) == PlayerConversationClient.SendState.SENDING;
+            } else PlayerConversationClient.send(playerId);
             return;
         }
         if (demoIsolated) {
@@ -4096,7 +4144,7 @@ public class ChatPage implements PhoneCameraHost {
             int iconSlotW = w / iconCount;
             int clickedIcon = (int)(relX / iconSlotW);
             if (clickedIcon >= 0 && clickedIcon < iconCount) {
-                if (playerId != null && clickedIcon != 4) return true;
+                if (playerId != null && clickedIcon == 1) return true;
                 if (clickedIcon == 3) {
                     // 📷 相机：进入拍照界面（替代聊天）
                     enterCameraMode();
