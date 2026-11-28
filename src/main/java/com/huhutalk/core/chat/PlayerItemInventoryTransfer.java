@@ -1,6 +1,7 @@
 package com.huhutalk.core.chat;
 
 import com.huhutalk.common.chat.PlayerItemMessage;
+import com.huhutalk.mixin.PlayerListSaveAccessor;
 import com.mojang.logging.LogUtils;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -29,7 +30,6 @@ public final class PlayerItemInventoryTransfer {
     private static final Logger LOGGER = LogUtils.getLogger();
     private static final String MARKER = "huhutalkItemTransfer";
     private static final int MAX_STACKS = 10;
-    private static final int MAX_SNBT_LENGTH = 4096;
     private static final int MAIN_SLOTS = 36;
 
     public static final class InventoryFull extends IllegalStateException {}
@@ -57,7 +57,6 @@ public final class PlayerItemInventoryTransfer {
             ItemStack stack = next[slot];
             String nbt = ItemStack.SINGLE_ITEM_CODEC.encodeStart(ops, stack).result()
                     .orElseThrow(() -> new IllegalArgumentException("Item can't be saved")).toString();
-            if (nbt.length() > MAX_SNBT_LENGTH) throw new IllegalArgumentException("Item data exceeds transfer limit");
             String itemId = BuiltInRegistries.ITEM.getKey(stack.getItem()).toString();
             if (itemId.length() > com.huhutalk.network.S2CPlayerItemTransferPacket.MAX_ID) {
                 throw new IllegalArgumentException("Item ID exceeds transfer limit");
@@ -76,13 +75,8 @@ public final class PlayerItemInventoryTransfer {
         ItemStack[] next = snapshot(actor);
         var ops = actor.registryAccess().createSerializationContext(NbtOps.INSTANCE);
         for (var data : item.stacks()) {
-            ItemStack stack;
-            try {
-                stack = ItemStack.SINGLE_ITEM_CODEC.parse(ops, TagParser.parseTag(data.stackNbt()))
-                        .result().orElseThrow(() -> new IllegalArgumentException("Invalid stored item"));
-            } catch (com.mojang.brigadier.exceptions.CommandSyntaxException invalid) {
-                throw new IOException("Invalid stored item", invalid);
-            }
+            ItemStack stack = ItemStack.SINGLE_ITEM_CODEC.parse(ops, parseStackTag(data.stackNbt()))
+                    .result().orElseThrow(() -> new IOException("Invalid stored item"));
             if (stack.isEmpty() || !BuiltInRegistries.ITEM.getKey(stack.getItem()).toString().equals(data.itemId())) {
                 throw new IOException("Stored item ID mismatch");
             }
@@ -162,7 +156,7 @@ public final class PlayerItemInventoryTransfer {
                 : server.getWorldPath(LevelResource.PLAYER_DATA_DIR).resolve(actor.getUUID() + ".dat");
         if (savedMarker(path, host, mark)) return;
         if (host) server.saveEverything(true, false, false);
-        else server.getPlayerList().saveAll();
+        else ((PlayerListSaveAccessor) server.getPlayerList()).huhutalk$savePlayer(actor);
         if (!savedMarker(path, host, mark)) throw new IOException("Player inventory save was not confirmed");
     }
 
@@ -194,7 +188,7 @@ public final class PlayerItemInventoryTransfer {
             var data = new CompoundTag();
             data.putString("id", stack.itemId());
             data.putInt("count", stack.count());
-            data.putString("nbt", stack.stackNbt());
+            data.put("nbt", parseStackTag(stack.stackNbt()));
             list.add(data);
         }
         tag.put("outgoing", list);
@@ -209,13 +203,22 @@ public final class PlayerItemInventoryTransfer {
     }
 
     private static Pending readJournal(Path path) throws IOException {
-        CompoundTag tag = NbtIo.readCompressed(path, NbtAccounter.create(262_144));
+        CompoundTag tag = NbtIo.readCompressed(path, NbtAccounter.unlimitedHeap());
         var list = tag.getList("outgoing", Tag.TAG_COMPOUND);
         var outgoing = new ArrayList<PlayerItemMessage.Stack>();
         for (int i = 0; i < list.size(); i++) {
             var stack = list.getCompound(i);
-            outgoing.add(new PlayerItemMessage.Stack(stack.getString("id"), stack.getInt("count"), stack.getString("nbt")));
+            String nbt = stack.contains("nbt", Tag.TAG_COMPOUND) ? stack.getCompound("nbt").toString() : stack.getString("nbt");
+            outgoing.add(new PlayerItemMessage.Stack(stack.getString("id"), stack.getInt("count"), nbt));
         }
         return new Pending(tag.getUUID("mark"), tag.getUUID("peer"), tag.getUUID("subject"), List.copyOf(outgoing));
+    }
+
+    private static CompoundTag parseStackTag(String nbt) throws IOException {
+        try {
+            return TagParser.parseTag(nbt);
+        } catch (com.mojang.brigadier.exceptions.CommandSyntaxException invalid) {
+            throw new IOException("Invalid stored item", invalid);
+        }
     }
 }

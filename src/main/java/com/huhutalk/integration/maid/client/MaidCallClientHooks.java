@@ -23,10 +23,15 @@ public final class MaidCallClientHooks {
     }
 
     public static boolean isConnectedVideoPage() {
+        return isVideoPageForCurrentCall()
+                && VoiceCallClient.status() == VoiceCallClientState.Status.ACTIVE
+                && ((VideoCallPage) PhoneOverlay.getCurrentPage()).hasActiveVideo();
+    }
+
+    public static boolean isVideoPageForCurrentCall() {
         return MaidModPresence.isLoaded()
                 && PhoneOverlay.getCurrentPage() instanceof VideoCallPage page
                 && !page.isPlayerCall()
-                && VoiceCallClient.status() == VoiceCallClientState.Status.ACTIVE
-                && page.hasActiveVideo();
+                && page.callMaidId().equals(VoiceCallClient.maidId());
     }
 }

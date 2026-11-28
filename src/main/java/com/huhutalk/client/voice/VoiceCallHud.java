@@ -77,7 +77,7 @@ public final class VoiceCallHud {
         }
         int tx = ax + avatar + inset, tw = Math.max(1, bx - gap - tx), line = Math.max(1, PhoneText.height(mc.font, scale));
         boolean video = playerCall ? (s == null ? pending.kind() : s.kind()) == PlayerCallState.Kind.VIDEO
-                : MaidCallClientHooks.isConnectedVideoPage();
+                : MaidCallClientHooks.isVideoPageForCurrentCall();
         String status = PhoneText.tr(video ? "gui.huhutalk.chat.tool_video_call" : "gui.huhutalk.maid_info.action.voice_call");
         PhoneText.draw(g, mc.font, PhoneText.truncate(mc.font, name == null ? "" : name, tw, scale), tx, y + PhoneText.px(5), colors.textPrimary(), scale);
         PhoneText.draw(g, mc.font, PhoneText.truncate(mc.font, status, tw, scale), tx, y + PhoneText.px(6) + line, colors.textSecondary(), scale);

@@ -110,7 +110,11 @@ public final class PlayerConversationClient {
     public static void removeVoiceDeliveryListener(Consumer<PlayerVoiceMessageClient.NewVoice> listener) { voiceListeners.remove(listener); }
     public static List<Conversation> conversations() { return states.entrySet().stream().map(e -> { var m = messages(e.getKey()); return new Conversation(e.getKey(), e.getValue().name, m.isEmpty() ? null : m.get(m.size()-1)); }).toList(); }
     public static boolean discoveryComplete() { return !discoveryMore; }
-    public static boolean hasInteraction(UUID peer) { State s = states.get(peer); return s != null && (s.discovered || latest(peer) != null); }
+    public static boolean hasInteraction(UUID peer) {
+        State s = states.get(peer);
+        return s != null && (s.discovered || !s.items.isEmpty() || !messages(peer).isEmpty()
+                || !voiceMessages(peer).isEmpty() || !PlayerImageMessageClient.messages(peer).isEmpty());
+    }
     public static void recordInteraction(UUID peer, String name) {
         State s = state(peer);
         s.discovered = true;

@@ -109,6 +109,11 @@ public final class NoMaidSharedImageAcceptanceDriver {
         } else if (phase == 2) {
             if (messages.size() < 1) return;
             require(messages.size() == 1 && messages.get(0).sender().equals(self) && messages.get(0).contentHash().equals(galleryHash), "gallery commit mismatch " + messages);
+            if ((boolean) field(page, "bottomPanelOpen") && (int) field(page, "extPanelIcon") == 2) {
+                clickIcon(2);
+                frameAt = frames;
+                return;
+            }
             Path bobBounds = signal("image-bob-size.signal");
             if (!Files.exists(bobBounds)) return;
             String dimensions = imageBounds();

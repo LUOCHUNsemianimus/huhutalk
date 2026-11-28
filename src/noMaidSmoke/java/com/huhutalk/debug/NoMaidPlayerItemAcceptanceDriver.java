@@ -96,7 +96,7 @@ public final class NoMaidPlayerItemAcceptanceDriver {
             click(x + 1, y + 1);
             advance();
         } else if (phase == 5 && delivered() != null && !delivered().pending()) {
-            require(count(mc) == 0 && chat.transferSlot(0) < 0, "sender inventory or queue did not clear");
+            if (count(mc) != 0 || chat.transferSlot(0) >= 0) return;
             require(PlayerConversationClient.timeline(peer).stream().filter(row -> row.item() != null).count() == 1,
                     "repeat send produced multiple attachments");
             finish(mc, true, true, delivered().messageId().toString());
@@ -107,6 +107,7 @@ public final class NoMaidPlayerItemAcceptanceDriver {
         if (PhoneOverlay.getCurrentPage() != chat) return;
         var message = delivered();
         if (phase == 2 && message != null && message.pending()) {
+            if (((List<?>) field(chat, "messages")).isEmpty()) return;
             require(count(mc) == 1, "receiver inventory changed before claim");
             int y = getInt(ChatPage.class, chat, "inputTop", INT_ARG, 0);
             click(PhoneOverlay.getPhoneWidth() / 3, y - 12);

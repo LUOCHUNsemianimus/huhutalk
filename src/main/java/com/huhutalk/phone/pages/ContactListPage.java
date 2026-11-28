@@ -324,16 +324,7 @@ public class ContactListPage extends PhonePage {
 
         // 右侧两行（整体垂直居中）
         int centerY = y + entryH / 2;
-        float nameScale = PhoneText.scale(NAME_SCALE);
-        float statusScale = PhoneText.scale(STATUS_SCALE);
-        int nameH = PhoneText.height(font, nameScale);
-        int statusH = PhoneText.height(font, statusScale);
-        int nameY = centerY - (nameH + statusH) / 2;
-        int statusY = nameY + nameH + 1;
-        int nameX = avatarX + avatar + PhoneText.px(8);
-
-        // 右侧好感度等级：heart.png 作背景、数字 0.75x 居中在心上
-        int favSize = (int) (font.lineHeight * PhoneText.scale(FAV_BOX_SCALE));
+        int favSize = favoriteSize(font);
         int favX = x + w - PhoneText.px(10) - favSize;
         int favY = centerY - favSize / 2;
         PhoneImages.draw(g, HEART_TEX, favX, favY, favSize, favSize, HEART_TEX_SIZE, HEART_TEX_SIZE);
@@ -342,21 +333,9 @@ public class ContactListPage extends PhonePage {
 
         // 名称与下行共用好感度左侧的可用宽度；名称过长必须截断，否则会盖住心形。
         // 沿用聊天标题的 PhoneText.truncate：零/负宽度返回空串，不画溢出的省略号。
-        int rightReserve = favSize + PhoneText.px(10) + PhoneText.px(6);
-        int nameMaxW = Math.max(0, w - (nameX - x) - rightReserve);
-        PhoneText.draw(g, font, PhoneText.truncate(font, info.name(), nameMaxW, nameScale),
-                nameX, nameY, TEXT_COLOR, nameScale);
-
-        // 下行：在线状态 + 工作状态，过长截断
-        String statusText = statusText(info.status());
+        String status = statusText(info.status());
         String work = MaidStatusCache.get(info.stableId());
-        String line2 = work.isEmpty() ? statusText : statusText + " · " + work;
-        int line2MaxW = Math.max(1, w - (nameX - x) - rightReserve);
-        PhoneText.draw(g, font, PhoneText.truncate(font, line2, line2MaxW, statusScale),
-                nameX, statusY, TEXT_SUB, statusScale);
-
-        // 底部分隔线（左右内缩 10px）
-        g.fill(x + PhoneText.px(10), y + entryH - 1, x + w - PhoneText.px(10), y + entryH, SEPARATOR);
+        renderContactLabels(g, x, y, w, info.name(), work.isEmpty() ? status : status + " · " + work);
     }
 
     // ==================== 数据 ====================
@@ -432,18 +411,30 @@ public class ContactListPage extends PhonePage {
     private void renderPlayerItem(GuiGraphics g, int x, int y, int w, Entry player) {
         int avatar = avatarSize(), ax = x + PhoneText.px(10), ay = y + (itemH() - avatar) / 2;
         PhoneImages.drawPlayerHead(g, player.id(), ax, ay, avatar);
-        int nameX = ax + avatar + PhoneText.px(8);
-        float nameScale = PhoneText.scale(NAME_SCALE), statusScale = PhoneText.scale(STATUS_SCALE);
-        int nameH = PhoneText.height(font(), nameScale), statusH = PhoneText.height(font(), statusScale);
-        int nameY = y + itemH() / 2 - (nameH + statusH) / 2;
-        int favSize = (int) (font().lineHeight * PhoneText.scale(FAV_BOX_SCALE));
-        int maxW = Math.max(0, w - (nameX - x) - favSize - PhoneText.px(16));
-        PhoneText.draw(g, font(), PhoneText.truncate(font(), player.name(), maxW, nameScale), nameX, nameY, TEXT_COLOR, nameScale);
         var connection = Minecraft.getInstance().getConnection();
         String status = PhoneText.tr(connection != null && connection.getPlayerInfo(player.id()) != null
                 ? "gui.huhutalk.maid_status.online" : "gui.huhutalk.maid_status.offline");
-        PhoneText.draw(g, font(), PhoneText.truncate(font(), status, maxW, statusScale), nameX, nameY + nameH + 1, TEXT_SUB, statusScale);
-        g.fill(x + PhoneText.px(10), y + itemH() - 1, x + w - PhoneText.px(10), y + itemH(), SEPARATOR);
+        renderContactLabels(g, x, y, w, player.name(), status);
+    }
+
+    private static int favoriteSize(Font font) {
+        return (int) (font.lineHeight * PhoneText.scale(FAV_BOX_SCALE));
+    }
+
+    private void renderContactLabels(GuiGraphics g, int x, int y, int w, String name, String status) {
+        Font font = font();
+        int height = itemH();
+        int left = PhoneText.px(10) + avatarSize() + PhoneText.px(8);
+        int reserved = favoriteSize(font) + PhoneText.px(10) + PhoneText.px(6);
+        int maxW = Math.max(0, w - left - reserved);
+        float nameScale = PhoneText.scale(NAME_SCALE);
+        float statusScale = PhoneText.scale(STATUS_SCALE);
+        int nameH = PhoneText.height(font, nameScale);
+        int statusH = PhoneText.height(font, statusScale);
+        int nameY = y + height / 2 - (nameH + statusH) / 2;
+        PhoneText.draw(g, font, PhoneText.truncate(font, name, maxW, nameScale), x + left, nameY, TEXT_COLOR, nameScale);
+        PhoneText.draw(g, font, PhoneText.truncate(font, status, maxW, statusScale), x + left, nameY + nameH + 1, TEXT_SUB, statusScale);
+        g.fill(x + PhoneText.px(10), y + height - 1, x + w - PhoneText.px(10), y + height, SEPARATOR);
     }
 
     private static String statusText(MaidStatus status) {

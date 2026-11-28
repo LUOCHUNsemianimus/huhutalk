@@ -14,6 +14,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.Screenshot;
 import net.minecraft.client.resources.sounds.SimpleSoundInstance;
 import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.SubscribeEvent;
@@ -86,6 +87,11 @@ public final class NoMaidPlayerCallAcceptanceDriver {
             if (sound == null || !mc.getSoundManager().isActive(sound)) return;
             if (!PhoneOverlay.isVisible()) { PhoneOverlay.toggle(); return; }
             if (!ready()) return;
+            Path output = Path.of(System.getProperty("huhutalk.playerChatSmokeOutput"));
+            Files.createDirectories(output);
+            try (var image = Screenshot.takeScreenshot(mc.getMainRenderTarget())) {
+                image.writeToFile(output.resolve("incoming-call-banner.png"));
+            }
             voiceId = s.callId(); click(PhoneOverlay.getPhoneWidth() - com.huhutalk.api.phone.ui.PhoneText.px(38), com.huhutalk.api.phone.ui.PhoneText.px(22)); next("ringtone playing; clicked accept " + voiceId);
         } else if (phase == 1 && matches(s, PlayerCallState.Kind.VOICE, PlayerCallState.Phase.CONNECTED)
                 && s.callId().equals(voiceId) && PhoneOverlay.getCurrentPage() instanceof VoiceCallPage && ready()) {
@@ -171,7 +177,9 @@ public final class NoMaidPlayerCallAcceptanceDriver {
             for (var entry : results.entrySet()) {
                 String file = entry.getKey() + ".json";
                 Files.writeString(dir.resolve(file), gson.toJson(Map.of("ok", entry.getValue(), "reason", reason, "trace", trace)));
-                checks.put(entry.getKey(), Map.of("status", entry.getValue() ? "passed" : "failed", "evidence", List.of(file)));
+                var evidence = entry.getKey().equals("bob-voice-controls")
+                        ? List.of(file, "incoming-call-banner.png") : List.of(file);
+                checks.put(entry.getKey(), Map.of("status", entry.getValue() ? "passed" : "failed", "evidence", evidence));
             }
             Files.writeString(dir.resolve("acceptance.json"), gson.toJson(Map.of("schema", 1, "profile", PROFILE, "completed", true, "checks", checks)));
         } catch (Throwable e) { System.err.println("call acceptance receipt failed: " + e); } finally { mc.stop(); }
