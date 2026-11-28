@@ -4,6 +4,8 @@ import com.huhutalk.api.phone.ui.PhonePage;
 import com.huhutalk.api.phone.ui.PhoneShapes;
 import com.huhutalk.api.phone.ui.PhoneText;
 import com.huhutalk.client.voice.PlayerCallClient;
+import com.huhutalk.client.voice.PlayerCallMediaClient;
+import com.huhutalk.client.render.PlayerCallRemoteVideoTexture;
 import com.huhutalk.common.voice.PlayerCallState;
 import java.util.Locale;
 import java.util.UUID;
@@ -11,7 +13,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
 import org.lwjgl.glfw.GLFW;
 
-/** Signaling view; the central panel is reserved for future media rendering. */
+/** Player call status and remote video view. */
 public final class PlayerCallPage extends PhonePage {
     private final UUID peer;
     private final String name;
@@ -43,7 +45,23 @@ public final class PlayerCallPage extends PhonePage {
         g.fill(x + 5, y + 5, x + w - 5, y + panelH, 0xFF111116);
         float scale = PhoneText.scale(0.8f);
         PhoneText.drawCenteredIn(g, font(), PhoneText.tr(kind == PlayerCallState.Kind.VOICE ? "gui.huhutalk.player_call.voice" : "gui.huhutalk.player_call.video"), x + 5, y + 10, w - 10, 18, colors().topBarText(), scale);
-        PhoneText.drawCenteredIn(g, font(), PhoneText.truncate(font(), PhoneText.tr("gui.huhutalk.player_call." + status(s)), w - 14, scale), x + 5, y + panelH / 2, w - 10, 18, colors().topBarText(), scale);
+        boolean connected = s != null && s.phase() == PlayerCallState.Phase.CONNECTED;
+        var video = connected && kind == PlayerCallState.Kind.VIDEO ? PlayerCallRemoteVideoTexture.location(s.callId()) : null;
+        if (video != null) {
+            int tw = PlayerCallRemoteVideoTexture.width(), th = PlayerCallRemoteVideoTexture.height();
+            int availableW = Math.max(1, w - 12), availableH = Math.max(1, panelH - 29);
+            double fit = Math.min((double) availableW / tw, (double) availableH / th);
+            int dw = Math.max(1, (int) (tw * fit)), dh = Math.max(1, (int) (th * fit));
+            g.blit(video, x + (w - dw) / 2, y + 25 + (availableH - dh) / 2, dw, dh, 0f, 0f, tw, th, tw, th);
+        } else {
+            String message = connected && kind == PlayerCallState.Kind.VIDEO
+                    ? (PlayerCallMediaClient.available() ? "waiting_video" : "unsupported") : status(s);
+            PhoneText.drawCenteredIn(g, font(), PhoneText.truncate(font(), PhoneText.tr("gui.huhutalk.player_call." + message), w - 14, scale), x + 5, y + panelH / 2, w - 10, 18, colors().topBarText(), scale);
+        }
+        if (connected && kind == PlayerCallState.Kind.VOICE) {
+            String mute = PlayerCallMediaClient.isMuted() ? "unmute" : "mute";
+            PhoneText.drawCenteredIn(g, font(), PhoneText.tr("gui.huhutalk.player_call." + mute), x + 8, y + panelH - 24, w - 16, 20, colors().topBarText(), scale);
+        }
         if (canEnd(s)) {
             PhoneShapes.fillRoundedRect(g, x + 8, y + h - 40, Math.max(1, w - 16), 24, 6, colors().dangerBg());
             PhoneText.drawCenteredIn(g, font(), PhoneText.tr("gui.huhutalk.player_call.hangup"), x + 8, y + h - 40, w - 16, 24, colors().dangerText(), scale);
@@ -59,6 +77,12 @@ public final class PlayerCallPage extends PhonePage {
     @Override protected boolean onContentClick(double x, double y, int button, int action) {
         PlayerCallState s = ownState();
         int h = contentViewHeight();
+        if (button == GLFW.GLFW_MOUSE_BUTTON_LEFT && action == GLFW.GLFW_PRESS && s != null
+                && s.phase() == PlayerCallState.Phase.CONNECTED && s.kind() == PlayerCallState.Kind.VOICE
+                && x >= 8 && x < width() - 8 && y >= Math.max(20, h - 55) - 24 && y < Math.max(20, h - 55) - 4) {
+            PlayerCallMediaClient.setMuted(!PlayerCallMediaClient.isMuted());
+            return true;
+        }
         if (button == GLFW.GLFW_MOUSE_BUTTON_LEFT && action == GLFW.GLFW_PRESS && x >= 8 && x < width() - 8 && y >= h - 40 && y < h - 16 && canEnd(s)) {
             if (s != null && s.phase() == PlayerCallState.Phase.CONNECTED) PlayerCallClient.hangup();
             else PlayerCallClient.cancel();
