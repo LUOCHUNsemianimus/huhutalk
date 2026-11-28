@@ -359,7 +359,7 @@ public final class NoMaidPlayerLiveMediaAcceptanceDriver {
     private static void clickIncoming(boolean accept) throws Exception {
         double x = PhoneOverlay.getPhoneWidth() - 2 * PhoneStatusBanner.margin() - PhoneStatusBanner.button() / 2.0;
         if (accept) x -= PhoneStatusBanner.button() + PhoneStatusBanner.gap();
-        click(x, number(VoiceCallHud.class, "visibleY") + PhoneStatusBanner.height() / 2.0);
+        click(x, (int) field(VoiceCallHud.class, "visibleY") + PhoneStatusBanner.height() / 2.0);
     }
     private static void click(double x, double y) { PhoneOverlay.handlePhoneLocalMouse(x, y, GLFW.GLFW_MOUSE_BUTTON_LEFT, GLFW.GLFW_PRESS); PhoneOverlay.handlePhoneLocalMouse(x, y, GLFW.GLFW_MOUSE_BUTTON_LEFT, GLFW.GLFW_RELEASE); }
     private static void next(String text) { trace.add(text); phase++; phaseAt = System.nanoTime(); }
