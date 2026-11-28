@@ -1,5 +1,7 @@
 package com.huhutalk.phone;
 
+import com.huhutalk.client.render.PhoneMessageNotificationHud;
+
 import com.huhutalk.HuhuTalk;
 import com.huhutalk.api.phone.camera.PhoneCameraHost;
 import com.huhutalk.api.phone.ui.PhoneDropdownAnimation;
@@ -1932,6 +1934,8 @@ public class PhoneOverlay {
             }
         }
 
+        PhoneMessageNotificationHud.render(graphics, phoneX, ry, phoneWidth, totalHeight);
+
         // 屏内气泡（"保存成功"这类结果提示）画在光标之下、一切页面内容之上
         renderBubble(graphics, phoneX, ry + PhoneText.px(STATUSBAR_H), phoneWidth, phoneHeight);
 
@@ -1995,7 +1999,7 @@ public class PhoneOverlay {
      * 省掉绝大部分 GPU/CPU 开销）。
      */
     public static boolean hasActiveAnimation() {
-        if (dragging) {
+        if (dragging || PhoneMessageNotificationHud.hasActiveAnimation()) {
             return true;
         }
         // 气泡有淡入/淡出：让它期间逐帧重绘，否则只按 MAX_IDLE_MS 空转刷新（约 10fps）会显得一顿一顿

@@ -1,6 +1,9 @@
 package com.huhutalk.client.render;
 
-import com.huhutalk.api.phone.ui.PhoneShapes;
+import com.huhutalk.api.phone.ui.PhoneImages;
+import com.huhutalk.client.MaidAvatarManager;
+import com.huhutalk.integration.maid.MaidModPresence;
+import java.util.UUID;
 import com.huhutalk.api.phone.ui.PhoneText;
 import com.huhutalk.client.MaidListCache;
 import com.huhutalk.client.NotificationManager;
@@ -9,18 +12,16 @@ import com.huhutalk.client.settings.HuhuTalkClientSettings;
 import com.huhutalk.client.theme.ThemeManager;
 import com.huhutalk.phone.PhoneOverlay;
 import com.huhutalk.phone.anim.AnimEasing;
-import com.huhutalk.phone.anim.AnimTween;
 import com.huhutalk.phone.pages.ChatPage;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
 
-/** A single, display-only notification, independent of the phone's visibility. */
+/** A single notification displayed inside the phone. */
 public final class PhoneMessageNotificationHud {
     private static NotificationManager.NewNotification current;
-    private static AnimTween transition;
     private static String currentName;
-    private static long shownAt;
-    private static boolean leaving;
+    private static long visibleNanos;
+    private static long lastFrame;
     private static boolean registered;
     private static final long HOLD_NANOS = 4_000_000_000L;
 
@@ -39,9 +40,9 @@ public final class PhoneMessageNotificationHud {
                 || isOpen(notification)) return;
         current = notification;
         currentName = sourceName(notification, mc);
-        shownAt = System.nanoTime();
-        leaving = false;
-        transition = new AnimTween();
+        visibleNanos = 0;
+        lastFrame = 0;
+        PhoneOverlay.requestRedraw();
     }
 
     private static boolean isOpen(NotificationManager.NewNotification notification) {
@@ -56,8 +57,8 @@ public final class PhoneMessageNotificationHud {
     public static void reset() {
         current = null;
         currentName = null;
-        transition = null;
-        leaving = false;
+        visibleNanos = 0;
+        lastFrame = 0;
     }
 
     public static void tick() {
@@ -66,40 +67,60 @@ public final class PhoneMessageNotificationHud {
             reset();
         } else if (current != null && isOpen(current)) {
             reset();
+        } else if (!PhoneOverlay.isVisible()) {
+            lastFrame = 0;
         }
     }
 
-    public static void render(GuiGraphics g) {
+    public static boolean hasActiveAnimation() {
+        return current != null && PhoneOverlay.isVisible();
+    }
+
+    public static void render(GuiGraphics g, int phoneX, int phoneY, int phoneWidth, int phoneHeight) {
         Minecraft mc = Minecraft.getInstance();
         if (current == null || mc.player == null || mc.level == null || mc.options.hideGui) return;
+        long now = System.nanoTime();
+        if (lastFrame != 0) visibleNanos += now - lastFrame;
+        lastFrame = now;
         boolean animate = HuhuTalkClientSettings.isUiAnimationEnabled();
-        if (!leaving && System.nanoTime() - shownAt >= HOLD_NANOS) {
-            leaving = true;
-            transition = new AnimTween();
+        long animationNanos = animate ? 250_000_000L : 0;
+        if (visibleNanos >= HOLD_NANOS + animationNanos) { reset(); return; }
+        float visibility = 1f;
+        if (animate && visibleNanos < animationNanos) {
+            visibility = AnimEasing.easeOut((float) visibleNanos / animationNanos);
+        } else if (animate && visibleNanos >= HOLD_NANOS) {
+            visibility = 1f - AnimEasing.easeIn((float) (visibleNanos - HOLD_NANOS) / animationNanos);
         }
-        if (leaving && (!animate || transition.finished())) { reset(); return; }
-        float visibility = !animate ? 1f : leaving ? 1f - AnimEasing.easeIn(transition.raw()) : AnimEasing.easeOut(transition.raw());
-        int screenW = mc.getWindow().getGuiScaledWidth();
-        int screenH = mc.getWindow().getGuiScaledHeight();
-        int margin = PhoneText.px(8);
-        int width = Math.min(PhoneText.px(180), Math.max(1, screenW - margin * 2));
-        int height = PhoneText.px(30);
-        int x = Math.max(margin, screenW - margin - width);
-        int y = PhoneText.px(46); // Leave the call HUD's top-left reservation free.
-        if (PhoneOverlay.isFloatingScreen()) {
-            x = Math.max(margin, Math.min(screenW - margin - width, PhoneOverlay.getPhoneX()));
-            y = Math.max(y, PhoneOverlay.getPhoneY() - height - margin);
-        }
-        y = Math.min(y, Math.max(margin, screenH - height - margin));
-        x += Math.round((1f - visibility) * (width + margin));
+        int margin = PhoneText.px(5);
+        int width = Math.max(1, phoneWidth - margin * 2);
+        int height = PhoneText.px(34);
+        int x = phoneX + margin;
+        int y = phoneY + margin - Math.round((1f - visibility) * (height + margin));
         var colors = ThemeManager.getActive();
         int background = current.type() == NotificationManager.ContactType.MAID ? colors.maidBubble() : colors.playerBubble();
         int foreground = current.type() == NotificationManager.ContactType.MAID ? colors.maidText() : colors.playerText();
-        PhoneShapes.fillRoundedRect(g, x, y, width, height, PhoneText.px(6), background);
+        g.enableScissor(phoneX, phoneY, phoneX + phoneWidth, phoneY + phoneHeight);
+        PhoneStatusBanner.render(g, x, y, width, height, background);
+        int inset = PhoneText.px(5), avatar = PhoneText.px(24);
+        int avatarX = x + inset, avatarY = y + (height - avatar) / 2;
+        if (current.type() == NotificationManager.ContactType.PLAYER) {
+            PhoneImages.drawPlayerHead(g, UUID.fromString(current.contactId()), avatarX, avatarY, avatar);
+        } else {
+            var texture = MaidModPresence.isLoaded() ? MaidAvatarManager.getOrLoadTexture(current.contactId()) : null;
+            if (texture != null) {
+                int[] size = MaidAvatarManager.getTextureSize(current.contactId());
+                PhoneImages.draw(g, texture, avatarX, avatarY, avatar, avatar,
+                        size != null ? size[0] : avatar, size != null ? size[1] : avatar);
+            } else {
+                g.fill(avatarX, avatarY, avatarX + avatar, avatarY + avatar, 0xFFB0BEC5);
+            }
+        }
         float scale = PhoneText.scale(0.75f);
-        int inset = PhoneText.px(6), lineH = Math.max(1, PhoneText.height(mc.font, scale));
-        PhoneText.draw(g, mc.font, PhoneText.truncate(mc.font, currentName, width - inset * 2, scale), x + inset, y + PhoneText.px(4), foreground, scale);
-        PhoneText.draw(g, mc.font, PhoneText.truncate(mc.font, PhoneText.tr("gui.huhutalk.notification.new_message"), width - inset * 2, scale), x + inset, y + PhoneText.px(5) + lineH, foreground, scale);
+        int lineH = Math.max(1, PhoneText.height(mc.font, scale));
+        int textX = avatarX + avatar + inset, textWidth = Math.max(1, x + width - inset - textX);
+        PhoneText.draw(g, mc.font, PhoneText.truncate(mc.font, currentName, textWidth, scale), textX, y + PhoneText.px(5), foreground, scale);
+        PhoneText.draw(g, mc.font, PhoneText.truncate(mc.font, PhoneText.tr("gui.huhutalk.notification.new_message"), textWidth, scale), textX, y + PhoneText.px(6) + lineH, foreground, scale);
+        g.disableScissor();
     }
 
     private static String sourceName(NotificationManager.NewNotification notification, Minecraft mc) {

@@ -19,7 +19,6 @@ import com.huhutalk.client.voice.VoiceSettingsClient;
 import com.huhutalk.common.SystemText;
 import com.huhutalk.common.voice.VoiceProtocol;
 import com.huhutalk.core.chat.PhoneMessageQuote;
-import com.huhutalk.init.HuhuTalkSounds;
 import com.huhutalk.network.S2CVisionSitesPacket;
 import com.huhutalk.network.S2CArchiveHistoryPacket;
 import com.huhutalk.network.S2CArchiveAssetPacket;
@@ -189,12 +188,8 @@ public class ClientPayloadSetup {
         IPhonePage current = PhoneOverlay.getCurrentPage();
         if (current instanceof ChatPage chatPage && chatPage.matchesMaid(stableId)) {
             chatPage.onReceiveMessage(text, false, hasEmote ? emote : null, quote);
-            // 特殊：玩家在该女仆聊天页但已收起手机 → 手机不可见、不产生红点，
-            // 此时补响一声界面外通知音（较响 + 限频），提示"有消息来了"。
-            if (!PhoneOverlay.isVisible()) {
-                HuhuTalkSounds.playMsgReceiveOuter();
-            }
-        } else {
+        }
+        if (!(PhoneOverlay.isVisible() && current instanceof ChatPage chatPage && chatPage.matchesMaid(stableId))) {
             // 未读按断句分段数累加，与聊天页逐条气泡显示保持一致；有附件表情再 +1
             NotificationManager.addUnread(stableId,
                     MessageSplitter.split(text).size() + (hasEmote ? 1 : 0));
@@ -272,10 +267,8 @@ public class ClientPayloadSetup {
             IPhonePage current = PhoneOverlay.getCurrentPage();
             if (current instanceof ChatPage chatPage && chatPage.matchesMaid(packet.stableId())) {
                 chatPage.onReceiveItemTransfer(packet.toPayload());
-                if (!PhoneOverlay.isVisible()) {
-                    HuhuTalkSounds.playMsgReceiveOuter();
-                }
-            } else {
+            }
+            if (!(PhoneOverlay.isVisible() && current instanceof ChatPage chatPage && chatPage.matchesMaid(packet.stableId()))) {
                 NotificationManager.addUnread(packet.stableId());
             }
         });

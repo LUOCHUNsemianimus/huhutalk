@@ -298,10 +298,6 @@ public class ClientModEvents {
     public static void registerGuiLayers(RegisterGuiLayersEvent event) {
         PhoneMessageNotificationHud.register();
         event.registerAboveAll(
-                ResourceLocation.fromNamespaceAndPath("huhutalk", "message_notification_hud"),
-                (graphics, deltaTracker) -> PhoneMessageNotificationHud.render(graphics)
-        );
-        event.registerAboveAll(
                 ResourceLocation.fromNamespaceAndPath("huhutalk", "phone_overlay"),
                 (guiGraphics, deltaTracker) -> PhoneOverlay.render(guiGraphics, deltaTracker.getGameTimeDeltaTicks())
         );
