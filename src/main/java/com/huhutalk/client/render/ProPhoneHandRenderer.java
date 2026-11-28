@@ -197,14 +197,24 @@ public final class ProPhoneHandRenderer {
         MultiBufferSource buffer = event.getMultiBufferSource();
         int packedLight = event.getPackedLight();
 
+        boolean camera = PhoneOverlay.isCameraMode();
+        PlayerCallState call = PlayerCallClient.snapshot();
+        boolean videoHold = !camera && ((call != null
+                && call.phase() == PlayerCallState.Phase.CONNECTED
+                && call.kind() == PlayerCallState.Kind.VIDEO)
+                || MaidCallClientHooks.isConnectedVideoPage());
+        boolean selfie = PhoneOverlay.isSelfieMode();
+        boolean raisedPose = videoHold || (camera && !PhoneOverlay.cameraUseDefaultHoldPose());
+
         poseStack.pushPose();
         try {
-            if (event.getHand() == InteractionHand.OFF_HAND) {
+            if (event.getHand() == InteractionHand.OFF_HAND && !raisedPose) {
                 renderOffhandPhone(mc, player, poseStack, buffer, packedLight,
                         event.getEquipProgress(), event.getSwingProgress(), stack);
             } else {
                 renderTwoHandedPhone(mc, player, poseStack, buffer, packedLight,
-                        event.getInterpolatedPitch(), event.getEquipProgress(), event.getSwingProgress(), stack);
+                        event.getInterpolatedPitch(), event.getEquipProgress(), event.getSwingProgress(), stack,
+                        raisedPose, selfie);
             }
         } finally {
             poseStack.popPose();
@@ -265,24 +275,12 @@ public final class ProPhoneHandRenderer {
      */
     private static void renderTwoHandedPhone(Minecraft mc, AbstractClientPlayer player, PoseStack poseStack,
                                              MultiBufferSource buffer, int packedLight, float pitch,
-                                             float equippedProgress, float swingProgress, ItemStack stack) {
+                                             float equippedProgress, float swingProgress, ItemStack stack,
+                                             boolean raisedPose, boolean selfie) {
         // 静止参考矩阵：复刻 base 位移 / tilt / 相机姿态，但不参与 equip/swing 动画。
         // 投影对齐只用它求局部 Y 补偿，实际绘制仍保留原动画。
         PoseStack referencePose = new PoseStack();
         referencePose.last().pose().set(poseStack.last().pose());
-
-        boolean camera = PhoneOverlay.isCameraMode();
-        PlayerCallState call = PlayerCallClient.snapshot();
-        boolean videoHold = !camera && ((call != null
-                && call.phase() == PlayerCallState.Phase.CONNECTED
-                && call.kind() == PlayerCallState.Kind.VIDEO)
-                || MaidCallClientHooks.isConnectedVideoPage());
-        // 前摄取景：右手单手持机（屏朝玩家）。模型右臂在自拍 pass 里由核心摆好，
-        // 这里只管第一人称"自己手里那台"的持握，不复用原版 ItemRenderer（那会让屏幕熄灭）。
-        boolean selfie = PhoneOverlay.isSelfieMode();
-        // 「常规地图式双手持握」：非相机态本就如此；前摄的确认页也走它，把手机放下看照片。
-        boolean mapPose = !videoHold && (!camera || PhoneOverlay.cameraUseDefaultHoldPose());
-        boolean raisedPose = !mapPose;
 
         float f = Mth.sqrt(swingProgress);
         float f1 = -0.2F * Mth.sin(swingProgress * (float) Math.PI);
@@ -311,10 +309,13 @@ public final class ProPhoneHandRenderer {
         if (!player.isInvisible()) {
             poseStack.pushPose();
             poseStack.mulPose(Axis.YP.rotationDegrees(90.0F));
-            // 前摄只画右臂：复用原版 renderRightHand 的手臂模型与朝向，砍掉左臂就是"单手持机"。
-            // 其余任何情况仍画双臂（原版地图式 / 后摄取景姿态）。
-            renderPhoneHand(mc, player, poseStack, buffer, packedLight, HumanoidArm.RIGHT);
-            if (!selfie) {
+            // 自拍与自拍 pass 共用物品侧到物理手臂的映射；其他姿态保留双臂。
+            HumanoidArm selfieArm = heldPhoneHand(player) == InteractionHand.MAIN_HAND
+                    ? player.getMainArm() : player.getMainArm().getOpposite();
+            if (!selfie || selfieArm == HumanoidArm.RIGHT) {
+                renderPhoneHand(mc, player, poseStack, buffer, packedLight, HumanoidArm.RIGHT);
+            }
+            if (!selfie || selfieArm == HumanoidArm.LEFT) {
                 renderPhoneHand(mc, player, poseStack, buffer, packedLight, HumanoidArm.LEFT);
             }
             poseStack.popPose();
