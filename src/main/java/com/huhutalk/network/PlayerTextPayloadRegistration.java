@@ -8,6 +8,7 @@ import net.neoforged.neoforge.network.registration.PayloadRegistrar;
 public final class PlayerTextPayloadRegistration {
     private PlayerTextPayloadRegistration() {}
     public static void register(PayloadRegistrar registrar) {
+        PlayerItemPayloadRegistration.register(registrar);
         var optional = registrar.optional();
         optional.playToServer(C2SPlayerConversationListPacket.TYPE, C2SPlayerConversationListPacket.STREAM_CODEC, C2SPlayerConversationListPacket::handle);
         optional.playToClient(S2CPlayerConversationListPacket.TYPE, S2CPlayerConversationListPacket.STREAM_CODEC, (packet, context) -> {
