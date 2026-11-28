@@ -5,6 +5,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.huhutalk.common.chat.PlayerTextMessage;
+import com.huhutalk.common.chat.PlayerItemMessage;
 import com.huhutalk.common.chat.PlayerImageMessage;
 import com.huhutalk.core.archive.ArchiveAssetStore;
 import com.huhutalk.core.archive.ArchiveException;
@@ -55,7 +56,7 @@ public final class PlayerTextMessageStore {
         }
         long sequence = entries.isEmpty() ? 1 : Math.addExact(entries.get(entries.size() - 1).sequence(), 1);
         PlayerTextMessage message = new PlayerTextMessage(UUID.randomUUID(), sequence, operator, text, System.currentTimeMillis());
-        entries.add(new Entry(requestId, message, null, null));
+        entries.add(new Entry(requestId, message, null, null, null));
         write(key, entries);
         return message;
     }
@@ -105,7 +106,7 @@ public final class PlayerTextMessageStore {
                 Files.move(temp, audioPath, StandardCopyOption.ATOMIC_MOVE);
             } finally { Files.deleteIfExists(temp); }
         }
-        entries.add(new Entry(requestId, null, message, null));
+        entries.add(new Entry(requestId, null, message, null, null));
         write(key, entries);
         return message;
     }
@@ -204,7 +205,7 @@ public final class PlayerTextMessageStore {
                 Files.move(temp, path, StandardCopyOption.ATOMIC_MOVE);
             } finally { Files.deleteIfExists(temp); }
         }
-        entries.add(new Entry(requestId, null, null, message));
+        entries.add(new Entry(requestId, null, null, message, null));
         write(key, entries);
         return message;
     }
@@ -260,6 +261,70 @@ public final class PlayerTextMessageStore {
             }
         }
         throw new NoSuchFileException("Image message not found in conversation");
+    }
+
+    /** Append an item transfer to the same sequence as all other message types. */
+    public PlayerItemMessage sendItem(UUID operator, UUID peer, UUID requestId, List<PlayerItemMessage.Stack> stacks) throws IOException {
+        PlayerConversationKey key = key(operator, peer);
+        Objects.requireNonNull(requestId, "requestId");
+        List<PlayerItemMessage.Stack> copy = List.copyOf(stacks);
+        List<Entry> entries = load(key);
+        for (Entry entry : entries) {
+            if (entry.requestId.equals(requestId) && entry.sender().equals(operator)) {
+                if (entry.item == null || !entry.item.stacks().equals(copy)) throw new IllegalStateException("Request ID conflicts with existing message");
+                return entry.item;
+            }
+        }
+        long sequence = entries.isEmpty() ? 1 : Math.addExact(entries.get(entries.size() - 1).sequence(), 1);
+        PlayerItemMessage item = new PlayerItemMessage(UUID.randomUUID(), sequence, operator, peer, requestId, System.currentTimeMillis(), copy, null);
+        entries.add(new Entry(requestId, null, null, null, item));
+        write(key, entries);
+        return item;
+    }
+
+    public List<PlayerItemMessage> itemHistory(UUID operator, UUID peer, long afterSequence, int limit) throws IOException {
+        PlayerConversationKey key = key(operator, peer);
+        if (afterSequence < 0 || limit < 1 || limit > 100) throw new IllegalArgumentException("Invalid page");
+        List<PlayerItemMessage> result = new ArrayList<>();
+        for (Entry entry : load(key)) {
+            if (entry.item != null && entry.sequence() > afterSequence) {
+                result.add(entry.item);
+                if (result.size() == limit) break;
+            }
+        }
+        return List.copyOf(result);
+    }
+
+    public PlayerItemMessage itemMessage(UUID operator, UUID peer, UUID messageId) throws IOException {
+        Objects.requireNonNull(messageId, "messageId");
+        for (Entry entry : load(key(operator, peer))) if (entry.item != null && entry.id().equals(messageId)) return entry.item;
+        throw new NoSuchFileException("Item message not found in conversation");
+    }
+
+    /** Record a completed claim; retries must use the same claim request ID. */
+    public PlayerItemMessage claimItem(UUID operator, UUID peer, UUID messageId, UUID claimRequestId) throws IOException {
+        Objects.requireNonNull(messageId, "messageId");
+        Objects.requireNonNull(claimRequestId, "claimRequestId");
+        PlayerConversationKey key = key(operator, peer);
+        List<Entry> entries = load(key);
+        for (int i = 0; i < entries.size(); i++) {
+            Entry entry = entries.get(i);
+            if (entry.item != null && entry.id().equals(messageId)) {
+                PlayerItemMessage item = entry.item;
+                if (!item.recipient().equals(operator)) throw new SecurityException("Only the recipient may claim");
+                if (item.claimRequestId() != null) {
+                    if (!item.claimRequestId().equals(claimRequestId)) throw new IllegalStateException("Item already claimed by another request");
+                    return item;
+                }
+                for (Entry other : entries) if (other.item != null && claimRequestId.equals(other.item.claimRequestId()) && operator.equals(other.item.recipient()))
+                    throw new IllegalStateException("Claim request ID conflicts with another item");
+                PlayerItemMessage claimed = new PlayerItemMessage(item.messageId(), item.sequence(), item.sender(), item.recipient(), item.requestId(), item.timestampMillis(), item.stacks(), claimRequestId);
+                entries.set(i, new Entry(entry.requestId, null, null, null, claimed));
+                write(key, entries);
+                return claimed;
+            }
+        }
+        throw new NoSuchFileException("Item message not found in conversation");
     }
 
     private Path imageFile(PlayerConversationKey key, String hash) {
@@ -341,10 +406,10 @@ public final class PlayerTextMessageStore {
         return root.resolve(key.first().uuid() + "_" + key.second().uuid() + ".json");
     }
 
-    private record Entry(UUID requestId, PlayerTextMessage text, PlayerVoiceMessage voice, PlayerImageMessage image) {
-        UUID sender() { return text != null ? text.sender() : voice != null ? voice.sender() : image.sender(); }
-        UUID id() { return text != null ? text.messageId() : voice != null ? voice.messageId() : image.messageId(); }
-        long sequence() { return text != null ? text.sequence() : voice != null ? voice.sequence() : image.sequence(); }
+    private record Entry(UUID requestId, PlayerTextMessage text, PlayerVoiceMessage voice, PlayerImageMessage image, PlayerItemMessage item) {
+        UUID sender() { return text != null ? text.sender() : voice != null ? voice.sender() : image != null ? image.sender() : item.sender(); }
+        UUID id() { return text != null ? text.messageId() : voice != null ? voice.messageId() : image != null ? image.messageId() : item.messageId(); }
+        long sequence() { return text != null ? text.sequence() : voice != null ? voice.sequence() : image != null ? image.sequence() : item.sequence(); }
     }
 
     private List<Entry> load(PlayerConversationKey key) throws IOException {
@@ -369,14 +434,26 @@ public final class PlayerTextMessageStore {
                 long sequence = number(obj, "sequence"), timestamp = number(obj, "timestampMillis");
                 Entry entry;
                 if (!obj.has("type")) {
-                    entry = new Entry(request, new PlayerTextMessage(id, sequence, sender, string(obj, "text"), timestamp), null, null);
+                    entry = new Entry(request, new PlayerTextMessage(id, sequence, sender, string(obj, "text"), timestamp), null, null, null);
                 } else if (string(obj, "type").equals("voice")) {
                     entry = new Entry(request, null, new PlayerVoiceMessage(id, sequence, sender, timestamp,
-                            Math.toIntExact(number(obj, "byteSize")), number(obj, "durationMillis"), string(obj, "contentHash")), null);
+                            Math.toIntExact(number(obj, "byteSize")), number(obj, "durationMillis"), string(obj, "contentHash")), null, null);
                 } else if (string(obj, "type").equals("image")) {
                     entry = new Entry(request, null, null, new PlayerImageMessage(id, sequence, sender, timestamp,
                             Math.toIntExact(number(obj, "byteSize")), string(obj, "contentHash"), string(obj, "caption"),
-                            obj.has("kind") ? PlayerImageMessage.Kind.valueOf(string(obj, "kind")) : PlayerImageMessage.Kind.IMAGE));
+                            obj.has("kind") ? PlayerImageMessage.Kind.valueOf(string(obj, "kind")) : PlayerImageMessage.Kind.IMAGE), null);
+                } else if (string(obj, "type").equals("item")) {
+                    List<PlayerItemMessage.Stack> stacks = new ArrayList<>();
+                    for (JsonElement value : obj.getAsJsonArray("stacks")) {
+                        JsonObject stack = value.getAsJsonObject();
+                        stacks.add(new PlayerItemMessage.Stack(string(stack, "id"), Math.toIntExact(number(stack, "count")), string(stack, "nbt")));
+                    }
+                    UUID recipient = UUID.fromString(string(obj, "recipient"));
+                    if (recipient.equals(sender) || (!recipient.equals(key.first().uuid()) && !recipient.equals(key.second().uuid())))
+                        throw new IllegalArgumentException("Invalid recipient");
+                    String claim = string(obj, "claimRequestId");
+                    entry = new Entry(request, null, null, null, new PlayerItemMessage(id, sequence, sender, recipient, request, timestamp, stacks,
+                            claim.isEmpty() ? null : UUID.fromString(claim)));
                 } else throw new IllegalArgumentException("Unknown message type");
                 if ((!sender.equals(key.first().uuid()) && !sender.equals(key.second().uuid()))
                         || sequence <= previous || !requests.add(sender + ":" + request) || !ids.add(id))
@@ -423,13 +500,26 @@ public final class PlayerTextMessageStore {
                 row.addProperty("byteSize", entry.voice.byteSize());
                 row.addProperty("durationMillis", entry.voice.durationMillis());
                 row.addProperty("contentHash", entry.voice.contentHash());
-            } else {
+            } else if (entry.image != null) {
                 row.addProperty("type", "image");
                 row.addProperty("kind", entry.image.kind().name());
                 row.addProperty("timestampMillis", entry.image.createdAtMillis());
                 row.addProperty("byteSize", entry.image.byteSize());
                 row.addProperty("contentHash", entry.image.contentHash());
                 row.addProperty("caption", entry.image.caption());
+            } else {
+                PlayerItemMessage item = entry.item;
+                row.addProperty("type", "item");
+                row.addProperty("timestampMillis", item.timestampMillis());
+                row.addProperty("recipient", item.recipient().toString());
+                row.addProperty("claimRequestId", item.claimRequestId() == null ? "" : item.claimRequestId().toString());
+                JsonArray stacks = new JsonArray();
+                for (PlayerItemMessage.Stack stack : item.stacks()) {
+                    JsonObject value = new JsonObject();
+                    value.addProperty("id", stack.itemId()); value.addProperty("count", stack.count()); value.addProperty("nbt", stack.stackNbt());
+                    stacks.add(value);
+                }
+                row.add("stacks", stacks);
             }
             rows.add(row);
         }
