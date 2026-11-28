@@ -6,6 +6,7 @@ import com.huhutalk.common.voice.VoiceCallCanceledDials;
 import com.huhutalk.common.voice.VideoCameraAngles;
 import com.huhutalk.network.C2SVideoCameraModePacket;
 import com.huhutalk.network.S2CVideoCameraAnglesPacket;
+import com.huhutalk.network.S2CMaidVideoCameraFacingPacket;
 import com.huhutalk.phone.PhoneOverlay;
 import com.huhutalk.phone.pages.VideoCallPage;
 import net.neoforged.neoforge.network.registration.NetworkRegistry;
@@ -93,6 +94,7 @@ public final class VoiceCallClient {
     private static VideoCallPage cameraPage;
     private static boolean cameraSynced;
     private static VideoCameraAngles cameraAngles = VideoCameraAngles.ZERO;
+    private static boolean maidRearCamera;
 
     private static VideoCallPage visibleCameraPage() {
         if (STATE.status() != VoiceCallClientState.Status.ACTIVE || STATE.callId() == null
@@ -109,11 +111,13 @@ public final class VoiceCallClient {
             cameraPage = null;
             cameraSynced = false;
             cameraAngles = VideoCameraAngles.ZERO;
+            maidRearCamera = false;
         }
         VideoCallPage page = visibleCameraPage();
         if (page != cameraPage) {
             cameraPage = page;
             cameraAngles = VideoCameraAngles.ZERO;
+            maidRearCamera = false;
             cameraSynced = false;
             if (callId != null && cameraRevision < Integer.MAX_VALUE) cameraRevision++;
         }
@@ -136,10 +140,21 @@ public final class VoiceCallClient {
                 && Objects.equals(maidStableId, STATE.maidId()) ? cameraAngles : VideoCameraAngles.ZERO;
     }
 
+    public static synchronized void onMaidVideoCameraFacing(S2CMaidVideoCameraFacingPacket packet) {
+        if (cameraSynced && cameraPage != null && cameraPage == visibleCameraPage()
+                && packet.callId().equals(cameraCallId) && packet.callId().toString().equals(STATE.callId())
+                && packet.revision() == cameraRevision) maidRearCamera = packet.rear();
+    }
+
+    public static synchronized boolean maidRearCamera() {
+        return cameraSynced && cameraPage != null && cameraPage == visibleCameraPage() && maidRearCamera;
+    }
+
     private static void clearVideoCamera() {
         cameraPage = null;
         cameraSynced = false;
         cameraAngles = VideoCameraAngles.ZERO;
+        maidRearCamera = false;
     }
 
     private static long connectionEpoch;

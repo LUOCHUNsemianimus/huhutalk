@@ -26,6 +26,7 @@ import java.net.http.HttpRequest;
 import java.util.List;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -70,13 +71,22 @@ public class VoiceCallChatCallback extends HuhuTalkChatCallback {
         this.replyArchiveMessageId = UUID.randomUUID().toString();
     }
 
-    public synchronized String adjustVideoCamera(String toolCallId, int pitch, int yaw, int roll, boolean reset) {
+    public synchronized String adjustVideoCamera(String toolCallId, int pitch, int yaw, int roll, boolean reset, Optional<String> facing) {
         MinecraftServer server = currentServer();
         if (server != null && !server.isSameThread()) throw new IllegalStateException("Camera tool must run on the server thread");
         if (cameraToolResults.containsKey(toolCallId)) return cameraToolResults.get(toolCallId);
         String response;
         if (server == null) {
             response = "Video camera is unavailable; nothing was adjusted.";
+        } else if (facing.isPresent()) {
+            String direction = facing.get();
+            if (!direction.equals("front") && !direction.equals("rear")) {
+                response = "Unknown camera facing; use front or rear. Nothing was changed.";
+            } else if (VoiceCallService.setMaidVideoCameraFacing(token, getSender(), direction.equals("rear"))) {
+                response = "Camera facing set to " + direction + "; angle offsets were not changed.";
+            } else {
+                response = "Camera facing is unavailable; nothing was changed.";
+            }
         } else {
             var angles = VoiceCallService.adjustVideoCamera(token, getSender(), pitch, yaw, roll, reset);
             response = angles == null ? "Video camera is unavailable; nothing was adjusted."

@@ -7,6 +7,7 @@ import com.huhutalk.common.PhoneHelper;
 import com.huhutalk.common.voice.VoiceCallProtocol;
 import com.huhutalk.common.voice.VideoCameraAngles;
 import com.huhutalk.network.S2CVideoCameraAnglesPacket;
+import com.huhutalk.network.S2CMaidVideoCameraFacingPacket;
 import com.github.tartaricacid.touhoulittlemaid.api.entity.IMaid;
 import net.neoforged.neoforge.network.registration.NetworkRegistry;
 import com.huhutalk.common.voice.VoiceCallState;
@@ -130,6 +131,7 @@ public final class VoiceCallService {
         call.cameraRevision = revision;
         call.videoCameraEnabled = enabled;
         call.cameraAngles = VideoCameraAngles.ZERO;
+        call.maidRearCamera = false;
     }
 
     private static Call videoCameraCall(CallToken token, ServerPlayer player) {
@@ -139,22 +141,40 @@ public final class VoiceCallService {
         State state = STATES.get(server);
         Call call = state == null ? null : state.byPlayer.get(player.getUUID());
         if (call == null || state.byCallId.get(token.callId()) != call || call.turn != token.turn()
-                || call.phase != VoiceCallState.Phase.THINKING || !call.videoCameraEnabled
-                || !NetworkRegistry.hasChannel(player.connection, S2CVideoCameraAnglesPacket.TYPE.id())) return null;
+                || call.phase != VoiceCallState.Phase.THINKING || !call.videoCameraEnabled) return null;
         EntityMaid maid = MaidChatHandler.findMaidByStableId(server, call.maidStableId);
-        if (maid == null || !maid.isAlive() || !maid.isOwnedBy(player) || !PhoneHelper.hasPhone(maid)
-                || !(maid instanceof IMaid model) || !"geckolib:winefox".equals(model.getModelId())) return null;
+        if (maid == null || !maid.isAlive() || !maid.isOwnedBy(player) || !PhoneHelper.hasPhone(maid)) return null;
         return call;
     }
 
     public static boolean hasVideoCamera(CallToken token, ServerPlayer player) {
-        return videoCameraCall(token, player) != null;
+        return hasVideoCameraAngles(token, player) || hasVideoCameraFacing(token, player);
+    }
+
+    private static boolean hasVideoCameraAngles(CallToken token, ServerPlayer player) {
+        Call call = videoCameraCall(token, player);
+        if (call == null || !NetworkRegistry.hasChannel(player.connection, S2CVideoCameraAnglesPacket.TYPE.id())) return false;
+        EntityMaid maid = MaidChatHandler.findMaidByStableId(player.getServer(), call.maidStableId);
+        return maid instanceof IMaid model && "geckolib:winefox".equals(model.getModelId());
+    }
+
+    public static boolean hasVideoCameraFacing(CallToken token, ServerPlayer player) {
+        return videoCameraCall(token, player) != null
+                && NetworkRegistry.hasChannel(player.connection, S2CMaidVideoCameraFacingPacket.TYPE.id());
+    }
+
+    public static boolean setMaidVideoCameraFacing(CallToken token, ServerPlayer player, boolean rear) {
+        if (!hasVideoCameraFacing(token, player)) return false;
+        Call call = videoCameraCall(token, player);
+        call.maidRearCamera = rear;
+        PacketDistributor.sendToPlayer(player, new S2CMaidVideoCameraFacingPacket(call.callId, call.cameraRevision, rear));
+        return true;
     }
 
     public static VideoCameraAngles adjustVideoCamera(CallToken token, ServerPlayer player,
             int pitchDelta, int yawDelta, int rollDelta, boolean reset) {
+        if (!hasVideoCameraAngles(token, player)) return null;
         Call call = videoCameraCall(token, player);
-        if (call == null) return null;
         call.cameraAngles = reset ? VideoCameraAngles.ZERO : call.cameraAngles.add(pitchDelta, yawDelta, rollDelta);
         PacketDistributor.sendToPlayer(player, new S2CVideoCameraAnglesPacket(call.callId, call.cameraRevision, call.cameraAngles));
         return call.cameraAngles;
@@ -842,6 +862,7 @@ public final class VoiceCallService {
         private int part;
         private int cameraRevision;
         private boolean videoCameraEnabled;
+        private boolean maidRearCamera;
         private VideoCameraAngles cameraAngles = VideoCameraAngles.ZERO;
         private boolean muted;
         private long lastHeartbeatTick;

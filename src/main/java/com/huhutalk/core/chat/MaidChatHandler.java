@@ -260,7 +260,10 @@ public class MaidChatHandler {
             ChatRequestContext.appendSystemBeforeLastUser(messages,
                     VoiceCallChatCallback.callSystemPrompt()
                             + (VoiceCallService.hasVideoCamera(token, player)
-                            ? "\n当前视频镜头可调整；仅在主人请求调整镜头时使用 huhutalk_adjust_video_camera。"
+                            ? "\n当前视频镜头工具可用；仅在主人请求调整镜头时使用 huhutalk_adjust_video_camera。"
+                            : "")
+                            + (VoiceCallService.hasVideoCameraFacing(token, player)
+                            ? "\n主人要求切换前后摄时可使用该工具的 facing（front 或 rear）；朝向与角度偏移独立。"
                             : ""), maid.level().getGameTime());
             if (maid instanceof StableIdProvider provider) {
                 List<String> pending = PendingSystemMessageBus.drain(stableId);

@@ -5,6 +5,7 @@ import com.huhutalk.client.voice.VoiceCallClient;
 import com.huhutalk.common.voice.VoiceCallProtocol;
 import com.huhutalk.network.S2CVoiceCallPacket;
 import com.huhutalk.network.S2CVideoCameraAnglesPacket;
+import com.huhutalk.network.S2CMaidVideoCameraFacingPacket;
 import net.minecraft.client.player.LocalPlayer;
 import net.neoforged.api.distmarker.Dist;
 import net.neoforged.fml.loading.FMLEnvironment;
@@ -26,6 +27,16 @@ public final class MaidCallClientPayloadRegistration {
                 (packet, context) -> {
                     if (FMLEnvironment.dist == Dist.CLIENT) handleVideoCameraAngles(packet, context);
                 });
+        registrar.optional().playToClient(S2CMaidVideoCameraFacingPacket.TYPE, S2CMaidVideoCameraFacingPacket.STREAM_CODEC,
+                (packet, context) -> {
+                    if (FMLEnvironment.dist == Dist.CLIENT) handleFacing(packet, context);
+                });
+    }
+
+    private static void handleFacing(S2CMaidVideoCameraFacingPacket packet, IPayloadContext context) {
+        context.enqueueWork(() -> {
+            if (context.player() instanceof LocalPlayer) VoiceCallClient.onMaidVideoCameraFacing(packet);
+        });
     }
 
     private static void handleVideoCameraAngles(S2CVideoCameraAnglesPacket packet, IPayloadContext context) {
