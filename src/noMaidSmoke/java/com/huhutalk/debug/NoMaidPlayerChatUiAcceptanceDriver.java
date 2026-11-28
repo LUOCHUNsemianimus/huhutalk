@@ -33,6 +33,7 @@ public final class NoMaidPlayerChatUiAcceptanceDriver {
     private static int phase;
     private static boolean finished, contactOk, chatOk, peerOk, bobSent;
     private static String role;
+    private static String pickerState = "";
     private static UUID self, peer;
 
     private NoMaidPlayerChatUiAcceptanceDriver() {}
@@ -86,7 +87,15 @@ public final class NoMaidPlayerChatUiAcceptanceDriver {
                 List<?> rows = (List<?>) field(p, "rows");
                 int index = indexOf(rows, peer);
                 if (index < 0) return;
-                click(PhoneOverlay.getPhoneWidth() - PhoneText.px(25), contentTop() + PhoneText.px(26 + 32 * index + 16), "candidate add UUID=" + peer); next();
+                click(PhoneOverlay.getPhoneWidth() - PhoneText.px(25), contentTop() + PhoneText.px(26 + 32 * index + 16), "candidate add UUID=" + peer);
+                require(peer.equals(field(p, "addTarget")) && field(p, "addRequest") != null, "candidate add request missing: " + pickerState(p));
+                recordPickerState(p); next();
+            } else if (phase == 7 && PhoneOverlay.getCurrentPage() instanceof PlayerContactPickerPage p) {
+                recordPickerState(p);
+                if (field(p, "addRequest") == null && (long) field(p, "addRetryAt") == 0) {
+                    require(((String) field(p, "error")).isEmpty(), "candidate add failed: " + pickerState(p));
+                    require(false, "candidate add has no request, retry, or error: " + pickerState(p));
+                }
             } else if (phase == 7 && PhoneOverlay.getCurrentPage() instanceof PlayerContactsPage p && ready()) {
                 if (field(p, "savedRequest") != null || (long) field(p, "refreshAt") != 0) return;
                 int index = indexOf((List<?>) field(p, "rows"), peer);
@@ -109,7 +118,12 @@ public final class NoMaidPlayerChatUiAcceptanceDriver {
             } else if (phase == 11 && PhoneOverlay.getCurrentPage() instanceof PlayerContactsPage && ready()) {
                 chatOk = true; trace.add("returned page=" + page()); finish(mc, "completed");
             }
-        } catch (Throwable e) { trace.add("failure phase=" + phase + " page=" + page() + " " + e); finish(mc, e.toString()); }
+        } catch (Throwable e) {
+            if (PhoneOverlay.getCurrentPage() instanceof PlayerContactPickerPage p) {
+                try { recordPickerState(p); } catch (ReflectiveOperationException diagnostic) { trace.add("picker diagnostic failed: " + diagnostic); }
+            }
+            trace.add("failure phase=" + phase + " page=" + page() + " " + e); finish(mc, e.toString());
+        }
     }
     private static void bob(Minecraft mc) {
         var messages = PlayerConversationClient.messages(peer);
@@ -127,6 +141,15 @@ public final class NoMaidPlayerChatUiAcceptanceDriver {
     }
     private static Object field(Object instance, String name) throws ReflectiveOperationException {
         Field f = instance.getClass().getDeclaredField(name); f.setAccessible(true); return f.get(instance);
+    }
+    private static String pickerState(PlayerContactPickerPage p) throws ReflectiveOperationException {
+        return "target=" + field(p, "addTarget") + " request=" + field(p, "addRequest")
+            + " attempts=" + field(p, "addAttempts") + " retryAt=" + field(p, "addRetryAt")
+            + " onlineRequest=" + field(p, "onlineRequest") + " searchAt=" + field(p, "searchAt") + " error=" + field(p, "error");
+    }
+    private static void recordPickerState(PlayerContactPickerPage p) throws ReflectiveOperationException {
+        String state = pickerState(p);
+        if (!state.equals(pickerState)) { pickerState = state; trace.add("picker " + state); }
     }
     private static int contentTop() throws ReflectiveOperationException {
         var method = PhonePage.class.getDeclaredMethod("contentTop"); method.setAccessible(true);
