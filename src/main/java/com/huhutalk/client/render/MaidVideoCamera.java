@@ -59,6 +59,7 @@ public final class MaidVideoCamera {
     /** 手到脸的有效距离；超出视为模型/姿势异常并回退。 */
     private static final double MIN_HAND_HEAD_DISTANCE = 0.03D;
     private static final double MAX_HAND_HEAD_DISTANCE = 4.0D;
+    private static final long LIVE_POSE_HOLD_NANOS = 250_000_000L;
 
     private static final Logger LOGGER = LogUtils.getLogger();
 
@@ -70,6 +71,11 @@ public final class MaidVideoCamera {
     private static Pose pose;
     private static Entity boundSubject;
     private static Object boundLevel;
+    private static Pose lastLivePose;
+    private static EntityMaid lastLiveSubject;
+    private static Object lastLiveLevel;
+    private static VideoCameraAngles lastLiveAngles;
+    private static long lastLiveAt;
 
     private MaidVideoCamera() {}
 
@@ -89,6 +95,39 @@ public final class MaidVideoCamera {
      */
     @SuppressWarnings({"rawtypes", "unchecked"})
     public static void probe(Minecraft mc, EntityMaid maid, DeltaTracker deltaTracker) {
+        boolean liveWineFox = maid != null && !VideoCallView.isMaidSnapshot(maid)
+                && WINE_FOX_MODEL_ID.equals(maid.getModelId());
+        String stableId = maid instanceof StableIdProvider provider ? provider.getStableId() : null;
+        VideoCameraAngles angles = liveWineFox ? VoiceCallClient.videoCameraAngles(stableId) : null;
+        long now = System.nanoTime();
+        if (!liveWineFox || maid != lastLiveSubject || maid.level() != lastLiveLevel
+                || !angles.equals(lastLiveAngles)) {
+            clearLivePose();
+        }
+        probeCurrent(mc, maid, deltaTracker);
+        if (liveWineFox && mc != null && mc.level != null && maid.level() == mc.level
+                && !maid.isRemoved() && maid.isAlive()) {
+            if (pose != null) {
+                lastLivePose = pose;
+                lastLiveSubject = maid;
+                lastLiveLevel = maid.level();
+                lastLiveAngles = angles;
+                lastLiveAt = now;
+            } else if (lastLivePose != null && now - lastLiveAt >= 0L
+                    && now - lastLiveAt <= LIVE_POSE_HOLD_NANOS) {
+                pose = lastLivePose;
+                boundSubject = maid;
+                boundLevel = maid.level();
+            } else {
+                clearLivePose();
+            }
+        } else {
+            clearLivePose();
+        }
+    }
+
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    private static void probeCurrent(Minecraft mc, EntityMaid maid, DeltaTracker deltaTracker) {
         invalidate();
         if (mc == null || mc.level == null || maid == null || deltaTracker == null
                 || maid.level() != mc.level || maid.isRemoved() || !maid.isAlive()) {
@@ -298,8 +337,17 @@ public final class MaidVideoCamera {
     /** 页面/世界/视频关闭时清空，避免下一段通话读到旧手部坐标。 */
     public static void reset() {
         invalidate();
+        clearLivePose();
         probeActive = false;
         probeSubject = null;
+    }
+
+    private static void clearLivePose() {
+        lastLivePose = null;
+        lastLiveSubject = null;
+        lastLiveLevel = null;
+        lastLiveAngles = null;
+        lastLiveAt = 0L;
     }
 
     private static void invalidate() {

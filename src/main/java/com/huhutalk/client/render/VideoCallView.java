@@ -104,6 +104,7 @@ public final class VideoCallView {
         if (maid == null || output == null || framing == null || maidSnapshot) {
             return false;
         }
+        MaidVideoCamera.reset();
         maidSnapshot = true;
         snapshotSubject = maid;
         snapshotFraming = framing;
@@ -210,6 +211,7 @@ public final class VideoCallView {
         // 真实档需要女仆主画面 + 玩家小窗，性能档只需要女仆主画面；
         // 因此真实转性能时要先释放玩家靶，女仆靶和目标实体都保留，避免女仆画面重新等待。
         if (!frameProfileInitialized || realistic != lastRealistic || fps != lastFps) {
+            if (frameProfileInitialized && realistic != lastRealistic) MaidVideoCamera.reset();
             frameProfileInitialized = true;
             lastRealistic = realistic;
             lastFps = fps;
@@ -221,7 +223,9 @@ public final class VideoCallView {
 
         boolean maidRear = VoiceCallClient.maidRearCamera();
         boolean playerRear = page.playerRearCamera();
-        if (MAID.setFacing(maidRear) | PLAYER.setFacing(playerRear)) {
+        boolean maidFacingChanged = MAID.setFacing(maidRear);
+        if (maidFacingChanged) MaidVideoCamera.reset();
+        if (maidFacingChanged | PLAYER.setFacing(playerRear)) {
             nextFrame = 0L;
             PhoneOverlay.requestRedraw();
         }
@@ -260,6 +264,7 @@ public final class VideoCallView {
                 }
             }
             if (subject == null) {
+                MaidVideoCamera.reset();
                 // 女仆未加载/不在本维度时释放旧画面，页面显示既有“画面不可用”占位；
                 // 绝不用玩家画面冒充女仆主画面。返回后下一帧重新查找并恢复出图。
                 MAID.close(mc);
