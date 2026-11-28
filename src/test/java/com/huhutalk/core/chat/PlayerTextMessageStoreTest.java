@@ -86,4 +86,96 @@ public class PlayerTextMessageStoreTest {
         assertEquals("broken", Files.readString(corrupt));
     }
 
+    private static byte[] wav() {
+        java.nio.ByteBuffer b = java.nio.ByteBuffer.allocate(364).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        b.put(new byte[]{'R','I','F','F'}).putInt(356).put(new byte[]{'W','A','V','E','f','m','t',' '});
+        b.putInt(16).putShort((short) 1).putShort((short) 1).putInt(16000).putInt(32000);
+        b.putShort((short) 2).putShort((short) 16).put(new byte[]{'d','a','t','a'}).putInt(320);
+        return b.array();
+    }
+
+    @Test public void mixedVoicePersistenceIsolationAndDeduplication() throws Exception {
+        Path root = folder.getRoot().toPath();
+        UUID a = UUID.randomUUID(), b = UUID.randomUUID(), c = UUID.randomUUID();
+        UUID textRequest = UUID.randomUUID(), voiceRequest = UUID.randomUUID();
+        var store = new PlayerTextMessageStore(root);
+        var text = store.send(a, b, textRequest, "old text");
+        var voice = store.sendVoice(a, b, voiceRequest, wav());
+        assertEquals(2, voice.sequence());
+        assertEquals(voice, store.sendVoice(a, b, voiceRequest, wav()));
+        assertThrows(IllegalStateException.class, () -> store.send(a, b, voiceRequest, "conflict"));
+        assertThrows(IllegalStateException.class, () -> store.sendVoice(a, b, textRequest, wav()));
+        byte[] changed = wav(); changed[44] = 1;
+        assertThrows(IllegalStateException.class, () -> store.sendVoice(a, b, voiceRequest, changed));
+        assertEquals(3, store.send(b, a, UUID.randomUUID(), "after").sequence());
+        var reopened = new PlayerTextMessageStore(root);
+        assertEquals(List.of(text, reopened.history(a, b, 2, 10).get(0)), reopened.history(a, b, 0, 10));
+        assertEquals(List.of(voice), reopened.voiceHistory(b, a, 0, 1));
+        assertTrue(reopened.voiceHistory(a, b, 2, 1).isEmpty());
+        assertArrayEquals(wav(), reopened.readVoice(b, a, voice.messageId()));
+        assertThrows(IOException.class, () -> reopened.readVoice(c, a, voice.messageId()));
+        assertThrows(IOException.class, () -> reopened.readVoice(c, b, voice.messageId()));
+        Path audio = audioPath(root, a, b, voice.contentHash());
+        Files.write(audio, changed);
+        assertThrows(IOException.class, () -> reopened.readVoice(a, b, voice.messageId()));
+        assertThrows(RuntimeException.class, () -> reopened.sendVoice(a, b, UUID.randomUUID(), new byte[4]));
+    }
+
+    @Test public void voiceOnlyDiscoveryAndCorruptMetadataPreservesDocument() throws Exception {
+        Path root = folder.getRoot().toPath();
+        UUID a = UUID.randomUUID(), b = UUID.randomUUID();
+        var store = new PlayerTextMessageStore(root);
+        var voice = store.sendVoice(a, b, UUID.randomUUID(), wav());
+        assertEquals(List.of(b), store.conversations(a, "", 20));
+        assertTrue(store.history(a, b, 0, 10).isEmpty());
+        Path doc;
+        try (var paths = Files.list(root.resolve("huhutalk_player_messages"))) {
+            doc = paths.filter(p -> p.toString().endsWith(".json")).findFirst().orElseThrow();
+        }
+        String corrupt = Files.readString(doc).replace(voice.contentHash(), "bad");
+        Files.writeString(doc, corrupt);
+        assertThrows(IOException.class, () -> store.readVoice(a, b, voice.messageId()));
+        assertThrows(IOException.class, () -> store.send(a, b, UUID.randomUUID(), "x"));
+        assertEquals(corrupt, Files.readString(doc));
+    }
+
+    private static Path audioPath(Path root, UUID a, UUID b, String hash) {
+        String first = a.compareTo(b) < 0 ? a.toString() : b.toString();
+        String second = first.equals(a.toString()) ? b.toString() : a.toString();
+        return root.resolve("huhutalk_player_messages").resolve(first + "_" + second + "_" + hash + ".wav");
+    }
+
+    @Test public void preexistingAudioCanBeRetriedOnlyThroughConversationMetadata() throws Exception {
+        Path root = folder.getRoot().toPath();
+        UUID a = UUID.randomUUID(), b = UUID.randomUUID(), c = UUID.randomUUID();
+        UUID request = UUID.randomUUID(), unknownMessage = UUID.randomUUID();
+        byte[] bytes = wav();
+        String hash = com.huhutalk.common.voice.VoiceUploadProtocol.sha256Hex(bytes);
+        Path audio = audioPath(root, a, b, hash);
+        Files.createDirectories(audio.getParent());
+        Files.write(audio, bytes);
+        var store = new PlayerTextMessageStore(root);
+        assertThrows(IOException.class, () -> store.readVoice(a, b, unknownMessage));
+        var voice = store.sendVoice(a, b, request, bytes);
+        assertArrayEquals(bytes, store.readVoice(b, a, voice.messageId()));
+        assertThrows(IOException.class, () -> store.readVoice(a, c, voice.messageId()));
+        assertArrayEquals(bytes, Files.readAllBytes(audio));
+        Files.write(audio, new byte[bytes.length + 1]);
+        assertThrows(IOException.class, () -> store.readVoice(a, b, voice.messageId()));
+    }
+
+    @Test public void mismatchedPreexistingAudioIsNotOverwritten() throws Exception {
+        Path root = folder.getRoot().toPath();
+        UUID a = UUID.randomUUID(), b = UUID.randomUUID();
+        byte[] bytes = wav(), corrupt = wav();
+        corrupt[44] = 1;
+        Path audio = audioPath(root, a, b, com.huhutalk.common.voice.VoiceUploadProtocol.sha256Hex(bytes));
+        Files.createDirectories(audio.getParent());
+        Files.write(audio, corrupt);
+        var store = new PlayerTextMessageStore(root);
+        assertThrows(IOException.class, () -> store.sendVoice(a, b, UUID.randomUUID(), bytes));
+        assertArrayEquals(corrupt, Files.readAllBytes(audio));
+        assertTrue(store.voiceHistory(a, b, 0, 10).isEmpty());
+    }
+
 }

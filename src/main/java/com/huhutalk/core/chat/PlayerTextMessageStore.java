@@ -5,6 +5,9 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.huhutalk.common.chat.PlayerTextMessage;
+import com.huhutalk.common.chat.PlayerVoiceMessage;
+import com.huhutalk.common.voice.VoiceUploadProtocol;
+import com.huhutalk.core.voice.VoiceAudioInfo;
 import com.huhutalk.common.contact.PlayerConversationKey;
 import com.huhutalk.common.contact.PlayerIdentity;
 
@@ -41,14 +44,14 @@ public final class PlayerTextMessageStore {
         if (text.isBlank() || text.length() > 2048) throw new IllegalArgumentException("Invalid message text");
         List<Entry> entries = load(key);
         for (Entry entry : entries) {
-            if (entry.requestId.equals(requestId) && entry.message.sender().equals(operator)) {
-                if (!entry.message.text().equals(text)) throw new IllegalStateException("Request ID conflicts with existing message");
-                return entry.message;
+            if (entry.requestId.equals(requestId) && entry.sender().equals(operator)) {
+                if (entry.text == null || !entry.text.text().equals(text)) throw new IllegalStateException("Request ID conflicts with existing message");
+                return entry.text;
             }
         }
-        long sequence = entries.isEmpty() ? 1 : Math.addExact(entries.get(entries.size() - 1).message.sequence(), 1);
+        long sequence = entries.isEmpty() ? 1 : Math.addExact(entries.get(entries.size() - 1).sequence(), 1);
         PlayerTextMessage message = new PlayerTextMessage(UUID.randomUUID(), sequence, operator, text, System.currentTimeMillis());
-        entries.add(new Entry(requestId, message));
+        entries.add(new Entry(requestId, message, null));
         write(key, entries);
         return message;
     }
@@ -59,12 +62,95 @@ public final class PlayerTextMessageStore {
         if (afterSequence < 0 || limit < 1 || limit > 100) throw new IllegalArgumentException("Invalid page");
         List<PlayerTextMessage> result = new ArrayList<>();
         for (Entry entry : load(key)) {
-            if (entry.message.sequence() > afterSequence) {
-                result.add(entry.message);
+            if (entry.text != null && entry.sequence() > afterSequence) {
+                result.add(entry.text);
                 if (result.size() == limit) break;
             }
         }
         return List.copyOf(result);
+    }
+
+    /** Persist a validated WAV before making its metadata visible. */
+    public PlayerVoiceMessage sendVoice(UUID operator, UUID peer, UUID requestId, byte[] audio) throws IOException {
+        PlayerConversationKey key = key(operator, peer);
+        Objects.requireNonNull(requestId, "requestId");
+        byte[] bytes = Objects.requireNonNull(audio, "audio").clone();
+        VoiceAudioInfo info = VoiceAudioInfo.parseWav(bytes);
+        String hash = VoiceUploadProtocol.sha256Hex(bytes);
+        List<Entry> entries = load(key);
+        for (Entry entry : entries) {
+            if (entry.requestId.equals(requestId) && entry.sender().equals(operator)) {
+                if (entry.voice == null || !entry.voice.contentHash().equals(hash)
+                        || !java.util.Arrays.equals(readVoice(operator, peer, entry.voice.messageId()), bytes))
+                    throw new IllegalStateException("Request ID conflicts with existing message");
+                return entry.voice;
+            }
+        }
+        long sequence = entries.isEmpty() ? 1 : Math.addExact(entries.get(entries.size() - 1).sequence(), 1);
+        PlayerVoiceMessage message = new PlayerVoiceMessage(UUID.randomUUID(), sequence, operator,
+                System.currentTimeMillis(), bytes.length, info.durationMillis(), hash);
+        Files.createDirectories(root);
+        Path audioPath = audioFile(key, hash);
+        if (Files.exists(audioPath)) {
+            if (!java.util.Arrays.equals(readBounded(audioPath, bytes.length), bytes))
+                throw new IOException("Existing voice content does not match");
+        } else {
+            Path temp = Files.createTempFile(root, ".player-voice-", ".tmp");
+            try {
+                Files.write(temp, bytes);
+                Files.move(temp, audioPath);
+            } finally { Files.deleteIfExists(temp); }
+        }
+        entries.add(new Entry(requestId, null, message));
+        write(key, entries);
+        return message;
+    }
+
+    public List<PlayerVoiceMessage> voiceHistory(UUID operator, UUID peer, long afterSequence, int limit) throws IOException {
+        PlayerConversationKey key = key(operator, peer);
+        if (afterSequence < 0 || limit < 1 || limit > 100) throw new IllegalArgumentException("Invalid page");
+        List<PlayerVoiceMessage> result = new ArrayList<>();
+        for (Entry entry : load(key)) {
+            if (entry.voice != null && entry.sequence() > afterSequence) {
+                result.add(entry.voice);
+                if (result.size() == limit) break;
+            }
+        }
+        return List.copyOf(result);
+    }
+
+    public byte[] readVoice(UUID operator, UUID peer, UUID messageId) throws IOException {
+        Objects.requireNonNull(messageId, "messageId");
+        PlayerConversationKey conversation = key(operator, peer);
+        for (Entry entry : load(conversation)) {
+            if (entry.voice != null && entry.voice.messageId().equals(messageId)) {
+                PlayerVoiceMessage voice = entry.voice;
+                Path path = audioFile(conversation, voice.contentHash());
+                byte[] bytes = readBounded(path, voice.byteSize());
+                try {
+                    VoiceAudioInfo info = VoiceAudioInfo.parseWav(bytes);
+                    if (info.byteSize() != voice.byteSize() || info.durationMillis() != voice.durationMillis()
+                            || !VoiceUploadProtocol.sha256Hex(bytes).equals(voice.contentHash()))
+                        throw new IOException("Invalid voice content");
+                } catch (com.huhutalk.core.voice.VoiceException invalid) {
+                    throw new IOException("Invalid voice content", invalid);
+                }
+                return bytes;
+            }
+        }
+        throw new NoSuchFileException("Voice message not found in conversation");
+    }
+
+    private Path audioFile(PlayerConversationKey key, String hash) {
+        return root.resolve(key.first().uuid() + "_" + key.second().uuid() + "_" + hash + ".wav");
+    }
+
+    private static byte[] readBounded(Path path, int size) throws IOException {
+        try (var input = Files.newInputStream(path)) {
+            byte[] bytes = input.readNBytes(size);
+            if (bytes.length != size || input.read() != -1) throw new IOException("Invalid voice size");
+            return bytes;
+        }
     }
 
     /** Discover only nonempty, validated conversations containing the authenticated player. */
@@ -114,7 +200,11 @@ public final class PlayerTextMessageStore {
         return root.resolve(key.first().uuid() + "_" + key.second().uuid() + ".json");
     }
 
-    private record Entry(UUID requestId, PlayerTextMessage message) { }
+    private record Entry(UUID requestId, PlayerTextMessage text, PlayerVoiceMessage voice) {
+        UUID sender() { return text != null ? text.sender() : voice.sender(); }
+        UUID id() { return text != null ? text.messageId() : voice.messageId(); }
+        long sequence() { return text != null ? text.sequence() : voice.sequence(); }
+    }
 
     private List<Entry> load(PlayerConversationKey key) throws IOException {
         String json;
@@ -134,13 +224,20 @@ public final class PlayerTextMessageStore {
                 JsonObject obj = row.getAsJsonObject();
                 UUID request = UUID.fromString(string(obj, "requestId"));
                 UUID sender = UUID.fromString(string(obj, "sender"));
-                PlayerTextMessage message = new PlayerTextMessage(UUID.fromString(string(obj, "messageId")),
-                        number(obj, "sequence"), sender, string(obj, "text"), number(obj, "timestampMillis"));
+                UUID id = UUID.fromString(string(obj, "messageId"));
+                long sequence = number(obj, "sequence"), timestamp = number(obj, "timestampMillis");
+                Entry entry;
+                if (!obj.has("type")) {
+                    entry = new Entry(request, new PlayerTextMessage(id, sequence, sender, string(obj, "text"), timestamp), null);
+                } else if (string(obj, "type").equals("voice")) {
+                    entry = new Entry(request, null, new PlayerVoiceMessage(id, sequence, sender, timestamp,
+                            Math.toIntExact(number(obj, "byteSize")), number(obj, "durationMillis"), string(obj, "contentHash")));
+                } else throw new IllegalArgumentException("Unknown message type");
                 if ((!sender.equals(key.first().uuid()) && !sender.equals(key.second().uuid()))
-                        || message.sequence() <= previous || !requests.add(sender + ":" + request) || !ids.add(message.messageId()))
+                        || sequence <= previous || !requests.add(sender + ":" + request) || !ids.add(id))
                     throw new IllegalArgumentException("Invalid message identity or sequence");
-                previous = message.sequence();
-                result.add(new Entry(request, message));
+                previous = sequence;
+                result.add(entry);
             }
             return result;
         } catch (RuntimeException invalid) {
@@ -167,14 +264,21 @@ public final class PlayerTextMessageStore {
         doc.addProperty("second", key.second().uuid().toString());
         JsonArray rows = new JsonArray();
         for (Entry entry : entries) {
-            PlayerTextMessage message = entry.message;
             JsonObject row = new JsonObject();
             row.addProperty("requestId", entry.requestId.toString());
-            row.addProperty("messageId", message.messageId().toString());
-            row.addProperty("sequence", message.sequence());
-            row.addProperty("sender", message.sender().toString());
-            row.addProperty("text", message.text());
-            row.addProperty("timestampMillis", message.timestampMillis());
+            row.addProperty("messageId", entry.id().toString());
+            row.addProperty("sequence", entry.sequence());
+            row.addProperty("sender", entry.sender().toString());
+            if (entry.text != null) {
+                row.addProperty("text", entry.text.text());
+                row.addProperty("timestampMillis", entry.text.timestampMillis());
+            } else {
+                row.addProperty("type", "voice");
+                row.addProperty("timestampMillis", entry.voice.timestampMillis());
+                row.addProperty("byteSize", entry.voice.byteSize());
+                row.addProperty("durationMillis", entry.voice.durationMillis());
+                row.addProperty("contentHash", entry.voice.contentHash());
+            }
             rows.add(row);
         }
         doc.add("messages", rows);
