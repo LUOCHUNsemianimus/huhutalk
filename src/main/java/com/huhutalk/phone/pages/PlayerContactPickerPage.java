@@ -19,7 +19,7 @@ import org.lwjgl.glfw.GLFW;
 /** Online candidates are resolved by the server and added by UUID. */
 public final class PlayerContactPickerPage extends PhonePage {
     private static final int MAX_ADD_ATTEMPTS = 3;
-    private final PlayerContactsPage parent;
+    private final Runnable onAdded;
     private final PhoneTextInput search = new PhoneTextInput().maxLength(PlayerContactProtocol.MAX_PREFIX);
     private final Object connection = Minecraft.getInstance().getConnection();
     private List<Entry> rows = List.of();
@@ -40,7 +40,8 @@ public final class PlayerContactPickerPage extends PhonePage {
         }
         protected void onItemClick(int i, Entry entry) { }
     };
-    public PlayerContactPickerPage(PlayerContactsPage parent) { this.parent = parent; }
+    public PlayerContactPickerPage(PlayerContactsPage parent) { this(parent::refreshAfterChange); }
+    public PlayerContactPickerPage(Runnable onAdded) { this.onAdded = onAdded; }
     protected String title() { return PhoneText.tr("gui.huhutalk.player_contacts.picker_title"); }
     protected int topBarBackground() { return BRAND_TOPBAR_BG; }
     public void onOpen() { scheduleSearch(); }
@@ -75,7 +76,7 @@ public final class PlayerContactPickerPage extends PhonePage {
                 else error = "gui.huhutalk.player_contacts.failed";
             } else if (event.kind() == Kind.ADD && event.requestId().equals(addRequest)) {
                 addRequest = null;
-                if (event.status() == Status.OK) { clearAdd(); parent.refreshAfterChange(); PhoneOverlay.popPage(); return; }
+                if (event.status() == Status.OK) { clearAdd(); onAdded.run(); PhoneOverlay.popPage(); return; }
                 if (event.status() == Status.RATE_LIMITED && addAttempts < MAX_ADD_ATTEMPTS) {
                     addRetryAt = System.nanoTime() + 150_000_000L;
                 } else {
