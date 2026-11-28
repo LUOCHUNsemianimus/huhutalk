@@ -167,6 +167,8 @@ public interface PhoneCameraHost extends IPhonePage {
      * 想加前摄的页面覆盖它即可，同时请覆盖 {@link #supportsCameraFacingSwitch()} /
      * {@link #cameraToggleFacing()}，并保证<b>只在取景态</b>返回 true（已拍成/确认页不算自拍取景）。
      */
+    default boolean isRearLandscapeMode() { return false; }
+
     default boolean isSelfieMode() {
         return false;
     }

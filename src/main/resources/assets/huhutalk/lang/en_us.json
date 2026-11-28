@@ -221,6 +221,8 @@
   "gui.huhutalk.camera.photo": "Photo",
   "gui.huhutalk.camera.retake": "Retake %s",
   "gui.huhutalk.camera.save": "Save %s",
+  "gui.huhutalk.camera.rear_unavailable": "Rear camera unavailable",
+  "gui.huhutalk.camera.rear_preparing": "Preparing rear camera…",
   "gui.huhutalk.camera.front_unavailable": "Front camera unavailable",
   "gui.huhutalk.camera.front_preparing": "Preparing front camera…",
   "gui.huhutalk.camera.front": "Front %s",

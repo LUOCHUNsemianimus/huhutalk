@@ -221,6 +221,8 @@
   "gui.huhutalk.camera.photo": "拍照",
   "gui.huhutalk.camera.retake": "重拍 %s",
   "gui.huhutalk.camera.save": "保存 %s",
+  "gui.huhutalk.camera.rear_unavailable": "后置相机不可用",
+  "gui.huhutalk.camera.rear_preparing": "后置相机准备中…",
   "gui.huhutalk.camera.front_unavailable": "前置相机不可用",
   "gui.huhutalk.camera.front_preparing": "前置相机准备中…",
   "gui.huhutalk.camera.front": "前摄 %s",

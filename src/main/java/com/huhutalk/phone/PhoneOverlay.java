@@ -1067,8 +1067,12 @@ public class PhoneOverlay {
      * <p>只对实现了 {@link PhoneCameraHost#supportsCameraFacingSwitch()} 的页面生效；
      * 具体"现在能不能切"由页面在 {@link PhoneCameraHost#cameraToggleFacing()} 里决定。
      */
+    public static boolean isRearLandscapeMode() {
+        return phoneOpen && getCurrentPage() instanceof PhoneCameraHost host && host.isRearLandscapeMode();
+    }
+
     public static com.huhutalk.api.phone.camera.PhotoOrientation selfieOrientation() {
-        if (phoneOpen && getCurrentPage() instanceof PhoneCameraHost host && host.isSelfieMode()) {
+        if (phoneOpen && getCurrentPage() instanceof PhoneCameraHost host && (host.isSelfieMode() || host.isRearLandscapeMode())) {
             return host.cameraOrientation();
         }
         return com.huhutalk.api.phone.camera.PhotoOrientation.PORTRAIT;
@@ -1076,7 +1080,7 @@ public class PhoneOverlay {
 
     public static void toggleCameraOrientation() {
         if (phoneOpen && getCurrentPage() instanceof PhoneCameraHost host
-                && host.isSelfieMode() && host.supportsCameraOrientation()) {
+                && host.isCameraMode() && host.supportsCameraOrientation()) {
             host.cameraToggleOrientation();
             PhoneScreenTarget.markDirty();
         }

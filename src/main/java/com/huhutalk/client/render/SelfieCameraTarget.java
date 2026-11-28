@@ -125,6 +125,19 @@ public final class SelfieCameraTarget {
 
     private static com.huhutalk.api.phone.camera.PhotoOrientation orientation = com.huhutalk.api.phone.camera.PhotoOrientation.PORTRAIT;
     private static float renderAspect = ASPECT;
+    private static boolean rearPhoto;
+    private static boolean rearPhotoPass;
+
+    public static void setRearPhoto(boolean value) {
+        if (rearPhoto != value) {
+            rearPhoto = value;
+            failPending();
+            hasRendered = false;
+            lastRenderAt = 0L;
+        }
+    }
+
+    public static boolean isRearPhotoPass() { return rearPhotoPass; }
 
     public static void setOrientation(com.huhutalk.api.phone.camera.PhotoOrientation value) {
         if (orientation != value) {
@@ -198,7 +211,7 @@ public final class SelfieCameraTarget {
      * 必须用它判断，不能只看 {@link #isRendering()}，否则女仆自拍里也会改到本地玩家。
      */
     public static boolean isPlayerSelfiePass() {
-        return rendering && passSubject == null;
+        return rendering && !rearPhotoPass && passSubject == null;
     }
 
     /**
@@ -376,7 +389,12 @@ public final class SelfieCameraTarget {
 
         byte[] png = null;
         try {
-            renderSelfie(mc, deltaTracker, null);
+            rearPhotoPass = rearPhoto;
+            try {
+                renderSelfie(mc, deltaTracker, null);
+            } finally {
+                rearPhotoPass = false;
+            }
             hasRendered = true;
             if (capturing) {
                 png = capturePng();
@@ -559,7 +577,7 @@ public final class SelfieCameraTarget {
         }
         int tw = fbo.width;
         int th = fbo.height;
-        graphics.blit(textureLocation, x, y, w, h, (float) tw, (float) th, -tw, -th, tw, th);
+        graphics.blit(textureLocation, x, y, w, h, rearPhoto ? 0.0F : (float) tw, (float) th, rearPhoto ? tw : -tw, -th, tw, th);
     }
 
     /**
@@ -858,6 +876,7 @@ public final class SelfieCameraTarget {
             // 主体与 rendering 同时清除：此后任何 mixin 都不会再把旧女仆当成 pass 主体。
             passSubject = null;
             rendering = false;
+            rearPhotoPass = false;
 
             // ① 先恢复主靶：任何可能触发 PostChain 加载/绑定的操作都必须发生在主靶恢复之后，
             //    否则新建的后处理会以自拍 FBO 为目标。本方法此后不再调用 setCameraEntity（见 update 守卫）。

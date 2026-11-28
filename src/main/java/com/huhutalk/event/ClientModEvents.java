@@ -263,8 +263,10 @@ public class ClientModEvents {
         // 界面遮挡（真实 Screen 打开）也暂停：透明的手机输入屏不算遮挡（那时世界/手持照常渲染）。
         Minecraft mc = Minecraft.getInstance();
         boolean occluded = mc.screen != null && !(mc.screen instanceof PhoneInputScreen);
-        boolean selfie = !occluded && PhoneOverlay.isSelfieMode() && ProPhoneHandRenderer.isActive()
+        boolean rearLandscape = PhoneOverlay.isRearLandscapeMode();
+        boolean selfie = !occluded && (PhoneOverlay.isSelfieMode() || rearLandscape) && ProPhoneHandRenderer.isActive()
                 && PhoneOverlay.isModelScreen();
+        SelfieCameraTarget.setRearPhoto(rearLandscape);
         SelfieCameraTarget.setActive(selfie);
         if (selfie) {
             SelfieCameraTarget.setOrientation(PhoneOverlay.selfieOrientation());

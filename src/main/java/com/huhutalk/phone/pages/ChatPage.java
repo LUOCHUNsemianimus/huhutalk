@@ -487,13 +487,16 @@ public class ChatPage implements PhoneCameraHost {
      * 否则会露出擦除机壳；<b>已拍成（确认页）同样返回 false</b>，否则照片半透、世界穿过来。
      */
     @Override
-    public boolean cameraScreenTransparent() { return cameraActive && cameraShot == null && !frontCamera; }
+    public boolean cameraScreenTransparent() { return cameraActive && cameraShot == null && !frontCamera && orientation == com.huhutalk.api.phone.camera.PhotoOrientation.PORTRAIT; }
 
     /**
      * 前摄取景状态：<b>取景中</b>且切换到了前摄。
      * <p>已拍成（确认页）不算前摄取景 —— 那时手机该"放下"，用常规地图姿态看照片；
      * 后摄则恒为 false，行为与改造前一致。
      */
+    @Override
+    public boolean isRearLandscapeMode() { return cameraActive && cameraShot == null && !frontCamera && orientation == com.huhutalk.api.phone.camera.PhotoOrientation.LANDSCAPE; }
+
     @Override
     public boolean isSelfieMode() {
         return cameraActive && cameraShot == null && frontCamera;
@@ -517,7 +520,7 @@ public class ChatPage implements PhoneCameraHost {
 
     @Override
     public void cameraToggleOrientation() {
-        if (!isSelfieMode()) return;
+        if (!cameraActive || cameraShot != null) return;
         orientation = orientation.toggle();
         selfieRequestSeq++;
         selfieShotPending = false;
@@ -2914,7 +2917,7 @@ public class ChatPage implements PhoneCameraHost {
      * 而是给一句短状态（用 {@link SelfieCameraTarget#isReady()} / {@link SelfieCameraTarget#isFailed()} 区分）。
      */
     private void drawSelfiePreview(GuiGraphics g, Font font, int x, int y, int w, int h) {
-        if (!frontCamera || w <= 0 || h <= 0) {
+        if ((!frontCamera && !isRearLandscapeMode()) || w <= 0 || h <= 0) {
             return;
         }
         g.fill(x, y, x + w, y + h, 0xFF000000);
@@ -2923,8 +2926,8 @@ public class ChatPage implements PhoneCameraHost {
             return;
         }
         String hint = PhoneText.tr(SelfieCameraTarget.isFailed()
-                ? "gui.huhutalk.camera.front_unavailable"
-                : "gui.huhutalk.camera.front_preparing");
+                ? (frontCamera ? "gui.huhutalk.camera.front_unavailable" : "gui.huhutalk.camera.rear_unavailable")
+                : (frontCamera ? "gui.huhutalk.camera.front_preparing" : "gui.huhutalk.camera.rear_preparing"));
         float ts = Math.min(PhoneText.scale(0.8f), (w - PhoneText.px(8)) / Math.max(1f, (float) font.width(hint)));
         ts = Math.max(0.25f, ts);
         PhoneText.draw(g, font, hint, x + (w - font.width(hint) * ts) / 2f,
@@ -2953,7 +2956,7 @@ public class ChatPage implements PhoneCameraHost {
         // 简短状态 + 切换键名，单行自适应：极窄 GUI 下按宽度缩小，不换行、不溢出、更不撞中央快门
         String label = PhoneText.tr(frontCamera ? "gui.huhutalk.camera.front" : "gui.huhutalk.camera.back",
                 cameraFacingKeyHint());
-        if (frontCamera) label += "  " + PhoneText.tr(orientation == com.huhutalk.api.phone.camera.PhotoOrientation.PORTRAIT ? "gui.huhutalk.camera.portrait" : "gui.huhutalk.camera.landscape", ClientModEvents.PHONE_CAMERA_ORIENTATION.getTranslatedKeyMessage().getString());
+        label += "  " + PhoneText.tr(orientation == com.huhutalk.api.phone.camera.PhotoOrientation.PORTRAIT ? "gui.huhutalk.camera.portrait" : "gui.huhutalk.camera.landscape", ClientModEvents.PHONE_CAMERA_ORIENTATION.getTranslatedKeyMessage().getString());
         float ts = Math.min(PhoneText.scale(0.8f),
                 (tw - PhoneText.px(6)) / Math.max(1f, (float) font.width(label)));
         ts = Math.max(0.20f, ts);
@@ -2986,7 +2989,7 @@ public class ChatPage implements PhoneCameraHost {
         // 底色兜底：纹理万一没加载出来，也要挡住背后的世界（否则又变成"能看到背后的场景"）
         g.fill(baseX, top, baseX + w, bottom, 0xFF101010);
         if (tex != null) {
-            PhoneImages.drawCover(g, tex, baseX, top, w, bottom - top, dim[0], dim[1]);
+            PhoneImages.drawFit(g, tex, baseX, top, w, bottom - top, dim[0], dim[1]);
         }
 
         // 照片与按钮之间压一条暗带：按钮是压在照片上的，没有它，
@@ -3113,13 +3116,15 @@ public class ChatPage implements PhoneCameraHost {
      * 那张竖屏离屏画面，而不是主画面。
      */
     private void takePhoto() {
-        if (frontCamera) {
+        if (frontCamera || isRearLandscapeMode()) {
             takeSelfiePhoto();
             return;
         }
         // 后摄：抓图时机由 PhoneOverlay.requestWorldCapture 决定（RenderLevelStageEvent.AFTER_LEVEL）：
         // 抓到的就是玩家眼里那片干净的世界 —— 没有 HUD / 物品栏 / 手臂 / 手机本体
+        long request = ++selfieRequestSeq;
         PhoneOverlay.requestWorldCapture(png -> {
+            if (request != selfieRequestSeq || !cameraActive || cameraShot != null) return;
             if (png != null) {
                 cameraShot = png;
                 PhotoLibrary.registerCapturedBytes(CAM_SHOT_KEY, png);
@@ -3145,11 +3150,13 @@ public class ChatPage implements PhoneCameraHost {
             return;
         }
         SelfieCameraTarget.setOrientation(orientation);
+        SelfieCameraTarget.setRearPhoto(isRearLandscapeMode());
         selfieShotPending = true;
         long request = ++selfieRequestSeq;
+        boolean shotFront = frontCamera;
         SelfieCameraTarget.requestCapture(png -> {
             if (request != selfieRequestSeq
-                    || !cameraActive || !frontCamera || cameraShot != null) {
+                    || !cameraActive || frontCamera != shotFront || cameraShot != null) {
                 // 请求已被更新 / 页面已退出 / 已切后摄 / 已有照片：本次结果一律丢弃
                 return;
             }
