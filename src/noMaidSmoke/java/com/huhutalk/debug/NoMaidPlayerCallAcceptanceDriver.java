@@ -6,7 +6,6 @@ import com.huhutalk.client.voice.PlayerCallClient;
 import com.huhutalk.client.voice.PlayerIncomingCallUi;
 import com.huhutalk.common.voice.PlayerCallState;
 import com.huhutalk.phone.PhoneOverlay;
-import com.huhutalk.phone.PlayerIncomingCallScreen;
 import com.huhutalk.phone.pages.VoiceCallPage;
 import com.huhutalk.client.voice.VoiceCallClient;
 import com.huhutalk.phone.pages.ChatPage;
@@ -66,13 +65,13 @@ public final class NoMaidPlayerCallAcceptanceDriver {
             if (!PhoneOverlay.isVisible()) PhoneOverlay.toggle();
             PhoneOverlay.pushPage(new ChatPage(peer, "HuhuBob")); next("opened player chat");
         } else if (phase == 1 && ready()) {
-            dialTool(0); if (PhoneOverlay.getCurrentPage() instanceof VoiceCallPage) next("clicked voice in chat");
+            dialTool(2); if (PhoneOverlay.getCurrentPage() instanceof VoiceCallPage) next("clicked voice in chat");
         } else if (phase == 2 && matches(s, PlayerCallState.Kind.VOICE, PlayerCallState.Phase.RINGING)) {
             voiceId = s.callId(); next("voice ringing " + voiceId);
         } else if (phase == 3 && ended(s, voiceId, PlayerCallState.EndReason.HUNG_UP)) {
             voiceOk = true; PhoneOverlay.popPage(); next("voice ended on Alice");
         } else if (phase == 4 && PhoneOverlay.getCurrentPage() instanceof ChatPage && ready()) {
-            dialTool(1); if (!(PhoneOverlay.getCurrentPage() instanceof ChatPage)) next("clicked video in chat");
+            dialTool(3); if (!(PhoneOverlay.getCurrentPage() instanceof ChatPage)) next("clicked video in chat");
         } else if (phase == 5 && matches(s, PlayerCallState.Kind.VIDEO, PlayerCallState.Phase.RINGING)) {
             videoId = s.callId(); next("video ringing " + videoId);
         } else if (phase == 6 && ended(s, videoId, PlayerCallState.EndReason.REJECTED)) {
@@ -110,7 +109,7 @@ public final class NoMaidPlayerCallAcceptanceDriver {
             if (!ready()) return;
             videoId = s.callId(); click(PhoneOverlay.getPhoneWidth() - com.huhutalk.api.phone.ui.PhoneText.px(20), com.huhutalk.api.phone.ui.PhoneText.px(22)); next("banner rejected video " + videoId);
         } else if (phase == 4 && ended(s, videoId, PlayerCallState.EndReason.REJECTED)
-                && !(mc.screen instanceof PlayerIncomingCallScreen)) {
+                && mc.screen == null) {
             videoOk = true; finish(mc, "completed");
         }
     }
@@ -143,13 +142,15 @@ public final class NoMaidPlayerCallAcceptanceDriver {
     private static Object invoke(Object object, String name, Class<?>[] types, Object... args) throws Exception {
         var m = object.getClass().getDeclaredMethod(name, types); m.setAccessible(true); return m.invoke(object, args);
     }
-    private static void dialTool(int index) throws Exception {
+    private static void dialTool(int tool) throws Exception {
         ChatPage page = (ChatPage) PhoneOverlay.getCurrentPage();
         if (!(boolean) field(page, "bottomPanelOpen") || (int) field(page, "extPanelIcon") != 4) {
             int slot = Math.max(1, PhoneOverlay.getPhoneWidth() / 5);
             click(4 * slot + slot / 2.0, PhoneOverlay.getPhoneHeight() - 3.0 + PhoneOverlay.getStatusBarHeight());
             return;
         }
+        int[] tools = (int[]) invoke(page, "visibleExtraTools", new Class<?>[0]);
+        int index = java.util.stream.IntStream.range(0, tools.length).filter(i -> tools[i] == tool).findFirst().orElseThrow();
         Object layout = invoke(page, "extraToolLayout", new Class<?>[0]);
         int tile = (int) field(layout, "tileS"), cols = (int) field(layout, "cols");
         int x = (int) field(layout, "padX") + (index % cols) * (tile + (int) field(layout, "gap"));

@@ -1,7 +1,6 @@
 package com.huhutalk.client.voice;
 
 import com.huhutalk.common.voice.PlayerCallState;
-import com.huhutalk.phone.PlayerIncomingCallScreen;
 import com.huhutalk.phone.PhoneOverlay;
 import com.huhutalk.phone.pages.VideoCallPage;
 import com.huhutalk.phone.pages.VoiceCallPage;
@@ -66,7 +65,5 @@ public final class PlayerIncomingCallUi {
     public static void reset() {
         stopRinging();
         presented = null;
-        Minecraft mc = Minecraft.getInstance();
-        if (mc.screen instanceof PlayerIncomingCallScreen screen) screen.closeForStateChange();
     }
 }

@@ -21,7 +21,7 @@ import java.util.function.Consumer;
  * Player UUIDs are kept separate from maid conversation keys. */
 public final class PlayerConversationClient {
     public record Conversation(UUID peer, String name, PlayerTextMessage latest) {}
-    /** Exactly one message is non-null; sequence is shared by both message types. */
+    /** Exactly one message is non-null. All message types share the sequence. */
     public record TimelineRow(long sequence, PlayerTextMessage text, PlayerVoiceMessage voice, PlayerImageMessage image, PlayerItemMessage item) {}
     public enum SendState { IDLE, SENDING, FAILED }
     private static final class State {
@@ -33,6 +33,7 @@ public final class PlayerConversationClient {
         boolean more = true;
         boolean discovered;
         final Map<UUID, PlayerItemMessage> items = new LinkedHashMap<>();
+        final Map<UUID, ItemClaim> itemClaims = new HashMap<>();
         long itemCursor, itemHistoryAt, itemSendAt;
         boolean itemMore = true;
         UUID itemHistoryRequest, itemSendRequest;
@@ -50,6 +51,7 @@ public final class PlayerConversationClient {
         SendState sendState = SendState.IDLE;
     }
     private record Send(String text, long generation, long sentAt) {}
+    private record ItemClaim(UUID request, long sentAt) {}
     private static final Map<UUID, State> states = new LinkedHashMap<>();
     private static final List<Consumer<PlayerTextMessageClient.Event>> listeners = new ArrayList<>();
     private static final List<Consumer<PlayerVoiceMessageClient.NewVoice>> voiceListeners = new ArrayList<>();
@@ -112,6 +114,11 @@ public final class PlayerConversationClient {
     public static void recordInteraction(UUID peer, String name) {
         State s = state(peer);
         s.discovered = true;
+        if ((name == null || name.isBlank()) && s.name.isBlank()) {
+            var connection = Minecraft.getInstance().getConnection();
+            var info = connection == null ? null : connection.getPlayerInfo(peer);
+            if (info != null) name = info.getProfile().getName();
+        }
         if (name != null && !name.isBlank()) s.name = name;
     }
     public static List<PlayerTextMessage> messages(UUID peer) { return PlayerTextMessageClient.messages(peer); }
@@ -121,29 +128,46 @@ public final class PlayerConversationClient {
         for (var m : messages(peer)) rows.add(new TimelineRow(m.sequence(), m, null, null, null));
         for (var m : voiceMessages(peer)) rows.add(new TimelineRow(m.sequence(), null, m, null, null));
         for (var m : PlayerImageMessageClient.messages(peer)) rows.add(new TimelineRow(m.sequence(), null, null, m, null));
-        for (var m : state(peer).items.values()) rows.add(new TimelineRow(m.sequence(), null, null, null, m));
+        State existing = states.get(peer);
+        if (existing != null) {
+            for (var m : existing.items.values()) rows.add(new TimelineRow(m.sequence(), null, null, null, m));
+        }
         rows.sort(Comparator.comparingLong(TimelineRow::sequence));
         return List.copyOf(rows);
     }
     public static TimelineRow latest(UUID peer) { var rows = timeline(peer); return rows.isEmpty() ? null : rows.get(rows.size() - 1); }
-    public static SendState itemState(UUID peer) { return state(peer).itemState; }
     public static boolean itemLocked(UUID peer) { return state(peer).itemSendRequest != null; }
+    public static List<Integer> pendingItemSlots(UUID peer) {
+        var slots = state(peer).itemSlots;
+        return slots == null ? List.of() : slots;
+    }
     public static long itemAck(UUID peer) { return state(peer).itemAck; }
     public static void sendItems(UUID peer, List<Integer> slots) {
         State s = state(peer);
         if (s.itemState == SendState.SENDING) return;
-        if (s.itemSendRequest == null) {
+        boolean fresh = s.itemSendRequest == null;
+        if (fresh) {
+            if (slots.isEmpty()) return;
             s.itemSendRequest = UUID.randomUUID(); s.itemSlots = List.copyOf(slots);
             s.itemGeneration = s.generation; s.itemText = s.draft;
         }
         s.itemSendAt = System.currentTimeMillis();
         s.itemState = PlayerItemTransferClient.send(s.itemSendRequest, peer, s.itemSlots) ? SendState.SENDING : SendState.FAILED;
         s.error = s.itemState == SendState.FAILED ? "gui.huhutalk.player_chat.send_failed" : "";
+        if (fresh && s.itemState == SendState.FAILED) {
+            s.itemSendRequest = null;
+            s.itemSlots = null;
+        }
     }
     public static void claimItem(UUID peer, UUID id) {
         State s = state(peer); var item = s.items.get(id); var player = Minecraft.getInstance().player;
-        if (item != null && player != null && item.recipient().equals(player.getUUID()) && item.pending())
-            PlayerItemTransferClient.claim(UUID.randomUUID(), peer, id);
+        if (item == null || player == null || !item.recipient().equals(player.getUUID())
+                || !item.pending() || s.itemClaims.containsKey(id)) return;
+        UUID request = UUID.randomUUID();
+        if (PlayerItemTransferClient.claim(request, peer, id)) {
+            s.itemClaims.put(id, new ItemClaim(request, System.currentTimeMillis()));
+            s.error = "";
+        } else s.error = "gui.huhutalk.player_chat.send_failed";
     }
     private static void requestItemHistory(UUID peer, State s) {
         if (!s.itemMore || s.itemHistoryRequest != null) return;
@@ -243,6 +267,7 @@ public final class PlayerConversationClient {
             } else { s.imageState = SendState.FAILED; s.error = "gui.huhutalk.player_chat.send_failed"; }
         }
         for (var event : PlayerImageMessageClient.drainEvents()) {
+            recordInteraction(event.peer(), null);
             State s = state(event.peer()); queueImage(event.peer(), s);
             if (!event.peer().equals(activePeer())) NotificationManager.addPlayerUnread(event.peer(), 1);
         }
@@ -264,9 +289,22 @@ public final class PlayerConversationClient {
                 if (event.result() == S2CPlayerItemTransferPacket.Result.OK) {
                     s.itemState = SendState.IDLE; s.itemSendRequest = null; s.itemSlots = null; s.itemAck++; s.error = "";
                     if (s.generation == s.itemGeneration && s.draft.equals(s.itemText) && !s.draft.isBlank()) send(event.peer());
-                } else { s.itemState = SendState.FAILED; s.error = "gui.huhutalk.player_chat.send_failed"; }
-            } else if (event.operation() == S2CPlayerItemTransferPacket.Operation.CLAIM && event.result() != S2CPlayerItemTransferPacket.Result.OK) {
-                s.error = event.result() == S2CPlayerItemTransferPacket.Result.INVENTORY_FULL ? "gui.huhutalk.player_chat.inventory_full" : "gui.huhutalk.player_chat.send_failed";
+                } else {
+                    if (event.result() == S2CPlayerItemTransferPacket.Result.INVALID_REQUEST
+                            || event.result() == S2CPlayerItemTransferPacket.Result.UNAVAILABLE) {
+                        s.itemSendRequest = null;
+                        s.itemSlots = null;
+                    }
+                    s.itemState = SendState.FAILED;
+                    s.error = "gui.huhutalk.player_chat.send_failed";
+                }
+            } else if (event.operation() == S2CPlayerItemTransferPacket.Operation.CLAIM) {
+                s.itemClaims.values().removeIf(claim -> claim.request().equals(event.requestId()));
+                s.error = switch (event.result()) {
+                    case OK -> "";
+                    case INVENTORY_FULL -> "gui.huhutalk.player_chat.inventory_full";
+                    default -> "gui.huhutalk.player_chat.send_failed";
+                };
             }
         }
         if (displayed != null && !displayed.equals(visiblePeer)) NotificationManager.clearPlayerUnread(displayed);
@@ -281,6 +319,7 @@ public final class PlayerConversationClient {
             }
         }
         for (var event : PlayerVoiceMessageClient.drainEvents()) {
+            recordInteraction(event.peer(), null);
             State s = state(event.peer()); queueVoice(event.peer(), s);
             if (!event.peer().equals(displayed)) NotificationManager.addPlayerUnread(event.peer(), 1);
             for (var listener : List.copyOf(voiceListeners)) listener.accept(event);
@@ -294,6 +333,7 @@ public final class PlayerConversationClient {
             } else if (event.kind() == S2CPlayerTextPacket.Kind.SEND) {
                 handleSendEvent(event.peer(), event.requestId(), event.status());
             } else if (event.kind() == S2CPlayerTextPacket.Kind.DELIVERY) {
+                if (event.status() == S2CPlayerTextPacket.Status.OK && !event.messages().isEmpty()) recordInteraction(event.peer(), null);
                 if (event.status() == S2CPlayerTextPacket.Status.OK && !event.peer().equals(displayed) && !event.messages().isEmpty())
                     NotificationManager.addPlayerUnread(event.peer(), event.messages().size(), event.messages().getLast().text());
                 for (var listener : List.copyOf(listeners)) listener.accept(event);
@@ -308,8 +348,17 @@ public final class PlayerConversationClient {
         if (discoveryMore && discoveryRequest == null && now >= discoveryNext) { UUID id = UUID.randomUUID(); if (PlayerMessageDiscover(id)) { discoveryRequest = id; discoveryAt = now; } else discoveryNext = now + 1000; }
         for (var e : states.entrySet()) {
             State s = e.getValue();
-            if (s.itemHistoryRequest != null && now - s.itemHistoryAt >= TIMEOUT) s.itemHistoryRequest = null;
+            if (s.itemHistoryRequest != null && now - s.itemHistoryAt >= TIMEOUT) {
+                PlayerItemTransferClient.cancel(s.itemHistoryRequest);
+                s.itemHistoryRequest = null;
+            }
             if (s.itemHistoryRequest == null && s.itemMore && now - s.itemHistoryAt >= 1000) { s.itemHistoryAt = now; requestItemHistory(e.getKey(), s); }
+            s.itemClaims.values().removeIf(claim -> {
+                if (now - claim.sentAt() < TIMEOUT) return false;
+                PlayerItemTransferClient.cancel(claim.request());
+                s.error = "gui.huhutalk.player_chat.send_timeout";
+                return true;
+            });
             if (s.itemState == SendState.SENDING && now - s.itemSendAt >= TIMEOUT) { s.itemState = SendState.FAILED; s.error = "gui.huhutalk.player_chat.send_timeout"; }
             Send current = s.sends.get(s.request);
             if (s.sendState == SendState.SENDING && current != null && now - current.sentAt() >= TIMEOUT) { s.sendState = SendState.FAILED; s.error = "gui.huhutalk.player_chat.send_timeout"; }

@@ -12,7 +12,6 @@ import com.huhutalk.common.voice.PlayerCallMediaFrame;
 import com.huhutalk.network.C2SPlayerCallMediaPacket;
 import net.neoforged.neoforge.network.PacketDistributor;
 import com.huhutalk.phone.PhoneOverlay;
-import com.huhutalk.phone.PlayerIncomingCallScreen;
 import com.huhutalk.phone.pages.VideoCallPage;
 import com.huhutalk.phone.pages.ChatPage;
 import java.lang.reflect.Field;
@@ -72,7 +71,7 @@ public final class NoMaidPlayerLiveMediaAcceptanceDriver {
                 if (!PhoneOverlay.isVisible()) PhoneOverlay.toggle();
                 PhoneOverlay.pushPage(new ChatPage(peer, "HuhuBob")); next("chat opened");
             } else if (phase == 1 && role.equals("Alice") && ready()) {
-                dialTool(1); if (PhoneOverlay.getCurrentPage() instanceof VideoCallPage) next("video dial clicked");
+                dialTool(3); if (PhoneOverlay.getCurrentPage() instanceof VideoCallPage) next("video dial clicked");
             } else if (role.equals("Bob") && phase == 0 && s != null && s.kind() == PlayerCallState.Kind.VIDEO
                     && s.phase() == PlayerCallState.Phase.RINGING && mc.screen == null) {
                 if (!PhoneOverlay.isVisible()) { PhoneOverlay.toggle(); return; }
@@ -242,13 +241,15 @@ public final class NoMaidPlayerLiveMediaAcceptanceDriver {
     private static Object invoke(Object object, String name, Class<?>[] types, Object... args) throws Exception {
         var m = object.getClass().getDeclaredMethod(name, types); m.setAccessible(true); return m.invoke(object, args);
     }
-    private static void dialTool(int index) throws Exception {
+    private static void dialTool(int tool) throws Exception {
         ChatPage page = (ChatPage) PhoneOverlay.getCurrentPage();
         if (!(boolean) field(page, "bottomPanelOpen") || (int) field(page, "extPanelIcon") != 4) {
             int slot = Math.max(1, PhoneOverlay.getPhoneWidth() / 5);
             click(4 * slot + slot / 2.0, PhoneOverlay.getPhoneHeight() - 3.0 + PhoneOverlay.getStatusBarHeight());
             return;
         }
+        int[] tools = (int[]) invoke(page, "visibleExtraTools", new Class<?>[0]);
+        int index = java.util.stream.IntStream.range(0, tools.length).filter(i -> tools[i] == tool).findFirst().orElseThrow();
         Object layout = invoke(page, "extraToolLayout", new Class<?>[0]);
         int tile = (int) field(layout, "tileS"), cols = (int) field(layout, "cols");
         int x = (int) field(layout, "padX") + (index % cols) * (tile + (int) field(layout, "gap"));

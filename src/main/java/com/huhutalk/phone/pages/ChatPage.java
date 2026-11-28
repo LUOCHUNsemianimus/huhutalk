@@ -361,6 +361,8 @@ public class ChatPage implements PhoneCameraHost {
         this.voicePlayer = new PhoneVoicePlayer(this, ref -> PlayerVoiceMessageClient.read(this.playerId, UUID.fromString(ref.messageId())));
         java.util.Arrays.fill(transferQueue, -1);
         playerItemAck = PlayerConversationClient.itemAck(playerId);
+        var pendingSlots = PlayerConversationClient.pendingItemSlots(playerId);
+        for (int i = 0; i < pendingSlots.size(); i++) transferQueue[i] = pendingSlots.get(i);
     }
 
     public boolean matchesMaid(String id) { return stableId != null && stableId.equals(id); }
@@ -1191,7 +1193,7 @@ public class ChatPage implements PhoneCameraHost {
 
     /** 把某背包源槽位放入指定发送格。若该源已在队列或格子越界则不放入。 */
     public boolean isPlayerTransfer() { return playerId != null; }
-    public boolean transferLocked() { return playerId != null && PlayerConversationClient.itemLocked(playerId); }
+    private boolean transferLocked() { return playerId != null && PlayerConversationClient.itemLocked(playerId); }
 
     public boolean transferSet(int cell, int srcSlot) {
         if (transferLocked()) return false;
@@ -1235,7 +1237,7 @@ public class ChatPage implements PhoneCameraHost {
     private void routeChatSend() {
         if (playerId != null) {
             saveDraft(currentInput);
-            if (hasPendingTransfers()) {
+            if (hasPendingTransfers() || transferLocked()) {
                 var slots = new java.util.ArrayList<Integer>();
                 for (int slot : transferQueue) if (slot >= 0) slots.add(slot);
                 PlayerConversationClient.sendItems(playerId, slots);
@@ -2343,13 +2345,10 @@ public class ChatPage implements PhoneCameraHost {
      * 物品/文件气泡：画预览图标(最多前3个)、额外文件数说明与状态行。
      * 左侧 = 女仆发来的（M→P，整块可点击领取）；右侧 = 我发出去的（P→M，只作发送留痕，不可领取）。
      */
-    private int drawItemBubble(GuiGraphics g, Font font, int baseX, int yBottom, int phoneW, ChatMessage m,
-                               boolean showAvatar, boolean groupTop) {
-        int textH = lh() + 1;
-        int ib = itemBox();
-        int bubbleH = itemBubbleSize();
-        int yTop = yBottom - bubbleH;
+    private record ItemBubbleMetrics(int left, int width, int shown, String summary, String status) {}
 
+    private ItemBubbleMetrics itemBubbleMetrics(Font font, int baseX, int phoneW, ChatMessage m) {
+        int ib = itemBox();
         int maxW = phoneW - AVATAR * 2 - MARGIN * 2;
         boolean isPlayer = m.isPlayer();
         com.huhutalk.phone.ItemTransfer.Payload payload = m.item();
@@ -2389,13 +2388,26 @@ public class ChatPage implements PhoneCameraHost {
         // 气泡宽度贴合内容：图标行宽 与 说明最长一行 取大，封顶到 maxW（不再堆满整屏）
         int iconRowW = 2 * padX + shown * ib + Math.max(0, shown - 1) * 6;
         int capW = (int) (Math.max(font.width(lineA), font.width(lineB)) * capTs) + 2 * padX;
-        int bubbleW = Math.min(maxW, Math.max(iconRowW, Math.max(capW, ib + 2 * padX)));
-        if (bubbleW > maxW) bubbleW = maxW;
-        int radius = Math.max(2, bubbleH / 5);
+        int bubbleW = Math.max(1, Math.min(maxW, Math.max(iconRowW, Math.max(capW, ib + 2 * padX))));
         // 左右分侧：左侧 = 女仆发来的文件（M→P，可领取）；右侧 = 我发出去的文件（P→M，不可领取）
         int bubbleLeft = isPlayer
                 ? baseX + phoneW - AVATAR - MARGIN - bubbleW
                 : baseX + AVATAR + MARGIN;
+        return new ItemBubbleMetrics(bubbleLeft, bubbleW, shown, lineA, lineB);
+    }
+
+    private int drawItemBubble(GuiGraphics g, Font font, int baseX, int yBottom, int phoneW, ChatMessage m,
+                               boolean showAvatar, boolean groupTop) {
+        ItemBubbleMetrics metrics = itemBubbleMetrics(font, baseX, phoneW, m);
+        int bubbleH = itemBubbleSize(), yTop = yBottom - bubbleH, radius = Math.max(2, bubbleH / 5);
+        int bubbleLeft = metrics.left(), bubbleW = metrics.width();
+        int ib = itemBox(), step = ib + 6, padX = 6, textH = lh() + 1;
+        int shown = metrics.shown();
+        String lineA = metrics.summary(), lineB = metrics.status();
+        boolean isPlayer = m.isPlayer();
+        var payload = m.item();
+        var previews = payload.previews;
+        float capTs = 0.7f;
         // 已使用的特殊发送换一个底色（墨绿），与普通待领取文件气泡（蓝灰）一眼可辨；
         // 玩家侧用与玩家文字/图片气泡同一个亮蓝，方向一眼可辨
         int bubbleColor = isPlayer ? 0xFF5294BF : (payload.used ? 0xFF4E6B5A : 0xFF525A6E);
@@ -2711,20 +2723,18 @@ public class ChatPage implements PhoneCameraHost {
      * 隔离演示页只消费点击，不打开真实通话页也不发包。
      */
     private void openExtraTool(int index) {
-        if (playerId != null) {
-            if (index == EXTRA_TOOL_FILE_TRANSFER) {
-                PhoneOverlay.pushPage(new FileTransferPage(this)); bottomPanelOpen = false; extPanelIcon = -1;
-            } else if (index == EXTRA_TOOL_AUDIO_CALL || index == EXTRA_TOOL_VIDEO_CALL) {
-                bottomPanelOpen = false;
-                extPanelIcon = -1;
-                openPlayerCall(index == EXTRA_TOOL_VIDEO_CALL ? PlayerCallState.Kind.VIDEO : PlayerCallState.Kind.VOICE);
-            }
-            return;
-        }
         if (index == EXTRA_TOOL_FILE_TRANSFER) {
             PhoneOverlay.pushPage(new FileTransferPage(this));
             bottomPanelOpen = false;
             extPanelIcon = -1;
+            return;
+        }
+        if (playerId != null) {
+            if (index == EXTRA_TOOL_AUDIO_CALL || index == EXTRA_TOOL_VIDEO_CALL) {
+                bottomPanelOpen = false;
+                extPanelIcon = -1;
+                openPlayerCall(index == EXTRA_TOOL_VIDEO_CALL ? PlayerCallState.Kind.VIDEO : PlayerCallState.Kind.VOICE);
+            }
             return;
         }
         if (index == EXTRA_TOOL_VOICE_PREVIEW) {
@@ -4050,6 +4060,9 @@ public class ChatPage implements PhoneCameraHost {
                 // claimable() 已排除 used=true 的特殊发送：物品早被用掉了，点击不该发领取包。
                 // 玩家侧文件气泡（P→M，"我发出去的"）也没有可领取的实体。
                 if (p != null && !m.isPlayer() && p.claimable()) {
+                    ItemBubbleMetrics metrics = itemBubbleMetrics(font, 0, w, m);
+                    if (!hit(relX, relY, metrics.left(), (int) y - itemBubbleSize(),
+                            metrics.width(), itemBubbleSize())) return false;
                     claimItemTransfer(p.transferId);
                     return true;
                 }

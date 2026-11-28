@@ -18,6 +18,7 @@ public final class PlayerItemTransferClient {
     private static UUID owner;
     private PlayerItemTransferClient() {}
     public static void onConnectionReset() { pending.clear(); events.clear(); connection = null; owner = null; }
+    public static void cancel(UUID request) { pending.remove(request); }
     private static boolean available(UUID peer) {
         var mc = Minecraft.getInstance(); var current = mc.getConnection(); var player = mc.player;
         UUID id = player == null ? null : player.getUUID();

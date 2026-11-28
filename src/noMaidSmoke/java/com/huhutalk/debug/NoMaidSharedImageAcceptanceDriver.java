@@ -4,18 +4,21 @@ import com.google.gson.GsonBuilder;
 import com.huhutalk.api.phone.ui.PhoneText;
 import com.huhutalk.client.PhotoLibrary;
 import com.huhutalk.client.chat.PlayerImageMessageClient;
+import com.huhutalk.client.render.PhoneScreenTarget;
 import com.huhutalk.common.chat.PlayerImageMessage;
 import com.huhutalk.common.voice.VoiceUploadProtocol;
 import com.huhutalk.init.HuhuTalkItems;
 import com.huhutalk.phone.PhoneOverlay;
 import com.huhutalk.phone.pages.ChatPage;
 import java.awt.image.BufferedImage;
+import com.mojang.blaze3d.pipeline.RenderTarget;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
 import javax.imageio.ImageIO;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.CameraType;
+import net.minecraft.client.Screenshot;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.item.ItemStack;
 import net.neoforged.api.distmarker.Dist;
@@ -40,6 +43,8 @@ public final class NoMaidSharedImageAcceptanceDriver {
     private static boolean finished, galleryOk, cameraOk, bobOk;
     private static byte[] fixture, shot;
     private static final String FIXTURE = "acceptance-generated.png";
+    private static final int GALLERY_RGB = 0xF42D97;
+    private static final int GALLERY_ABGR = 0x972DF4;
 
     private NoMaidSharedImageAcceptanceDriver() {}
     @SubscribeEvent public static void frame(RenderFrameEvent.Post event) {
@@ -89,8 +94,8 @@ public final class NoMaidSharedImageAcceptanceDriver {
         if (phase == 0) {
             if (!Files.exists(signal("image-bob-ready.signal"))) return;
             Files.createDirectories(PhotoLibrary.photoDir());
-            BufferedImage image = new BufferedImage(64, 64, BufferedImage.TYPE_INT_RGB);
-            for (int y = 0; y < 64; y++) for (int x = 0; x < 64; x++) image.setRGB(x, y, ((x * 4) << 16) | ((y * 4) << 8) | ((x ^ y) * 4));
+            BufferedImage image = new BufferedImage(64, 32, BufferedImage.TYPE_INT_RGB);
+            for (int y = 0; y < image.getHeight(); y++) for (int x = 0; x < image.getWidth(); x++) image.setRGB(x, y, GALLERY_RGB);
             Path path = PhotoLibrary.photoDir().resolve(FIXTURE); require(ImageIO.write(image, "png", path.toFile()), "PNG writer unavailable");
             fixture = Files.readAllBytes(path); galleryHash = VoiceUploadProtocol.sha256Hex(fixture);
             clickIcon(2); require((boolean) field(page, "bottomPanelOpen") && (int) field(page, "extPanelIcon") == 2, "gallery did not open"); next();
@@ -104,6 +109,12 @@ public final class NoMaidSharedImageAcceptanceDriver {
         } else if (phase == 2) {
             if (messages.size() < 1) return;
             require(messages.size() == 1 && messages.get(0).sender().equals(self) && messages.get(0).contentHash().equals(galleryHash), "gallery commit mismatch " + messages);
+            Path bobBounds = signal("image-bob-size.signal");
+            if (!Files.exists(bobBounds)) return;
+            String dimensions = imageBounds();
+            if (dimensions == null) return;
+            require(dimensions.equals(Files.readString(bobBounds)), "sender and receiver image bounds differ: " + dimensions + " vs " + Files.readString(bobBounds));
+            trace.add("rendered rectangular attachment at matching bounds " + dimensions);
             galleryOk = true; trace.add("gallery committed " + messages.get(0));
             clickIcon(3); require(page.isCameraMode(), "camera button did not open camera"); next();
         } else if (phase == 3) {
@@ -126,6 +137,12 @@ public final class NoMaidSharedImageAcceptanceDriver {
     private static void bob() throws Exception {
         if (phase == 0) { Files.createDirectories(signal("image-bob-ready.signal").getParent()); Files.writeString(signal("image-bob-ready.signal"), "chat ready\n"); next(); return; }
         List<PlayerImageMessage> messages = PlayerImageMessageClient.messages(peer);
+        if (phase == 1 && !Files.exists(signal("image-bob-size.signal"))) {
+            String dimensions = imageBounds();
+            if (dimensions == null) return;
+            trace.add("received image bounds " + dimensions);
+            Files.writeString(signal("image-bob-size.signal"), dimensions);
+        }
         if (messages.size() < 2) return;
         require(messages.size() == 2 && messages.stream().allMatch(m -> m.sender().equals(peer) && m.kind() == PlayerImageMessage.Kind.IMAGE)
             && !messages.get(0).messageId().equals(messages.get(1).messageId()) && !messages.get(0).contentHash().equals(messages.get(1).contentHash()), "metadata mismatch " + messages);
@@ -144,6 +161,22 @@ public final class NoMaidSharedImageAcceptanceDriver {
         trace.add("Bob original ChatPage rendered two incoming image bubbles; metadata=" + messages + "; downloaded bytes and textures verified; frame=" + frames);
         Files.writeString(signal("image-bob-done.signal"), "verified\n");
         bobOk = true; finish(Minecraft.getInstance(), "two incoming images verified");
+    }
+    private static String imageBounds() throws Exception {
+        var target = (RenderTarget) staticField(PhoneScreenTarget.class, "fbo");
+        if (target == null) return null;
+        try (var screenshot = Screenshot.takeScreenshot(target)) {
+            int minX = screenshot.getWidth(), minY = screenshot.getHeight(), maxX = -1, maxY = -1;
+            for (int y = 0; y < screenshot.getHeight(); y++) for (int x = 0; x < screenshot.getWidth(); x++) {
+                if ((screenshot.getPixelRGBA(x, y) & 0xFFFFFF) != GALLERY_ABGR) continue;
+                minX = Math.min(minX, x); minY = Math.min(minY, y);
+                maxX = Math.max(maxX, x); maxY = Math.max(maxY, y);
+            }
+            if (maxX < 0) return null;
+            int width = maxX - minX + 1, height = maxY - minY + 1;
+            require(width == height && width > 4, "expected sender's square image bounds, got " + width + "x" + height);
+            return width + "x" + height;
+        }
     }
     private static void clickIcon(int index) throws Exception {
         int count = ((Object[]) staticField(ChatPage.class, "BOTTOM_ICONS")).length;
