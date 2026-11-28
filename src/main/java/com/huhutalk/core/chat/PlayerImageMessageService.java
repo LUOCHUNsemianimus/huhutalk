@@ -72,7 +72,7 @@ public final class PlayerImageMessageService {
                     } catch (NoSuchFileException absent) {
                         delivered = true;
                     }
-                    message = store.sendImage(owner, peer, packet.requestId(), upload.begin.caption(), image);
+                    message = store.sendImage(owner, peer, packet.requestId(), upload.begin.caption(), image, upload.begin.kind());
                     state.uploads.remove(owner);
                 }
                 reply(player, packet.requestId(), peer, new S2CPlayerImageMessagePacket.UploadReceipt(UploadStage.COMMIT, message));

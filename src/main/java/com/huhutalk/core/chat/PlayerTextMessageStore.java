@@ -167,9 +167,14 @@ public final class PlayerTextMessageStore {
 
     /** Persist PNG content before publishing its conversation metadata. */
     public PlayerImageMessage sendImage(UUID operator, UUID peer, UUID requestId, String caption, byte[] image) throws IOException {
+        return sendImage(operator, peer, requestId, caption, image, PlayerImageMessage.Kind.IMAGE);
+    }
+
+    public PlayerImageMessage sendImage(UUID operator, UUID peer, UUID requestId, String caption, byte[] image, PlayerImageMessage.Kind kind) throws IOException {
         PlayerConversationKey key = key(operator, peer);
         Objects.requireNonNull(requestId, "requestId");
         Objects.requireNonNull(caption, "caption");
+        Objects.requireNonNull(kind, "kind");
         byte[] bytes = Objects.requireNonNull(image, "image").clone();
         if (bytes.length > 1_000_000) throw new IllegalArgumentException("Image exceeds size limit");
         ArchiveAssetStore.validatePngBytes(bytes);
@@ -177,7 +182,7 @@ public final class PlayerTextMessageStore {
         List<Entry> entries = load(key);
         for (Entry entry : entries) {
             if (entry.requestId.equals(requestId) && entry.sender().equals(operator)) {
-                if (entry.image == null || !entry.image.caption().equals(caption) || !entry.image.contentHash().equals(hash)
+                if (entry.image == null || entry.image.kind() != kind || !entry.image.caption().equals(caption) || !entry.image.contentHash().equals(hash)
                         || !java.util.Arrays.equals(readImage(operator, peer, entry.image.messageId()), bytes))
                     throw new IllegalStateException("Request ID conflicts with existing message");
                 return entry.image;
@@ -185,7 +190,7 @@ public final class PlayerTextMessageStore {
         }
         long sequence = entries.isEmpty() ? 1 : Math.addExact(entries.get(entries.size() - 1).sequence(), 1);
         PlayerImageMessage message = new PlayerImageMessage(UUID.randomUUID(), sequence, operator,
-                System.currentTimeMillis(), bytes.length, hash, caption);
+                System.currentTimeMillis(), bytes.length, hash, caption, kind);
         Files.createDirectories(root);
         Path path = imageFile(key, hash);
         if (Files.exists(path)) {
@@ -353,7 +358,8 @@ public final class PlayerTextMessageStore {
                             Math.toIntExact(number(obj, "byteSize")), number(obj, "durationMillis"), string(obj, "contentHash")), null);
                 } else if (string(obj, "type").equals("image")) {
                     entry = new Entry(request, null, null, new PlayerImageMessage(id, sequence, sender, timestamp,
-                            Math.toIntExact(number(obj, "byteSize")), string(obj, "contentHash"), string(obj, "caption")));
+                            Math.toIntExact(number(obj, "byteSize")), string(obj, "contentHash"), string(obj, "caption"),
+                            obj.has("kind") ? PlayerImageMessage.Kind.valueOf(string(obj, "kind")) : PlayerImageMessage.Kind.IMAGE));
                 } else throw new IllegalArgumentException("Unknown message type");
                 if ((!sender.equals(key.first().uuid()) && !sender.equals(key.second().uuid()))
                         || sequence <= previous || !requests.add(sender + ":" + request) || !ids.add(id))
@@ -402,6 +408,7 @@ public final class PlayerTextMessageStore {
                 row.addProperty("contentHash", entry.voice.contentHash());
             } else {
                 row.addProperty("type", "image");
+                row.addProperty("kind", entry.image.kind().name());
                 row.addProperty("timestampMillis", entry.image.createdAtMillis());
                 row.addProperty("byteSize", entry.image.byteSize());
                 row.addProperty("contentHash", entry.image.contentHash());

@@ -109,24 +109,27 @@ public final class PlayerImageMessageClient {
     }
     private PlayerImageMessageClient() {}
     private static final class Upload {
-        final UUID request, peer, owner; final Object connection; final byte[] png; final String hash, caption;
+        final UUID request, peer, owner; final Object connection; final byte[] png; final String hash, caption; final PlayerImageMessage.Kind kind;
         final long deadline = System.nanoTime() + TIMEOUT;
         UploadStage stage = UploadStage.BEGIN; int index;
-        Upload(UUID request, UUID peer, UUID owner, Object connection, String caption, byte[] png) {
+        Upload(UUID request, UUID peer, UUID owner, Object connection, String caption, byte[] png, PlayerImageMessage.Kind kind) {
             this.request = request; this.peer = peer; this.owner = owner; this.connection = connection;
-            this.png = png.clone(); this.hash = VoiceUploadProtocol.sha256Hex(this.png); this.caption = caption;
+            this.png = png.clone(); this.hash = VoiceUploadProtocol.sha256Hex(this.png); this.caption = caption; this.kind = kind;
         }
     }
     public static boolean upload(UUID request, UUID peer, String caption, byte[] png) {
+        return upload(request, peer, caption, png, PlayerImageMessage.Kind.IMAGE);
+    }
+    public static boolean upload(UUID request, UUID peer, String caption, byte[] png, PlayerImageMessage.Kind kind) {
         syncConnection();
         var mc = Minecraft.getInstance(); var connection = mc.getConnection();
-        if (request == null || peer == null || caption == null || caption.length() > PlayerImageMessageProtocol.MAX_CAPTION_CHARS || png == null || png.length < 1 || png.length > PlayerImageMessageProtocol.MAX_IMAGE_BYTES
+        if (request == null || peer == null || kind == null || caption == null || caption.length() > PlayerImageMessageProtocol.MAX_CAPTION_CHARS || png == null || png.length < 1 || png.length > PlayerImageMessageProtocol.MAX_IMAGE_BYTES
                 || active != null || mc.player == null || peer.equals(mc.player.getUUID()) || connection == null
                 || !NetworkRegistry.hasChannel(connection, C2SPlayerImageMessagePacket.TYPE.id())
                 || !NetworkRegistry.hasChannel(connection, S2CPlayerImageMessagePacket.TYPE.id())) return false;
         try { ArchiveAssetStore.validatePngBytes(png); } catch (ArchiveException e) { return false; }
-        active = new Upload(request, peer, mc.player.getUUID(), connection, caption, png);
-        send(active, new C2SPlayerImageMessagePacket.Begin(png.length, active.hash, caption));
+        active = new Upload(request, peer, mc.player.getUUID(), connection, caption, png, kind);
+        send(active, new C2SPlayerImageMessagePacket.Begin(png.length, active.hash, caption, kind));
         return true;
     }
     private static void send(Upload u, C2SPlayerImageMessagePacket.Operation op) {
@@ -259,7 +262,7 @@ public final class PlayerImageMessageClient {
         if (!(packet.result() instanceof S2CPlayerImageMessagePacket.UploadReceipt receipt) || receipt.stage() != u.stage) return;
         if (u.stage == UploadStage.COMMIT) {
             var message = receipt.message();
-            if (!message.sender().equals(owner) || message.byteSize() != u.png.length || !message.contentHash().equals(u.hash) || !message.caption().equals(u.caption)) return;
+            if (!message.sender().equals(owner) || message.byteSize() != u.png.length || !message.contentHash().equals(u.hash) || !message.caption().equals(u.caption) || message.kind() != u.kind) return;
             add(u.peer, message); finish(u, Status.SUCCESS, null, message); return;
         }
         if (u.stage == UploadStage.CHUNK) u.index++;

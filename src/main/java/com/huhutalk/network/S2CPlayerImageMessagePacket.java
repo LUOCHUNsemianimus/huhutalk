@@ -59,10 +59,10 @@ public record S2CPlayerImageMessagePacket(UUID requestId, UUID peer, Result resu
     });
     private static void validateMessage(PlayerImageMessage m) { Objects.requireNonNull(m); PlayerImageMessageProtocol.requireCaption(m.caption()); }
     private static void writeMessage(RegistryFriendlyByteBuf b, PlayerImageMessage m) {
-        b.writeUUID(m.messageId()); b.writeLong(m.sequence()); b.writeUUID(m.sender()); b.writeLong(m.createdAtMillis()); b.writeInt(m.byteSize()); b.writeUtf(m.contentHash(), 64); b.writeUtf(m.caption(), PlayerImageMessageProtocol.MAX_CAPTION_CHARS);
+        b.writeUUID(m.messageId()); b.writeLong(m.sequence()); b.writeUUID(m.sender()); b.writeLong(m.createdAtMillis()); b.writeInt(m.byteSize()); b.writeUtf(m.contentHash(), 64); b.writeUtf(m.caption(), PlayerImageMessageProtocol.MAX_CAPTION_CHARS); b.writeEnum(m.kind());
     }
     private static PlayerImageMessage readMessage(RegistryFriendlyByteBuf b) {
-        return new PlayerImageMessage(b.readUUID(), b.readLong(), b.readUUID(), b.readLong(), b.readInt(), b.readUtf(64), b.readUtf(PlayerImageMessageProtocol.MAX_CAPTION_CHARS));
+        return new PlayerImageMessage(b.readUUID(), b.readLong(), b.readUUID(), b.readLong(), b.readInt(), b.readUtf(64), b.readUtf(PlayerImageMessageProtocol.MAX_CAPTION_CHARS), b.readEnum(PlayerImageMessage.Kind.class));
     }
     @Override public Type<? extends CustomPacketPayload> type() { return TYPE; }
 }
