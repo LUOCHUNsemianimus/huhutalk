@@ -3,6 +3,11 @@ package com.huhutalk.debug;
 import com.google.gson.GsonBuilder;
 import com.mojang.blaze3d.platform.NativeImage;
 import com.huhutalk.client.render.PhoneScreenTarget;
+import com.huhutalk.client.render.SelfieCameraTarget;
+import com.huhutalk.client.PhotoLibrary;
+import com.huhutalk.client.CameraAppRegistration;
+import com.huhutalk.api.phone.camera.PhoneCameraPage;
+import com.huhutalk.api.phone.camera.PhotoOrientation;
 import com.huhutalk.client.settings.HuhuTalkClientSettings;
 import com.huhutalk.api.phone.ui.PhonePage;
 import com.huhutalk.api.phone.ui.PhoneSwitch;
@@ -31,6 +36,10 @@ import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.LinkedHashMap;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.Set;
+import java.security.MessageDigest;
 import java.util.List;
 import java.util.Map;
 
@@ -45,6 +54,7 @@ import java.util.Map;
 public final class NoMaidClientAcceptanceDriver {
     private static final String[] IDS = {"maid-absent", "player-ready", "floating-phone", "held-phone",
             "settings-drawer-floating", "settings-drawer-held", "desktop-sticker"};
+    private static final boolean CAMERA_SMOKE = Boolean.getBoolean("huhutalk.noMaidCameraSmoke");
     private static final Map<String, Map<String, Object>> RESULTS = new LinkedHashMap<>();
     private static final long TIMEOUT = 120_000_000_000L;
     private static long started;
@@ -62,6 +72,10 @@ public final class NoMaidClientAcceptanceDriver {
     private static boolean changedDnd;
     private static boolean leftTransition;
     private static Map<String, Object> drawerEvidence;
+    private static int cameraStep;
+    private static String cameraWait = "desktop return";
+    private static Set<String> galleryBefore;
+    private static final List<Map<String, Object>> cameraSamples = new ArrayList<>();
 
     private NoMaidClientAcceptanceDriver() {}
 
@@ -72,7 +86,7 @@ public final class NoMaidClientAcceptanceDriver {
         if (started == 0) started = System.nanoTime();
         try {
             if (System.nanoTime() - started > TIMEOUT) {
-                failPending("timed out waiting for phase " + phase);
+                failPending("timed out waiting for phase " + phase + (phase == 8 ? ", camera step " + cameraStep + ": " + cameraWait : ""));
                 finish(mc);
                 return;
             }
@@ -107,6 +121,8 @@ public final class NoMaidClientAcceptanceDriver {
                 phase = 4;
             } else if (phase == 5 || phase == 6) {
                 exerciseDrawer(mc, phase == 6);
+            } else if (phase == 8) {
+                exerciseCamera(mc);
             } else if (phase == 7 && idle() && frames > frameBaseline) {
                 if (!(PhoneOverlay.getCurrentPage() instanceof MainPage) || !PhoneOverlay.isFloatingScreen())
                     throw new IllegalStateException("floating desktop missing after Talk return");
@@ -265,7 +281,11 @@ public final class NoMaidClientAcceptanceDriver {
             drawerStep = 0;
             if (held) {
                 record("settings-drawer-held", true, "", drawerEvidence);
-                finish(mc);
+                if (CAMERA_SMOKE) {
+                    click(1, PhoneOverlay.getStatusBarHeight() + topBar(originalPage) / 2.0, GLFW.GLFW_MOUSE_BUTTON_RIGHT);
+                    frameBaseline = frames;
+                    phase = 8;
+                } else finish(mc);
             }
             else {
                 double x = 1;
@@ -275,6 +295,91 @@ public final class NoMaidClientAcceptanceDriver {
                 frameBaseline = frames;
                 phase = 7;
             }
+        }
+    }
+
+    private static void sideButton(boolean primary) {
+        PhoneOverlay.onPhoneSideButton(primary, GLFW.GLFW_PRESS);
+        PhoneOverlay.onPhoneSideButton(primary, GLFW.GLFW_RELEASE);
+    }
+
+    private static void exerciseCamera(Minecraft mc) throws Exception {
+        if (cameraStep == 0) {
+            cameraWait = "held desktop after return";
+            if (!idle() || frames <= frameBaseline) return;
+            if (!(PhoneOverlay.getCurrentPage() instanceof MainPage) || !PhoneOverlay.isModelScreen())
+                throw new IllegalStateException(cameraWait);
+            int[] icon = MainPage.appIconCenterScreen(CameraAppRegistration.CAMERA_SLOT);
+            if (icon == null) throw new IllegalStateException("camera icon missing");
+            click(icon[0] - PhoneOverlay.getPhoneX(), icon[1] - PhoneOverlay.getPhoneY(), GLFW.GLFW_MOUSE_BUTTON_LEFT);
+            cameraStep = 1;
+        } else if (cameraStep == 1) {
+            cameraWait = "camera app launch";
+            if (!idle()) return;
+            if (!(PhoneOverlay.getCurrentPage() instanceof PhoneCameraPage)) throw new IllegalStateException(cameraWait);
+            KeyMapping.click(ClientModEvents.PHONE_CAMERA_FACING.getKey());
+            frameBaseline = frames;
+            cameraStep = 2;
+        } else if (cameraStep == 2 || cameraStep == 5 || cameraStep == 8 || cameraStep == 11) {
+            cameraWait = "rendered preview ready for sample " + cameraSamples.size();
+            PhoneCameraPage page = (PhoneCameraPage) PhoneOverlay.getCurrentPage();
+            boolean selfie = cameraStep != 11;
+            PhotoOrientation expected = cameraStep == 2 || cameraStep == 5 ? PhotoOrientation.PORTRAIT : PhotoOrientation.LANDSCAPE;
+            if (page.isSelfieMode() != selfie || page.cameraOrientation() != expected || frames <= frameBaseline) return;
+            if (SelfieCameraTarget.isFailed()) throw new IllegalStateException("camera preview failed at step " + cameraStep);
+            if (!SelfieCameraTarget.isReady() || !PhoneOverlay.isModelScreen() || !PhoneOverlay.hasModelScreen()) return;
+            galleryBefore = new HashSet<>(PhotoLibrary.listGallery());
+            sideButton(true);
+            frameBaseline = frames;
+            cameraStep++;
+        } else if (cameraStep == 3 || cameraStep == 6 || cameraStep == 9 || cameraStep == 12) {
+            cameraWait = "new gallery PNG for sample " + cameraSamples.size();
+            if (frames <= frameBaseline) return;
+            List<String> added = PhotoLibrary.listGallery().stream().filter(name -> !galleryBefore.contains(name)).toList();
+            if (added.isEmpty()) return;
+            if (added.size() != 1) throw new IllegalStateException("expected one new gallery PNG, got " + added.size());
+            Path photo = PhotoLibrary.photoDir().resolve(added.get(0));
+            byte[] bytes = Files.readAllBytes(photo);
+            int width, height, first, different = 0, nonzero = 0;
+            try (var image = NativeImage.read(new java.io.ByteArrayInputStream(bytes))) {
+                width = image.getWidth(); height = image.getHeight(); first = image.getPixelRGBA(0, 0);
+                for (int y = 0; y < height; y++) for (int x = 0; x < width; x++) {
+                    int pixel = image.getPixelRGBA(x, y);
+                    if (pixel != first) different++;
+                    if ((pixel & 0x00ffffff) != 0) nonzero++;
+                }
+            }
+            int expectedWidth = cameraStep <= 6 ? 400 : 600;
+            int expectedHeight = cameraStep <= 6 ? 600 : 400;
+            if (width != expectedWidth || height != expectedHeight || nonzero == 0 || different == 0)
+                throw new IllegalStateException("invalid photo " + added.get(0) + " " + width + "x" + height + " nonzero=" + nonzero + " different=" + different);
+            String hash = java.util.HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+            cameraSamples.add(Map.of("file", added.get(0), "width", width, "height", height, "sha256", hash,
+                    "nonzeroPixels", nonzero, "differentPixels", different, "hand", cameraStep == 3 ? "main" : "off"));
+            if (cameraStep == 3) {
+                mc.player.setItemInHand(InteractionHand.MAIN_HAND, ItemStack.EMPTY);
+                mc.player.setItemInHand(InteractionHand.OFF_HAND, new ItemStack(HuhuTalkItems.PHONE_SMART.get()));
+                frameBaseline = frames; cameraStep = 5;
+            } else if (cameraStep == 6) {
+                KeyMapping.click(ClientModEvents.PHONE_CAMERA_ORIENTATION.getKey());
+                frameBaseline = frames; cameraStep = 8;
+            } else if (cameraStep == 9) {
+                KeyMapping.click(ClientModEvents.PHONE_CAMERA_FACING.getKey());
+                frameBaseline = frames; cameraStep = 11;
+            } else {
+                if (cameraSamples.stream().map(sample -> sample.get("sha256")).distinct().count() != cameraSamples.size())
+                    throw new IllegalStateException("camera samples are identical");
+                sideButton(false);
+                frameBaseline = frames; cameraStep = 13;
+            }
+        } else if (cameraStep == 13) {
+            cameraWait = "desktop usable after camera exit";
+            if (!idle() || frames <= frameBaseline) return;
+            if (!(PhoneOverlay.getCurrentPage() instanceof MainPage) || !PhoneOverlay.isVisible()
+                    || !PhoneOverlay.isModelScreen() || !PhoneOverlay.hasModelScreen())
+                throw new IllegalStateException(cameraWait);
+            record("camera-framing", true, "", Map.of("samples", cameraSamples, "desktopAfterExit", observations()));
+            finish(mc);
         }
     }
 
@@ -304,9 +409,15 @@ public final class NoMaidClientAcceptanceDriver {
     }
 
     private static void failPending(String reason) {
-        for (String id : IDS) {
+        for (String id : checkIds()) {
             if (!RESULTS.containsKey(id)) record(id, false, reason, Map.of("phase", phase));
         }
+    }
+
+    private static List<String> checkIds() {
+        List<String> ids = new ArrayList<>(List.of(IDS));
+        if (CAMERA_SMOKE) ids.add("camera-framing");
+        return ids;
     }
 
     private static void finish(Minecraft mc) {
@@ -326,7 +437,7 @@ public final class NoMaidClientAcceptanceDriver {
             Files.createDirectories(dir);
             var gson = new GsonBuilder().setPrettyPrinting().create();
             Map<String, Object> checks = new LinkedHashMap<>();
-            for (String id : IDS) {
+            for (String id : checkIds()) {
                 String name = id + ".json";
                 Files.writeString(dir.resolve(name), gson.toJson(RESULTS.get(id)));
                 checks.put(id, Map.of("status", Boolean.TRUE.equals(RESULTS.get(id).get("ok")) ? "passed" : "failed",
