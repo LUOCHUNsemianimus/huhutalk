@@ -2,8 +2,8 @@ package com.huhutalk.client.voice;
 
 import com.huhutalk.common.voice.PlayerCallState;
 import com.huhutalk.phone.PhoneOverlay;
+import com.huhutalk.phone.pages.ChatPage;
 import com.huhutalk.phone.pages.VideoCallPage;
-import com.huhutalk.phone.pages.VoiceCallPage;
 import java.util.UUID;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.resources.sounds.SimpleSoundInstance;
@@ -33,9 +33,17 @@ public final class PlayerIncomingCallUi {
                 var info = mc.getConnection().getPlayerInfo(state.caller().uuid());
                 if (info != null) name = info.getProfile().getName();
                 presented = null;
-                PhoneOverlay.openIncomingCallPage(state.kind() == PlayerCallState.Kind.VOICE
-                        ? new VoiceCallPage(state.caller().uuid(), name)
-                        : new VideoCallPage(state.caller().uuid(), name));
+                var peer = state.caller().uuid();
+                if (PhoneOverlay.isVisible() && PhoneOverlay.getCurrentPage() instanceof ChatPage chat
+                        && chat.matchesPlayer(peer)) {
+                    chat.showCallTools();
+                    PhoneOverlay.requestRedraw();
+                } else {
+                    PhoneOverlay.openIncomingCallPage(new ChatPage(peer, name).showCallTools());
+                }
+                if (state.kind() == PlayerCallState.Kind.VIDEO) {
+                    PhoneOverlay.openIncomingCallPage(new VideoCallPage(peer, name));
+                }
             } else if (state == null || state.phase() == PlayerCallState.Phase.ENDED) presented = null;
             return;
         }

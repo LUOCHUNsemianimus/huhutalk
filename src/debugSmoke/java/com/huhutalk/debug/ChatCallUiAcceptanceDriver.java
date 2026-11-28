@@ -31,7 +31,6 @@ import com.huhutalk.phone.PhoneOverlay;
 import com.huhutalk.phone.pages.ChatPage;
 import com.huhutalk.phone.pages.ContactListPage;
 import com.huhutalk.phone.pages.VideoCallPage;
-import com.huhutalk.phone.pages.VoiceCallPage;
 import com.mojang.blaze3d.platform.NativeImage;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.Screenshot;
@@ -1140,11 +1139,11 @@ public final class ChatCallUiAcceptanceDriver {
         if (ticks < 2) {
             return;
         }
-        if (!(PhoneOverlay.getCurrentPage() instanceof VoiceCallPage)) {
+        if (PhoneOverlay.getCurrentPage() != chatA) {
             if (ticks < 20) {
                 return;
             }
-            mark("attachment-audio", false, "audio tile did not push VoiceCallPage");
+            mark("attachment-audio", false, "audio dial left the original chat");
             abortRemaining(mc, "audio_call_page_missing",
                     "currentPage=" + PhoneOverlay.getCurrentPage());
             return;
@@ -1241,7 +1240,7 @@ public final class ChatCallUiAcceptanceDriver {
             return;
         }
         put("back-cancel", "callActiveBeforeBack", VoiceCallClient.isActive());
-        clickBack("back-cancel", "backFromCall");
+        if (panelOpen(chatA)) openAttachmentPanel("back-cancel", "closeConversationTools");
         ticks = 0;
         phase = 11;
     }
@@ -1287,7 +1286,7 @@ public final class ChatCallUiAcceptanceDriver {
             repeatClickDialBefore = dialCount();
             put("single-request", "repeatClickDialCountBefore", repeatClickDialBefore);
             repeatClickPerformed = true;
-            clickTool("repeat-click", layout, 2, "audioTileRepeat");
+            clickTool("repeat-click", layout, 4, "connectedMuteTile");
         }
         ticks = 0;
         phase = 13;
@@ -1361,7 +1360,6 @@ public final class ChatCallUiAcceptanceDriver {
                             + "valid call with the same callId=" + callId
                             + "; dedupedCallIds=" + dedupedCallIds);
         }
-        clickCallEntry("back-cancel", "reenterCallPage");
         ticks = 0;
         phase = 14;
     }
@@ -1371,10 +1369,10 @@ public final class ChatCallUiAcceptanceDriver {
         if (ticks < 6) {
             return;
         }
-        if (!(PhoneOverlay.getCurrentPage() instanceof VoiceCallPage)) {
-            PhoneOverlay.pushPage(new VoiceCallPage(stableA, NAME_A));
+        if (!clickChatCallTool("back-cancel", "connectedHangupTile")) {
+            abortRemaining(mc, "hangup_tool_missing", "connected hangup tool is unavailable");
+            return;
         }
-        VoiceCallClient.hangup();
         put("back-cancel", "cancelIssued", true);
         ticks = 0;
         phase = 15;
@@ -1505,7 +1503,7 @@ public final class ChatCallUiAcceptanceDriver {
             return;
         }
         if (!(PhoneOverlay.getCurrentPage() instanceof VideoCallPage page)) {
-            if (ticks < 20) {
+            if (ticks < 200) {
                 return;
             }
             mark("attachment-video", false, "video tile did not push VideoCallPage");
@@ -2249,11 +2247,7 @@ public final class ChatCallUiAcceptanceDriver {
         phase = 39;
     }
 
-    /**
-     * 同一客户端 tick：第一次真实左键点击音频磁贴，ChatPage 通过正常工具分支同步
-     * {@code dial()} 并使客户端进入 DIALING；紧接着第二次真实左键点击当前 VoiceCallPage
-     * 的首个按钮（断言其动作为 HANGUP），在服务端回包被主线程处理之前取消。
-     */
+    /** Dial and cancel through the same chat tools in a single client tick. */
     private static void clickAudioThenCancel(Minecraft mc) {
         ToolLayout layout = readToolLayout(chatA, "dialing-cancel", "audioTileDialingCancel");
         if (layout == null) {
@@ -2274,13 +2268,7 @@ public final class ChatCallUiAcceptanceDriver {
         put("dialing-cancel", "dialingPhaseObserved", dialing);
         recordState("dialing-cancel", "dialingBeforeCancel");
         recordDialingCancelServer(mc, "afterDialBeforeCancel");
-        if (!(PhoneOverlay.getCurrentPage() instanceof VoiceCallPage callPage)) {
-            failDialingCancel(mc, "dialing_cancel_call_page_missing",
-                    "currentPage=" + PhoneOverlay.getCurrentPage());
-            return;
-        }
-        boolean clicked = clickCallPageButton(callPage, "HANGUP", "dialing-cancel",
-                "cancelButton");
+        boolean clicked = clickChatCallTool("dialing-cancel", "cancelButton");
         dialingCancelCancelled = clicked && !VoiceCallClient.isActive()
                 && VoiceCallClient.substatus() == VoiceCallClient.Substatus.ENDED;
         put("dialing-cancel", "cancelClicked", clicked);
@@ -2472,15 +2460,9 @@ public final class ChatCallUiAcceptanceDriver {
                     "canceled call did not stay inactive before the redial click");
             return;
         }
-        if (!(PhoneOverlay.getCurrentPage() instanceof VoiceCallPage callPage)) {
-            failDialingCancel(mc, "redial_call_page_missing",
-                    "currentPage=" + PhoneOverlay.getCurrentPage());
-            return;
-        }
         dialingCancelRedialDialBefore = dialCount();
         put("dialing-cancel", "redialDialCountBefore", dialingCancelRedialDialBefore);
-        boolean clicked = clickCallPageButton(callPage, "DIAL", "dialing-cancel",
-                "redialButton");
+        boolean clicked = clickChatCallTool("dialing-cancel", "redialButton");
         put("dialing-cancel", "redialClicked", clicked);
         put("dialing-cancel", "redialClientSubstatus",
                 String.valueOf(VoiceCallClient.substatus()));
@@ -2537,13 +2519,7 @@ public final class ChatCallUiAcceptanceDriver {
         if (ticks < 4) {
             return;
         }
-        if (!(PhoneOverlay.getCurrentPage() instanceof VoiceCallPage callPage)) {
-            failDialingCancel(mc, "redial_hangup_page_missing",
-                    "currentPage=" + PhoneOverlay.getCurrentPage());
-            return;
-        }
-        boolean clicked = clickCallPageButton(callPage, "HANGUP", "dialing-cancel",
-                "redialHangupButton");
+        boolean clicked = clickChatCallTool("dialing-cancel", "redialHangupButton");
         put("dialing-cancel", "redialHangupClicked", clicked);
         ticks = 0;
         phase = 44;
@@ -2625,66 +2601,13 @@ public final class ChatCallUiAcceptanceDriver {
         phase = 46;
     }
 
-    /**
-     * 取当前 VoiceCallPage 的首个按钮，断言其动作后按真实鼠标路径点击。按钮位置来自
-     * 页面自身布局，避免硬编码分辨率/GUI 缩放下的坐标。
-     */
-    private static boolean clickCallPageButton(VoiceCallPage page, String expectedAction,
-                                               String scenarioId, String label) {
-        try {
-            Method layoutMethod = findMethod(VoiceCallPage.class, "layout",
-                    VoiceCallClient.Snapshot.class);
-            layoutMethod.setAccessible(true);
-            Object layout = layoutMethod.invoke(page, VoiceCallClient.snapshot());
-            Object buttons = fieldValue(layout, "buttons");
-            if (!(buttons instanceof List<?> list) || list.isEmpty()) {
-                put(scenarioId, label + "Missing", true);
-                return false;
-            }
-            Object button = list.get(0);
-            String action = String.valueOf(fieldValue(button, "action"));
-            put(scenarioId, label + "Action", action);
-            if (!expectedAction.equals(action)) {
-                put(scenarioId, label + "ExpectedAction", expectedAction);
-                return false;
-            }
-            int x = ((Number) fieldValue(button, "x")).intValue();
-            int y = ((Number) fieldValue(button, "y")).intValue();
-            int w = ((Number) fieldValue(button, "w")).intValue();
-            int h = ((Number) fieldValue(button, "h")).intValue();
-            int scroll = invokeInt(page, "scrollOffset");
-            // Button coordinates are content coordinates (already scrolled for rendering).
-            // PhonePage.mouseClicked subtracts contentTop from the phone-content y, so the
-            // real input must add it back; otherwise the press lands inside the top bar.
-            int contentTop = invokeInt(page, "contentTop");
-            double contentX = x + w / 2.0;
-            double contentY = y + h / 2.0 - scroll;
-            double pageY = contentY + contentTop;
-            recordClick(scenarioId, label, contentX, pageY);
-            double localY = pageY + PhoneOverlay.getStatusBarHeight();
-            boolean pressConsumed = PhoneOverlay.handlePhoneLocalMouse(contentX, localY,
-                    GLFW.GLFW_MOUSE_BUTTON_LEFT, GLFW.GLFW_PRESS);
-            PhoneOverlay.handlePhoneLocalMouse(contentX, localY,
-                    GLFW.GLFW_MOUSE_BUTTON_LEFT, GLFW.GLFW_RELEASE);
-            put(scenarioId, label + "PressConsumed", pressConsumed);
-            put(scenarioId, label + "Clicked", pressConsumed);
-            Map<String, Object> geometry = new LinkedHashMap<>();
-            geometry.put("action", action);
-            geometry.put("x", x);
-            geometry.put("y", y);
-            geometry.put("w", w);
-            geometry.put("h", h);
-            geometry.put("scrollOffset", scroll);
-            geometry.put("contentTop", contentTop);
-            geometry.put("contentY", contentY);
-            geometry.put("pageY", pageY);
-            put(scenarioId, label + "Geometry", geometry);
-            return pressConsumed;
-        } catch (Throwable throwable) {
-            error("clickCallPageButton:" + label, throwable);
-            put(scenarioId, label + "Error", throwable.getClass().getName());
-            return false;
-        }
+    private static boolean clickChatCallTool(String scenarioId, String label) {
+        ChatPage page = currentChat();
+        if (page == null || !panelOpen(page)) return false;
+        ToolLayout layout = readToolLayout(page, scenarioId, label);
+        if (layout == null) return false;
+        clickTool(scenarioId, layout, 2, label);
+        return true;
     }
 
     private static void failDialingCancel(Minecraft mc, String reason, String detail) {
@@ -2798,21 +2721,6 @@ public final class ChatCallUiAcceptanceDriver {
     private static void clickTool(String scenarioId, ToolLayout layout, int index, String label) {
         double x = layout.tileCenterX(index);
         double y = layout.tileCenterY(index);
-        recordClick(scenarioId, label, x, y);
-        clickContent(x, y);
-    }
-
-    private static void clickCallEntry(String scenarioId, String label) {
-        ChatPage page = currentChat();
-        if (page == null) {
-            return;
-        }
-        int width = PhoneOverlay.getPhoneWidth();
-        int navH = invokeInt(page, "navH");
-        int left = invokeInt(page, "callBoxLeft", new Class<?>[]{int.class}, width);
-        int right = invokeInt(page, "callBoxRight", new Class<?>[]{int.class}, width);
-        double x = (left + right) / 2.0;
-        double y = navH / 2.0;
         recordClick(scenarioId, label, x, y);
         clickContent(x, y);
     }

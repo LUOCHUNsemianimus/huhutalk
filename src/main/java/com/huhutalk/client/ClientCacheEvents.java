@@ -130,6 +130,9 @@ public class ClientCacheEvents {
         PhoneVoicePlayer.tickActive();
         // 实时语音通话独立于手机页面：即使 overlay 收起/切页也必须继续心跳/播放/麦克风。
         MaidCallClientHooks.tick();
+        if (PhoneOverlay.isVisible() && PhoneOverlay.getCurrentPage() instanceof ChatPage chat) {
+            chat.tickCallTools();
+        }
     }
 
     /** ✅ 退出世界/退出游戏前，把当前世界聊天历史落盘 */

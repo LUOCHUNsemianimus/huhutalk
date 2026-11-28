@@ -6,6 +6,8 @@ import com.huhutalk.client.ChatHistoryStorage;
 import com.huhutalk.client.chat.PlayerConversationClient;
 import com.huhutalk.client.voice.PlayerVoiceMessageClient;
 import com.huhutalk.client.voice.PlayerCallClient;
+import com.huhutalk.client.voice.PlayerCallMediaClient;
+import com.huhutalk.integration.maid.MaidModPresence;
 import com.huhutalk.common.voice.PlayerCallState;
 import java.util.UUID;
 import com.huhutalk.client.MaidAvatarManager;
@@ -1385,16 +1387,6 @@ public class ChatPage implements PhoneCameraHost {
     /** 顶部导航栏高度：随字体倍率缩放 */
     private int navH() { return lh() + PhoneText.px(8); }
 
-    // 顶栏通话入口的同一份几何：render 与 hit 都只用这两个 helper，
-    // 右边留给原有 ⚙（命中区 w-24..w），标题/状态不得超过 callBoxLeft。
-    private int callBoxLeft(int w) { return w - PhoneText.px(24) - PhoneText.px(20); }
-    private int callBoxRight(int w) { return Math.min(w - 24, w - PhoneText.px(24)); }
-    private boolean hitCallEntry(double relX, double relY, int w) {
-        // 右边界用 <：callBoxRight 可能正好等于设置区起点 w-24，避免单点抢 ⚙。
-        return relX >= callBoxLeft(w) && relX < callBoxRight(w)
-                && relY >= 0 && relY <= navH();
-    }
-
     /** 当前客户端世界游戏时间（tick）。无世界时返回 0 */
     private static long currentGameTime() {
         net.minecraft.client.multiplayer.ClientLevel level = Minecraft.getInstance().level;
@@ -1626,26 +1618,19 @@ public class ChatPage implements PhoneCameraHost {
         String titleText = !playerError.isEmpty() ? PhoneText.tr(playerError) : waitingResponse ? PhoneText.tr("gui.huhutalk.chat.typing") : maidName;
         int nameX = baseX + PhoneText.px(22);
         int gearX = baseX + w - PhoneText.px(16);
-        int callLeftAbs = baseX + callBoxLeft(w);
-        int titleMaxW = Math.max(0, callLeftAbs - nameX - PhoneText.px(4));
+        int titleRight = gearX;
+        int titleMaxW = Math.max(0, titleRight - nameX - PhoneText.px(4));
         String displayTitle = PhoneText.truncate(font, titleText, titleMaxW, PhoneText.scale(1.0f));
         PhoneText.draw(g, font, displayTitle, nameX, navCenterY - lh() / 2, 0xFFFFFFFF, PhoneText.scale(1.0f));
         // 状态小字（半字号，紧跟名称之后，保留原比例；等待回复时不显示）
         String status = playerId == null ? MaidStatusCache.get(stableId) : "";
         if (!waitingResponse && !status.isEmpty()) {
             int statusX = nameX + PhoneText.width(font, displayTitle, PhoneText.scale(1.0f)) + PhoneText.px(8);
-            int statusMaxW = Math.max(0, callLeftAbs - PhoneText.px(4) - statusX);
+            int statusMaxW = Math.max(0, titleRight - PhoneText.px(4) - statusX);
             String shownStatus = PhoneText.truncate(font, status, statusMaxW, PhoneText.scale(STATUS_SCALE));
             PhoneText.draw(g, font, shownStatus, statusX, navCenterY - 3,
                     0xFF8A5B5B, PhoneText.scale(STATUS_SCALE));
         }
-        // 通话入口：简洁电话图形，位于设置钮左侧；render 与 hit 共用 callBoxLeft/Right。
-        String callIcon = "☎";
-        float callScale = PhoneText.scale(1.0f);
-        int callIconW = PhoneText.width(font, callIcon, callScale);
-        PhoneText.draw(g, font, callIcon,
-                baseX + callBoxLeft(w) + (callBoxRight(w) - callBoxLeft(w) - callIconW) / 2f,
-                navCenterY - lh() / 2, 0xFFFFFFFF, callScale);
         // 右上角设置按钮（保留原有功能）
         PhoneText.draw(g, font, "⚙", gearX, navCenterY - lh() / 2, 0xFFFFFFFF, PhoneText.scale(1.0f));
 
@@ -2578,11 +2563,30 @@ public class ChatPage implements PhoneCameraHost {
     private static final int EXTRA_TOOL_VOICE_PREVIEW = 1;
     private static final int EXTRA_TOOL_AUDIO_CALL = 2;
     private static final int EXTRA_TOOL_VIDEO_CALL = 3;
+    private static final int EXTRA_TOOL_CALL_MUTE = 4;
     private static final int[] MAID_EXTRA_TOOLS = {0, 1, 2, 3};
-    private static final int[] PLAYER_EXTRA_TOOLS = {EXTRA_TOOL_FILE_TRANSFER, EXTRA_TOOL_AUDIO_CALL, EXTRA_TOOL_VIDEO_CALL};
+    private static final int[] PLAYER_EXTRA_TOOLS = {0, 2, 3};
+    private static final int[] MAID_CONNECTED_TOOLS = {0, 1, 2, 3, 4};
+    private static final int[] PLAYER_VOICE_CONNECTED_TOOLS = {0, 2, 4};
+    private static final int[] PLAYER_VIDEO_CONNECTED_TOOLS = {0, 2, 3, 4};
 
     private int[] visibleExtraTools() {
-        return playerId == null ? MAID_EXTRA_TOOLS : PLAYER_EXTRA_TOOLS;
+        if (callToolPhase() != CallToolPhase.CONNECTED) return playerId == null ? MAID_EXTRA_TOOLS : PLAYER_EXTRA_TOOLS;
+        if (playerId == null) return MAID_CONNECTED_TOOLS;
+        return canOpenVideo() ? PLAYER_VIDEO_CONNECTED_TOOLS : PLAYER_VOICE_CONNECTED_TOOLS;
+    }
+
+    private String extraToolLabel(int tool) {
+        if (tool == EXTRA_TOOL_CALL_MUTE) {
+            boolean muted = playerId == null ? VoiceCallClient.muted() : PlayerCallMediaClient.isMuted();
+            return PhoneText.tr(muted ? "gui.huhutalk.call.unmute" : "gui.huhutalk.call.mute");
+        }
+        if (tool == EXTRA_TOOL_AUDIO_CALL || tool == EXTRA_TOOL_VIDEO_CALL) {
+            var phase = callToolPhase();
+            if (phase == CallToolPhase.WAITING) return PhoneText.tr("gui.huhutalk.call.cancel_outgoing");
+            if (phase == CallToolPhase.CONNECTED && tool == EXTRA_TOOL_AUDIO_CALL) return PhoneText.tr("gui.huhutalk.call.hangup");
+        }
+        return PhoneText.tr(EXTRA_TOOLS[tool][1]);
     }
 
     /** 附加栏工具的圆角方框理想边长：跟随默认字体行高变化（约两倍行高），不写死像素。 */
@@ -2650,7 +2654,7 @@ public class ChatPage implements PhoneCameraHost {
                 continue;
             }
             PhoneShapes.fillRoundedRect(g, x, y, tileS, tileS, Math.max(3, tileS / 5), 0xFFFFFFFF);
-            String icon = EXTRA_TOOLS[tools[i]][0];
+            String icon = tools[i] == EXTRA_TOOL_CALL_MUTE ? "♪" : EXTRA_TOOLS[tools[i]][0];
             float ts = PhoneText.scale(1.5f);
             int iconW = font.width(icon);
             if (iconW > 0 && iconW * ts > tileS) {
@@ -2661,7 +2665,7 @@ public class ChatPage implements PhoneCameraHost {
                     x + (tileS - font.width(icon) * ts) / 2f,
                     y + (tileS - lh() * ts) / 2f, 0xFFDE6F8D, ts);
             // 名称按单格实际宽度截断，绝不超过磁贴边界。
-            String toolName = PhoneText.truncate(font, PhoneText.tr(EXTRA_TOOLS[tools[i]][1]), tileS,
+            String toolName = PhoneText.truncate(font, extraToolLabel(tools[i]), tileS,
                     PhoneText.scale(0.8f));
             PhoneText.draw(g, font, toolName,
                     x + (tileS - font.width(toolName) * PhoneText.scale(0.8f)) / 2f,
@@ -2679,9 +2683,11 @@ public class ChatPage implements PhoneCameraHost {
     }
 
     private String voiceToolStatusText() {
-        if (demoIsolated || playerId != null) {
-            return "";
-        }
+        if (demoIsolated) return "";
+        CallToolPhase phase = callToolPhase();
+        if (phase == CallToolPhase.WAITING) return PhoneText.tr("message.huhutalk.voice_call.dialing");
+        if (phase == CallToolPhase.CONNECTED) return PhoneText.tr("gui.huhutalk.player_call.connected");
+        if (playerId != null) return "";
         return switch (VoiceMessageClient.generationState()) {
             case GENERATING -> PhoneText.tr("gui.huhutalk.chat.voice_generating");
             case READY -> PhoneText.tr("gui.huhutalk.chat.voice_ready");
@@ -2729,14 +2735,6 @@ public class ChatPage implements PhoneCameraHost {
             extPanelIcon = -1;
             return;
         }
-        if (playerId != null) {
-            if (index == EXTRA_TOOL_AUDIO_CALL || index == EXTRA_TOOL_VIDEO_CALL) {
-                bottomPanelOpen = false;
-                extPanelIcon = -1;
-                openPlayerCall(index == EXTRA_TOOL_VIDEO_CALL ? PlayerCallState.Kind.VIDEO : PlayerCallState.Kind.VOICE);
-            }
-            return;
-        }
         if (index == EXTRA_TOOL_VOICE_PREVIEW) {
             // 手动试听：固定测试句由服务端 SYNTHESIZE 生成；demo 页不发包、不写真实历史。
             // 面板保持打开，让生成中/已生成/失败状态在小字里可见。
@@ -2746,36 +2744,96 @@ public class ChatPage implements PhoneCameraHost {
             PhoneOverlay.requestRedraw();
             return;
         }
-        if (index == EXTRA_TOOL_AUDIO_CALL || index == EXTRA_TOOL_VIDEO_CALL) {
-            bottomPanelOpen = false;
-            extPanelIcon = -1;
-            if (demoIsolated) {
-                PhoneOverlay.requestRedraw();
-                return;
-            }
-            // 任何已有通话（无论属于哪个联系人）都保持现有会话：本次点击只在聊天页消费，
-            // 不压入未接通的通话页，也不重复 dial（dial 自身也会拒绝，这里提前短路避免误显示）。
-            if (VoiceCallClient.isActive()) {
-                PhoneOverlay.requestRedraw();
-                return;
-            }
-            PhoneOverlay.pushPage(index == EXTRA_TOOL_VIDEO_CALL
-                    ? new VideoCallPage(stableId, maidName)
-                    : new VoiceCallPage(stableId, maidName));
-            // 一次有效按下只对当前联系人拨一次；dial 同步置为活跃，后续连点不会再发第二个请求。
-            VoiceCallClient.dial(stableId, maidName);
-            PhoneOverlay.requestRedraw();
+        if (index == EXTRA_TOOL_AUDIO_CALL || index == EXTRA_TOOL_VIDEO_CALL || index == EXTRA_TOOL_CALL_MUTE) {
+            handleCallTool(index);
         }
     }
 
-    private void openPlayerCall(PlayerCallState.Kind kind) {
+    private enum CallToolPhase { IDLE, WAITING, CONNECTED, BUSY }
+    private boolean openVideoOnConnect;
+
+    public ChatPage showCallTools() {
+        bottomPanelOpen = true;
+        extPanelIcon = 4;
+        return this;
+    }
+
+    private PlayerCallState playerCallForPeer() {
         PlayerCallState state = PlayerCallClient.snapshot();
-        boolean own = state != null && state.phase() != PlayerCallState.Phase.ENDED
-                && (state.caller().uuid().equals(playerId) || state.recipient().uuid().equals(playerId));
-        if (!own) PlayerCallClient.dial(playerId, kind);
-        PhoneOverlay.pushPage(kind == PlayerCallState.Kind.VIDEO
-                ? new VideoCallPage(playerId, maidName) : new VoiceCallPage(playerId, maidName));
+        return state != null && state.phase() != PlayerCallState.Phase.ENDED
+                && (state.caller().uuid().equals(playerId) || state.recipient().uuid().equals(playerId)) ? state : null;
+    }
+
+    private CallToolPhase callToolPhase() {
+        if (demoIsolated) return CallToolPhase.IDLE;
+        if (playerId != null) {
+            PlayerCallState state = playerCallForPeer();
+            if (state != null) {
+                if (state.phase() == PlayerCallState.Phase.CONNECTED) return CallToolPhase.CONNECTED;
+                var local = Minecraft.getInstance().player;
+                return local != null && state.caller().uuid().equals(local.getUUID())
+                        ? CallToolPhase.WAITING : CallToolPhase.BUSY;
+            }
+            var pending = PlayerCallClient.pending();
+            if (pending != null) {
+                return pending.operation() == com.huhutalk.network.C2SPlayerCallPacket.Operation.DIAL
+                        && playerId.equals(pending.subject()) ? CallToolPhase.WAITING : CallToolPhase.BUSY;
+            }
+            var other = PlayerCallClient.snapshot();
+            return other != null && other.phase() != PlayerCallState.Phase.ENDED ? CallToolPhase.BUSY : CallToolPhase.IDLE;
+        }
+        if (!MaidModPresence.isLoaded() || !VoiceCallClient.isActive()) return CallToolPhase.IDLE;
+        if (!stableId.equals(VoiceCallClient.maidId())) return CallToolPhase.BUSY;
+        return VoiceCallClient.phase() == null ? CallToolPhase.WAITING : CallToolPhase.CONNECTED;
+    }
+
+    private void handleCallTool(int tool) {
+        if (demoIsolated) return;
+        boolean video = tool == EXTRA_TOOL_VIDEO_CALL;
+        switch (callToolPhase()) {
+            case BUSY -> { return; }
+            case WAITING -> {
+                if (tool == EXTRA_TOOL_CALL_MUTE) return;
+                openVideoOnConnect = false;
+                if (playerId != null) PlayerCallClient.cancel();
+                else VoiceCallClient.hangup();
+            }
+            case CONNECTED -> {
+                if (tool == EXTRA_TOOL_CALL_MUTE) {
+                    if (playerId == null) VoiceCallClient.toggleMute();
+                    else PlayerCallMediaClient.setMuted(!PlayerCallMediaClient.isMuted());
+                } else if (video) {
+                    if (canOpenVideo()) openConnectedVideo();
+                } else if (playerId == null) VoiceCallClient.hangup();
+                else PlayerCallClient.hangup();
+            }
+            case IDLE -> {
+                if (tool == EXTRA_TOOL_CALL_MUTE) return;
+                boolean requested = playerId != null
+                        ? PlayerCallClient.dial(playerId, video ? PlayerCallState.Kind.VIDEO : PlayerCallState.Kind.VOICE)
+                        : MaidModPresence.isLoaded() && VoiceCallClient.dial(stableId, maidName);
+                openVideoOnConnect = requested && video;
+            }
+        }
         PhoneOverlay.requestRedraw();
+    }
+
+    private boolean canOpenVideo() {
+        var playerCall = playerId == null ? null : playerCallForPeer();
+        return playerId == null || playerCall != null && playerCall.kind() == PlayerCallState.Kind.VIDEO;
+    }
+
+    private void openConnectedVideo() {
+        openVideoOnConnect = false;
+        PhoneOverlay.pushPage(playerId == null
+                ? new VideoCallPage(stableId, maidName) : new VideoCallPage(playerId, maidName));
+    }
+
+    public void tickCallTools() {
+        if (!openVideoOnConnect) return;
+        CallToolPhase phase = callToolPhase();
+        if (phase == CallToolPhase.CONNECTED && canOpenVideo()) openConnectedVideo();
+        else if (phase != CallToolPhase.WAITING) openVideoOnConnect = false;
     }
 
     /** 绘制语音面板里的圆形"按住说话"大按钮（#de7e7e 底白字，居中，直径 = 扩展栏高度 5/6） */
@@ -4114,15 +4172,6 @@ public class ChatPage implements PhoneCameraHost {
 
         if (relX >= 0 && relX <= 60 && relY >= 0 && relY <= navH()) {
             PhoneOverlay.popPage();
-            return true;
-        }
-
-        if (hitCallEntry(relX, relY, w)) {
-            // 隔离演示页只消费点击：不开真实通话页、不读档案、不发包。
-            if (!demoIsolated) {
-                if (playerId != null) openPlayerCall(PlayerCallState.Kind.VOICE);
-                else PhoneOverlay.pushPage(new VoiceCallPage(stableId, maidName));
-            }
             return true;
         }
 

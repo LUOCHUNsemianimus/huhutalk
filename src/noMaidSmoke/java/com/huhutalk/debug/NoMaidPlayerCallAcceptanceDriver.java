@@ -1,14 +1,11 @@
 package com.huhutalk.debug;
 
 import com.google.gson.GsonBuilder;
-import com.huhutalk.api.phone.ui.PhonePage;
 import com.huhutalk.client.voice.PlayerCallClient;
 import com.huhutalk.client.voice.PlayerIncomingCallUi;
 import com.huhutalk.client.voice.VoiceCallHud;
 import com.huhutalk.common.voice.PlayerCallState;
 import com.huhutalk.phone.PhoneOverlay;
-import com.huhutalk.phone.pages.VoiceCallPage;
-import com.huhutalk.client.voice.VoiceCallClient;
 import com.huhutalk.phone.pages.ChatPage;
 import java.lang.reflect.Field;
 import java.nio.file.Files;
@@ -16,6 +13,8 @@ import java.nio.file.Path;
 import java.util.*;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.Screenshot;
+import com.huhutalk.client.render.PhoneScreenTarget;
+import com.mojang.blaze3d.pipeline.RenderTarget;
 import net.minecraft.client.resources.sounds.SimpleSoundInstance;
 import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.SubscribeEvent;
@@ -67,14 +66,17 @@ public final class NoMaidPlayerCallAcceptanceDriver {
             if (!PhoneOverlay.isVisible()) PhoneOverlay.toggle();
             PhoneOverlay.pushPage(new ChatPage(peer, "HuhuBob")); next("opened player chat");
         } else if (phase == 1 && ready()) {
-            dialTool(2); if (PhoneOverlay.getCurrentPage() instanceof VoiceCallPage) next("clicked voice in chat");
+            dialTool(2); if (hasDialRequest()) next("clicked voice in chat");
         } else if (phase == 2 && matches(s, PlayerCallState.Kind.VOICE, PlayerCallState.Phase.RINGING)) {
+            require(!VoiceCallHud.hasIncomingCall() && PhoneOverlay.getCurrentPage() instanceof ChatPage, "outgoing voice left the chat or showed a banner");
             voiceId = s.callId(); next("voice ringing " + voiceId);
         } else if (phase == 3 && ended(s, voiceId, PlayerCallState.EndReason.HUNG_UP)) {
-            voiceOk = true; PhoneOverlay.popPage(); next("voice ended on Alice");
-        } else if (phase == 4 && PhoneOverlay.getCurrentPage() instanceof ChatPage && ready()) {
-            dialTool(3); if (!(PhoneOverlay.getCurrentPage() instanceof ChatPage)) next("clicked video in chat");
+            voiceOk = true; next("voice ended on Alice");
+        } else if (phase == 4 && PhoneOverlay.getCurrentPage() instanceof ChatPage && ready()
+                && System.nanoTime() - phaseAt > 1_100_000_000L) {
+            dialTool(3); if (hasDialRequest()) next("clicked video in chat");
         } else if (phase == 5 && matches(s, PlayerCallState.Kind.VIDEO, PlayerCallState.Phase.RINGING)) {
+            require(!VoiceCallHud.hasIncomingCall() && PhoneOverlay.getCurrentPage() instanceof ChatPage, "outgoing video left the chat before acceptance");
             videoId = s.callId(); next("video ringing " + videoId);
         } else if (phase == 6 && ended(s, videoId, PlayerCallState.EndReason.REJECTED)) {
             videoOk = true; trace.add("video rejected on Alice"); finish(mc, "completed");
@@ -90,24 +92,23 @@ public final class NoMaidPlayerCallAcceptanceDriver {
             if (!ready() || !bannerReady(s.callId())) return;
             Path output = Path.of(System.getProperty("huhutalk.playerChatSmokeOutput"));
             Files.createDirectories(output);
-            try (var image = Screenshot.takeScreenshot(mc.getMainRenderTarget())) {
+            RenderTarget target = mc.getMainRenderTarget();
+            if (PhoneOverlay.isModelScreen()) {
+                Field fbo = PhoneScreenTarget.class.getDeclaredField("fbo");
+                fbo.setAccessible(true);
+                target = (RenderTarget) fbo.get(null);
+                if (target == null) return;
+            }
+            try (var image = Screenshot.takeScreenshot(target)) {
                 image.writeToFile(output.resolve("incoming-call-banner.png"));
             }
             voiceId = s.callId(); click(PhoneOverlay.getPhoneWidth() - com.huhutalk.api.phone.ui.PhoneText.px(38), com.huhutalk.api.phone.ui.PhoneText.px(22)); next("ringtone playing; clicked accept " + voiceId);
         } else if (phase == 1 && matches(s, PlayerCallState.Kind.VOICE, PlayerCallState.Phase.CONNECTED)
-                && s.callId().equals(voiceId) && PhoneOverlay.getCurrentPage() instanceof VoiceCallPage && ready()) {
-            require(mc.screen == null && PhoneOverlay.isVisible(), "connected call page not visible");
-            Field peerField = VoiceCallPage.class.getDeclaredField("playerId"); peerField.setAccessible(true);
-            require(peer.equals(peerField.get(PhoneOverlay.getCurrentPage())), "call page peer mismatch");
-            Object page = PhoneOverlay.getCurrentPage();
-            var layoutMethod = VoiceCallPage.class.getDeclaredMethod("layout", VoiceCallClient.Snapshot.class);
-            layoutMethod.setAccessible(true);
-            Object layout = layoutMethod.invoke(page, (Object) null);
-            Object button = ((List<?>) field(layout, "buttons")).get(0);
-            require("HANGUP".equals(field(button, "action").toString()), "expected hangup button");
-            var scroll = PhonePage.class.getDeclaredMethod("scrollOffset"); scroll.setAccessible(true);
-            click((int) field(button, "x") + (int) field(button, "w") / 2.0,
-                    contentTop() + (int) field(button, "y") + (int) field(button, "h") / 2.0 - (int) scroll.invoke(page)); next("connected page hangup clicked");
+                && s.callId().equals(voiceId) && PhoneOverlay.getCurrentPage() instanceof ChatPage chat && ready()) {
+            require(mc.screen == null && PhoneOverlay.isVisible() && chat.matchesPlayer(peer), "connected peer chat not visible");
+            require(!VoiceCallHud.hasIncomingCall(), "connected voice retained the incoming banner");
+            dialTool(2);
+            next("chat tool hangup clicked");
         } else if (phase == 2 && ended(s, voiceId, PlayerCallState.EndReason.HUNG_UP)) {
             voiceOk = true; next("voice ended after page control");
         } else if (phase == 3 && matches(s, PlayerCallState.Kind.VIDEO, PlayerCallState.Phase.RINGING)
@@ -119,6 +120,10 @@ public final class NoMaidPlayerCallAcceptanceDriver {
                 && mc.screen == null) {
             videoOk = true; finish(mc, "completed");
         }
+    }
+    private static boolean hasDialRequest() {
+        var pending = PlayerCallClient.pending();
+        return pending != null && pending.operation() == com.huhutalk.network.C2SPlayerCallPacket.Operation.DIAL;
     }
     private static boolean matches(PlayerCallState s, PlayerCallState.Kind k, PlayerCallState.Phase p) {
         return s != null && s.kind() == k && s.phase() == p;
@@ -140,10 +145,6 @@ public final class NoMaidPlayerCallAcceptanceDriver {
                     || name.equals("containerAnim") && !v.toString().equals("IDLE")) return false;
         }
         return true;
-    }
-    private static int contentTop() throws Exception {
-        var method = PhonePage.class.getDeclaredMethod("contentTop"); method.setAccessible(true);
-        return PhoneOverlay.getStatusBarHeight() + (int) method.invoke(PhoneOverlay.getCurrentPage());
     }
     private static void click(double x, double y) {
         trace.add("phone click " + x + "," + y);

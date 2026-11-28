@@ -358,7 +358,7 @@ public class MaidInfoPage extends PhonePage {
         int nameX, nameTop, statusTop;
         int manageTitleY;
         /** 管理组各行：发消息 / 删除记录 / 删除联系人 / 更新头像 / 聊天档案 / 音色设置 / 语音通话 / 女仆的样貌 */
-        int[] cardY = new int[8];
+        int[] cardY = new int[7];
         int manageRectY, manageRectH;
         /** 展开的「女仆的样貌」输入框（逻辑坐标；{@code -1} = 未展开，不渲染也不命中） */
         int appearanceBoxY = -1, appearanceBoxH = 0;
@@ -558,11 +558,10 @@ public class MaidInfoPage extends PhonePage {
                 PhoneText.tr("gui.huhutalk.maid_info.action.update_avatar"),
                 PhoneText.tr("gui.huhutalk.maid_info.action.archive"),
                 PhoneText.tr("gui.huhutalk.voice_settings.maid.action"),
-                PhoneText.tr("gui.huhutalk.maid_info.action.voice_call"),
                 PhoneText.tr("gui.huhutalk.maid_info.action.appearance"),
         };
         int[] labelColors = {c.textPrimary(), c.textPrimary(), c.dangerBg(), 0xFF2E7D32,
-                c.textPrimary(), c.textPrimary(), c.textPrimary(), c.textPrimary()};
+                c.textPrimary(), c.textPrimary(), c.textPrimary()};
         for (int i = 0; i < labels.length; i++) {
             int y = originY + scrollY(L.cardY[i]);
             int textY = y + (cardH() - lineH) / 2 + 1;
@@ -1054,13 +1053,8 @@ public class MaidInfoPage extends PhonePage {
             PhoneOverlay.pushPage(new MaidVoiceSettingsPage(stableId, maidName));
             return true;
         }
-        // 第 7 行「语音通话」：只打开通话页，不在这里开麦；玩家在页内点拨号才真正发起。
+        // 第 7 行「女仆的样貌」
         if (PhoneLayout.hit(localX, logical, cardX, L.cardY[6], cardW, cardH())) {
-            PhoneOverlay.pushPage(new VoiceCallPage(stableId, maidName));
-            return true;
-        }
-        // 第 8 行「女仆的样貌」：点一下展开 / 收起下方的多行输入框
-        if (PhoneLayout.hit(localX, logical, cardX, L.cardY[7], cardW, cardH())) {
             maidAppearanceOpen = !maidAppearanceOpen;
             return true;
         }

@@ -219,14 +219,11 @@ public final class VideoCallPage extends PhonePage {
             }
             if (isPlayerCall()) {
                 PlayerCallState state = playerState();
-                if (!ownCall) PlayerCallClient.dial(playerId, PlayerCallState.Kind.VIDEO);
-                else if (column == 0) {
+                if (column == 0) {
                     if (state != null && state.phase() == PlayerCallState.Phase.CONNECTED) PlayerCallClient.hangup();
                     else PlayerCallClient.cancel();
                 } else if (column == 1) PlayerCallMediaClient.setMuted(!PlayerCallMediaClient.isMuted());
                 else PlayerCallVideoCapture.toggleFacing();
-            } else if (!ownCall) {
-                VoiceCallClient.dial(stableId, maidName);
             } else if (column == 0) {
                 VoiceCallClient.hangup();
             } else if (column == 1) {
@@ -270,10 +267,7 @@ public final class VideoCallPage extends PhonePage {
     }
 
     private boolean canShowControls() {
-        if (!isPlayerCall()) return !VoiceCallClient.isActive() || ownsActiveCall();
-        if (ownsActiveCall()) return true;
-        PlayerCallState current = PlayerCallClient.snapshot();
-        return PlayerCallClient.pending() == null && (current == null || current.phase() == PlayerCallState.Phase.ENDED);
+        return ownsActiveCall() && hasActiveVideo();
     }
 
     private int controlCount() {

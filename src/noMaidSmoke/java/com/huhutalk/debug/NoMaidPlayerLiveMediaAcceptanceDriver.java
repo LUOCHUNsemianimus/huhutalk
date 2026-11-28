@@ -71,7 +71,12 @@ public final class NoMaidPlayerLiveMediaAcceptanceDriver {
                 if (!PhoneOverlay.isVisible()) PhoneOverlay.toggle();
                 PhoneOverlay.pushPage(new ChatPage(peer, "HuhuBob")); next("chat opened");
             } else if (phase == 1 && role.equals("Alice") && ready()) {
-                dialTool(3); if (PhoneOverlay.getCurrentPage() instanceof VideoCallPage) next("video dial clicked");
+                dialTool(3);
+                var request = PlayerCallClient.pending();
+                if (request != null && request.operation() == com.huhutalk.network.C2SPlayerCallPacket.Operation.DIAL) {
+                    require(PhoneOverlay.getCurrentPage() instanceof ChatPage, "dial opened a page before acceptance");
+                    next("video dial clicked in chat");
+                }
             } else if (role.equals("Bob") && phase == 0 && s != null && s.kind() == PlayerCallState.Kind.VIDEO
                     && s.phase() == PlayerCallState.Phase.RINGING && mc.screen == null) {
                 if (!PhoneOverlay.isVisible()) { PhoneOverlay.toggle(); return; }

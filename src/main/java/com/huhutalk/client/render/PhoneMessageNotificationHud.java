@@ -69,12 +69,8 @@ public final class PhoneMessageNotificationHud {
         } else if (!PhoneOverlay.isVisible()) {
             lastFrame = 0;
         }
-        if (mc.player != null && mc.level != null && !mc.options.hideGui && PhoneOverlay.isVisible()) {
-            String maid = VoiceCallHud.activeMaidId();
-            if (maid == null && current != null && current.type() == NotificationManager.ContactType.MAID) {
-                maid = current.contactId();
-            }
-            PhoneStatusBanner.prepareMaidAvatar(maid);
+        if (current != null && current.type() == NotificationManager.ContactType.MAID && PhoneOverlay.isVisible()) {
+            PhoneStatusBanner.prepareMaidAvatar(current.contactId());
         }
     }
 
@@ -84,7 +80,7 @@ public final class PhoneMessageNotificationHud {
 
     public static void render(GuiGraphics g, int phoneX, int phoneY, int phoneWidth, int phoneHeight) {
         Minecraft mc = Minecraft.getInstance();
-        if (VoiceCallHud.hasCall()) { lastFrame = 0; VoiceCallHud.renderPhone(g, phoneX, phoneY, phoneWidth, phoneHeight); return; }
+        if (VoiceCallHud.hasIncomingCall()) { lastFrame = 0; VoiceCallHud.renderPhone(g, phoneX, phoneY, phoneWidth, phoneHeight); return; }
         if (current == null || mc.player == null || mc.level == null || mc.options.hideGui) return;
         long now = System.nanoTime();
         if (lastFrame != 0) visibleNanos += now - lastFrame;

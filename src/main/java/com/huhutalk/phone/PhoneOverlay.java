@@ -2000,7 +2000,7 @@ public class PhoneOverlay {
      * 省掉绝大部分 GPU/CPU 开销）。
      */
     public static boolean hasActiveAnimation() {
-        if (dragging || VoiceCallHud.hasCall() || PhoneMessageNotificationHud.hasActiveAnimation()) {
+        if (dragging || VoiceCallHud.hasIncomingCall() || PhoneMessageNotificationHud.hasActiveAnimation()) {
             return true;
         }
         // 气泡有淡入/淡出：让它期间逐帧重绘，否则只按 MAX_IDLE_MS 空转刷新（约 10fps）会显得一顿一顿
