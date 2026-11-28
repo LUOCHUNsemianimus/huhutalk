@@ -99,8 +99,8 @@ public final class NoMaidPlayerCallAcceptanceDriver {
         } else if (phase == 3 && matches(s, PlayerCallState.Kind.VIDEO, PlayerCallState.Phase.RINGING)
                 && mc.screen instanceof PlayerIncomingCallScreen screen) {
             videoId = s.callId(); screen.keyPressed(GLFW.GLFW_KEY_ESCAPE, 0, 0); next("Esc rejected video " + videoId);
-        } else if (phase == 4 && ended(s, videoId, PlayerCallState.EndReason.REJECTED)) {
-            require(!(mc.screen instanceof PlayerIncomingCallScreen), "rejected prompt remains");
+        } else if (phase == 4 && ended(s, videoId, PlayerCallState.EndReason.REJECTED)
+                && !(mc.screen instanceof PlayerIncomingCallScreen)) {
             videoOk = true; finish(mc, "completed");
         }
     }

@@ -1,0 +1,252 @@
+package com.huhutalk.debug;
+
+import com.google.gson.GsonBuilder;
+import com.huhutalk.api.phone.ui.PhonePage;
+import com.huhutalk.client.render.PlayerCallRemoteVideoTexture;
+import com.huhutalk.client.render.PlayerCallVideoCapture;
+import com.huhutalk.client.voice.PlayerCallClient;
+import com.huhutalk.client.voice.PlayerCallMediaClient;
+import com.huhutalk.client.voice.PlayerCallPcmDevice;
+import com.huhutalk.common.voice.PlayerCallState;
+import com.huhutalk.common.voice.PlayerCallMediaFrame;
+import com.huhutalk.network.C2SPlayerCallMediaPacket;
+import net.neoforged.neoforge.network.PacketDistributor;
+import com.huhutalk.phone.PhoneOverlay;
+import com.huhutalk.phone.PlayerIncomingCallScreen;
+import com.huhutalk.phone.pages.PlayerCallPage;
+import com.huhutalk.phone.pages.PlayerChatPage;
+import java.lang.reflect.Field;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.*;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.Screenshot;
+import net.neoforged.neoforge.client.event.RenderFrameEvent;
+import net.minecraft.client.renderer.texture.DynamicTexture;
+import net.neoforged.api.distmarker.Dist;
+import net.neoforged.bus.api.SubscribeEvent;
+import net.neoforged.fml.ModList;
+import net.neoforged.fml.common.EventBusSubscriber;
+import net.neoforged.neoforge.client.event.ClientTickEvent;
+import org.lwjgl.glfw.GLFW;
+
+/** Real two-client fixture; all media travels through the normal client and server paths. */
+@EventBusSubscriber(modid = "huhutalk", value = Dist.CLIENT)
+public final class NoMaidPlayerLiveMediaAcceptanceDriver {
+    private static final String PROFILE = "no-maid-player-live-media";
+    private static final List<String> trace = new ArrayList<>();
+    private static String role;
+    private static UUID peer, call;
+    private static long phaseAt, generation, videoSequence;
+    private static int phase;
+    private static boolean finished, live, facing, pcm, released;
+    private static long renderFloor = -1;
+    private static Object drainedPixels;
+    private static boolean renderedFloor;
+    private NoMaidPlayerLiveMediaAcceptanceDriver() {}
+
+    @SubscribeEvent public static void tick(ClientTickEvent.Post event) {
+        if (!PROFILE.equals(System.getProperty("huhutalk.playerChatSmokeProfile")) || finished) return;
+        Minecraft mc = Minecraft.getInstance();
+        try {
+            if (role == null) {
+                role = System.getProperty("huhutalk.playerChatSmokeRole");
+                require("Alice".equals(role) || "Bob".equals(role), "invalid role");
+                require(ModList.get().isLoaded("huhutalk") && !ModList.get().isLoaded("touhou_little_maid"), "mod precondition");
+            }
+            if (mc.player == null || mc.level == null || mc.getConnection() == null) return;
+            require(mc.player.getGameProfile().getName().equals("Huhu" + role), "identity mismatch");
+            if (peer == null) {
+                String name = role.equals("Alice") ? "HuhuBob" : "HuhuAlice";
+                var info = mc.getConnection().getOnlinePlayers().stream().filter(p -> p.getProfile().getName().equals(name)).findFirst();
+                if (info.isEmpty()) return;
+                peer = info.get().getProfile().getId();
+                mc.options.fov().set(100);
+                signal(role + "-ready", "ready");
+                phaseAt = System.nanoTime();
+                trace.add("ready peer=" + peer + " fov=" + mc.options.fov().get());
+            }
+            require(System.nanoTime() - phaseAt < 60_000_000_000L, "phase timeout=" + phase);
+            PlayerCallState s = PlayerCallClient.snapshot();
+            if (phase == 0 && role.equals("Alice") && exists("Bob-ready") && mc.screen == null) {
+                if (!PhoneOverlay.isVisible()) PhoneOverlay.toggle();
+                PhoneOverlay.pushPage(new PlayerChatPage(peer, "HuhuBob")); next("chat opened");
+            } else if (phase == 1 && role.equals("Alice") && ready()) {
+                click(PhoneOverlay.getPhoneWidth() * .75, contentTop() + 10); next("video dial clicked");
+            } else if (role.equals("Bob") && phase == 0 && s != null && s.kind() == PlayerCallState.Kind.VIDEO
+                    && s.phase() == PlayerCallState.Phase.RINGING && mc.screen instanceof PlayerIncomingCallScreen screen) {
+                call = s.callId();
+                int w = Math.min(260, screen.width - 16), x = (screen.width - w) / 2, y = (screen.height - 136) / 2;
+                screen.mouseClicked(x + w * .75, y + 83, 0); phase = 2; phaseAt = System.nanoTime(); trace.add("accepted " + call);
+            }
+            if (phase == 2 && s != null && s.kind() == PlayerCallState.Kind.VIDEO && s.phase() == PlayerCallState.Phase.CONNECTED
+                    && PhoneOverlay.getCurrentPage() instanceof PlayerCallPage && ready() && mc.screen == null) {
+                if (call == null) call = s.callId();
+                require(call.equals(s.callId()), "call mismatch");
+                generation = PlayerCallMediaClient.generation();
+                if (!live) return;
+                live = true; videoSequence = number(PlayerCallMediaClient.class, "videoIn");
+                signal(role + "-live", call.toString()); next("live page call=" + call + " generation=" + generation + " videoIn=" + videoSequence);
+            }
+            if (phase == 3 && exists(other() + "-live")) {
+                require(Files.readString(path(other() + "-live")).equals(call.toString()), "different call IDs");
+                if (role.equals("Alice")) { cameraClick(); long floor = number(PlayerCallMediaClient.class, "videoOut"); require(PlayerCallVideoCapture.isRear(), "camera did not switch"); signal("alice-rear", Long.toString(floor)); trace.add("Alice rear videoOut floor=" + floor); }
+                next("both live; Alice switching");
+            }
+            if (phase == 4 && role.equals("Bob") && exists("alice-rear")) {
+                require(!PlayerCallVideoCapture.isRear(), "Alice changed Bob facing");
+                if (!renderedAfterFloor("alice-rear")) return;
+                resetRenderFloor(); signal("bob-saw-alice-rear", "ok"); next("Alice rear received, Bob still front");
+            } else if (phase == 4 && role.equals("Alice") && exists("bob-saw-alice-rear")) {
+                cameraClick(); long floor = number(PlayerCallMediaClient.class, "videoOut"); require(!PlayerCallVideoCapture.isRear(), "camera did not return front");
+                signal("alice-front", Long.toString(floor)); trace.add("Alice front videoOut floor=" + floor); next("Alice back to front");
+            }
+            if (phase == 5 && role.equals("Bob") && exists("alice-front")) {
+                if (!renderedAfterFloor("alice-front")) return;
+                resetRenderFloor();
+                cameraClick(); long floor = number(PlayerCallMediaClient.class, "videoOut"); require(PlayerCallVideoCapture.isRear(), "camera did not switch"); signal("bob-rear", Long.toString(floor)); trace.add("Bob rear videoOut floor=" + floor); next("Bob rear");
+            } else if (phase == 5 && role.equals("Alice") && exists("bob-rear")) {
+                require(!PlayerCallVideoCapture.isRear(), "Bob changed Alice facing");
+                if (!renderedAfterFloor("bob-rear")) return;
+                resetRenderFloor(); signal("alice-saw-bob-rear", "ok"); next("Bob rear received, Alice still front");
+            }
+            if (phase == 6 && role.equals("Bob") && exists("alice-saw-bob-rear")) {
+                cameraClick(); long floor = number(PlayerCallMediaClient.class, "videoOut"); require(!PlayerCallVideoCapture.isRear(), "camera did not return front");
+                facing = true; signal("bob-front", Long.toString(floor)); trace.add("Bob front videoOut floor=" + floor); next("Bob back to front");
+            } else if (phase == 6 && role.equals("Alice") && exists("bob-front")) {
+                if (!renderedAfterFloor("bob-front")) return;
+                resetRenderFloor(); facing = true;
+                boolean before = PlayerCallMediaClient.isMuted(); muteClick(); require(PlayerCallMediaClient.isMuted() != before, "mute click failed");
+                muteClick(); require(PlayerCallMediaClient.isMuted() == before, "unmute click failed");
+                signal("alice-facing-done", "ok"); next("camera and mute controls verified");
+            }
+            if (phase == 7 && role.equals("Bob") && exists("alice-facing-done")) {
+                videoSequence = number(PlayerCallMediaClient.class, "videoIn"); signal("bob-pcm-ready", Long.toString(number(PlayerCallMediaClient.class, "audioIn"))); next("PCM ready");
+            } else if (phase == 7 && role.equals("Alice") && exists("bob-pcm-ready")) {
+                injectPcm(); signal("alice-pcm-sent", "sent"); next("fixed PCM sent through client transport");
+            }
+            if (phase == 8 && role.equals("Bob") && exists("alice-pcm-sent")) {
+                long baseline = Long.parseLong(Files.readString(path("bob-pcm-ready")));
+                long received = number(PlayerCallMediaClient.class, "audioIn");
+                if (received != Long.MAX_VALUE) return;
+                pcm = true; trace.add("audio callback sequence=" + received + " baseline=" + baseline + " output failure=" + PlayerCallMediaClient.failure(PlayerCallPcmDevice.Direction.OUTPUT) + "; forwarding observed, playback not verified");
+                signal("bob-pcm-received", "ok"); next("audio received");
+            } else if (phase == 8 && role.equals("Alice")) {
+                if (exists("bob-pcm-received")) {
+                    require(PlayerCallClient.hangup(), "hangup failed"); next("hangup requested");
+                } else injectPcm();
+            }
+            if (phase == 9 && s != null && call.equals(s.callId()) && s.phase() == PlayerCallState.Phase.ENDED
+                    && PlayerCallMediaClient.generation() != generation && PlayerCallRemoteVideoTexture.location(call) == null
+                    && field(PlayerCallVideoCapture.class, "target") == null && field(PlayerCallVideoCapture.class, "selfieTarget") == null) {
+                released = true; signal(role + "-released", "ok"); next("ended and media resources released");
+            }
+            if (phase == 10 && exists(other() + "-released")) finish(mc, "completed");
+        } catch (Throwable e) { trace.add("failure phase=" + phase + " " + e); finish(mc, e.toString()); }
+    }
+    @SubscribeEvent public static void frame(RenderFrameEvent.Post event) {
+        if (!PROFILE.equals(System.getProperty("huhutalk.playerChatSmokeProfile")) || finished || call == null) return;
+        Minecraft mc = Minecraft.getInstance();
+        try {
+            if (mc.screen != null || !PhoneOverlay.isVisible() || !(PhoneOverlay.getCurrentPage() instanceof PlayerCallPage) || !ready()) return;
+            if (!validTexture(mc)) return;
+            if (phase == 2 && !live) {
+                Path dir = Path.of(System.getProperty("huhutalk.playerChatSmokeOutput"));
+                Files.createDirectories(dir);
+                try (var image = Screenshot.takeScreenshot(mc.getMainRenderTarget())) {
+                    require(image != null, "main render target screenshot unavailable");
+                    image.writeToFile(dir.resolve(role.toLowerCase(Locale.ROOT) + "-live-video.png"));
+                }
+                live = true;
+                trace.add("visible call page and main target captured in RenderFrameEvent.Post");
+            }
+            if (renderFloor >= 0 && number(PlayerCallMediaClient.class, "videoIn") >= renderFloor) {
+                var location = PlayerCallRemoteVideoTexture.location(call);
+                var texture = (DynamicTexture) mc.getTextureManager().getTexture(location);
+                Object pixels = texture.getPixels();
+                if (drainedPixels == null) {
+                    Object lock = field(PlayerCallRemoteVideoTexture.class, "LOCK");
+                    synchronized (lock) {
+                        if (field(PlayerCallMediaClient.class, "partial") == null
+                                && field(PlayerCallMediaClient.class, "received") == null
+                                && field(PlayerCallRemoteVideoTexture.class, "pending") == null
+                                && field(PlayerCallRemoteVideoTexture.class, "decoded") == null
+                                && !(boolean) field(PlayerCallRemoteVideoTexture.class, "decoding")) drainedPixels = pixels;
+                    }
+                } else if (pixels != drainedPixels) {
+                    renderedFloor = true;
+                    trace.add("rendered installed frame after drain: floor=" + renderFloor + " videoIn=" + number(PlayerCallMediaClient.class, "videoIn"));
+                }
+            }
+        } catch (Throwable e) { trace.add("render failure phase=" + phase + " " + e); finish(mc, e.toString()); }
+    }
+    private static boolean renderedAfterFloor(String signalName) throws Exception {
+        if (renderFloor < 0) {
+            renderFloor = Long.parseLong(Files.readString(path(signalName)));
+            trace.add("waiting for remote videoOut floor=" + renderFloor);
+        }
+        return renderedFloor;
+    }
+    private static void resetRenderFloor() { renderFloor = -1; drainedPixels = null; renderedFloor = false; }
+    private static boolean validTexture(Minecraft mc) throws Exception {
+        var location = PlayerCallRemoteVideoTexture.location(call);
+        if (location == null) return false;
+        var texture = mc.getTextureManager().getTexture(location);
+        if (!(texture instanceof DynamicTexture dynamic) || dynamic.getPixels() == null) return false;
+        var image = dynamic.getPixels(); int w = image.getWidth(), h = image.getHeight();
+        int first = image.getPixelRGBA(0, 0), different = 0, nonblack = 0;
+        for (int y = 0; y < h; y += 4) for (int x = 0; x < w; x += 4) {
+            int pixel = image.getPixelRGBA(x, y); if (pixel != first) different++; if ((pixel & 0xffffff) != 0) nonblack++;
+        }
+        if (w >= h || different == 0 || nonblack == 0) return false;
+        if (!live) trace.add("texture=" + location + " actual=" + w + "x" + h + " distinctSamples=" + different + " nonblackSamples=" + nonblack + " fov=" + mc.options.fov().get());
+        return true;
+    }
+    private static void injectPcm() {
+        byte[] frame = new byte[PlayerCallPcmDevice.FRAME_BYTES];
+        for (int i = 0; i < frame.length; i += 2) { short sample = (short) (Math.sin(i * Math.PI * 440 / 16000) * 10000); frame[i] = (byte) sample; frame[i + 1] = (byte) (sample >> 8); }
+        PacketDistributor.sendToServer(new C2SPlayerCallMediaPacket(new PlayerCallMediaFrame(call, peer,
+                PlayerCallMediaFrame.Kind.AUDIO, Long.MAX_VALUE, 0, 1, frame)));
+    }
+    private static Object field(Class<?> type, String name) throws Exception { return field(type, null, name); }
+    private static Object field(Class<?> type, Object target, String name) throws Exception { Field f = type.getDeclaredField(name); f.setAccessible(true); return f.get(target); }
+    private static long number(Class<?> type, String name) throws Exception { return (long) field(type, name); }
+    private static String other() { return role.equals("Alice") ? "Bob" : "Alice"; }
+    private static Path path(String name) { return Path.of(System.getProperty("huhutalk.playerChatSmokeOutput")).getParent().resolve("live-" + name + ".signal"); }
+    private static boolean exists(String name) { return Files.exists(path(name)); }
+    private static void signal(String name, String value) throws Exception { Files.createDirectories(path(name).getParent()); Files.writeString(path(name), value); }
+    private static boolean ready() throws Exception {
+        for (String name : List.of("transTween", "launchActive", "containerAnim")) {
+            Object v = field(PhoneOverlay.class, name);
+            if (name.equals("transTween") && v != null || name.equals("launchActive") && (boolean) v || name.equals("containerAnim") && !v.toString().equals("IDLE")) return false;
+        }
+        return true;
+    }
+    private static int contentTop() throws Exception { var m = PhonePage.class.getDeclaredMethod("contentTop"); m.setAccessible(true); return PhoneOverlay.getStatusBarHeight() + (int) m.invoke(PhoneOverlay.getCurrentPage()); }
+    private static int contentHeight() throws Exception { var m = PhonePage.class.getDeclaredMethod("contentViewHeight"); m.setAccessible(true); return (int) m.invoke(PhoneOverlay.getCurrentPage()); }
+    private static void cameraClick() throws Exception { click(PhoneOverlay.getPhoneWidth() * .25, contentTop() + Math.max(20, contentHeight() - 55) - 14); }
+    private static void muteClick() throws Exception { click(PhoneOverlay.getPhoneWidth() * .75, contentTop() + Math.max(20, contentHeight() - 55) - 14); }
+    private static void click(double x, double y) { PhoneOverlay.handlePhoneLocalMouse(x, y, GLFW.GLFW_MOUSE_BUTTON_LEFT, GLFW.GLFW_PRESS); PhoneOverlay.handlePhoneLocalMouse(x, y, GLFW.GLFW_MOUSE_BUTTON_LEFT, GLFW.GLFW_RELEASE); }
+    private static void next(String text) { trace.add(text); phase++; phaseAt = System.nanoTime(); }
+    private static void require(boolean ok, String reason) { if (!ok) throw new IllegalStateException(reason); }
+    private static void finish(Minecraft mc, String reason) {
+        if (finished) return; finished = true;
+        try {
+            Path dir = Path.of(System.getProperty("huhutalk.playerChatSmokeOutput")); Files.createDirectories(dir);
+            var gson = new GsonBuilder().setPrettyPrinting().create(); Map<String, Boolean> results = new LinkedHashMap<>();
+            String prefix = role.equals("Alice") ? "alice" : "bob";
+            results.put(prefix + "-live-video", live); results.put(prefix + "-facing", facing);
+            if (role.equals("Bob")) results.put("bob-pcm", pcm);
+            results.put(prefix + "-released", released);
+            Map<String, Object> checks = new LinkedHashMap<>();
+            for (var entry : results.entrySet()) {
+                String file = entry.getKey() + ".json";
+                Files.writeString(dir.resolve(file), gson.toJson(Map.of("ok", entry.getValue(), "reason", reason, "trace", trace)));
+                checks.put(entry.getKey(), Map.of("status", entry.getValue() ? "passed" : "failed", "evidence",
+                        entry.getKey().endsWith("-live-video") && entry.getValue()
+                                ? List.of(file, prefix + "-live-video.png") : List.of(file)));
+            }
+            Files.writeString(dir.resolve("acceptance.json"), gson.toJson(Map.of("schema", 1, "profile", PROFILE, "completed", true, "checks", checks)));
+        } catch (Throwable e) { System.err.println("live media receipt failed: " + e); } finally { mc.stop(); }
+    }
+}

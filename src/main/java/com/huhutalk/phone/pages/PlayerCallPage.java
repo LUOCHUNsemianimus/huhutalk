@@ -65,8 +65,12 @@ public final class PlayerCallPage extends PhonePage {
         }
         if (connected && kind == PlayerCallState.Kind.VIDEO && PlayerCallMediaClient.available()) {
             String facing = PlayerCallVideoCapture.isRear() ? "camera_rear" : "camera_front";
-            PhoneShapes.fillRoundedRect(g, x + 8, y + panelH - 24, Math.max(1, w - 16), 20, 5, colors().dangerBg());
-            PhoneText.drawCenteredIn(g, font(), PhoneText.tr("gui.huhutalk.player_call." + facing), x + 8, y + panelH - 24, w - 16, 20, colors().dangerText(), scale);
+            int leftWidth = w / 2 - 10, rightX = w / 2 + 2, rightWidth = w - 8 - rightX;
+            PhoneShapes.fillRoundedRect(g, x + 8, y + panelH - 24, Math.max(1, leftWidth), 20, 5, colors().dangerBg());
+            PhoneText.drawCenteredIn(g, font(), PhoneText.truncate(font(), PhoneText.tr("gui.huhutalk.player_call." + facing), leftWidth, scale), x + 8, y + panelH - 24, leftWidth, 20, colors().dangerText(), scale);
+            String mute = PlayerCallMediaClient.isMuted() ? "unmute" : "mute";
+            PhoneShapes.fillRoundedRect(g, x + rightX, y + panelH - 24, Math.max(1, rightWidth), 20, 5, colors().dangerBg());
+            PhoneText.drawCenteredIn(g, font(), PhoneText.truncate(font(), PhoneText.tr("gui.huhutalk.player_call." + mute), rightWidth, scale), x + rightX, y + panelH - 24, rightWidth, 20, colors().dangerText(), scale);
         }
         if (canEnd(s)) {
             PhoneShapes.fillRoundedRect(g, x + 8, y + h - 40, Math.max(1, w - 16), 24, 6, colors().dangerBg());
@@ -86,13 +90,15 @@ public final class PlayerCallPage extends PhonePage {
         if (button == GLFW.GLFW_MOUSE_BUTTON_LEFT && action == GLFW.GLFW_PRESS && s != null
                 && s.phase() == PlayerCallState.Phase.CONNECTED && s.kind() == PlayerCallState.Kind.VIDEO
                 && PlayerCallMediaClient.available()
-                && x >= 8 && x < width() - 8 && y >= Math.max(20, h - 55) - 24 && y < Math.max(20, h - 55) - 4) {
+                && x >= 8 && x < width() / 2 - 2 && y >= Math.max(20, h - 55) - 24 && y < Math.max(20, h - 55) - 4) {
             PlayerCallVideoCapture.toggleFacing();
             return true;
         }
         if (button == GLFW.GLFW_MOUSE_BUTTON_LEFT && action == GLFW.GLFW_PRESS && s != null
-                && s.phase() == PlayerCallState.Phase.CONNECTED && s.kind() == PlayerCallState.Kind.VOICE
-                && x >= 8 && x < width() - 8 && y >= Math.max(20, h - 55) - 24 && y < Math.max(20, h - 55) - 4) {
+                && s.phase() == PlayerCallState.Phase.CONNECTED
+                && (s.kind() == PlayerCallState.Kind.VOICE && x >= 8 && x < width() - 8
+                    || s.kind() == PlayerCallState.Kind.VIDEO && PlayerCallMediaClient.available() && x >= width() / 2 + 2 && x < width() - 8)
+                && y >= Math.max(20, h - 55) - 24 && y < Math.max(20, h - 55) - 4) {
             PlayerCallMediaClient.setMuted(!PlayerCallMediaClient.isMuted());
             return true;
         }
