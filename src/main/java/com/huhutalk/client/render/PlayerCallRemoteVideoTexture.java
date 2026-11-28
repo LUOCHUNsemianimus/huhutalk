@@ -83,7 +83,8 @@ public final class PlayerCallRemoteVideoTexture {
             try {
                 BufferedImage image = PlayerCallVideoCodec.decode(jpeg);
                 synchronized (LOCK) {
-                    if (token == generation && pending == null) {
+                    // Continuous input can keep pending occupied. Publish each completed decode.
+                    if (token == generation) {
                         if (decoded != null) decoded.flush();
                         decoded = image;
                         decodedGeneration = token;

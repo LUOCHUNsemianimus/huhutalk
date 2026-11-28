@@ -46,6 +46,10 @@ public final class NoMaidPlayerLiveMediaAcceptanceDriver {
     private static boolean renderedFloor;
     private static VideoCallPage suspendedPage;
     private static boolean resumed;
+    private static final int[] CADENCE_STEPS = {15, 30, 60, 0};
+    private static int cadenceStep;
+    private static long cadenceReadyAt, outboundAtStart;
+    private static boolean cadenceMeasured;
     private static long measureFrom;
     private static Object measuredPixels;
     private static int installedFrames;
@@ -69,7 +73,7 @@ public final class NoMaidPlayerLiveMediaAcceptanceDriver {
                 peer = info.get().getProfile().getId();
                 mc.options.fov().set(100);
                 HuhuTalkClientSettings.setRealisticVideoCall(true);
-                HuhuTalkClientSettings.setVideoCallFps(0);
+                HuhuTalkClientSettings.setVideoCallFps(CADENCE_STEPS[0]);
                 signal(role + "-ready", "ready");
                 phaseAt = System.nanoTime();
                 trace.add("ready peer=" + peer + " fov=" + mc.options.fov().get());
@@ -118,12 +122,8 @@ public final class NoMaidPlayerLiveMediaAcceptanceDriver {
                     require(PhoneOverlay.getCurrentPage() instanceof ChatPage, "back did not return to chat");
                     return;
                 }
-                long now = System.nanoTime();
-                if (measureFrom == 0) measureFrom = now;
-                if (now - measureFrom < 5_000_000_000L) return;
-                require(installedFrames > 0, "no fresh remote texture frames during cadence sample");
-                trace.add(String.format(Locale.ROOT, "realistic / unlimited: installed %d fresh remote frames in %.2f s (%.2f fps)",
-                        installedFrames, (now - measureFrom) / 1e9, installedFrames * 1e9 / (now - measureFrom)));
+                if (!sampleCadences()) return;
+                HuhuTalkClientSettings.setVideoCallFps(30);
                 videoSequence = number(PlayerCallMediaClient.class, "videoIn");
                 signal(role + "-live", call.toString()); next("live page call=" + call + " generation=" + generation + " videoIn=" + videoSequence);
             }
@@ -183,18 +183,57 @@ public final class NoMaidPlayerLiveMediaAcceptanceDriver {
             if (phase == 10 && exists(other() + "-released")) finish(mc, "completed");
         } catch (Throwable e) { trace.add("failure phase=" + phase + " " + e); finish(mc, e.toString()); }
     }
+    private static boolean sampleCadences() throws Exception {
+        if (cadenceStep == CADENCE_STEPS.length) return true;
+        int fps = CADENCE_STEPS[cadenceStep];
+        String stage = "-cadence-" + fps;
+        long now = System.nanoTime();
+        if (cadenceReadyAt == 0) {
+            HuhuTalkClientSettings.setVideoCallFps(fps);
+            signal(role + stage + "-ready", "ready");
+            cadenceReadyAt = now;
+        }
+        if (!exists(other() + stage + "-ready") || now - cadenceReadyAt < 800_000_000L) return false;
+        if (!cadenceMeasured) {
+            if (measureFrom == 0) {
+                measureFrom = now;
+                outboundAtStart = number(PlayerCallMediaClient.class, "videoOut");
+                return false;
+            }
+            if (now - measureFrom < 4_000_000_000L) return false;
+            long outbound = number(PlayerCallMediaClient.class, "videoOut") - outboundAtStart;
+            double seconds = (now - measureFrom) / 1e9;
+            require(outbound > 0 && installedFrames > 0, "missing video during FPS sample " + fps);
+            require(fps == 0 || outbound <= fps * seconds + 2, "sender exceeded phone cadence setting " + fps);
+            trace.add(String.format(Locale.ROOT,
+                    "realistic / %s: sent %.2f fps, displayed %.2f fps (%d received frames in %.2f s)",
+                    fps == 0 ? "unlimited" : Integer.toString(fps), outbound / seconds, installedFrames / seconds,
+                    installedFrames, seconds));
+            cadenceMeasured = true;
+            signal(role + stage + "-measured", "measured");
+        }
+        if (!exists(other() + stage + "-measured")) return false;
+        cadenceStep++;
+        cadenceReadyAt = measureFrom = 0;
+        measuredPixels = null;
+        installedFrames = 0;
+        cadenceMeasured = false;
+        return cadenceStep == CADENCE_STEPS.length;
+    }
     @SubscribeEvent public static void frame(RenderFrameEvent.Post event) {
         if (!PROFILE.equals(System.getProperty("huhutalk.playerChatSmokeProfile")) || finished || call == null) return;
         Minecraft mc = Minecraft.getInstance();
         try {
             if (mc.screen != null || !PhoneOverlay.isVisible() || !(PhoneOverlay.getCurrentPage() instanceof VideoCallPage) || !ready()) return;
-            if (!validTexture(mc)) return;
-            if (phase == 2 && measureFrom != 0) {
-                var texture = (DynamicTexture) mc.getTextureManager().getTexture(PlayerCallRemoteVideoTexture.location(call));
-                Object pixels = texture.getPixels();
-                if (pixels != measuredPixels) {
-                    measuredPixels = pixels;
-                    installedFrames++;
+            if ((!live || renderFloor >= 0) && !validTexture(mc)) return;
+            if (phase == 2 && measureFrom != 0 && !cadenceMeasured) {
+                var location = PlayerCallRemoteVideoTexture.location(call);
+                if (location != null && mc.getTextureManager().getTexture(location) instanceof DynamicTexture texture) {
+                    Object pixels = texture.getPixels();
+                    if (pixels != null && pixels != measuredPixels) {
+                        measuredPixels = pixels;
+                        installedFrames++;
+                    }
                 }
             }
             if (phase == 2 && !live) {

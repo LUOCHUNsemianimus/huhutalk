@@ -99,7 +99,8 @@ public final class PlayerCallMediaClient {
         long now = System.nanoTime();
         if (partial != null && now - partialAt >= PARTIAL_TIMEOUT) partial = null;
         if (f.sequence() > videoIn && f.fragmentIndex() == 0) {
-            videoIn = f.sequence(); received = null; partial = new ByteArrayOutputStream(); partialAt = now;
+            // The last complete frame remains usable while its replacement is still arriving.
+            videoIn = f.sequence(); partial = new ByteArrayOutputStream(); partialAt = now;
             nextFragment = 0; fragmentCount = f.fragmentCount();
         }
         if (partial == null || f.sequence() != videoIn || f.fragmentIndex() != nextFragment
