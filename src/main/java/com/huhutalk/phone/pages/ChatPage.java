@@ -190,7 +190,7 @@ public class ChatPage implements PhoneCameraHost {
     private final java.util.Map<UUID, String> playerImageKeys = new java.util.HashMap<>();
     private java.util.concurrent.CompletableFuture<byte[]> playerImageRead;
     private long playerImageNext;
-    private String submittedImageKey, submittedCaption;
+    private String submittedImageKey;
     private byte[] submittedImageBytes;
     private boolean imageSending;
 
@@ -410,7 +410,9 @@ public class ChatPage implements PhoneCameraHost {
                 VoiceMessageRef ref = voice == null ? null : new VoiceMessageRef(voice.messageId().toString(), voice.contentHash(), voice.byteSize(), voice.durationMillis(), "player");
                 if (image != null) {
                     if (!image.caption().isBlank()) messages.add(new ChatMessage(image.caption(), sender.equals(local), false, false, ticks, null, null));
-                    messages.add(new ChatMessage("", sender.equals(local), false, false, ticks, null, playerImageKeys.getOrDefault(image.messageId(), "player_loading_" + image.messageId())));
+                    String imageKey = playerImageKeys.getOrDefault(image.messageId(), "player_loading_" + image.messageId());
+                    String sticker = image.kind() == com.huhutalk.common.chat.PlayerImageMessage.Kind.STICKER ? imageKey : null;
+                    messages.add(new ChatMessage("", sender.equals(local), false, false, ticks, sticker, imageKey));
                 } else messages.add(new ChatMessage(text == null ? "" : text.text(), sender.equals(local), false, false, ticks, null, null, null, null, ref));
             }
             scrollOffset = 0;
@@ -1224,7 +1226,7 @@ public class ChatPage implements PhoneCameraHost {
             if (selectedImageKey != null) {
                 byte[] bytes = selectedImageBytes != null ? selectedImageBytes : PhotoLibrary.readBytes(selectedImageKey);
                 byte[] scaled = PhotoLibrary.downscalePng(bytes, 512);
-                submittedImageKey = selectedImageKey; submittedImageBytes = selectedImageBytes; submittedCaption = currentInput;
+                submittedImageKey = selectedImageKey; submittedImageBytes = selectedImageBytes;
                 PlayerConversationClient.sendImage(playerId, currentInput, scaled);
                 imageSending = PlayerConversationClient.imageState(playerId) == PlayerConversationClient.SendState.SENDING;
             } else PlayerConversationClient.send(playerId);
@@ -3665,6 +3667,10 @@ public class ChatPage implements PhoneCameraHost {
                 list.add(new EmoteEntry(rl, sz[0], sz[1]));
             }
         }
+        if (playerId != null && list.isEmpty()) {
+            list.add(new EmoteEntry(ResourceLocation.fromNamespaceAndPath("huhutalk", "textures/huhutalk_symbol_legacy.png"), 32, 32));
+            list.add(new EmoteEntry(ResourceLocation.fromNamespaceAndPath("huhutalk", "textures/heart.png"), 32, 32));
+        }
         list.sort(Comparator.comparing(e -> e.loc().toString()));
         cachedEmotes = list;
         return list;
@@ -3682,6 +3688,10 @@ public class ChatPage implements PhoneCameraHost {
             return new int[]{w, h};
         }
         return new int[]{24, 24};
+    }
+
+    private static boolean isPlayerImageLoading(String key) {
+        return key.startsWith("player_loading_");
     }
 
     /** 按表情资源路径查尺寸（供气泡绘制）；找不到时默认 24x24 */
@@ -3774,6 +3784,21 @@ public class ChatPage implements PhoneCameraHost {
         if (demoIsolated) {
             return; // 演示页不发送表情（会写历史 + 触发随机回复）
         }
+        if (playerId != null) {
+            int limit = com.huhutalk.common.chat.PlayerImageMessageProtocol.MAX_IMAGE_BYTES;
+            try (var stream = Minecraft.getInstance().getResourceManager().open(emote)) {
+                byte[] png = stream.readNBytes(limit + 1);
+                if (png.length <= limit) {
+                    PlayerConversationClient.sendSticker(playerId, png);
+                    PhoneOverlay.requestRedraw();
+                    return;
+                }
+            } catch (java.io.IOException e) {
+                LOGGER.debug("Could not read sticker {}", emote, e);
+            }
+            PhoneOverlay.showBubble(PhoneText.tr("gui.huhutalk.player_chat.send_failed"));
+            return;
+        }
         String path = emote.toString();
         messages.add(new ChatMessage("", true, false, false, currentGameTime(), path, null));
         ChatHistoryStorage.appendMessage(stableId, "", path, true, false);
@@ -3822,8 +3847,12 @@ public class ChatPage implements PhoneCameraHost {
         int bubbleH = emoteBubbleSize();
         int yTop = yBottom - bubbleH;
         int radius = Math.max(2, bubbleH / 4);
-        ResourceLocation rl = ResourceLocation.tryParse(m.emote());
-        int[] dims = emoteDims(m.emote());
+        String image = m.image();
+        boolean fromResource = image == null;
+        ResourceLocation rl = fromResource ? ResourceLocation.tryParse(m.emote())
+                : isPlayerImageLoading(image) ? null : PhotoLibrary.getOrLoadTexture(image);
+        int[] dims = fromResource ? emoteDims(m.emote()) : rl == null ? null : PhotoLibrary.getTextureSize(image);
+        if (dims == null) dims = new int[] {24, 24};
         int sw = dims[0], sh = dims[1];
 
         if (isPlayer) {
@@ -3881,8 +3910,8 @@ public class ChatPage implements PhoneCameraHost {
         int bubbleH = imageBubbleSize();
         int yTop = yBottom - bubbleH;
         int radius = Math.max(2, bubbleH / 4);
-        ResourceLocation rl = PhotoLibrary.getOrLoadTexture(m.image());
-        int[] d = PhotoLibrary.getTextureSize(m.image());
+        ResourceLocation rl = isPlayerImageLoading(m.image()) ? null : PhotoLibrary.getOrLoadTexture(m.image());
+        int[] d = rl == null ? null : PhotoLibrary.getTextureSize(m.image());
 
         int bubbleLeft;
         if (isPlayer) {
@@ -4144,7 +4173,6 @@ public class ChatPage implements PhoneCameraHost {
             int iconSlotW = w / iconCount;
             int clickedIcon = (int)(relX / iconSlotW);
             if (clickedIcon >= 0 && clickedIcon < iconCount) {
-                if (playerId != null && clickedIcon == 1) return true;
                 if (clickedIcon == 3) {
                     // 📷 相机：进入拍照界面（替代聊天）
                     enterCameraMode();

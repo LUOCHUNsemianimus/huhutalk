@@ -33,6 +33,7 @@ public final class PlayerConversationClient {
         boolean voiceMore = true, voicePending;
         long imageCursor; boolean imageMore = true, imagePending;
         UUID imageRequest; byte[] imageBytes; String imageCaption; long imageGeneration; SendState imageState = SendState.IDLE;
+        PlayerImageMessage.Kind imageKind;
         SendState sendState = SendState.IDLE;
     }
     private record Send(String text, long generation, long sentAt) {}
@@ -144,12 +145,21 @@ public final class PlayerConversationClient {
     }
     public static SendState imageState(UUID peer) { return state(peer).imageState; }
     public static void sendImage(UUID peer, String caption, byte[] bytes) {
+        sendAttachment(peer, caption, bytes, PlayerImageMessage.Kind.IMAGE);
+    }
+    public static void sendSticker(UUID peer, byte[] bytes) {
+        sendAttachment(peer, "", bytes, PlayerImageMessage.Kind.STICKER);
+    }
+    private static void sendAttachment(UUID peer, String caption, byte[] bytes, PlayerImageMessage.Kind kind) {
         State s = state(peer);
         if (s.imageState == SendState.SENDING) return;
-        if (s.imageRequest == null || s.imageGeneration != s.generation || !Objects.equals(s.imageCaption, caption) || !Arrays.equals(s.imageBytes, bytes)) {
+        if (s.imageRequest == null || s.imageGeneration != s.generation || s.imageKind != kind
+                || !Objects.equals(s.imageCaption, caption) || !Arrays.equals(s.imageBytes, bytes)) {
             s.imageRequest = UUID.randomUUID(); s.imageCaption = caption; s.imageBytes = bytes; s.imageGeneration = s.generation;
+            s.imageKind = kind;
         }
-        s.imageState = PlayerImageMessageClient.upload(s.imageRequest, peer, caption, bytes) ? SendState.SENDING : SendState.FAILED;
+        s.imageState = PlayerImageMessageClient.upload(s.imageRequest, peer, caption, bytes, kind)
+                ? SendState.SENDING : SendState.FAILED;
         s.error = s.imageState == SendState.FAILED ? "gui.huhutalk.player_chat.send_failed" : "";
     }
     public static String draft(UUID peer) { return state(peer).draft; }

@@ -130,7 +130,7 @@ public final class VideoCallPage extends PhonePage {
         boolean connected = hasActiveVideo();
         if (!connected) playerRearCamera = false;
         boolean realistic = showsPlayerVideo();
-        String error = VoiceCallClient.localizedErrorKey();
+        String error = isPlayerCall() ? null : VoiceCallClient.localizedErrorKey();
         String state = isPlayerCall() ? playerStatus() : PhoneText.tr(!VoiceCallClient.isActive() && error != null
                 ? error : VoiceCallClient.statusKey());
         graphics.fill(left, top, left + viewW, top + viewH, 0xFF050506);

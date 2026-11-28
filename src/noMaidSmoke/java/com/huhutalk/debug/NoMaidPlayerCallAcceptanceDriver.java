@@ -95,7 +95,7 @@ public final class NoMaidPlayerCallAcceptanceDriver {
             Object page = PhoneOverlay.getCurrentPage();
             var layoutMethod = VoiceCallPage.class.getDeclaredMethod("layout", VoiceCallClient.Snapshot.class);
             layoutMethod.setAccessible(true);
-            Object layout = layoutMethod.invoke(page, VoiceCallClient.snapshot());
+            Object layout = layoutMethod.invoke(page, (Object) null);
             Object button = ((List<?>) field(layout, "buttons")).get(0);
             require("HANGUP".equals(field(button, "action").toString()), "expected hangup button");
             var scroll = PhonePage.class.getDeclaredMethod("scrollOffset"); scroll.setAccessible(true);

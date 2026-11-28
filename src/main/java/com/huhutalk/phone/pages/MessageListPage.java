@@ -291,7 +291,13 @@ public class MessageListPage extends PhonePage {
         int nameH = PhoneText.height(font, PhoneText.scale(NAME_SCALE));
         PhoneText.drawLeftIn(g, font, playerName(player), textX, top, textW, nameH, 0, colors().textPrimary(), PhoneText.scale(NAME_SCALE));
         var latest = PlayerConversationClient.latest(player.peer());
-        String preview = latest == null ? PhoneText.tr("gui.huhutalk.messages.no_content") : latest.voice() != null ? PhoneText.tr("gui.huhutalk.player_chat.voice_message") : latest.image() != null ? PhoneText.tr("gui.huhutalk.chat.preview.image") : latest.text().text();
+        String preview;
+        if (latest == null) preview = PhoneText.tr("gui.huhutalk.messages.no_content");
+        else if (latest.voice() != null) preview = PhoneText.tr("gui.huhutalk.player_chat.voice_message");
+        else if (latest.image() != null) {
+            preview = PhoneText.tr(latest.image().kind() == com.huhutalk.common.chat.PlayerImageMessage.Kind.STICKER
+                    ? "gui.huhutalk.chat.preview.emote" : "gui.huhutalk.chat.preview.image");
+        } else preview = latest.text().text();
         PhoneText.draw(g, font, PhoneText.truncate(font, preview, textW, PhoneText.scale(SUMMARY_SCALE)), textX, top + nameH, colors().textSecondary(), PhoneText.scale(SUMMARY_SCALE));
         g.fill(x + PhoneText.px(6), y + itemH() - 1, x + w - PhoneText.px(6), y + itemH(), SEPARATOR);
     }

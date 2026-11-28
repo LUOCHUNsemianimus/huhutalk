@@ -84,7 +84,7 @@ public final class VoiceCallPage extends PhonePage {
 
     @Override
     protected String title() {
-        return PhoneText.tr("gui.huhutalk.call.title", displayNameFor(VoiceCallClient.snapshot()));
+        return PhoneText.tr("gui.huhutalk.call.title", displayNameFor(maidSnapshot()));
     }
 
     @Override
@@ -99,7 +99,11 @@ public final class VoiceCallPage extends PhonePage {
 
     @Override
     protected int contentHeight() {
-        return layout(VoiceCallClient.snapshot()).contentH;
+        return layout(maidSnapshot()).contentH;
+    }
+
+    private VoiceCallClient.Snapshot maidSnapshot() {
+        return playerId == null ? VoiceCallClient.snapshot() : null;
     }
 
     // ==================== 布局 ====================
@@ -206,7 +210,7 @@ public final class VoiceCallPage extends PhonePage {
     protected void renderContent(GuiGraphics g, int originX, int originY, int w, int h, float partialTick) {
         // 计时/状态每帧变化：让模型屏的自持重绘环继续推进（不强行全局刷新）。
         PhoneOverlay.requestRedraw();
-        VoiceCallClient.Snapshot snapshot = VoiceCallClient.snapshot();
+        VoiceCallClient.Snapshot snapshot = maidSnapshot();
         Layout L = layout(snapshot);
         Font font = font();
         ColorScheme c = colors();
@@ -332,7 +336,7 @@ public final class VoiceCallPage extends PhonePage {
             return false;
         }
         double logical = logicalY(localY);
-        VoiceCallClient.Snapshot snapshot = VoiceCallClient.snapshot();
+        VoiceCallClient.Snapshot snapshot = maidSnapshot();
         Layout L = layout(snapshot);
         if (isOtherCall(snapshot)) {
             // 不同女仆通话：只允许跳到正在通话的那一页，不暗中挂断旧 call。
