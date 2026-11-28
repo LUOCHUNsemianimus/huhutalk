@@ -170,10 +170,13 @@ public final class PlayerVoiceMessageClient {
         UUID owner = source.getUUID();
         if (packet.peer().equals(owner)) return;
         if (packet.result() instanceof S2CPlayerVoiceMessagePacket.Delivery delivery) {
-            if (delivery.message().sender().equals(packet.peer())) add(packet.peer(), delivery.message());
+            if (delivery.message().sender().equals(packet.peer()) && add(packet.peer(), delivery.message())) events.add(new NewVoice(packet.peer(), delivery.message()));
             return;
         }
         var h = histories.get(packet.peer());
+        if (h != null && h.request.equals(packet.requestId()) && System.nanoTime() >= h.deadline) {
+            histories.remove(h.peer, h); h.future.completeExceptionally(new TimeoutException("History timed out")); return;
+        }
         if (h != null && h.request.equals(packet.requestId()) && current(h.connection, h.owner) && !h.future.isDone()) {
             if (packet.result() instanceof S2CPlayerVoiceMessagePacket.Error error) {
                 histories.remove(h.peer, h); h.future.completeExceptionally(new IllegalStateException("History: " + error.code()));
@@ -200,6 +203,9 @@ public final class PlayerVoiceMessageClient {
             return;
         }
         var d = download;
+        if (d != null && d.request.equals(packet.requestId()) && System.nanoTime() >= d.deadline) {
+            failDownload(d, new TimeoutException("Voice read timed out")); return;
+        }
         if (d != null && d.request.equals(packet.requestId()) && d.peer.equals(packet.peer()) && current(d.connection, d.owner) && !d.future.isDone()) {
             if (packet.result() instanceof S2CPlayerVoiceMessagePacket.Error error) failDownload(d, new IllegalStateException("Voice read: " + error.code()));
             else if (packet.result() instanceof S2CPlayerVoiceMessagePacket.PlaybackChunk chunk) {
@@ -214,6 +220,7 @@ public final class PlayerVoiceMessageClient {
         }
         Upload u = active;
         if (u == null || !current(u) || !u.request.equals(packet.requestId()) || !u.peer.equals(packet.peer())) return;
+        if (System.nanoTime() >= u.deadline) { finish(u, Status.TIMEOUT, null, null); return; }
         if (packet.result() instanceof S2CPlayerVoiceMessagePacket.Error error) {
             finish(u, Status.ERROR, error.code(), null); return;
         }
@@ -232,9 +239,8 @@ public final class PlayerVoiceMessageClient {
             u.stage = UploadStage.COMMIT; send(u, new C2SPlayerVoiceMessagePacket.Commit());
         }
     }
-    private static void add(UUID peer, PlayerVoiceMessage message) {
-        if (messages.computeIfAbsent(peer, ignored -> new LinkedHashMap<>()).putIfAbsent(message.messageId(), message) == null)
-            events.add(new NewVoice(peer, message));
+    private static boolean add(UUID peer, PlayerVoiceMessage message) {
+        return messages.computeIfAbsent(peer, ignored -> new LinkedHashMap<>()).putIfAbsent(message.messageId(), message) == null;
     }
     public static List<PlayerVoiceMessage> messages(UUID peer) {
         var list = messages.get(peer);

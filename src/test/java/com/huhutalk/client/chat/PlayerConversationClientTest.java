@@ -1,6 +1,8 @@
 package com.huhutalk.client.chat;
 
 import com.huhutalk.network.S2CPlayerTextPacket;
+import com.huhutalk.common.chat.PlayerVoiceMessage;
+import com.huhutalk.client.voice.PlayerVoiceMessageClient;
 import org.junit.After;
 import org.junit.Test;
 import java.lang.reflect.Field;
@@ -9,7 +11,20 @@ import java.util.UUID;
 import static org.junit.Assert.*;
 
 public class PlayerConversationClientTest {
-    @After public void reset() { PlayerConversationClient.reset(); }
+    @After public void reset() { PlayerConversationClient.reset(); PlayerVoiceMessageClient.onConnectionReset(); }
+
+    @Test public void voiceOnlyConversationHasTimelineWithoutDeliveryEvent() throws Exception {
+        UUID peer = UUID.randomUUID();
+        PlayerConversationClient.draft(peer, "");
+        var add = PlayerVoiceMessageClient.class.getDeclaredMethod("add", UUID.class, PlayerVoiceMessage.class);
+        add.setAccessible(true);
+        var voice = new PlayerVoiceMessage(UUID.randomUUID(), 7, peer, 1, 1, 1, "a".repeat(64));
+        add.invoke(null, peer, voice);
+        assertEquals(1, PlayerConversationClient.conversations().size());
+        assertNull(PlayerConversationClient.conversations().get(0).latest());
+        assertEquals(voice, PlayerConversationClient.latest(peer).voice());
+        assertTrue(PlayerVoiceMessageClient.drainEvents().isEmpty());
+    }
 
     @SuppressWarnings("unchecked")
     private void pending(UUID peer, UUID id, String text) throws Exception {
