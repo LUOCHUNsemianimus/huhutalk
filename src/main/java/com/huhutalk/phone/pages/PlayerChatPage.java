@@ -112,7 +112,7 @@ public final class PlayerChatPage extends PhonePage {
                         && (state.caller().uuid().equals(peer) || state.recipient().uuid().equals(peer));
                 if (!own) PlayerCallClient.dial(peer, kind);
                 PhoneOverlay.pushPage(kind == PlayerCallState.Kind.VOICE
-                        ? new VoiceCallPage(peer, name) : new PlayerCallPage(peer, name, kind));
+                        ? new VoiceCallPage(peer, name) : new VideoCallPage(peer, name));
                 return true;
             }
         }

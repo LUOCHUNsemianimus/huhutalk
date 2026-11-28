@@ -6,6 +6,14 @@ import com.huhutalk.api.phone.ui.PhoneText;
 import com.huhutalk.client.render.VideoCallView;
 import com.huhutalk.client.settings.HuhuTalkClientSettings;
 import com.huhutalk.client.voice.VoiceCallClient;
+import com.huhutalk.client.voice.PlayerCallClient;
+import com.huhutalk.client.voice.PlayerCallMediaClient;
+import com.huhutalk.client.render.PlayerCallRemoteVideoTexture;
+import com.huhutalk.client.render.PlayerCallVideoCapture;
+import com.huhutalk.common.voice.PlayerCallState;
+import com.huhutalk.network.C2SPlayerCallPacket;
+import java.util.Locale;
+import java.util.UUID;
 import com.huhutalk.phone.PhoneOverlay;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
@@ -15,20 +23,34 @@ import org.lwjgl.glfw.GLFW;
 public final class VideoCallPage extends PhonePage {
     private final String stableId;
     private final String maidName;
+    private final UUID playerId;
     private boolean playerRearCamera;
 
     public boolean playerRearCamera() { return playerRearCamera; }
 
     public VideoCallPage(String stableId, String maidName) {
+        this.playerId = null;
         this.stableId = stableId;
         this.maidName = maidName;
     }
+
+    public VideoCallPage(UUID playerId, String displayName) {
+        this.playerId = java.util.Objects.requireNonNull(playerId);
+        this.stableId = "";
+        this.maidName = displayName == null ? "" : displayName;
+    }
+
+    public boolean isPlayerCall() { return playerId != null; }
 
     public String callMaidId() {
         return stableId;
     }
 
     public boolean hasActiveVideo() {
+        if (isPlayerCall()) {
+            PlayerCallState state = playerState();
+            return state != null && state.phase() == PlayerCallState.Phase.CONNECTED;
+        }
         return stableId.equals(VoiceCallClient.maidId()) && VoiceCallClient.phase() != null;
     }
 
@@ -42,7 +64,7 @@ public final class VideoCallPage extends PhonePage {
 
     /** 玩家小窗是否显示（只有真实布局有主画面之外的玩家小窗）。 */
     public boolean showsPlayerVideo() {
-        return usesRealisticVideoLayout();
+        return !isPlayerCall() && usesRealisticVideoLayout();
     }
 
     /**
@@ -80,9 +102,9 @@ public final class VideoCallPage extends PhonePage {
 
     /** 本页拨出的通话以快照姓名为准；缺名或等于 stableId 时用本地化通用名。 */
     private String displayNameFor() {
-        String name = ownsActiveCall() ? VoiceCallClient.displayName() : maidName;
+        String name = !isPlayerCall() && ownsActiveCall() ? VoiceCallClient.displayName() : maidName;
         String trimmed = name == null ? "" : name.strip();
-        if (trimmed.isEmpty() || trimmed.equals(stableId)) {
+        if (trimmed.isEmpty() || trimmed.equals(isPlayerCall() ? playerId.toString() : stableId)) {
             return PhoneText.tr("gui.huhutalk.call.unknown_name");
         }
         return trimmed;
@@ -107,18 +129,19 @@ public final class VideoCallPage extends PhonePage {
         int top = y + margin;
         boolean connected = hasActiveVideo();
         if (!connected) playerRearCamera = false;
-        boolean realistic = usesRealisticVideoLayout();
+        boolean realistic = showsPlayerVideo();
         String error = VoiceCallClient.localizedErrorKey();
-        String state = PhoneText.tr(!VoiceCallClient.isActive() && error != null
+        String state = isPlayerCall() ? playerStatus() : PhoneText.tr(!VoiceCallClient.isActive() && error != null
                 ? error : VoiceCallClient.statusKey());
         graphics.fill(left, top, left + viewW, top + viewH, 0xFF050506);
         // 断开时连旧预览 blit 都不调用，避免挂断当帧残留上一通电话的画面。
         // 两档主画面都是女仆；性能档不额外绘制玩家小窗，也不保留玩家空位。
         // 女仆未加载/出图失败时沿用既有占位文字，绝不用玩家画面补主画面。
-        boolean mainDrawn = connected
-                && VideoCallView.drawMaid(this, graphics, left, top, viewW, viewH);
+        boolean mainDrawn = connected && (isPlayerCall()
+                ? drawRemotePlayer(graphics, left, top, viewW, viewH)
+                : VideoCallView.drawMaid(this, graphics, left, top, viewW, viewH));
         if (!connected || !mainDrawn) {
-            centerText(graphics, connected ? PhoneText.tr("gui.huhutalk.call.video.unavailable") : state,
+            centerText(graphics, connected ? PhoneText.tr(isPlayerCall() ? "gui.huhutalk.player_call.waiting_video" : "gui.huhutalk.call.video.unavailable") : state,
                     left, top, viewW, viewH, 1.0F);
         }
         if (connected && realistic) {
@@ -136,14 +159,14 @@ public final class VideoCallPage extends PhonePage {
         PhoneShapes.drawViewfinderCorners(graphics, left, top, viewW, viewH);
 
         if (connected) {
-            String timer = VoiceCallPage.formatElapsed(VoiceCallClient.elapsedMillis());
-            centerText(graphics, timer + "  " + state, x, y + height - controlsHeight() + margin,
+            String timer = isPlayerCall() ? "" : VoiceCallPage.formatElapsed(VoiceCallClient.elapsedMillis()) + "  ";
+            centerText(graphics, timer + state, x, y + height - controlsHeight() + margin,
                     width, px(14), 0.85F);
         }
 
         boolean ownCall = ownsActiveCall();
-        if (!VoiceCallClient.isActive() || ownCall) {
-            int columns = ownCall ? 3 : 1;
+        if (canShowControls()) {
+            int columns = controlCount();
             int buttonWidth = Math.max(1, (width - 2 * margin) / columns);
             for (int column = 0; column < columns; column++) {
                 int buttonX = x + margin + column * buttonWidth;
@@ -163,7 +186,7 @@ public final class VideoCallPage extends PhonePage {
             return false;
         }
         boolean ownCall = ownsActiveCall();
-        if (hasActiveVideo() && usesRealisticVideoLayout()) {
+        if (hasActiveVideo() && showsPlayerVideo()) {
             int margin = px(8);
             int viewW = Math.max(1, width() - 2 * margin);
             int viewH = Math.max(1, contentViewHeight() - controlsHeight() - margin);
@@ -178,19 +201,27 @@ public final class VideoCallPage extends PhonePage {
                 return true;
             }
         }
-        if (!VoiceCallClient.isActive()) playerRearCamera = false;
-        if (VoiceCallClient.isActive() && !ownCall) {
+        if (!isPlayerCall() && !VoiceCallClient.isActive()) playerRearCamera = false;
+        if (!canShowControls()) {
             return false;
         }
         int margin = px(8);
-        int columns = ownCall ? 3 : 1;
+        int columns = controlCount();
         int columnWidth = Math.max(1, (width() - 2 * margin) / columns);
         for (int column = 0; column < columns; column++) {
             if (!hit(margin + column * columnWidth, buttonTop(contentViewHeight()),
                     Math.max(1, columnWidth - px(4)), buttonHeight(), x, y)) {
                 continue;
             }
-            if (!ownCall) {
+            if (isPlayerCall()) {
+                PlayerCallState state = playerState();
+                if (!ownCall) PlayerCallClient.dial(playerId, PlayerCallState.Kind.VIDEO);
+                else if (column == 0) {
+                    if (state != null && state.phase() == PlayerCallState.Phase.CONNECTED) PlayerCallClient.hangup();
+                    else PlayerCallClient.cancel();
+                } else if (column == 1) PlayerCallMediaClient.setMuted(!PlayerCallMediaClient.isMuted());
+                else PlayerCallVideoCapture.toggleFacing();
+            } else if (!ownCall) {
                 VoiceCallClient.dial(stableId, maidName);
             } else if (column == 0) {
                 VoiceCallClient.hangup();
@@ -206,18 +237,71 @@ public final class VideoCallPage extends PhonePage {
     }
 
     private boolean ownsActiveCall() {
+        if (isPlayerCall()) {
+            var pending = PlayerCallClient.pending();
+            if (pending != null) return pending.operation() == C2SPlayerCallPacket.Operation.DIAL && playerId.equals(pending.subject());
+            PlayerCallState state = playerState();
+            if (state == null || state.phase() == PlayerCallState.Phase.ENDED) return false;
+            var self = Minecraft.getInstance().player;
+            return state.phase() == PlayerCallState.Phase.CONNECTED || self != null && state.caller().uuid().equals(self.getUUID());
+        }
         return VoiceCallClient.isActive() && stableId.equals(VoiceCallClient.maidId());
     }
 
-    private static String controlText(boolean ownCall, int column) {
+    private String controlText(boolean ownCall, int column) {
         if (!ownCall) {
             return PhoneText.tr("gui.huhutalk.call.dial");
         }
         return PhoneText.tr(switch (column) {
             case 0 -> "gui.huhutalk.call.hangup";
-            case 1 -> VoiceCallClient.muted() ? "gui.huhutalk.call.unmute" : "gui.huhutalk.call.mute";
-            default -> "gui.huhutalk.call.video.interrupt";
+            case 1 -> (isPlayerCall() ? PlayerCallMediaClient.isMuted() : VoiceCallClient.muted()) ? "gui.huhutalk.call.unmute" : "gui.huhutalk.call.mute";
+            default -> isPlayerCall() ? "gui.huhutalk.call.video.switch_camera" : "gui.huhutalk.call.video.interrupt";
         });
+    }
+
+    private PlayerCallState playerState() {
+        PlayerCallState state = PlayerCallClient.snapshot();
+        return state != null && state.kind() == PlayerCallState.Kind.VIDEO
+                && (state.caller().uuid().equals(playerId) || state.recipient().uuid().equals(playerId)) ? state : null;
+    }
+
+    private boolean canShowControls() {
+        if (!isPlayerCall()) return !VoiceCallClient.isActive() || ownsActiveCall();
+        if (ownsActiveCall()) return true;
+        PlayerCallState current = PlayerCallClient.snapshot();
+        return PlayerCallClient.pending() == null && (current == null || current.phase() == PlayerCallState.Phase.ENDED);
+    }
+
+    private int controlCount() {
+        if (!ownsActiveCall()) return 1;
+        return isPlayerCall() && !hasActiveVideo() ? 1 : 3;
+    }
+
+    private String playerStatus() {
+        var pending = PlayerCallClient.pending();
+        PlayerCallState state = playerState();
+        String key;
+        if (pending != null) key = pending.operation() == C2SPlayerCallPacket.Operation.DIAL ? "dialing" : "pending";
+        else if (PlayerCallClient.timedOut()) key = "timeout";
+        else if (PlayerCallClient.lastCode() != null && PlayerCallClient.lastCode() != com.huhutalk.core.voice.PlayerCallSessions.Code.OK)
+            key = "error." + PlayerCallClient.lastCode().name().toLowerCase(Locale.ROOT);
+        else if (state == null) key = PlayerCallClient.available() ? "unavailable" : "unsupported";
+        else if (state.phase() == PlayerCallState.Phase.RINGING) key = "ringing";
+        else if (state.phase() == PlayerCallState.Phase.CONNECTED) key = "connected";
+        else key = state.endReason().name().toLowerCase(Locale.ROOT);
+        return PhoneText.tr("gui.huhutalk.player_call." + key);
+    }
+
+    private boolean drawRemotePlayer(GuiGraphics graphics, int x, int y, int w, int h) {
+        PlayerCallState state = playerState();
+        var texture = state == null ? null : PlayerCallRemoteVideoTexture.location(state.callId());
+        if (texture == null) return false;
+        int tw = PlayerCallRemoteVideoTexture.width(), th = PlayerCallRemoteVideoTexture.height();
+        float scale = Math.max((float) w / tw, (float) h / th);
+        int sw = Math.max(1, Math.min(tw, Math.round(w / scale)));
+        int sh = Math.max(1, Math.min(th, Math.round(h / scale)));
+        graphics.blit(texture, x, y, w, h, (tw - sw) / 2f, (th - sh) / 2f, sw, sh, tw, th);
+        return true;
     }
 
     private void centerText(GuiGraphics graphics, String text, int x, int y, int w, int h, float size) {

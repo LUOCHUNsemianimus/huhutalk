@@ -25,6 +25,7 @@ public final class MaidCallClientHooks {
     public static boolean isConnectedVideoPage() {
         return MaidModPresence.isLoaded()
                 && PhoneOverlay.getCurrentPage() instanceof VideoCallPage page
+                && !page.isPlayerCall()
                 && VoiceCallClient.status() == VoiceCallClientState.Status.ACTIVE
                 && page.hasActiveVideo();
     }

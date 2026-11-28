@@ -3,7 +3,7 @@ package com.huhutalk.client.voice;
 import com.huhutalk.common.voice.PlayerCallState;
 import com.huhutalk.phone.PlayerIncomingCallScreen;
 import com.huhutalk.phone.PhoneOverlay;
-import com.huhutalk.phone.pages.PlayerCallPage;
+import com.huhutalk.phone.pages.VideoCallPage;
 import com.huhutalk.phone.pages.VoiceCallPage;
 import java.util.UUID;
 import net.minecraft.client.Minecraft;
@@ -37,7 +37,7 @@ public final class PlayerIncomingCallUi {
                     screen.closeForStateChange();
                     PhoneOverlay.openIncomingCallPage(state.kind() == PlayerCallState.Kind.VOICE
                             ? new VoiceCallPage(state.caller().uuid(), name)
-                            : new PlayerCallPage(state.caller().uuid(), name, state.kind()));
+                            : new VideoCallPage(state.caller().uuid(), name));
                 } else screen.closeForStateChange();
             }
             return;

@@ -185,6 +185,7 @@ public final class VideoCallView {
                 && PhoneOverlay.isVisible()
                 && !(PhoneOverlay.isModelScreen() && !PhoneOverlay.hasModelScreen())
                 && PhoneOverlay.getCurrentPage() instanceof VideoCallPage page
+                && !page.isPlayerCall()
                 && page.hasActiveVideo();
     }
 
