@@ -3947,8 +3947,13 @@ public class ChatPage implements PhoneCameraHost {
             bubbleLeft = baseX + AVATAR + MARGIN;
             PhoneShapes.fillRoundedRect(g, bubbleLeft, yTop, bubbleW, bubbleH, radius, 0xFF525A6E);
             if (rl != null) {
-                PhoneImages.drawFit(g, rl, bubbleLeft + pad, yTop + pad,
-                        IMAGE_DRAW_SIZE, IMAGE_DRAW_SIZE, d[0], d[1]);
+                if (playerId != null) {
+                    PhoneImages.draw(g, rl, bubbleLeft + pad, yTop + pad,
+                            IMAGE_DRAW_SIZE, IMAGE_DRAW_SIZE, d[0], d[1]);
+                } else {
+                    PhoneImages.drawFit(g, rl, bubbleLeft + pad, yTop + pad,
+                            IMAGE_DRAW_SIZE, IMAGE_DRAW_SIZE, d[0], d[1]);
+                }
             } else {
                 g.fill(bubbleLeft + pad, yTop + pad, bubbleLeft + pad + IMAGE_DRAW_SIZE,
                         yTop + pad + IMAGE_DRAW_SIZE, 0xFFB0BEC5);

@@ -203,7 +203,7 @@ public final class ProPhoneHandRenderer {
                 && call.phase() == PlayerCallState.Phase.CONNECTED
                 && call.kind() == PlayerCallState.Kind.VIDEO)
                 || MaidCallClientHooks.isConnectedVideoPage());
-        boolean selfie = PhoneOverlay.isSelfieMode();
+        boolean singleHand = videoHold || PhoneOverlay.isSelfieMode();
         boolean raisedPose = videoHold || (camera && !PhoneOverlay.cameraUseDefaultHoldPose());
 
         poseStack.pushPose();
@@ -214,7 +214,7 @@ public final class ProPhoneHandRenderer {
             } else {
                 renderTwoHandedPhone(mc, player, poseStack, buffer, packedLight,
                         event.getInterpolatedPitch(), event.getEquipProgress(), event.getSwingProgress(), stack,
-                        raisedPose, selfie);
+                        raisedPose, singleHand);
             }
         } finally {
             poseStack.popPose();
@@ -276,7 +276,7 @@ public final class ProPhoneHandRenderer {
     private static void renderTwoHandedPhone(Minecraft mc, AbstractClientPlayer player, PoseStack poseStack,
                                              MultiBufferSource buffer, int packedLight, float pitch,
                                              float equippedProgress, float swingProgress, ItemStack stack,
-                                             boolean raisedPose, boolean selfie) {
+                                             boolean raisedPose, boolean singleHand) {
         // 静止参考矩阵：复刻 base 位移 / tilt / 相机姿态，但不参与 equip/swing 动画。
         // 投影对齐只用它求局部 Y 补偿，实际绘制仍保留原动画。
         PoseStack referencePose = new PoseStack();
@@ -309,13 +309,13 @@ public final class ProPhoneHandRenderer {
         if (!player.isInvisible()) {
             poseStack.pushPose();
             poseStack.mulPose(Axis.YP.rotationDegrees(90.0F));
-            // 自拍与自拍 pass 共用物品侧到物理手臂的映射；其他姿态保留双臂。
-            HumanoidArm selfieArm = heldPhoneHand(player) == InteractionHand.MAIN_HAND
+            // 自拍与视频持机都只画出手机所在一侧的手臂。
+            HumanoidArm phoneArm = heldPhoneHand(player) == InteractionHand.MAIN_HAND
                     ? player.getMainArm() : player.getMainArm().getOpposite();
-            if (!selfie || selfieArm == HumanoidArm.RIGHT) {
+            if (!singleHand || phoneArm == HumanoidArm.RIGHT) {
                 renderPhoneHand(mc, player, poseStack, buffer, packedLight, HumanoidArm.RIGHT);
             }
-            if (!selfie || selfieArm == HumanoidArm.LEFT) {
+            if (!singleHand || phoneArm == HumanoidArm.LEFT) {
                 renderPhoneHand(mc, player, poseStack, buffer, packedLight, HumanoidArm.LEFT);
             }
             poseStack.popPose();
