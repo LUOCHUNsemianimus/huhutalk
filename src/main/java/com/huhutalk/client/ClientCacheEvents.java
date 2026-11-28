@@ -117,6 +117,7 @@ public class ClientCacheEvents {
         VoiceMessageClient.tick();
         VoiceSettingsClient.tick();
         com.huhutalk.client.voice.PlayerCallClient.tick();
+        com.huhutalk.client.voice.PlayerCallMediaClient.tick();
         com.huhutalk.client.voice.PlayerIncomingCallUi.tick();
         PlayerVoiceClient.tick();
         com.huhutalk.client.voice.PlayerVoiceMessageClient.tick();

@@ -85,6 +85,7 @@ public final class PlayerCallClient {
     public static void onConnectionReset() {
         canceled.clear(); retired.clear(); state = null; pending = null; lastCode = null; timedOut = false;
         VoiceAudioFocus.releasePlayer();
+        PlayerCallMediaClient.reset();
     }
     private static void retire(UUID id) {
         retired.add(id);
@@ -143,6 +144,7 @@ public final class PlayerCallClient {
             retire(incoming.callId());
             if (audio) VoiceAudioFocus.releasePlayer();
         }
+        if (audio) PlayerCallMediaClient.reconcile();
         timedOut = false; lastCode = null;
         if (request != null) { pending = null; lastCode = packet.code(); }
     }

@@ -161,6 +161,11 @@ public class HuhuTalk {
             if (e.getEntity() instanceof net.minecraft.server.level.ServerPlayer player) com.huhutalk.core.voice.PlayerCallSignalService.logout(player);
         });
         NeoForge.EVENT_BUS.addListener(ServerStoppingEvent.class, e -> com.huhutalk.core.voice.PlayerCallSignalService.stop(e.getServer()));
+        NeoForge.EVENT_BUS.addListener(ServerTickEvent.Post.class, e -> com.huhutalk.core.voice.PlayerCallMediaRelay.tick(e.getServer()));
+        NeoForge.EVENT_BUS.addListener(PlayerEvent.PlayerLoggedOutEvent.class, e -> {
+            if (e.getEntity() instanceof net.minecraft.server.level.ServerPlayer player) com.huhutalk.core.voice.PlayerCallMediaRelay.disconnect(player);
+        });
+        NeoForge.EVENT_BUS.addListener(ServerStoppingEvent.class, e -> com.huhutalk.core.voice.PlayerCallMediaRelay.stop(e.getServer()));
         modEventBus.addListener(RegisterPayloadHandlersEvent.class, this::setupPackets);
     }
 
@@ -170,6 +175,7 @@ public class HuhuTalk {
         com.huhutalk.network.PlayerTextPayloadRegistration.register(registrar);
         com.huhutalk.network.PlayerContactPayloadRegistration.register(registrar);
         com.huhutalk.network.PlayerCallPayloadRegistration.register(registrar);
+        com.huhutalk.network.PlayerCallMediaPayloadRegistration.register(registrar);
         if (com.huhutalk.integration.maid.MaidModPresence.isLoaded()) {
             // 客户端 → 服务端：文字和图片聊天
             MaidChatPayloadRegistration.registerChat(registrar);
