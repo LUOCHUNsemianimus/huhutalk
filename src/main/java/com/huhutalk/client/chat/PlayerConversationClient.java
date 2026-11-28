@@ -1,6 +1,7 @@
 package com.huhutalk.client.chat;
 
 import com.huhutalk.common.chat.PlayerTextMessage;
+import com.huhutalk.client.NotificationManager;
 import com.huhutalk.common.chat.PlayerVoiceMessage;
 import com.huhutalk.client.voice.PlayerVoiceMessageClient;
 import com.huhutalk.client.voice.PlayerVoiceRecorder;
@@ -67,14 +68,14 @@ public final class PlayerConversationClient {
         if (voicePeer != null && (voiceState == VoiceState.RECORDING || voiceState == VoiceState.PROCESSING)) cancelVoice(voicePeer);
     }
     public static boolean voiceRetryable(UUID peer) { return peer.equals(voicePeer) && voiceAudio != null; }
-    private static UUID active, discoveryRequest;
+    private static UUID active, visiblePeer, discoveryRequest;
     private static String discoveryCursor = "";
     private static long discoveryAt, discoveryNext;
     private static boolean discoveryMore = true;
     private static final long TIMEOUT = 10000;
     private PlayerConversationClient() {}
     private static State state(UUID peer) { return states.computeIfAbsent(peer, k -> new State()); }
-    public static void open(UUID peer, String name) { active = peer; State s = state(peer); if (name != null && !name.isEmpty()) s.name = name; requestHistory(peer, s); queueVoice(peer, s); }
+    public static void open(UUID peer, String name) { active = peer; NotificationManager.clearPlayerUnread(peer); State s = state(peer); if (name != null && !name.isEmpty()) s.name = name; requestHistory(peer, s); queueVoice(peer, s); }
     public static void close(UUID peer) { if (peer.equals(active)) active = null; if (peer.equals(voicePeer) && (voiceState == VoiceState.RECORDING || voiceState == VoiceState.PROCESSING)) cancelVoice(peer); }
     public static UUID activePeer() { return com.huhutalk.phone.PhoneOverlay.isVisible() && com.huhutalk.phone.PhoneOverlay.getCurrentPage() instanceof com.huhutalk.phone.pages.PlayerChatPage ? active : null; }
     public static void addDeliveryListener(Consumer<PlayerTextMessageClient.Event> listener) { if (!listeners.contains(listener)) listeners.add(listener); }
@@ -133,6 +134,9 @@ public final class PlayerConversationClient {
     /** Called once per client tick, including while no phone page is open. */
     public static void tick() {
         long now = System.currentTimeMillis();
+        UUID displayed = activePeer();
+        if (displayed != null && !displayed.equals(visiblePeer)) NotificationManager.clearPlayerUnread(displayed);
+        visiblePeer = displayed;
         if (voicePeer != null && (voiceState == VoiceState.RECORDING || voiceState == VoiceState.PROCESSING)
                 && (activePeer() == null || !voicePeer.equals(activePeer()) || VoiceAudioFocus.isCallActive())) cancelVoice(voicePeer);
         for (var result : PlayerVoiceMessageClient.drainResults()) {
@@ -143,6 +147,7 @@ public final class PlayerConversationClient {
         }
         for (var event : PlayerVoiceMessageClient.drainEvents()) {
             State s = state(event.peer()); queueVoice(event.peer(), s);
+            if (!event.peer().equals(displayed)) NotificationManager.addPlayerUnread(event.peer(), 1);
             for (var listener : List.copyOf(voiceListeners)) listener.accept(event);
         }
         for (var event : PlayerTextMessageClient.drainEvents()) {
@@ -154,6 +159,8 @@ public final class PlayerConversationClient {
             } else if (event.kind() == S2CPlayerTextPacket.Kind.SEND) {
                 handleSendEvent(event.peer(), event.requestId(), event.status());
             } else if (event.kind() == S2CPlayerTextPacket.Kind.DELIVERY) {
+                if (event.status() == S2CPlayerTextPacket.Status.OK && !event.peer().equals(displayed))
+                    NotificationManager.addPlayerUnread(event.peer(), event.messages().size());
                 for (var listener : List.copyOf(listeners)) listener.accept(event);
             }
         }
@@ -182,5 +189,5 @@ public final class PlayerConversationClient {
         else s.sends.remove(id);
     }
     private static boolean PlayerMessageDiscover(UUID id) { return PlayerTextMessageClient.discover(id, discoveryCursor, 20); }
-    public static void reset() { if (voicePeer != null) cancelVoice(voicePeer); states.clear(); listeners.clear(); voiceListeners.clear(); voiceQueue.clear(); voiceNext = 0; active = null; discoveryRequest = null; discoveryCursor = ""; discoveryMore = true; discoveryAt = discoveryNext = 0; }
+    public static void reset() { if (voicePeer != null) cancelVoice(voicePeer); states.clear(); listeners.clear(); voiceListeners.clear(); voiceQueue.clear(); voiceNext = 0; active = visiblePeer = null; discoveryRequest = null; discoveryCursor = ""; discoveryMore = true; discoveryAt = discoveryNext = 0; }
 }
