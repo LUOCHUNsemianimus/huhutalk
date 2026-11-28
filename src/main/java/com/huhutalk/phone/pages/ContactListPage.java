@@ -5,6 +5,7 @@ import com.huhutalk.api.phone.ui.PhoneList;
 import com.huhutalk.api.phone.ui.PhonePage;
 import com.huhutalk.api.phone.ui.PhoneText;
 import com.huhutalk.client.MaidAvatarManager;
+import com.huhutalk.client.contact.PlayerContactClient;
 import com.huhutalk.client.MaidGroupHelper;
 import com.huhutalk.client.MaidListCache;
 import com.huhutalk.client.MaidStatusCache;
@@ -132,7 +133,9 @@ public class ContactListPage extends PhonePage {
         @Override
         protected void renderItem(GuiGraphics g, int index, Row row,
                                   int x, int y, int w, int h, boolean hovered) {
-            if (row.header()) {
+            if (row.group() == null && row.maid() == null) {
+                PhoneText.draw(g, font(), PhoneText.tr("gui.huhutalk.player_contacts.title"), x + PhoneText.px(10), y + (h - PhoneText.height(font(), PhoneText.scale(1.0f))) / 2f, TEXT_COLOR, PhoneText.scale(1.0f));
+            } else if (row.header()) {
                 renderGroupHeader(g, x, y, w, row.group());
             } else {
                 renderMaidItem(g, x, y, w, row.maid());
@@ -141,6 +144,10 @@ public class ContactListPage extends PhonePage {
 
         @Override
         protected void onItemClick(int index, Row row) {
+            if (row.group() == null && row.maid() == null) {
+                if (PlayerContactClient.available()) PhoneOverlay.pushPage(new PlayerContactsPage());
+                return;
+            }
             if (row.header()) {
                 // 点击分组标题栏：展开/收起
                 if (!collapsedGroups.remove(row.group())) {
@@ -368,8 +375,10 @@ public class ContactListPage extends PhonePage {
 
     /** 将全量女仆列表按分组聚合成行序列；已收起的分组只保留标题行 */
     private List<Row> buildRows() {
+        List<Row> out = new ArrayList<>();
+        out.add(new Row(false, null, null));
         if (!MaidModPresence.isLoaded()) {
-            return List.of();
+            return out;
         }
         Map<String, List<S2CMaidListPacket.MaidDisplayInfo>> groups = new LinkedHashMap<>();
         for (String g : HuhuTalkClientSettings.getCustomGroupNames()) {
@@ -382,7 +391,6 @@ public class ContactListPage extends PhonePage {
         List<String> names = new ArrayList<>(groups.keySet());
         names.sort(Comparator.comparingInt(MaidGroupHelper::groupSortIndex));
 
-        List<Row> out = new ArrayList<>();
         for (String group : names) {
             out.add(new Row(true, group, null));
             if (!collapsedGroups.contains(group)) {

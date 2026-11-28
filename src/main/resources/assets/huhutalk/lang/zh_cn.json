@@ -658,5 +658,17 @@
   "gui.huhutalk.player_chat.sending": "发送中…",
   "gui.huhutalk.player_chat.send_failed": "发送失败，点击发送重试。",
   "gui.huhutalk.player_chat.send_timeout": "发送超时，点击发送重试。",
-  "gui.huhutalk.player_chat.history_failed": "无法加载历史消息。"
+  "gui.huhutalk.player_chat.history_failed": "无法加载历史消息。",
+  "gui.huhutalk.player_contacts.title": "玩家联系人",
+  "gui.huhutalk.player_contacts.delete": "删除",
+  "gui.huhutalk.player_contacts.previous": "上一页",
+  "gui.huhutalk.player_contacts.next": "下一页",
+  "gui.huhutalk.player_contacts.page": "",
+  "gui.huhutalk.player_contacts.retry": "重试",
+  "gui.huhutalk.player_contacts.loading": "加载中…",
+  "gui.huhutalk.player_contacts.empty": "没有已保存的玩家",
+  "gui.huhutalk.player_contacts.unavailable": "联系人功能不可用",
+  "gui.huhutalk.player_contacts.rate_limited": "请求过快，请稍后重试",
+  "gui.huhutalk.player_contacts.failed": "请求失败",
+  "gui.huhutalk.player_contacts.confirm": "从联系人中删除 %s？"
 }
