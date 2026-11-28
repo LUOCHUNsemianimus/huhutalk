@@ -173,6 +173,12 @@ public final class VoiceCallService {
         return false;
     }
 
+    /** Server-scoped device occupancy query; call on that server's thread. */
+    public static boolean hasActiveCallForPlayer(MinecraftServer server, UUID playerId) {
+        State state = STATES.get(server);
+        return state != null && state.byPlayer.containsKey(playerId);
+    }
+
     /** 该玩家当前是否有通话。 */
     public static boolean hasActiveCallForPlayer(UUID playerId) {
         if (playerId == null) {
@@ -326,7 +332,8 @@ public final class VoiceCallService {
             }
             return;
         }
-        if (state.byPlayer.containsKey(player.getUUID())
+        if (PlayerCallSignalService.hasActiveCall(state.server, player.getUUID())
+                || state.byPlayer.containsKey(player.getUUID())
                 || state.byMaid.containsKey(request.maidStableId())
                 || state.byCallId.size() >= MAX_CALLS) {
             sendError(player, request.dialNonce(), null, request.maidStableId(),

@@ -13,7 +13,7 @@ import java.util.function.Predicate;
  * The adapter delivers returned snapshots to both participants and calls tick/logout/stop.
  */
 public final class PlayerCallSessions {
-    public enum Code { OK, BUSY, OFFLINE, INVALID, NOT_FOUND, FORBIDDEN, WRONG_PHASE }
+    public enum Code { OK, BUSY, OFFLINE, INVALID, NOT_FOUND, FORBIDDEN, WRONG_PHASE, RATE_LIMITED, UNSUPPORTED }
     public record Result(Code code, PlayerCallState state) { }
     private record Entry(PlayerCallState state, long started) { }
     private final Map<UUID, Entry> calls = new HashMap<>();
@@ -81,6 +81,10 @@ public final class PlayerCallSessions {
         PlayerCallState ended = snapshot(s, Phase.ENDED, reason);
         calls.remove(s.callId()); players.remove(s.caller()); players.remove(s.recipient());
         return ended;
+    }
+    public boolean hasCall(PlayerIdentity player) {
+        checkThread();
+        return players.containsKey(Objects.requireNonNull(player));
     }
     /** Only an active connected pair and its actual kind authorizes later media. */
     public boolean permitsMedia(UUID id, PlayerIdentity sender, PlayerIdentity receiver, Kind media) {
