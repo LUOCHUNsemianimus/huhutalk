@@ -6,6 +6,7 @@ import com.huhutalk.api.phone.ui.PhoneText;
 import com.huhutalk.client.voice.PlayerCallClient;
 import com.huhutalk.client.voice.PlayerCallMediaClient;
 import com.huhutalk.client.render.PlayerCallRemoteVideoTexture;
+import com.huhutalk.client.render.PlayerCallVideoCapture;
 import com.huhutalk.common.voice.PlayerCallState;
 import java.util.Locale;
 import java.util.UUID;
@@ -62,6 +63,11 @@ public final class PlayerCallPage extends PhonePage {
             String mute = PlayerCallMediaClient.isMuted() ? "unmute" : "mute";
             PhoneText.drawCenteredIn(g, font(), PhoneText.tr("gui.huhutalk.player_call." + mute), x + 8, y + panelH - 24, w - 16, 20, colors().topBarText(), scale);
         }
+        if (connected && kind == PlayerCallState.Kind.VIDEO && PlayerCallMediaClient.available()) {
+            String facing = PlayerCallVideoCapture.isRear() ? "camera_rear" : "camera_front";
+            PhoneShapes.fillRoundedRect(g, x + 8, y + panelH - 24, Math.max(1, w - 16), 20, 5, colors().dangerBg());
+            PhoneText.drawCenteredIn(g, font(), PhoneText.tr("gui.huhutalk.player_call." + facing), x + 8, y + panelH - 24, w - 16, 20, colors().dangerText(), scale);
+        }
         if (canEnd(s)) {
             PhoneShapes.fillRoundedRect(g, x + 8, y + h - 40, Math.max(1, w - 16), 24, 6, colors().dangerBg());
             PhoneText.drawCenteredIn(g, font(), PhoneText.tr("gui.huhutalk.player_call.hangup"), x + 8, y + h - 40, w - 16, 24, colors().dangerText(), scale);
@@ -77,6 +83,13 @@ public final class PlayerCallPage extends PhonePage {
     @Override protected boolean onContentClick(double x, double y, int button, int action) {
         PlayerCallState s = ownState();
         int h = contentViewHeight();
+        if (button == GLFW.GLFW_MOUSE_BUTTON_LEFT && action == GLFW.GLFW_PRESS && s != null
+                && s.phase() == PlayerCallState.Phase.CONNECTED && s.kind() == PlayerCallState.Kind.VIDEO
+                && PlayerCallMediaClient.available()
+                && x >= 8 && x < width() - 8 && y >= Math.max(20, h - 55) - 24 && y < Math.max(20, h - 55) - 4) {
+            PlayerCallVideoCapture.toggleFacing();
+            return true;
+        }
         if (button == GLFW.GLFW_MOUSE_BUTTON_LEFT && action == GLFW.GLFW_PRESS && s != null
                 && s.phase() == PlayerCallState.Phase.CONNECTED && s.kind() == PlayerCallState.Kind.VOICE
                 && x >= 8 && x < width() - 8 && y >= Math.max(20, h - 55) - 24 && y < Math.max(20, h - 55) - 4) {

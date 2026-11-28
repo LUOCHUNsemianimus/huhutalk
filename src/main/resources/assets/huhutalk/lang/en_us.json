@@ -706,6 +706,8 @@
   "gui.huhutalk.player_call.voice": "Voice call",
   "gui.huhutalk.player_call.video": "Video call",
   "gui.huhutalk.player_call.waiting_video": "Waiting for video…",
+  "gui.huhutalk.player_call.camera_front": "Front camera · Switch",
+  "gui.huhutalk.player_call.camera_rear": "Rear camera · Switch",
   "gui.huhutalk.player_call.mute": "Mute",
   "gui.huhutalk.player_call.unmute": "Unmute",
   "gui.huhutalk.player_call.dialing": "Dialing…",

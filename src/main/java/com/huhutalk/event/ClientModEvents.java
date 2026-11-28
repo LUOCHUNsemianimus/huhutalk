@@ -280,6 +280,7 @@ public class ClientModEvents {
         // 只在请求登记后的某帧执行一次离屏拍摄，空闲无额外渲染。
         MaidSelfieClientHooks.onRenderFramePre(event.getPartialTick());
         MaidVideoFrameHooks.updateView(event.getPartialTick());
+        PlayerCallVideoCapture.captureFront(event.getPartialTick());
 
         if (ProPhoneHandRenderer.isActive()) {
             PhoneScreenTarget.update(event.getPartialTick().getGameTimeDeltaTicks());
@@ -347,7 +348,7 @@ public class ClientModEvents {
         // 先兑现拍照抓图：抓到的必须是「不含手机 UI」的干净世界；
         // 再补画本帧 Iris 世界 pass 中暂存的手机屏幕（机身/手仍已由 Iris 世界 pass 绘制）。
         PhoneOverlay.consumeWorldCapture();
-        PlayerCallVideoCapture.capture();
+        PlayerCallVideoCapture.captureRear();
         PhoneScreenTarget.renderAfterLevel();
     }
 }

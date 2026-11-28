@@ -706,6 +706,8 @@
   "gui.huhutalk.player_call.voice": "语音通话",
   "gui.huhutalk.player_call.video": "视频通话",
   "gui.huhutalk.player_call.waiting_video": "等待视频画面…",
+  "gui.huhutalk.player_call.camera_front": "前置镜头 · 切换",
+  "gui.huhutalk.player_call.camera_rear": "后置镜头 · 切换",
   "gui.huhutalk.player_call.mute": "静音",
   "gui.huhutalk.player_call.unmute": "取消静音",
   "gui.huhutalk.player_call.dialing": "正在拨号…",

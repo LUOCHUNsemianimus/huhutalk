@@ -11,11 +11,13 @@ import com.mojang.logging.LogUtils;
 import java.awt.image.BufferedImage;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.DeltaTracker;
 import org.lwjgl.BufferUtils;
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL15;
@@ -34,8 +36,10 @@ public final class PlayerCallVideoCapture {
         thread.setDaemon(true);
         return thread;
     });
-    private static TextureTarget target;
-    private static long lastFrame;
+    private static TextureTarget target, selfieTarget;
+    private static long lastFrame, facingRevision;
+    private static UUID callId;
+    private static boolean rear;
 
     private PlayerCallVideoCapture() { }
 
@@ -45,29 +49,75 @@ public final class PlayerCallVideoCapture {
                 && state.phase() == PlayerCallState.Phase.CONNECTED && state.kind() == PlayerCallState.Kind.VIDEO;
     }
 
-    /** Called on the client thread even when no world frame is rendered. */
-    public static void tick() {
-        if (!active() && target != null) {
-            TextureTarget old = target;
-            target = null;
+    private static void reconcileFacing() {
+        var state = PlayerCallClient.snapshot();
+        UUID current = active() ? state.callId() : null;
+        if (!java.util.Objects.equals(callId, current)) {
+            callId = current;
+            rear = false;
+            facingRevision++;
             lastFrame = 0;
-            RenderSystem.recordRenderCall(old::destroyBuffers);
         }
     }
 
-    public static void capture() {
-        if (!active() || SelfieCameraTarget.isRendering()) return;
+    public static boolean isRear() {
+        reconcileFacing();
+        return rear;
+    }
+
+    public static void toggleFacing() {
+        reconcileFacing();
+        if (callId != null) {
+            rear = !rear;
+            facingRevision++;
+            lastFrame = 0;
+        }
+    }
+
+    /** Called on the client thread even when no world frame is rendered. */
+    public static void tick() {
+        reconcileFacing();
+        if (callId == null) {
+            TextureTarget old = target, oldSelfie = selfieTarget;
+            target = null;
+            selfieTarget = null;
+            if (old != null) RenderSystem.recordRenderCall(old::destroyBuffers);
+            if (oldSelfie != null) RenderSystem.recordRenderCall(oldSelfie::destroyBuffers);
+        }
+    }
+
+    public static void captureFront(DeltaTracker deltaTracker) {
+        capture(false, deltaTracker);
+    }
+
+    public static void captureRear() {
+        capture(true, null);
+    }
+
+    private static void capture(boolean wantRear, DeltaTracker deltaTracker) {
+        reconcileFacing();
+        Minecraft mc = Minecraft.getInstance();
+        if (callId == null || rear != wantRear || SelfieCameraTarget.isRendering()) return;
+        if (!wantRear && (mc.player == null || mc.getCameraEntity() != mc.player || mc.noRender)) return;
         long now = System.nanoTime();
         if (now - lastFrame < INTERVAL || !BUSY.compareAndSet(false, true)) return;
-        long generation = PlayerCallMediaClient.generation();
+        long generation = PlayerCallMediaClient.generation(), revision = facingRevision;
+        UUID capturedCall = callId;
         boolean submitted = false;
         try {
-            RenderTarget source = Minecraft.getInstance().getMainRenderTarget();
+            RenderTarget source;
+            if (wantRear) {
+                source = mc.getMainRenderTarget();
+            } else {
+                if (selfieTarget == null) selfieTarget = new TextureTarget(WIDTH, HEIGHT, true, Minecraft.ON_OSX);
+                if (!SelfieCameraTarget.renderVideoFrame(selfieTarget, mc.player, deltaTracker, null, false, null)) return;
+                source = selfieTarget;
+            }
             int width = source.viewWidth, height = source.viewHeight;
             if (width <= 0 || height <= 0) return;
             ByteBuffer pixels = readFrame(source, width, height);
             lastFrame = now;
-            ENCODER.execute(() -> encode(pixels, generation));
+            ENCODER.execute(() -> encode(pixels, generation, revision, capturedCall));
             submitted = true;
         } finally {
             if (!submitted) BUSY.set(false);
@@ -120,7 +170,7 @@ public final class PlayerCallVideoCapture {
         }
     }
 
-    private static void encode(ByteBuffer pixels, long generation) {
+    private static void encode(ByteBuffer pixels, long generation, long revision, UUID capturedCall) {
         BufferedImage image = new BufferedImage(WIDTH, HEIGHT, BufferedImage.TYPE_INT_RGB);
         try {
             for (int y = 0; y < HEIGHT; y++) {
@@ -131,7 +181,16 @@ public final class PlayerCallVideoCapture {
                     image.setRGB(x, y, rgb);
                 }
             }
-            PlayerCallMediaClient.publishJpeg(generation, PlayerCallVideoCodec.encode(image));
+            byte[] jpeg = PlayerCallVideoCodec.encode(image);
+            Minecraft.getInstance().execute(() -> {
+                reconcileFacing();
+                if (revision == facingRevision && capturedCall.equals(callId)
+                        && PlayerCallMediaClient.publishJpeg(generation, jpeg)) {
+                    // Publish and drain together on the client thread, so a facing switch cannot
+                    // leave a previous-facing JPEG waiting in the transport queue.
+                    PlayerCallMediaClient.tick();
+                }
+            });
         } catch (IOException e) {
             LOGGER.warn("[HuhuTalk] Player call video encoding failed", e);
         } finally {
