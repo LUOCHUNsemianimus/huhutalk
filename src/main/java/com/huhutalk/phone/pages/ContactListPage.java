@@ -161,7 +161,7 @@ public class ContactListPage extends PhonePage {
         @Override
         protected void onItemClick(int index, Row row) {
             if (row.player() != null) {
-                PhoneOverlay.pushPage(new PlayerChatPage(row.player().id(), row.player().name()));
+                PhoneOverlay.pushPage(new ChatPage(row.player().id(), row.player().name()));
                 return;
             }
             if (row.group() == null && row.maid() == null) return;
@@ -328,7 +328,7 @@ public class ContactListPage extends PhonePage {
         int headerH = PhoneText.px(GROUP_HEADER_H);
         float groupScale = PhoneText.scale(GROUP_SCALE);
         // ⚠ 显示用译文；group 本身是稳定分组标识，收起状态与排序都用它
-        String shown = PLAYER_GROUP.equals(group) ? PhoneText.tr("gui.huhutalk.player_contacts.title") : MaidGroupHelper.displayGroup(group);
+        String shown = PLAYER_GROUP.equals(group) ? PhoneText.tr("gui.huhutalk.contacts.players_group") : MaidGroupHelper.displayGroup(group);
         PhoneText.draw(g, font, shown,
                 x + PhoneText.px(10),
                 y + (headerH - PhoneText.height(font, groupScale)) / 2f,
