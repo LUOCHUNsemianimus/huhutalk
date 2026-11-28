@@ -216,6 +216,27 @@ public final class PlayerTextMessageStore {
         return List.copyOf(result);
     }
 
+    /** Find image metadata only within the authenticated conversation. */
+    public PlayerImageMessage imageMessage(UUID operator, UUID peer, UUID messageId) throws IOException {
+        Objects.requireNonNull(messageId, "messageId");
+        for (Entry entry : load(key(operator, peer))) {
+            if (entry.image != null && entry.image.messageId().equals(messageId)) return entry.image;
+        }
+        throw new NoSuchFileException("Image message not found in conversation");
+    }
+
+    /** Locate the sender's persisted request for an idempotent commit retry. */
+    public PlayerImageMessage imageByRequest(UUID operator, UUID peer, UUID requestId) throws IOException {
+        Objects.requireNonNull(requestId, "requestId");
+        for (Entry entry : load(key(operator, peer))) {
+            if (entry.requestId.equals(requestId) && entry.sender().equals(operator)) {
+                if (entry.image == null) throw new IllegalStateException("Request ID belongs to another message type");
+                return entry.image;
+            }
+        }
+        throw new NoSuchFileException("Image request not found in conversation");
+    }
+
     public byte[] readImage(UUID operator, UUID peer, UUID messageId) throws IOException {
         Objects.requireNonNull(messageId, "messageId");
         PlayerConversationKey conversation = key(operator, peer);
