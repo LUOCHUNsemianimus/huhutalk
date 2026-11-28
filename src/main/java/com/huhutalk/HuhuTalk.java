@@ -89,6 +89,8 @@ public class HuhuTalk {
                 e -> com.huhutalk.core.waypoint.WaypointCache.clearPlayer(e.getEntity().getUUID()));
         // 开局礼包：每个存档、每个玩家一次，发 Pro 版手机、电话手表、WiFi 方块各一个
         // （标记写在 SavedData 里 → 随存档走）
+        NeoForge.EVENT_BUS.addListener(PlayerEvent.PlayerLoggedInEvent.class,
+                com.huhutalk.core.chat.PlayerItemInventoryTransfer::onLogin);
         NeoForge.EVENT_BUS.addListener(PlayerEvent.PlayerLoggedInEvent.class, PlayerStarterKit::onPlayerLoggedIn);
         if (maidLoaded) {
             MaidBubbleLifecycleRegistration.registerRestoreOnLogout(NeoForge.EVENT_BUS);

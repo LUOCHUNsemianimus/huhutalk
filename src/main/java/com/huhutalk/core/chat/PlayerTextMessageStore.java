@@ -295,6 +295,16 @@ public final class PlayerTextMessageStore {
         return List.copyOf(result);
     }
 
+    public PlayerItemMessage itemByRequest(UUID operator, UUID peer, UUID requestId) throws IOException {
+        for (Entry entry : load(key(operator, peer))) {
+            if (entry.requestId.equals(requestId) && entry.sender().equals(operator)) {
+                if (entry.item == null) throw new IllegalStateException("Request belongs to another message type");
+                return entry.item;
+            }
+        }
+        return null;
+    }
+
     public PlayerItemMessage itemMessage(UUID operator, UUID peer, UUID messageId) throws IOException {
         Objects.requireNonNull(messageId, "messageId");
         for (Entry entry : load(key(operator, peer))) if (entry.item != null && entry.id().equals(messageId)) return entry.item;

@@ -42,11 +42,14 @@ public final class PlayerItemTransferClient {
         var mc = Minecraft.getInstance();
         if (contextPlayer == null || contextPlayer != mc.player || !available(packet.peer())) return;
         var request = packet.requestId() == null ? null : pending.get(packet.requestId());
-        if (packet.operation() != S2CPlayerItemTransferPacket.Operation.DELIVERY && (request == null || !request.peer().equals(packet.peer()) || !request.operation().name().equals(packet.operation().name()))) return;
+        boolean delivery = packet.operation() == S2CPlayerItemTransferPacket.Operation.DELIVERY;
+        boolean update = packet.operation() == S2CPlayerItemTransferPacket.Operation.UPDATE;
+        if (!delivery && !update && (request == null || !request.peer().equals(packet.peer()) || !request.operation().name().equals(packet.operation().name()))) return;
         long cursor = request != null && request.operation() == C2SPlayerItemTransferPacket.Operation.HISTORY ? request.afterSequence() : 0;
         for (var message : packet.messages()) {
             if (!(message.sender().equals(owner) && message.recipient().equals(packet.peer()) || message.sender().equals(packet.peer()) && message.recipient().equals(owner))
-                    || message.sequence() <= cursor || (packet.operation() == S2CPlayerItemTransferPacket.Operation.DELIVERY && !message.sender().equals(packet.peer()))) return;
+                    || message.sequence() <= cursor || (delivery && !message.sender().equals(packet.peer()))
+                    || (update && (!message.sender().equals(owner) || message.pending()))) return;
             cursor = message.sequence();
         }
         if (request != null) pending.remove(packet.requestId());

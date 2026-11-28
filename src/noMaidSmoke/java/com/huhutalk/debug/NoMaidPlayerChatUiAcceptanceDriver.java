@@ -8,7 +8,6 @@ import com.huhutalk.event.ClientModEvents;
 import com.huhutalk.client.NotificationManager;
 import com.huhutalk.client.render.PhoneMessageNotificationHud;
 import com.huhutalk.client.settings.HuhuTalkClientSettings;
-import com.huhutalk.phone.anim.AnimTween;
 import com.huhutalk.client.chat.PlayerConversationClient;
 import com.huhutalk.common.contact.PlayerContactProtocol.Entry;
 import com.huhutalk.phone.PhoneOverlay;
@@ -43,6 +42,7 @@ public final class NoMaidPlayerChatUiAcceptanceDriver {
     private static boolean finished, contactOk, chatOk, peerOk, bobSent, notificationOk;
     private static boolean entered, held, exited, disappeared;
     private static boolean bobHandsCleared, bobCloseRequested, bobReady, unreadObserved, aliceReadyLogged;
+    private static long noticeQueuedAt;
     private static String role;
     private static String pickerState = "";
     private static UUID self, peer;
@@ -56,16 +56,15 @@ public final class NoMaidPlayerChatUiAcceptanceDriver {
         try {
             Object current = staticField(PhoneMessageNotificationHud.class, "current");
             if (current instanceof NotificationManager.NewNotification n && n.type() == NotificationManager.ContactType.PLAYER && n.contactId().equals(peer.toString())) {
-                boolean leaving = (boolean) staticField(PhoneMessageNotificationHud.class, "leaving");
-                AnimTween tween = (AnimTween) staticField(PhoneMessageNotificationHud.class, "transition");
-                float progress = tween.raw();
-                if (!leaving && progress > 0 && progress < 1 && !entered) { entered = true; trace.add("frame " + frames + " bubble entering progress=" + progress); }
-                if (!leaving && progress >= 1 && !held) { held = true; trace.add("frame " + frames + " bubble held name=" + staticField(PhoneMessageNotificationHud.class, "currentName")); }
-                if (leaving && progress > 0 && progress < 1 && !exited) { exited = true; trace.add("frame " + frames + " bubble exiting progress=" + progress); }
+                long visible = (long) staticField(PhoneMessageNotificationHud.class, "visibleNanos");
+                if (!PhoneOverlay.isVisible()) { require(visible == 0, "notification rendered before opening handset"); return; }
+                if (visible > 0 && visible < 250_000_000L && !entered) { entered = true; trace.add("frame " + frames + " phone banner entering"); }
+                if (visible >= 250_000_000L && visible < 4_000_000_000L && !held) { held = true; trace.add("frame " + frames + " phone banner held name=" + staticField(PhoneMessageNotificationHud.class, "currentName")); }
+                if (visible >= 4_000_000_000L && !exited) { exited = true; trace.add("frame " + frames + " phone banner exiting"); }
             } else if (entered && held && exited && current == null && !disappeared) {
                 disappeared = true; trace.add("frame " + frames + " bubble disappeared");
             }
-        } catch (ReflectiveOperationException e) { trace.add("frame inspection failed: " + e); finish(Minecraft.getInstance(), e.toString()); }
+        } catch (ReflectiveOperationException | IllegalStateException e) { trace.add("frame inspection failed: " + e); finish(Minecraft.getInstance(), e.toString()); }
     }
     @SubscribeEvent public static void tick(ClientTickEvent.Post event) {
         if (!enabled() || finished) return;
@@ -104,6 +103,8 @@ public final class NoMaidPlayerChatUiAcceptanceDriver {
                 click(PhoneOverlay.getPhoneWidth() / 2.0, PhoneOverlay.getStatusBarHeight() + PhoneOverlay.getPhoneHeight() - raise - navH / 2.0, "contact tab"); next();
             } else if (phase == 3 && PhoneOverlay.getCurrentPage() instanceof ContactListPage p && ready()) {
                 if (!contactsReady(p)) return;
+                if (contactGroup(p, peer) == null) return;
+                require(contactGroup(p, peer).endsWith("strangers"), "untouched peer is not a stranger");
                 if (!contactClick(p, peer)) return;
                 aliceContacts = p; contactOk = true; phase = 8; frameAt = frames;
             } else if (phase == 8 && PhoneOverlay.getCurrentPage() instanceof ChatPage p && ready()) {
@@ -126,6 +127,10 @@ public final class NoMaidPlayerChatUiAcceptanceDriver {
                 click(1, PhoneOverlay.getStatusBarHeight() + 2, "back"); next();
             } else if (phase == 11 && PhoneOverlay.getCurrentPage() instanceof ContactListPage p && ready()) {
                 require(p == aliceContacts, "returned to different contacts page");
+                if (mc.getConnection().getPlayerInfo(peer) != null) return;
+                String group = contactGroup(p, peer);
+                require(group != null && group.endsWith("players"), "offline peer disappeared from the player group");
+                trace.add("offline peer retained in players group");
                 chatOk = true; trace.add("returned page=" + page()); finish(mc, "completed");
             }
         } catch (Throwable e) {
@@ -167,13 +172,16 @@ public final class NoMaidPlayerChatUiAcceptanceDriver {
                     int unread = NotificationManager.getPlayerUnread(peer);
                     require(unread <= 1, "Bob expected one unread on receipt, got " + unread);
                     if (unread == 0) { if (!unreadObserved) { trace.add("message received; waiting for unread=1"); unreadObserved = true; } return; }
-                    if (!disappeared) return;
-                    trace.add("received with phone closed unread=1; bubble entered, held, exited and disappeared");
+                    if (noticeQueuedAt == 0) noticeQueuedAt = System.nanoTime();
+                    if (System.nanoTime() - noticeQueuedAt < 750_000_000L) return;
+                    require(staticField(PhoneMessageNotificationHud.class, "current") != null, "closed handset lost queued notification");
+                    trace.add("received with phone closed unread=1; opening handset to display banner");
                 }
                 if (!PhoneOverlay.isFloatingScreen()) KeyMapping.click(ClientModEvents.TOGGLE_PHONE.getKey());
                 next(); return;
             }
             if (phase == 1 && PhoneOverlay.isFloatingScreen() && PhoneOverlay.getCurrentPage() instanceof MainPage && ready()) {
+                if (notificationProfile() && !disappeared) return;
                 int[] icon = MainPage.appIconCenterScreen(MainPage.SLOT_TALK);
                 require(icon != null, "Talk icon unavailable");
                 click(icon[0] - PhoneOverlay.getPhoneX(), icon[1] - PhoneOverlay.getPhoneY(), "Bob Talk"); next(); return;
@@ -225,6 +233,14 @@ public final class NoMaidPlayerChatUiAcceptanceDriver {
     }
     private static boolean contactsReady(ContactListPage p) throws ReflectiveOperationException {
         return PlayerConversationClient.discoveryComplete();
+    }
+    private static String contactGroup(ContactListPage page, UUID peer) throws ReflectiveOperationException {
+        String group = null;
+        for (Object row : (List<?>) field(page, "rows")) {
+            if ((boolean) call(row, "header")) group = (String) call(row, "group");
+            else if (call(row, "player") instanceof Entry entry && entry.id().equals(peer)) return group;
+        }
+        return null;
     }
     private static boolean contactClick(ContactListPage p, UUID id) throws ReflectiveOperationException {
         List<?> rows = (List<?>) field(p, "rows"); PhoneList<?> list = (PhoneList<?>) field(p, "list");

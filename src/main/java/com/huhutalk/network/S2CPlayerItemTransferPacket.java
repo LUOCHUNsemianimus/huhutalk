@@ -8,14 +8,15 @@ import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
 import net.minecraft.resources.ResourceLocation;
 
 public record S2CPlayerItemTransferPacket(UUID requestId, UUID peer, Operation operation, Result result, List<PlayerItemMessage> messages) implements CustomPacketPayload {
-    public enum Operation { SEND, CLAIM, HISTORY, DELIVERY }
-    public enum Result { OK, INVALID_REQUEST, UNAVAILABLE, ERROR }
+    public enum Operation { SEND, CLAIM, HISTORY, DELIVERY, UPDATE }
+    public enum Result { OK, INVALID_REQUEST, UNAVAILABLE, ERROR, INVENTORY_FULL, RATE_LIMITED }
     public static final int MAX_HISTORY = 4, MAX_STACKS = 10, MAX_ID = 256, MAX_SNBT = 512;
     public static final Type<S2CPlayerItemTransferPacket> TYPE = new Type<>(ResourceLocation.fromNamespaceAndPath("huhutalk", "player_item_transfer"));
     public S2CPlayerItemTransferPacket {
         Objects.requireNonNull(peer); Objects.requireNonNull(operation); Objects.requireNonNull(result); messages = List.copyOf(messages);
-        if ((operation == Operation.DELIVERY) != (requestId == null) || messages.size() > MAX_HISTORY
-                || (result != Result.OK && !messages.isEmpty()) || (operation == Operation.DELIVERY && (result != Result.OK || messages.size() != 1))
+        boolean unsolicited = operation == Operation.DELIVERY || operation == Operation.UPDATE;
+        if (unsolicited != (requestId == null) || messages.size() > MAX_HISTORY
+                || (result != Result.OK && !messages.isEmpty()) || (unsolicited && (result != Result.OK || messages.size() != 1))
                 || (result == Result.OK && operation != Operation.HISTORY && messages.size() != 1)) throw new IllegalArgumentException("Invalid item response");
         for (var m : messages) {
             if (m.stacks().size() > MAX_STACKS) throw new IllegalArgumentException("Too many stacks");
