@@ -1427,6 +1427,18 @@ public class PhoneOverlay {
         beginTransition(from, page, true);
     }
 
+    /** Present an authoritative incoming call without changing an already visible render mode. */
+    public static void openIncomingCallPage(IPhonePage page) {
+        if (!phoneOpen) show();
+        else if (containerAnim == ContainerAnim.EXIT) {
+            containerAnim = ContainerAnim.IDLE;
+            containerTween = null;
+        }
+        forceFinishLaunch();
+        forceFinishTransition();
+        pushPage(page);
+    }
+
     /** 返回上一页；HuhuTalk App 内顶层页右键返回桌面 */
     public static void popPage() {
         if (pageStack.isEmpty()) return;

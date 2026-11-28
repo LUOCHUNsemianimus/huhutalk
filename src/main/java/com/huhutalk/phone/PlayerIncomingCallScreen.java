@@ -48,16 +48,15 @@ public final class PlayerIncomingCallScreen extends Screen {
         PhoneShapes.fillRoundedRect(g, x + 12, y + 70, bw, 26, 6, colors.dangerBg());
         PhoneShapes.fillRoundedRect(g, x + w - 12 - bw, y + 70, bw, 26, 6, colors.accent());
         PhoneText.drawCenteredIn(g, font, PhoneText.tr("gui.huhutalk.player_call.incoming.reject"), x + 12, y + 70, bw, 26, colors.dangerText(), scale);
-        PhoneText.drawCenteredIn(g, font, PhoneText.tr("gui.huhutalk.player_call.incoming.accept"), x + w - 12 - bw, y + 70, bw, 26, colors.topBarText(), scale);
+        PhoneText.drawCenteredIn(g, font, PhoneText.tr("gui.huhutalk.player_call.incoming.accept"), x + w - 12 - bw, y + 70, bw, 26, 0xFFFFFFFF, scale);
         PhoneText.drawCenteredIn(g, font, PhoneText.tr(PlayerCallClient.pending() != null ? "gui.huhutalk.player_call.pending" : "gui.huhutalk.player_call.incoming.dismiss"), x, y + 105, w, 18, colors.textSecondary(), PhoneText.scale(0.8f));
     }
 
     @Override public boolean mouseClicked(double mx, double my, int button) {
         int w = Math.min(260, width - 16), x = (width - w) / 2, y = (height - 136) / 2, bw = (w - 36) / 2;
         if (button == 0 && my >= y + 70 && my < y + 96 && current()) {
-            boolean sent = false;
-            if (mx >= x + 12 && mx < x + 12 + bw) sent = PlayerCallClient.reject();
-            else if (mx >= x + w - 12 - bw && mx < x + w - 12) sent = PlayerCallClient.accept();
+            if (mx >= x + 12 && mx < x + 12 + bw) PlayerCallClient.reject();
+            else if (mx >= x + w - 12 - bw && mx < x + w - 12) PlayerCallClient.accept();
 
             return true;
         }

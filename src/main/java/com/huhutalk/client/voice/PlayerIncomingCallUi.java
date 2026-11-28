@@ -2,6 +2,8 @@ package com.huhutalk.client.voice;
 
 import com.huhutalk.common.voice.PlayerCallState;
 import com.huhutalk.phone.PlayerIncomingCallScreen;
+import com.huhutalk.phone.PhoneOverlay;
+import com.huhutalk.phone.pages.PlayerCallPage;
 import java.util.UUID;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.resources.sounds.SimpleSoundInstance;
@@ -24,7 +26,17 @@ public final class PlayerIncomingCallUi {
                 && state.recipient().uuid().equals(mc.player.getUUID());
         if (!incoming) {
             stopRinging();
-            if (mc.screen instanceof PlayerIncomingCallScreen screen) screen.closeForStateChange();
+            if (mc.screen instanceof PlayerIncomingCallScreen screen) {
+                if (state != null && mc.player != null && PlayerCallClient.available()
+                        && state.callId().equals(presented) && state.phase() == PlayerCallState.Phase.CONNECTED
+                        && state.recipient().uuid().equals(mc.player.getUUID())) {
+                    String name = state.caller().uuid().toString();
+                    var info = mc.getConnection().getPlayerInfo(state.caller().uuid());
+                    if (info != null) name = info.getProfile().getName();
+                    screen.closeForStateChange();
+                    PhoneOverlay.openIncomingCallPage(new PlayerCallPage(state.caller().uuid(), name, state.kind()));
+                } else screen.closeForStateChange();
+            }
             return;
         }
         if (!state.callId().equals(ringing)) {
