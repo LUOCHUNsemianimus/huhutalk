@@ -16,9 +16,9 @@ import net.neoforged.neoforge.network.registration.NetworkRegistry;
 /** Server-thread relay. The host registers handle, disconnect, tick and stop. */
 public final class PlayerCallMediaRelay {
     static final long SECOND = 1_000_000_000L;
-    static final int AUDIO_BYTES_PER_SECOND = 32_000;
-    static final int VIDEO_FRAMES_PER_SECOND = 20;
-    static final int VIDEO_BYTES_PER_SECOND = PlayerCallMediaFrame.MAX_VIDEO_FRAME_BYTES * 20;
+    static final int AUDIO_BYTES_PER_SECOND = PlayerCallMediaFrame.AUDIO_FRAME_BYTES * 60;
+    static final int VIDEO_FRAMES_PER_SECOND = 12;
+    static final int VIDEO_BYTES_PER_SECOND = 512 * 1024;
     private static final Map<MinecraftServer, Map<ServerPlayer, State>> STATES = new HashMap<>();
     private PlayerCallMediaRelay() { }
 

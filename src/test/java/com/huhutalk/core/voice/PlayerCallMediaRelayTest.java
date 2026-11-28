@@ -29,19 +29,23 @@ public class PlayerCallMediaRelayTest {
     }
     @Test public void slidingLimitsSurviveCallChanges() {
         var s = new PlayerCallMediaRelay.State();
-        for (int i = 0; i < 50; i++) assertTrue(s.accept(audio(CALL, i), 10));
+        for (int i = 0; i < 60; i++) assertTrue(s.accept(audio(CALL, i), 10));
         UUID next = UUID.randomUUID();
         assertFalse(s.accept(audio(next, 0), 10));
         assertTrue(s.accept(audio(next, 0), PlayerCallMediaRelay.SECOND + 10));
         var v = new PlayerCallMediaRelay.State();
-        for (int i = 0; i < 20; i++) assertTrue(v.accept(video(i, 0, 1, 1), 10));
-        assertFalse(v.accept(video(20, 0, 1, 1), 10));
-        assertTrue(v.accept(video(20, 0, 1, 1), PlayerCallMediaRelay.SECOND + 10));
+        for (int i = 0; i < 12; i++) assertTrue(v.accept(video(i, 0, 1, 1), 10));
+        assertFalse(v.accept(video(12, 0, 1, 1), 10));
+        assertTrue(v.accept(video(12, 0, 1, 1), PlayerCallMediaRelay.SECOND + 10));
     }
     @Test public void videoByteLimitCountsFragments() {
         var s = new PlayerCallMediaRelay.State();
         int max = PlayerCallMediaFrame.MAX_VIDEO_FRAGMENT_BYTES;
-        for (int i = 0; i < 20; i++) for (int j = 0; j < 4; j++) assertTrue(s.accept(video(i, j, 4, max), 0));
-        assertFalse(s.accept(video(20, 0, 1, 1), 0));
+        for (int i = 0; i < 5; i++) for (int j = 0; j < 4; j++) assertTrue(s.accept(video(i, j, 4, max), 0));
+        assertTrue(s.accept(video(5, 0, 2, max), 0));
+        int remainder = 512 * 1024 - 21 * max;
+        assertTrue(s.accept(video(5, 1, 2, remainder), 0));
+        assertFalse(s.accept(video(6, 0, 1, 1), 0));
+        assertTrue(s.accept(video(6, 0, 1, 1), PlayerCallMediaRelay.SECOND));
     }
 }
