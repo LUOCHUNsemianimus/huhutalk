@@ -167,7 +167,7 @@ public final class VoiceMessageClient {
         revision++;
         IPhonePage current = PhoneOverlay.getCurrentPage();
         boolean onCurrentChat = current instanceof ChatPage chatPage
-                && chatPage.getStableId().equals(maidId);
+                && chatPage.matchesMaid(maidId);
         if (!isPlayer) {
             if (onCurrentChat) {
                 // 与文字消息一致：页面在但手机收起时补一声界面外提示音。

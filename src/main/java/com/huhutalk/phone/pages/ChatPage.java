@@ -3,6 +3,9 @@ package com.huhutalk.phone.pages;
 import com.huhutalk.api.phone.camera.PhoneCameraHost;
 import com.huhutalk.api.phone.ui.PhoneImages;
 import com.huhutalk.client.ChatHistoryStorage;
+import com.huhutalk.client.chat.PlayerConversationClient;
+import com.huhutalk.client.voice.PlayerVoiceMessageClient;
+import java.util.UUID;
 import com.huhutalk.client.MaidAvatarManager;
 import com.huhutalk.client.MaidStatusCache;
 import com.huhutalk.client.NotificationManager;
@@ -84,6 +87,8 @@ public class ChatPage implements PhoneCameraHost {
     private static final org.slf4j.Logger LOGGER = org.slf4j.LoggerFactory.getLogger("huhutalk.chat_page");
 
     private final String stableId;
+    private final UUID playerId;
+    private List<PlayerConversationClient.TimelineRow> playerRows = List.of();
     private final String maidName;
     private final List<ChatMessage> messages = new ArrayList<>();
     /**
@@ -289,7 +294,8 @@ public class ChatPage implements PhoneCameraHost {
      *                     附属模组 HuhuTalk-Demo 用它做"逐条消息放动画"的录制演示。
      */
     public ChatPage(String stableId, String maidName, boolean demoIsolated) {
-        this.stableId = stableId;
+        this.stableId = java.util.Objects.requireNonNull(stableId);
+        this.playerId = null;
         this.maidName = maidName;
         this.demoIsolated = demoIsolated;
         this.voicePlayer = new PhoneVoicePlayer(this, stableId, demoIsolated);
@@ -336,6 +342,49 @@ public class ChatPage implements PhoneCameraHost {
         }
     }
 
+    public ChatPage(UUID playerId, String name) {
+        this.stableId = null;
+        this.playerId = java.util.Objects.requireNonNull(playerId);
+        this.maidName = java.util.Objects.requireNonNull(name);
+        this.demoIsolated = false;
+        this.voicePlayer = new PhoneVoicePlayer(this, ref -> PlayerVoiceMessageClient.read(this.playerId, UUID.fromString(ref.messageId())));
+        java.util.Arrays.fill(transferQueue, -1);
+    }
+
+    public boolean matchesMaid(String id) { return stableId != null && stableId.equals(id); }
+    public boolean matchesPlayer(UUID id) { return playerId != null && playerId.equals(id); }
+
+    private void refreshPlayerMessages() {
+        var rows = PlayerConversationClient.timeline(playerId);
+        if (!rows.equals(playerRows)) {
+            playerRows = rows;
+            messages.clear();
+            UUID local = Minecraft.getInstance().player == null ? null : Minecraft.getInstance().player.getUUID();
+            for (var row : rows) {
+                var text = row.text();
+                var voice = row.voice();
+                UUID sender = text != null ? text.sender() : voice.sender();
+                long timestamp = text != null ? text.timestampMillis() : voice.timestampMillis();
+                long ticks = currentGameTime() - Math.max(0, (System.currentTimeMillis() - timestamp) / 50);
+                VoiceMessageRef ref = voice == null ? null : new VoiceMessageRef(voice.messageId().toString(), voice.contentHash(), voice.byteSize(), voice.durationMillis(), "player");
+                messages.add(new ChatMessage(text == null ? "" : text.text(), sender.equals(local), false, false, ticks, null, null, null, null, ref));
+            }
+            scrollOffset = 0;
+        }
+        if (!inputActive) {
+            String draft = PlayerConversationClient.draft(playerId);
+            if (!currentInput.equals(draft)) { currentInput = draft; cursorIndex = Math.min(cursorIndex, draft.length()); }
+        }
+    }
+
+    private void saveDraft(String text) {
+        if (demoIsolated) return;
+        if (playerId != null) {
+            if (!PlayerConversationClient.draft(playerId).equals(text)) PlayerConversationClient.draft(playerId, text);
+        }
+        else ChatHistoryStorage.setDraft(stableId, text);
+    }
+
     /**
      * 把一条历史 voice 合并进内存消息列表；按 messageId 去重。
      * 持久化由 VoiceMessageClient 收到 READY 时完成，这里绝不再次 append。
@@ -360,7 +409,7 @@ public class ChatPage implements PhoneCameraHost {
      * 返回本页的 onOpen 也会重新扫描并出现；同 messageId 不会重复添加。
      */
     private boolean refreshVoiceMessages() {
-        if (demoIsolated) {
+        if (demoIsolated || playerId != null) {
             return false;
         }
         int revision = VoiceMessageClient.revision();
@@ -384,6 +433,7 @@ public class ChatPage implements PhoneCameraHost {
 
     @Override
     public void onOpen() {
+        if (playerId != null) { PlayerConversationClient.open(playerId, maidName); currentInput = PlayerConversationClient.draft(playerId); cursorIndex = currentInput.length(); refreshPlayerMessages(); }
         // 返回本页时从 0 开始：同一条语音重新打开不保留旧的暂停帧位置。
         voicePlayer.reset();
         lastVoiceRevision = -1;
@@ -395,6 +445,7 @@ public class ChatPage implements PhoneCameraHost {
 
     @Override
     public void onClose() {
+        if (playerId != null) PlayerConversationClient.close(playerId);
         selfieRequestSeq++;
         selfieShotPending = false;
         voicePlayer.reset();
@@ -612,7 +663,7 @@ public class ChatPage implements PhoneCameraHost {
         this.cursorIndex = Math.min(this.cursorIndex, text.length());
         ensureCursorVisible();
         if (!demoIsolated) {
-            ChatHistoryStorage.setDraft(stableId, text);
+            saveDraft(text);
         }
     }
 
@@ -622,7 +673,7 @@ public class ChatPage implements PhoneCameraHost {
         if (send) {
             routeChatSend();
         } else if (!demoIsolated) {
-            ChatHistoryStorage.setDraft(stableId, text);
+            saveDraft(text);
         }
     }
 
@@ -633,7 +684,7 @@ public class ChatPage implements PhoneCameraHost {
     public void onPageHide() {
         // 隔离演示页不写草稿（它的输入框不参与真实会话）
         if (!demoIsolated) {
-            ChatHistoryStorage.setDraft(stableId, currentInput);
+            saveDraft(currentInput);
         }
         if (voiceActive) {
             VoiceInput.stop(true);
@@ -726,6 +777,7 @@ public class ChatPage implements PhoneCameraHost {
 
     /** 开始录音（按住说话）。未配置 STT、已有语音会话或已在录音时不会重复开启。 */
     public void startVoice(VoiceSource source) {
+        if (playerId != null) return;
         if (demoIsolated) {
             return; // 演示页不录音（转文字会走真实发送）
         }
@@ -1100,6 +1152,11 @@ public class ChatPage implements PhoneCameraHost {
 
     /** 中央分发：文字 / 图片 / 带物品三条发送路径择一。隔离演示页一律不发（不碰 LLM）。 */
     private void routeChatSend() {
+        if (playerId != null) {
+            saveDraft(currentInput);
+            PlayerConversationClient.send(playerId);
+            return;
+        }
         if (demoIsolated) {
             return;
         }
@@ -1425,6 +1482,7 @@ public class ChatPage implements PhoneCameraHost {
 
     @Override
     public void render(GuiGraphics g, int baseX, int baseY, float partialTick) {
+        if (playerId != null) refreshPlayerMessages();
         // 隔离演示页：请求"下一帧模型屏必须重绘"。
         // 为什么只在演示页做：模型屏（拿在手里那台）有一条"静止时 100ms 才重绘一次"的省电策略
         // （PhoneScreenTarget.update 里的 MAX_IDLE_MS），逐条消息动画不属于它认得的"活跃动画"，
@@ -1471,7 +1529,8 @@ public class ChatPage implements PhoneCameraHost {
         // 返回按钮：仅保留白色箭头图标，删除"返回"文字
         PhoneText.draw(g, font, "←", baseX + PhoneText.px(6), navCenterY - lh() / 2, 0xFFFFFFFF, PhoneText.scale(1.0f));
         // 返回按钮右侧靠左放置女仆名称 + 状态（保留字号比例，垂直居中；超宽截断避免压住设置钮）
-        String titleText = waitingResponse ? PhoneText.tr("gui.huhutalk.chat.typing") : maidName;
+        String playerError = playerId == null ? "" : PlayerConversationClient.error(playerId);
+        String titleText = !playerError.isEmpty() ? PhoneText.tr(playerError) : waitingResponse ? PhoneText.tr("gui.huhutalk.chat.typing") : maidName;
         int nameX = baseX + PhoneText.px(22);
         int gearX = baseX + w - PhoneText.px(16);
         int callLeftAbs = baseX + callBoxLeft(w);
@@ -1479,7 +1538,7 @@ public class ChatPage implements PhoneCameraHost {
         String displayTitle = PhoneText.truncate(font, titleText, titleMaxW, PhoneText.scale(1.0f));
         PhoneText.draw(g, font, displayTitle, nameX, navCenterY - lh() / 2, 0xFFFFFFFF, PhoneText.scale(1.0f));
         // 状态小字（半字号，紧跟名称之后，保留原比例；等待回复时不显示）
-        String status = MaidStatusCache.get(stableId);
+        String status = playerId == null ? MaidStatusCache.get(stableId) : "";
         if (!waitingResponse && !status.isEmpty()) {
             int statusX = nameX + PhoneText.width(font, displayTitle, PhoneText.scale(1.0f)) + PhoneText.px(8);
             int statusMaxW = Math.max(0, callLeftAbs - PhoneText.px(4) - statusX);
@@ -2300,6 +2359,16 @@ public class ChatPage implements PhoneCameraHost {
 
     private void drawAvatarPlaceholder(GuiGraphics g, int x, int y, boolean isPlayer) {
         Minecraft mc = Minecraft.getInstance();
+        if (playerId != null) {
+            UUID id = isPlayer && mc.player != null ? mc.player.getUUID() : playerId;
+            var info = mc.getConnection() == null ? null : mc.getConnection().getPlayerInfo(id);
+            if (info != null) {
+                ResourceLocation skin = info.getSkin().texture();
+                g.blit(skin, x, y, AVATAR, AVATAR, 8.0f, 8.0f, 8, 8, 64, 64);
+                g.blit(skin, x, y, AVATAR, AVATAR, 40.0f, 8.0f, 8, 8, 64, 64);
+            } else g.fill(x, y, x + AVATAR, y + AVATAR, 0xFFB0BEC5);
+            return;
+        }
         if (isPlayer) {
             // 玩家头像：皮肤纹理"头颅正面"8×8 区块（与消息列表页一致）
             if (mc.player instanceof AbstractClientPlayer acp) {
@@ -2548,6 +2617,7 @@ public class ChatPage implements PhoneCameraHost {
      * 隔离演示页只消费点击，不打开真实通话页也不发包。
      */
     private void openExtraTool(int index) {
+        if (playerId != null) return;
         if (index == EXTRA_TOOL_FILE_TRANSFER) {
             PhoneOverlay.pushPage(new FileTransferPage(this));
             bottomPanelOpen = false;
@@ -3880,7 +3950,7 @@ public class ChatPage implements PhoneCameraHost {
 
         if (hitCallEntry(relX, relY, w)) {
             // 隔离演示页只消费点击：不开真实通话页、不读档案、不发包。
-            if (!demoIsolated) {
+            if (!demoIsolated && playerId == null) {
                 PhoneOverlay.pushPage(new VoiceCallPage(stableId, maidName));
             }
             return true;
@@ -3888,7 +3958,7 @@ public class ChatPage implements PhoneCameraHost {
 
         if (relX >= w - 24 && relX <= w && relY >= 0 && relY <= navH()) {
             // 隔离演示页不得进入真实女仆资料，避免由此读取真实归档；仅消费点击。
-            if (!demoIsolated) {
+            if (!demoIsolated && playerId == null) {
                 PhoneOverlay.pushPage(new MaidInfoPage(stableId, maidName));
             }
             return true;
@@ -3963,6 +4033,7 @@ public class ChatPage implements PhoneCameraHost {
             int iconSlotW = w / iconCount;
             int clickedIcon = (int)(relX / iconSlotW);
             if (clickedIcon >= 0 && clickedIcon < iconCount) {
+                if (playerId != null) return true;
                 if (clickedIcon == 3) {
                     // 📷 相机：进入拍照界面（替代聊天）
                     enterCameraMode();

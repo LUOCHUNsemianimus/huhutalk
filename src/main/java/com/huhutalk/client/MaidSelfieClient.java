@@ -154,7 +154,7 @@ public final class MaidSelfieClient {
         ChatHistoryStorage.appendMessage(request.stableId, "", null, key, false, false);
         IPhonePage current = PhoneOverlay.getCurrentPage();
         if (current instanceof ChatPage chatPage
-                && chatPage.getStableId().equals(request.stableId)) {
+                && chatPage.matchesMaid(request.stableId)) {
             // 只追加图片气泡；不清输入、不清等待/断句状态，也不结束本轮聊天。
             chatPage.onReceiveSelfieImage(key);
             if (!PhoneOverlay.isVisible()) {
@@ -184,7 +184,7 @@ public final class MaidSelfieClient {
     private static void notifyFailure(String stableId, String translationKey) {
         String text = PhoneText.tr(translationKey);
         IPhonePage current = PhoneOverlay.getCurrentPage();
-        if (current instanceof ChatPage chatPage && chatPage.getStableId().equals(stableId)) {
+        if (current instanceof ChatPage chatPage && chatPage.matchesMaid(stableId)) {
             chatPage.onSelfieNotice(text);
         }
         // 手机屏内短提示：即使当前不在聊天页或页面刚被盖住也能看到结果

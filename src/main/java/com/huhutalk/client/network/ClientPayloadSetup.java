@@ -187,7 +187,7 @@ public class ClientPayloadSetup {
             ChatHistoryStorage.appendMessage(stableId, "", emote, false, false);
         }
         IPhonePage current = PhoneOverlay.getCurrentPage();
-        if (current instanceof ChatPage chatPage && chatPage.getStableId().equals(stableId)) {
+        if (current instanceof ChatPage chatPage && chatPage.matchesMaid(stableId)) {
             chatPage.onReceiveMessage(text, false, hasEmote ? emote : null, quote);
             // 特殊：玩家在该女仆聊天页但已收起手机 → 手机不可见、不产生红点，
             // 此时补响一声界面外通知音（较响 + 限频），提示"有消息来了"。
@@ -208,7 +208,7 @@ public class ClientPayloadSetup {
             String shown = PhoneText.tr("gui.huhutalk.chat.error", PhoneText.system(packet.error()));
             ChatHistoryStorage.appendMessage(packet.stableId(), shown, false, true);
             IPhonePage current = PhoneOverlay.getCurrentPage();
-            if (current instanceof ChatPage chatPage && chatPage.getStableId().equals(packet.stableId())) {
+            if (current instanceof ChatPage chatPage && chatPage.matchesMaid(packet.stableId())) {
                 // 先标记等待中的图片为识图错误（红!），再显示错误提示
                 chatPage.onVisionError();
                 chatPage.onReceiveMessage(shown, true);
@@ -220,7 +220,7 @@ public class ClientPayloadSetup {
     public static void handleInfo(S2CMaidChatInfoPacket packet, IPayloadContext context) {
         context.enqueueWork(() -> {
             IPhonePage current = PhoneOverlay.getCurrentPage();
-            ChatPage chatPage = (current instanceof ChatPage cp && cp.getStableId().equals(packet.stableId())) ? cp : null;
+            ChatPage chatPage = (current instanceof ChatPage cp && cp.matchesMaid(packet.stableId())) ? cp : null;
 
             if (packet.queued()) {
                 // 消息入离线队列：只标红"!"，不显示"女仆不在线"提示文字
@@ -259,7 +259,7 @@ public class ClientPayloadSetup {
             // 离线消息已送达女仆 → 清除该女仆所有未送达"!"标记（不等女仆回复）
             ChatHistoryStorage.clearPending(packet.stableId());
             IPhonePage current = PhoneOverlay.getCurrentPage();
-            if (current instanceof ChatPage chatPage && chatPage.getStableId().equals(packet.stableId())) {
+            if (current instanceof ChatPage chatPage && chatPage.matchesMaid(packet.stableId())) {
                 chatPage.clearPending();
             }
         });
@@ -270,7 +270,7 @@ public class ClientPayloadSetup {
         context.enqueueWork(() -> {
             ChatHistoryStorage.appendItemTransfer(packet.stableId(), packet.toPayload());
             IPhonePage current = PhoneOverlay.getCurrentPage();
-            if (current instanceof ChatPage chatPage && chatPage.getStableId().equals(packet.stableId())) {
+            if (current instanceof ChatPage chatPage && chatPage.matchesMaid(packet.stableId())) {
                 chatPage.onReceiveItemTransfer(packet.toPayload());
                 if (!PhoneOverlay.isVisible()) {
                     HuhuTalkSounds.playMsgReceiveOuter();
@@ -286,7 +286,7 @@ public class ClientPayloadSetup {
         context.enqueueWork(() -> {
             ChatHistoryStorage.updateItemTransfer(packet.stableId(), packet.transferId(), packet.pending());
             IPhonePage current = PhoneOverlay.getCurrentPage();
-            if (current instanceof ChatPage chatPage && chatPage.getStableId().equals(packet.stableId())) {
+            if (current instanceof ChatPage chatPage && chatPage.matchesMaid(packet.stableId())) {
                 chatPage.onItemClaimResult(packet.transferId(), packet.pending());
             }
         });
@@ -297,7 +297,7 @@ public class ClientPayloadSetup {
         context.enqueueWork(() -> {
             String text = packet.text() == null ? "" : packet.text();
             IPhonePage current = PhoneOverlay.getCurrentPage();
-            ChatPage chatPage = (current instanceof ChatPage cp && cp.getStableId().equals(packet.stableId())) ? cp : null;
+            ChatPage chatPage = (current instanceof ChatPage cp && cp.matchesMaid(packet.stableId())) ? cp : null;
 
             if (packet.ok()) {
                 // 成功：文字已发出 → 落盘（含不在当前页的情况），并在打开页时补内存气泡、清空物品队列

@@ -50,7 +50,7 @@ public final class PhoneMessageNotificationHud {
             return peer != null && peer.toString().equals(notification.contactId());
         }
         return PhoneOverlay.isVisible() && PhoneOverlay.getCurrentPage() instanceof ChatPage page
-                && page.getStableId().equals(notification.contactId());
+                && page.matchesMaid(notification.contactId());
     }
 
     public static void reset() {

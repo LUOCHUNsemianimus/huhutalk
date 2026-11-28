@@ -77,7 +77,7 @@ public final class PlayerConversationClient {
     private static State state(UUID peer) { return states.computeIfAbsent(peer, k -> new State()); }
     public static void open(UUID peer, String name) { active = peer; NotificationManager.clearPlayerUnread(peer); State s = state(peer); if (name != null && !name.isEmpty()) s.name = name; requestHistory(peer, s); queueVoice(peer, s); }
     public static void close(UUID peer) { if (peer.equals(active)) active = null; if (peer.equals(voicePeer) && (voiceState == VoiceState.RECORDING || voiceState == VoiceState.PROCESSING)) cancelVoice(peer); }
-    public static UUID activePeer() { return com.huhutalk.phone.PhoneOverlay.isVisible() && com.huhutalk.phone.PhoneOverlay.getCurrentPage() instanceof com.huhutalk.phone.pages.PlayerChatPage ? active : null; }
+    public static UUID activePeer() { return com.huhutalk.phone.PhoneOverlay.isVisible() && (com.huhutalk.phone.PhoneOverlay.getCurrentPage() instanceof com.huhutalk.phone.pages.PlayerChatPage || com.huhutalk.phone.PhoneOverlay.getCurrentPage() instanceof com.huhutalk.phone.pages.ChatPage page && page.matchesPlayer(active)) ? active : null; }
     public static void addDeliveryListener(Consumer<PlayerTextMessageClient.Event> listener) { if (!listeners.contains(listener)) listeners.add(listener); }
     public static void removeDeliveryListener(Consumer<PlayerTextMessageClient.Event> listener) { listeners.remove(listener); }
     public static void addVoiceDeliveryListener(Consumer<PlayerVoiceMessageClient.NewVoice> listener) { if (!voiceListeners.contains(listener)) voiceListeners.add(listener); }
