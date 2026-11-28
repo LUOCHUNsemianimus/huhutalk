@@ -1,6 +1,5 @@
 package com.huhutalk.client.render;
 
-import com.huhutalk.client.settings.HuhuTalkClientSettings;
 import com.huhutalk.client.voice.PlayerCallClient;
 import com.huhutalk.client.voice.PlayerCallMediaClient;
 import com.huhutalk.common.voice.PlayerCallState;
@@ -42,7 +41,7 @@ public final class PlayerCallVideoCapture {
     });
     private static TextureTarget target, selfieTarget;
     private static long facingRevision;
-    private static final Cadence CADENCE = new Cadence();
+    private static final PlayerCallVideoCadence CADENCE = new PlayerCallVideoCadence();
     private static UUID callId;
     private static boolean rear;
     private static ResourceLocation previewTexture;
@@ -116,7 +115,7 @@ public final class PlayerCallVideoCapture {
         if (callId == null || rear != wantRear || SelfieCameraTarget.isRendering()) return;
         if (!wantRear && (mc.player == null || mc.getCameraEntity() != mc.player || mc.noRender)) return;
         long now = System.nanoTime();
-        if (!CADENCE.ready(now, HuhuTalkClientSettings.getVideoCallFps())
+        if (!CADENCE.ready(now, 60)
                 || !BUSY.compareAndSet(false, true)) return;
         long generation = PlayerCallMediaClient.generation(), revision = facingRevision;
         UUID capturedCall = callId;
@@ -141,35 +140,6 @@ public final class PlayerCallVideoCapture {
             submitted = true;
         } finally {
             if (!submitted) BUSY.set(false);
-        }
-    }
-
-    /** Keeps the original phase while skipping missed slots after a slow frame or stall. */
-    static final class Cadence {
-        private int fps = -1;
-        private long deadline;
-        private boolean scheduled;
-
-        void reset() { fps = -1; scheduled = false; }
-
-        boolean ready(long now, int currentFps) {
-            if (fps != currentFps) {
-                fps = currentFps;
-                scheduled = false;
-            }
-            return fps == 0 || !scheduled || now - deadline >= 0;
-        }
-
-        void captured(long now) {
-            if (fps == 0) return;
-            long period = 1_000_000_000L / fps;
-            if (!scheduled) {
-                deadline = now + period;
-                scheduled = true;
-            } else {
-                long late = now - deadline;
-                deadline += (late / period + 1) * period;
-            }
         }
     }
 

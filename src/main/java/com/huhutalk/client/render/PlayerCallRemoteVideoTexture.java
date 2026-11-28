@@ -1,5 +1,6 @@
 package com.huhutalk.client.render;
 
+import com.huhutalk.client.settings.HuhuTalkClientSettings;
 import com.huhutalk.client.voice.PlayerCallClient;
 import com.huhutalk.client.voice.PlayerCallMediaClient;
 import com.huhutalk.common.voice.PlayerCallState;
@@ -22,6 +23,7 @@ public final class PlayerCallRemoteVideoTexture {
         return thread;
     });
     private static final Object LOCK = new Object();
+    private static final PlayerCallVideoCadence CADENCE = new PlayerCallVideoCadence();
     private static byte[] pending;
     private static BufferedImage decoded;
     private static long pendingGeneration, decodedGeneration;
@@ -50,12 +52,14 @@ public final class PlayerCallRemoteVideoTexture {
                 call = state.callId();
             }
         }
-        byte[] jpeg = PlayerCallMediaClient.pollJpeg(current);
         synchronized (LOCK) {
-            if (jpeg != null) {
-                pending = jpeg;
-                pendingGeneration = current;
-                if (!decoding) {
+            long now = System.nanoTime();
+            if (!decoding && CADENCE.ready(now, HuhuTalkClientSettings.getVideoCallFps())) {
+                byte[] jpeg = PlayerCallMediaClient.pollJpeg(current);
+                if (jpeg != null) {
+                    pending = jpeg;
+                    pendingGeneration = current;
+                    CADENCE.captured(now);
                     decoding = true;
                     DECODER.execute(PlayerCallRemoteVideoTexture::decodeLoop);
                 }
@@ -71,28 +75,28 @@ public final class PlayerCallRemoteVideoTexture {
     }
 
     private static void decodeLoop() {
-        while (true) {
-            byte[] jpeg;
-            long token;
-            synchronized (LOCK) {
-                jpeg = pending;
-                token = pendingGeneration;
-                pending = null;
-                if (jpeg == null) { decoding = false; return; }
-            }
-            try {
+        byte[] jpeg;
+        long token;
+        synchronized (LOCK) {
+            jpeg = pending;
+            token = pendingGeneration;
+            pending = null;
+        }
+        try {
+            if (jpeg != null) {
                 BufferedImage image = PlayerCallVideoCodec.decode(jpeg);
                 synchronized (LOCK) {
-                    // Continuous input can keep pending occupied. Publish each completed decode.
                     if (token == generation) {
                         if (decoded != null) decoded.flush();
                         decoded = image;
                         decodedGeneration = token;
                     } else image.flush();
                 }
-            } catch (IOException exception) {
-                // Invalid remote frames are discarded; the last valid frame remains visible.
             }
+        } catch (IOException exception) {
+            // Invalid remote frames are discarded; the last valid frame remains visible.
+        } finally {
+            synchronized (LOCK) { decoding = false; }
         }
     }
 
@@ -119,6 +123,7 @@ public final class PlayerCallRemoteVideoTexture {
     public static void clear() {
         synchronized (LOCK) {
             generation = -1; call = null; pending = null;
+            CADENCE.reset();
             if (decoded != null) { decoded.flush(); decoded = null; }
         }
         release();

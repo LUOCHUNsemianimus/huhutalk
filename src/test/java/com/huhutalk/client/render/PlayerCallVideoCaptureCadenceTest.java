@@ -6,7 +6,7 @@ import static org.junit.Assert.*;
 public class PlayerCallVideoCaptureCadenceTest {
     @Test public void preservesPhaseAtNearMatchingRefresh() {
         for (int fps : new int[] {60, 30, 15}) {
-            var cadence = new PlayerCallVideoCapture.Cadence();
+            var cadence = new PlayerCallVideoCadence();
             long refresh = 1_000_000_000L / fps + 1000;
             int captured = 0;
             for (int i = 0; i < 200; i++) {
@@ -18,7 +18,7 @@ public class PlayerCallVideoCaptureCadenceTest {
     }
 
     @Test public void skipsStallsAndResetsOnSettingOrCallChange() {
-        var cadence = new PlayerCallVideoCapture.Cadence();
+        var cadence = new PlayerCallVideoCadence();
         assertTrue(cadence.ready(0, 30));
         cadence.captured(0);
         assertFalse(cadence.ready(1, 30));
