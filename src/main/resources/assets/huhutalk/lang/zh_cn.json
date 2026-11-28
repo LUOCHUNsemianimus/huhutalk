@@ -689,5 +689,6 @@
   "gui.huhutalk.player_chat.playback.loading": "加载中",
   "gui.huhutalk.player_chat.playback.playing": "暂停",
   "gui.huhutalk.player_chat.playback.paused": "继续",
-  "gui.huhutalk.player_chat.playback.failed": "重试"
+  "gui.huhutalk.player_chat.playback.failed": "重试",
+  "gui.huhutalk.notification.new_message": "新消息"
 }

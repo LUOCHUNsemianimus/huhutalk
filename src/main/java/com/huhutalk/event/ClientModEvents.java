@@ -1,5 +1,6 @@
 package com.huhutalk.event;
 
+import com.huhutalk.client.render.PhoneMessageNotificationHud;
 import com.huhutalk.client.render.PhoneScreenTarget;
 import com.huhutalk.client.render.ProPhoneHandRenderer;
 import com.huhutalk.client.render.SelfieCameraTarget;
@@ -81,6 +82,7 @@ public class ClientModEvents {
      */
     @SubscribeEvent
     public static void onClientLoggingIn(ClientPlayerNetworkEvent.LoggingIn event) {
+        PhoneMessageNotificationHud.reset();
         pushPotionRescueSetting();
         pushRemoteSupplyReplySetting();
         pushVisionSelection();
@@ -94,6 +96,7 @@ public class ClientModEvents {
      */
     @SubscribeEvent
     public static void onClientLoggingOut(ClientPlayerNetworkEvent.LoggingOut event) {
+        PhoneMessageNotificationHud.reset();
         VisionSiteCache.clear();
     }
 
@@ -183,6 +186,7 @@ public class ClientModEvents {
     @SubscribeEvent
     public static void onClientTick(ClientTickEvent.Post event) {
         Minecraft mc = Minecraft.getInstance();
+        PhoneMessageNotificationHud.tick();
         if (mc.player == null) return;
 
         while (TOGGLE_PHONE.consumeClick()) {
@@ -276,6 +280,11 @@ public class ClientModEvents {
 
     @SubscribeEvent
     public static void registerGuiLayers(RegisterGuiLayersEvent event) {
+        PhoneMessageNotificationHud.register();
+        event.registerAboveAll(
+                ResourceLocation.fromNamespaceAndPath("huhutalk", "message_notification_hud"),
+                (graphics, deltaTracker) -> PhoneMessageNotificationHud.render(graphics)
+        );
         event.registerAboveAll(
                 ResourceLocation.fromNamespaceAndPath("huhutalk", "phone_overlay"),
                 (guiGraphics, deltaTracker) -> PhoneOverlay.render(guiGraphics, deltaTracker.getGameTimeDeltaTicks())

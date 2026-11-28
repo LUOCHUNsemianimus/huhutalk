@@ -287,12 +287,23 @@ public class MessageListPage extends PhonePage {
         int avatarX = x + PhoneText.px(6), textX = avatarX + avatar + PhoneText.px(6);
         int textW = Math.max(1, w - avatar - PhoneText.px(14));
         g.fill(avatarX, top, avatarX + avatar, top + avatar, AVATAR_PLACEHOLDER);
+        renderUnread(g, font, avatarX, top, avatar, NotificationManager.getPlayerUnread(player.peer()));
         int nameH = PhoneText.height(font, PhoneText.scale(NAME_SCALE));
         PhoneText.drawLeftIn(g, font, playerName(player), textX, top, textW, nameH, 0, colors().textPrimary(), PhoneText.scale(NAME_SCALE));
         var latest = PlayerConversationClient.latest(player.peer());
         String preview = latest == null ? PhoneText.tr("gui.huhutalk.messages.no_content") : latest.voice() != null ? PhoneText.tr("gui.huhutalk.player_chat.voice_message") : latest.text().text();
         PhoneText.draw(g, font, PhoneText.truncate(font, preview, textW, PhoneText.scale(SUMMARY_SCALE)), textX, top + nameH, colors().textSecondary(), PhoneText.scale(SUMMARY_SCALE));
         g.fill(x + PhoneText.px(6), y + itemH() - 1, x + w - PhoneText.px(6), y + itemH(), SEPARATOR);
+    }
+
+    private static void renderUnread(GuiGraphics g, Font font, int avatarX, int top, int avatar, int unread) {
+        if (unread <= 0) return;
+        float dotR = Math.max(2.5f, avatar * 0.22f);
+        int dotD = Math.max(2, Math.round(dotR * 2));
+        int dotX = avatarX + avatar - dotD / 2, dotY = top - dotD / 2;
+        PhoneShapes.fillRoundedRect(g, dotX, dotY, dotD, dotD, dotD / 2, UNREAD_BG);
+        PhoneText.drawCenteredIn(g, font, unread > 99 ? "99+" : String.valueOf(unread),
+                dotX, dotY, dotD, dotD, 0xFFFFFFFF, PhoneText.scale(UNREAD_SCALE));
     }
 
     /** 渲染单个会话条目。{@code (x, y)} 是条目左上角的<b>屏幕</b>坐标，{@code w} 是列宽。 */
@@ -324,17 +335,7 @@ public class MessageListPage extends PhonePage {
         int sqY = top + avatar - sq / 2;
         g.fill(sqX, sqY, sqX + sq, sqY + sq, online ? STATUS_ONLINE : STATUS_OFFLINE);
 
-        // 未读红色小圆点：圆心在头像右上角（用公开的圆角矩形画圆：w = h = 2r、圆角 = r）
-        int unread = NotificationManager.getUnread(stableId);
-        if (unread > 0) {
-            int dotD = Math.max(2, Math.round(dotR * 2));
-            int dotX = avatarX + avatar - dotD / 2;
-            int dotY = top - dotD / 2;
-            PhoneShapes.fillRoundedRect(g, dotX, dotY, dotD, dotD, dotD / 2, UNREAD_BG);
-            String num = unread > 99 ? "99+" : String.valueOf(unread);
-            PhoneText.drawCenteredIn(g, font, num, dotX, dotY, dotD, dotD,
-                    0xFFFFFFFF, PhoneText.scale(UNREAD_SCALE));
-        }
+        renderUnread(g, font, avatarX, top, avatar, NotificationManager.getUnread(stableId));
 
         // 右侧文字区（头像右侧）。textMaxW 是屏幕像素，截断交给 PhoneText
         int textX = avatarX + avatar + PhoneText.px(6);

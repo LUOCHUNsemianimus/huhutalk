@@ -689,5 +689,6 @@
   "gui.huhutalk.player_chat.playback.loading": "Loading",
   "gui.huhutalk.player_chat.playback.playing": "Pause",
   "gui.huhutalk.player_chat.playback.paused": "Resume",
-  "gui.huhutalk.player_chat.playback.failed": "Retry"
+  "gui.huhutalk.player_chat.playback.failed": "Retry",
+  "gui.huhutalk.notification.new_message": "New message"
 }
