@@ -1,5 +1,6 @@
 package com.huhutalk.client.render;
 
+import com.huhutalk.client.settings.HuhuTalkClientSettings;
 import com.huhutalk.client.voice.PlayerCallClient;
 import com.huhutalk.client.voice.PlayerCallMediaClient;
 import com.huhutalk.common.voice.PlayerCallState;
@@ -14,7 +15,6 @@ import java.nio.ByteBuffer;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.DeltaTracker;
@@ -33,7 +33,6 @@ import org.slf4j.Logger;
 /** Captures the existing world frame before HUD and phone composition. */
 public final class PlayerCallVideoCapture {
     private static final int WIDTH = 320, HEIGHT = 480;
-    private static final long INTERVAL = TimeUnit.MILLISECONDS.toNanos(110);
     private static final Logger LOGGER = LogUtils.getLogger();
     private static final AtomicBoolean BUSY = new AtomicBoolean();
     private static final ExecutorService ENCODER = Executors.newSingleThreadExecutor(r -> {
@@ -42,7 +41,8 @@ public final class PlayerCallVideoCapture {
         return thread;
     });
     private static TextureTarget target, selfieTarget;
-    private static long lastFrame, facingRevision;
+    private static long facingRevision;
+    private static final Cadence CADENCE = new Cadence();
     private static UUID callId;
     private static boolean rear;
     private static ResourceLocation previewTexture;
@@ -65,7 +65,7 @@ public final class PlayerCallVideoCapture {
             rear = false;
             facingRevision++;
             previewCall = null;
-            lastFrame = 0;
+            CADENCE.reset();
         }
     }
 
@@ -80,7 +80,7 @@ public final class PlayerCallVideoCapture {
             rear = !rear;
             facingRevision++;
             previewCall = null;
-            lastFrame = 0;
+            CADENCE.reset();
         }
     }
 
@@ -116,7 +116,8 @@ public final class PlayerCallVideoCapture {
         if (callId == null || rear != wantRear || SelfieCameraTarget.isRendering()) return;
         if (!wantRear && (mc.player == null || mc.getCameraEntity() != mc.player || mc.noRender)) return;
         long now = System.nanoTime();
-        if (now - lastFrame < INTERVAL || !BUSY.compareAndSet(false, true)) return;
+        if (!CADENCE.ready(now, HuhuTalkClientSettings.getVideoCallFps())
+                || !BUSY.compareAndSet(false, true)) return;
         long generation = PlayerCallMediaClient.generation(), revision = facingRevision;
         UUID capturedCall = callId;
         boolean submitted = false;
@@ -135,11 +136,40 @@ public final class PlayerCallVideoCapture {
             previewCall = capturedCall;
             previewRevision = revision;
             PhoneOverlay.requestRedraw();
-            lastFrame = now;
+            CADENCE.captured(now);
             ENCODER.execute(() -> encode(pixels, generation, revision, capturedCall));
             submitted = true;
         } finally {
             if (!submitted) BUSY.set(false);
+        }
+    }
+
+    /** Keeps the original phase while skipping missed slots after a slow frame or stall. */
+    static final class Cadence {
+        private int fps = -1;
+        private long deadline;
+        private boolean scheduled;
+
+        void reset() { fps = -1; scheduled = false; }
+
+        boolean ready(long now, int currentFps) {
+            if (fps != currentFps) {
+                fps = currentFps;
+                scheduled = false;
+            }
+            return fps == 0 || !scheduled || now - deadline >= 0;
+        }
+
+        void captured(long now) {
+            if (fps == 0) return;
+            long period = 1_000_000_000L / fps;
+            if (!scheduled) {
+                deadline = now + period;
+                scheduled = true;
+            } else {
+                long late = now - deadline;
+                deadline += (late / period + 1) * period;
+            }
         }
     }
 

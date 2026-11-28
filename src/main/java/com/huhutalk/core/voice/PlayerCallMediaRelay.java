@@ -17,8 +17,8 @@ import net.neoforged.neoforge.network.registration.NetworkRegistry;
 public final class PlayerCallMediaRelay {
     static final long SECOND = 1_000_000_000L;
     static final int AUDIO_BYTES_PER_SECOND = PlayerCallMediaFrame.AUDIO_FRAME_BYTES * 60;
-    static final int VIDEO_FRAMES_PER_SECOND = 12;
-    static final int VIDEO_BYTES_PER_SECOND = 512 * 1024;
+    static final int VIDEO_FRAMES_PER_SECOND = 120;
+    static final int VIDEO_BYTES_PER_SECOND = 6 * 1024 * 1024;
     private static final Map<MinecraftServer, Map<ServerPlayer, State>> STATES = new HashMap<>();
     private PlayerCallMediaRelay() { }
 

@@ -34,18 +34,29 @@ public class PlayerCallMediaRelayTest {
         assertFalse(s.accept(audio(next, 0), 10));
         assertTrue(s.accept(audio(next, 0), PlayerCallMediaRelay.SECOND + 10));
         var v = new PlayerCallMediaRelay.State();
-        for (int i = 0; i < 12; i++) assertTrue(v.accept(video(i, 0, 1, 1), 10));
-        assertFalse(v.accept(video(12, 0, 1, 1), 10));
-        assertTrue(v.accept(video(12, 0, 1, 1), PlayerCallMediaRelay.SECOND + 10));
+        for (int i = 0; i < PlayerCallMediaRelay.VIDEO_FRAMES_PER_SECOND; i++) assertTrue(v.accept(video(i, 0, 1, 1), 10));
+        assertFalse(v.accept(video(PlayerCallMediaRelay.VIDEO_FRAMES_PER_SECOND, 0, 1, 1), 10));
+        assertTrue(v.accept(video(PlayerCallMediaRelay.VIDEO_FRAMES_PER_SECOND, 0, 1, 1), PlayerCallMediaRelay.SECOND + 10));
     }
     @Test public void videoByteLimitCountsFragments() {
         var s = new PlayerCallMediaRelay.State();
         int max = PlayerCallMediaFrame.MAX_VIDEO_FRAGMENT_BYTES;
-        for (int i = 0; i < 5; i++) for (int j = 0; j < 4; j++) assertTrue(s.accept(video(i, j, 4, max), 0));
-        assertTrue(s.accept(video(5, 0, 2, max), 0));
-        int remainder = 512 * 1024 - 21 * max;
-        assertTrue(s.accept(video(5, 1, 2, remainder), 0));
-        assertFalse(s.accept(video(6, 0, 1, 1), 0));
-        assertTrue(s.accept(video(6, 0, 1, 1), PlayerCallMediaRelay.SECOND));
+        int fragmentsPerFrame = PlayerCallMediaFrame.MAX_VIDEO_FRAGMENTS;
+        for (int i = 0; i < 60; i++) {
+            for (int j = 0; j < fragmentsPerFrame; j++) assertTrue(s.accept(video(i, j, fragmentsPerFrame, max), 0));
+        }
+        int remaining = PlayerCallMediaRelay.VIDEO_BYTES_PER_SECOND - 60 * PlayerCallMediaFrame.MAX_VIDEO_FRAME_BYTES;
+        int sequence = 60;
+        while (remaining > 0) {
+            int count = Math.min(fragmentsPerFrame, (remaining + max - 1) / max);
+            for (int j = 0; j < count; j++) {
+                int size = Math.min(max, remaining);
+                assertTrue(s.accept(video(sequence, j, count, size), 0));
+                remaining -= size;
+            }
+            sequence++;
+        }
+        assertFalse(s.accept(video(sequence, 0, 1, 1), 0));
+        assertTrue(s.accept(video(sequence, 0, 1, 1), PlayerCallMediaRelay.SECOND));
     }
 }
