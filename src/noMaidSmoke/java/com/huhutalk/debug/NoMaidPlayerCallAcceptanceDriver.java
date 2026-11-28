@@ -7,8 +7,9 @@ import com.huhutalk.client.voice.PlayerIncomingCallUi;
 import com.huhutalk.common.voice.PlayerCallState;
 import com.huhutalk.phone.PhoneOverlay;
 import com.huhutalk.phone.PlayerIncomingCallScreen;
-import com.huhutalk.phone.pages.PlayerCallPage;
-import com.huhutalk.phone.pages.PlayerChatPage;
+import com.huhutalk.phone.pages.VoiceCallPage;
+import com.huhutalk.client.voice.VoiceCallClient;
+import com.huhutalk.phone.pages.ChatPage;
 import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -63,15 +64,15 @@ public final class NoMaidPlayerCallAcceptanceDriver {
     private static void alice(Minecraft mc, PlayerCallState s) throws Exception {
         if (phase == 0 && mc.screen == null) {
             if (!PhoneOverlay.isVisible()) PhoneOverlay.toggle();
-            PhoneOverlay.pushPage(new PlayerChatPage(peer, "HuhuBob")); next("opened player chat");
+            PhoneOverlay.pushPage(new ChatPage(peer, "HuhuBob")); next("opened player chat");
         } else if (phase == 1 && ready()) {
-            click(PhoneOverlay.getPhoneWidth() / 4.0, contentTop() + 10); next("clicked voice in chat");
+            dialTool(0); if (PhoneOverlay.getCurrentPage() instanceof VoiceCallPage) next("clicked voice in chat");
         } else if (phase == 2 && matches(s, PlayerCallState.Kind.VOICE, PlayerCallState.Phase.RINGING)) {
             voiceId = s.callId(); next("voice ringing " + voiceId);
         } else if (phase == 3 && ended(s, voiceId, PlayerCallState.EndReason.HUNG_UP)) {
             voiceOk = true; PhoneOverlay.popPage(); next("voice ended on Alice");
-        } else if (phase == 4 && PhoneOverlay.getCurrentPage() instanceof PlayerChatPage && ready()) {
-            click(PhoneOverlay.getPhoneWidth() * 3.0 / 4, contentTop() + 10); next("clicked video in chat");
+        } else if (phase == 4 && PhoneOverlay.getCurrentPage() instanceof ChatPage && ready()) {
+            dialTool(1); if (!(PhoneOverlay.getCurrentPage() instanceof ChatPage)) next("clicked video in chat");
         } else if (phase == 5 && matches(s, PlayerCallState.Kind.VIDEO, PlayerCallState.Phase.RINGING)) {
             videoId = s.callId(); next("video ringing " + videoId);
         } else if (phase == 6 && ended(s, videoId, PlayerCallState.EndReason.REJECTED)) {
@@ -87,13 +88,19 @@ public final class NoMaidPlayerCallAcceptanceDriver {
             voiceId = s.callId(); int w = Math.min(260, screen.width - 16), x = (screen.width - w) / 2, y = (screen.height - 136) / 2;
             screen.mouseClicked(x + w * .75, y + 83, 0); next("ringtone playing; clicked accept " + voiceId);
         } else if (phase == 1 && matches(s, PlayerCallState.Kind.VOICE, PlayerCallState.Phase.CONNECTED)
-                && s.callId().equals(voiceId) && PhoneOverlay.getCurrentPage() instanceof PlayerCallPage && ready()) {
+                && s.callId().equals(voiceId) && PhoneOverlay.getCurrentPage() instanceof VoiceCallPage && ready()) {
             require(mc.screen == null && PhoneOverlay.isVisible(), "connected call page not visible");
-            Field peerField = PlayerCallPage.class.getDeclaredField("peer"); peerField.setAccessible(true);
+            Field peerField = VoiceCallPage.class.getDeclaredField("playerId"); peerField.setAccessible(true);
             require(peer.equals(peerField.get(PhoneOverlay.getCurrentPage())), "call page peer mismatch");
-            var method = PhonePage.class.getDeclaredMethod("contentViewHeight"); method.setAccessible(true);
-            int h = (int) method.invoke(PhoneOverlay.getCurrentPage());
-            click(PhoneOverlay.getPhoneWidth() / 2.0, contentTop() + h - 28); next("connected page hangup clicked");
+            Object page = PhoneOverlay.getCurrentPage();
+            var layoutMethod = VoiceCallPage.class.getDeclaredMethod("layout", VoiceCallClient.Snapshot.class);
+            layoutMethod.setAccessible(true);
+            Object layout = layoutMethod.invoke(page, VoiceCallClient.snapshot());
+            Object button = ((List<?>) field(layout, "buttons")).get(0);
+            require("HANGUP".equals(field(button, "action").toString()), "expected hangup button");
+            var scroll = PhonePage.class.getDeclaredMethod("scrollOffset"); scroll.setAccessible(true);
+            click((int) field(button, "x") + (int) field(button, "w") / 2.0,
+                    contentTop() + (int) field(button, "y") + (int) field(button, "h") / 2.0 - (int) scroll.invoke(page)); next("connected page hangup clicked");
         } else if (phase == 2 && ended(s, voiceId, PlayerCallState.EndReason.HUNG_UP)) {
             voiceOk = true; next("voice ended after page control");
         } else if (phase == 3 && matches(s, PlayerCallState.Kind.VIDEO, PlayerCallState.Phase.RINGING)
@@ -126,6 +133,26 @@ public final class NoMaidPlayerCallAcceptanceDriver {
         trace.add("phone click " + x + "," + y);
         PhoneOverlay.handlePhoneLocalMouse(x, y, GLFW.GLFW_MOUSE_BUTTON_LEFT, GLFW.GLFW_PRESS);
         PhoneOverlay.handlePhoneLocalMouse(x, y, GLFW.GLFW_MOUSE_BUTTON_LEFT, GLFW.GLFW_RELEASE);
+    }
+    private static Object field(Object object, String name) throws Exception {
+        Field f = object.getClass().getDeclaredField(name); f.setAccessible(true); return f.get(object);
+    }
+    private static Object invoke(Object object, String name, Class<?>[] types, Object... args) throws Exception {
+        var m = object.getClass().getDeclaredMethod(name, types); m.setAccessible(true); return m.invoke(object, args);
+    }
+    private static void dialTool(int index) throws Exception {
+        ChatPage page = (ChatPage) PhoneOverlay.getCurrentPage();
+        if (!(boolean) field(page, "bottomPanelOpen") || (int) field(page, "extPanelIcon") != 4) {
+            int slot = Math.max(1, PhoneOverlay.getPhoneWidth() / 5);
+            click(4 * slot + slot / 2.0, PhoneOverlay.getPhoneHeight() - 3.0 + PhoneOverlay.getStatusBarHeight());
+            return;
+        }
+        Object layout = invoke(page, "extraToolLayout", new Class<?>[0]);
+        int tile = (int) field(layout, "tileS"), cols = (int) field(layout, "cols");
+        int x = (int) field(layout, "padX") + (index % cols) * (tile + (int) field(layout, "gap"));
+        int y = (int) invoke(page, "panelTop", new Class<?>[]{int.class}, 0) + (int) field(layout, "padY")
+                + (index / cols) * (int) invoke(layout, "rowStep", new Class<?>[0]);
+        click(x + tile / 2.0, y + tile / 2.0 + PhoneOverlay.getStatusBarHeight());
     }
     private static void next(String event) { trace.add(event); phase++; phaseAt = System.nanoTime(); }
     private static void require(boolean ok, String reason) { if (!ok) throw new IllegalStateException(reason); }

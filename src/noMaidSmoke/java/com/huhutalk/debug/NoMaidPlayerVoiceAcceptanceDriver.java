@@ -10,7 +10,7 @@ import com.huhutalk.common.voice.VoicePlaybackSession;
 import com.huhutalk.common.voice.VoiceUploadProtocol;
 import com.huhutalk.core.voice.VoiceAudioInfo;
 import com.huhutalk.phone.PhoneOverlay;
-import com.huhutalk.phone.pages.PlayerChatPage;
+import com.huhutalk.phone.pages.ChatPage;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -125,7 +125,18 @@ public final class NoMaidPlayerVoiceAcceptanceDriver {
             uploadOk = true; finish(mc, "server commit verified");
         }
     }
-    private static void bob(Minecraft mc) {
+    private static boolean phoneReady() throws ReflectiveOperationException {
+        for (String name : List.of("transTween", "launchActive", "containerAnim")) {
+            var field = PhoneOverlay.class.getDeclaredField(name);
+            field.setAccessible(true);
+            Object value = field.get(null);
+            if (name.equals("transTween") && value != null || name.equals("launchActive") && (boolean) value
+                    || name.equals("containerAnim") && !value.toString().equals("IDLE")) return false;
+        }
+        return true;
+    }
+
+    private static void bob(Minecraft mc) throws Exception {
         if (phase == 0 && message != null) { phase = 1; nextRequest = 0; }
         if (phase == 1 && history == null && System.nanoTime() >= nextRequest) {
             history = PlayerVoiceMessageClient.history(peer, 0, 1);
@@ -153,14 +164,32 @@ public final class NoMaidPlayerVoiceAcceptanceDriver {
         if (phase == 4 && mc.screen == null) {
             if (!PhoneOverlay.isVisible()) PhoneOverlay.toggle();
             if (!PhoneOverlay.isVisible()) return;
-            var page = new PlayerChatPage(peer, "HuhuAlice");
+            var page = new ChatPage(peer, "HuhuAlice");
             PhoneOverlay.pushPage(page);
             require(PhoneOverlay.getCurrentPage() == page, "phone page not current");
             ref = new VoiceMessageRef(message.messageId().toString(), message.contentHash(), message.byteSize(), message.durationMillis(), "player");
-            player = new PhoneVoicePlayer(page, ignored -> CompletableFuture.completedFuture(downloaded));
-            player.toggle(ref); trace.add("shared player started loading downloaded WAV"); phase = 5;
+            var f = ChatPage.class.getDeclaredField("voicePlayer"); f.setAccessible(true);
+            player = (PhoneVoicePlayer) f.get(page); phase = 5;
         }
-        if (phase == 5) {
+        if (phase == 5 && phoneReady()) {
+            ChatPage page = (ChatPage) PhoneOverlay.getCurrentPage();
+            var messagesField = ChatPage.class.getDeclaredField("messages"); messagesField.setAccessible(true);
+            var messages = (List<?>) messagesField.get(page);
+            if (messages.isEmpty()) return;
+            Object last = messages.get(messages.size() - 1);
+            var voiceMethod = last.getClass().getDeclaredMethod("voice"); voiceMethod.setAccessible(true);
+            if (!ref.equals(voiceMethod.invoke(last))) return;
+            var inputTop = ChatPage.class.getDeclaredMethod("inputTop", int.class); inputTop.setAccessible(true);
+            var metrics = ChatPage.class.getDeclaredMethod("voiceBubbleMetrics", net.minecraft.client.gui.Font.class, int.class, int.class, int.class, last.getClass()); metrics.setAccessible(true);
+            Object box = metrics.invoke(page, mc.font, 0, (int) inputTop.invoke(page, 0) - 6, PhoneOverlay.getPhoneWidth(), last);
+            int[] values = new int[4]; int i = 0;
+            for (String name : List.of("left", "top", "width", "height")) { var f = box.getClass().getDeclaredField(name); f.setAccessible(true); values[i++] = (int) f.get(box); }
+            double x = values[0] + values[2] / 2.0, y = values[1] + values[3] / 2.0 + PhoneOverlay.getStatusBarHeight();
+            PhoneOverlay.handlePhoneLocalMouse(x, y, 0, org.lwjgl.glfw.GLFW.GLFW_PRESS);
+            PhoneOverlay.handlePhoneLocalMouse(x, y, 0, org.lwjgl.glfw.GLFW.GLFW_RELEASE);
+            trace.add("clicked shared voice bubble"); phase = 6;
+        }
+        if (phase == 6) {
             var state = player.stateFor(ref);
             if (state == VoicePlaybackSession.State.FAILED) throw new IllegalStateException("shared player FAILED while decoding/opening audio device; inspect client log for device details");
             if (state == VoicePlaybackSession.State.PLAYING) {
