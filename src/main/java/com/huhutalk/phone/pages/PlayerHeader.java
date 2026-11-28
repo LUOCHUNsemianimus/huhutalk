@@ -32,6 +32,13 @@ final class PlayerHeader {
      * @param color 文字颜色（通常是 {@code colors().topBarText()}）
      * @return ID 文本右侧的 x，调用方可以从这里接着画自己的标题
      */
+    static boolean hitAvatar(double x, double y, int barH) {
+        int size = Math.max(1, barH - PhoneText.px(4));
+        int left = PhoneText.px(6);
+        int top = (barH - size) / 2;
+        return x >= left && x < left + size && y >= top && y < top + size;
+    }
+
     static int render(GuiGraphics g, int baseX, int baseY, int barH, int textY, int color) {
         Minecraft mc = Minecraft.getInstance();
         Font font = mc.font;

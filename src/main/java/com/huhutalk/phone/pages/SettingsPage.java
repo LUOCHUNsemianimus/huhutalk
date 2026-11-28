@@ -177,13 +177,13 @@ public class SettingsPage extends PhonePage {
      */
     @Override
     protected String title() {
-        return "";
+        return PhoneOverlay.isSettingsDrawer(this) ? PhoneText.tr(TITLE_KEY) : "";
     }
 
     /** 顶层 tab 页没有「返回上一页」这回事（切 tab 由底部导航负责）。 */
     @Override
     protected boolean showBackButton() {
-        return false;
+        return PhoneOverlay.isSettingsDrawer(this);
     }
 
     @Override
@@ -214,8 +214,10 @@ public class SettingsPage extends PhonePage {
 
     @Override
     protected void renderTopBarExtras(GuiGraphics graphics, int baseX, int baseY, int w, int barH, int textY) {
-        PhoneText.draw(graphics, font(), PhoneText.tr(TITLE_KEY), baseX + PhoneText.px(10), textY,
-                colors().topBarText(), PhoneText.scale(1.0f));
+        if (!PhoneOverlay.isSettingsDrawer(this)) {
+            PhoneText.draw(graphics, font(), PhoneText.tr(TITLE_KEY), baseX + PhoneText.px(10), textY,
+                    colors().topBarText(), PhoneText.scale(1.0f));
+        }
     }
 
     // ==================== 控件与分组构建 ====================

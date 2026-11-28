@@ -97,6 +97,8 @@ public class PhoneOverlay {
     /** 顶层 tab 页 + 内部页共用一个栈；栈底为当前 tab 的顶层页 */
     private static final Stack<IPhonePage> pageStack = new Stack<>();
     private static Tab activeTab = Tab.MESSAGE;
+    private static SettingsPage settingsDrawer = null;
+    private static boolean transFromLeft = false;
 
     private static int phoneWidth;
     private static int phoneHeight;
@@ -1202,6 +1204,16 @@ public class PhoneOverlay {
         PhoneVoicePlayer.resetAll();
         phoneOpen = false;
         renderMode = RenderMode.NONE;
+        if (settingsDrawer != null) {
+            while (!pageStack.isEmpty() && pageStack.peek() != settingsDrawer) {
+                pageStack.pop().onClose();
+            }
+            if (!pageStack.isEmpty()) {
+                pageStack.pop().onClose();
+                if (!pageStack.isEmpty()) pageStack.peek().onOpen();
+            }
+            settingsDrawer = null;
+        }
         endWindowDrag(false);
         // 收屏时清掉侧键按住状态，避免下次打开残留「按住中」
         cursorPressing = false;
@@ -1388,6 +1400,17 @@ public class PhoneOverlay {
      * 进入内部页（聊天/详情/信息设置），叠在当前页之上。
      * push 转场：新页从右侧伸出盖住当前页（当前页不动、被盖住）。
      */
+    public static void openSettingsDrawer() {
+        if (settingsDrawer != null || !isVisible()) return;
+        settingsDrawer = new SettingsPage();
+        pushPage(settingsDrawer);
+    }
+
+    public static boolean isSettingsDrawer(IPhonePage page) {
+        return page != null && (page == settingsDrawer
+                || (transTween != null && transFromLeft && !transIsPush && page == transFrom));
+    }
+
     public static void pushPage(IPhonePage page) {
         if (!isVisible()) return;
         IPhonePage from = null;
@@ -1408,10 +1431,12 @@ public class PhoneOverlay {
         if (pageStack.size() > 1) {
             // 内部页 pop 转场：当前页向右缩回，露出下层已渲染的上一级页
             IPhonePage closed = pageStack.pop();
+            boolean closingDrawer = closed == settingsDrawer;
             closed.onClose();
             IPhonePage below = pageStack.peek();
             below.onOpen();
             beginTransition(closed, below, false);
+            if (closingDrawer) settingsDrawer = null;
         } else if (inChatApp) {
             // App 顶层页：返回桌面（桌面为另一套动画，此处瞬时切换）
             inChatApp = false;
@@ -1433,6 +1458,7 @@ public class PhoneOverlay {
         if (!uiAnimEnabled() || from == null || to == null || from == to) {
             return;
         }
+        transFromLeft = isPush ? to == settingsDrawer : from == settingsDrawer;
         transFrom = from;
         transTo = to;
         transIsPush = isPush;
@@ -1823,6 +1849,7 @@ public class PhoneOverlay {
             int moveDx = transIsPush
                     ? Math.round(phoneWidth * (1f - ease))   // +width → 0
                     : Math.round(phoneWidth * ease);         // 0 → +width
+            if (transFromLeft) moveDx = -moveDx;
             float moveAlpha = transIsPush ? 0.3f + 0.7f * ease : 1f - 0.7f * ease;
             // 静止垫底页在最下层（alpha 恒为 1）
             IPhonePage under = transIsPush ? transFrom : transTo;
@@ -2190,7 +2217,8 @@ public class PhoneOverlay {
             // 改全局窗口偏移对它没有意义，点击顶栏不得移动任何东西。
             if (relY < PhoneText.px(STATUSBAR_H)) {
                 if (relX >= phoneWidth - 14 && relX <= phoneWidth) {
-                    hide();
+                    if (getCurrentPage() == settingsDrawer && settingsDrawer != null) popPage();
+                    else hide();
                 } else if (button == GLFW.GLFW_MOUSE_BUTTON_LEFT && isFloatingScreen()) {
                     dragging = true;
                     grabDX = (float) (screenX - phoneX);
@@ -2301,6 +2329,7 @@ public class PhoneOverlay {
         forceFinishTransition();
         forceFinishLaunch();
         pageStack.clear();
+        settingsDrawer = null;
         activeTab = Tab.MESSAGE;
         if (Minecraft.getInstance().screen instanceof PhoneInputScreen) {
             Minecraft.getInstance().setScreen(null);

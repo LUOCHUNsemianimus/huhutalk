@@ -2,6 +2,13 @@ package com.huhutalk.debug;
 
 import com.google.gson.GsonBuilder;
 import com.huhutalk.client.render.PhoneScreenTarget;
+import com.huhutalk.client.settings.HuhuTalkClientSettings;
+import com.huhutalk.api.phone.ui.PhonePage;
+import com.huhutalk.api.phone.ui.PhoneSwitch;
+import com.huhutalk.api.phone.ui.PhoneText;
+import com.huhutalk.phone.pages.MessageListPage;
+import com.huhutalk.phone.pages.SettingsPage;
+import org.lwjgl.glfw.GLFW;
 import com.huhutalk.event.ClientModEvents;
 import com.huhutalk.init.HuhuTalkItems;
 import com.huhutalk.phone.PhoneOverlay;
@@ -34,7 +41,8 @@ import java.util.Map;
  */
 @EventBusSubscriber(modid = "huhutalk", value = Dist.CLIENT)
 public final class NoMaidClientAcceptanceDriver {
-    private static final String[] IDS = {"maid-absent", "player-ready", "floating-phone", "held-phone"};
+    private static final String[] IDS = {"maid-absent", "player-ready", "floating-phone", "held-phone",
+            "settings-drawer-floating", "settings-drawer-held"};
     private static final Map<String, Map<String, Object>> RESULTS = new LinkedHashMap<>();
     private static final long TIMEOUT = 120_000_000_000L;
     private static long started;
@@ -44,6 +52,14 @@ public final class NoMaidClientAcceptanceDriver {
     private static ItemStack mainHand;
     private static ItemStack offHand;
     private static CameraType camera;
+    private static int drawerStep;
+    private static long frames;
+    private static long frameBaseline;
+    private static Object originalPage;
+    private static boolean originalDnd;
+    private static boolean changedDnd;
+    private static boolean leftTransition;
+    private static Map<String, Object> drawerEvidence;
 
     private NoMaidClientAcceptanceDriver() {}
 
@@ -81,12 +97,14 @@ public final class NoMaidClientAcceptanceDriver {
                 boolean desktop = PhoneOverlay.getCurrentPage() instanceof MainPage;
                 record("floating-phone", desktop && PhoneOverlay.isVisible(), "floating desktop must be visible",
                         observations());
-                KeyMapping.click(ClientModEvents.TOGGLE_PHONE.getKey());
-                phase = 3;
+                if (!desktop || !PhoneOverlay.isVisible()) { failPending("floating desktop unavailable"); finish(mc); return; }
+                phase = 5;
             } else if (phase == 3 && !PhoneOverlay.isVisible()) {
                 baselineRedraw = redrawTime();
                 mc.player.setItemInHand(InteractionHand.MAIN_HAND, new ItemStack(HuhuTalkItems.PHONE_SMART.get()));
                 phase = 4;
+            } else if (phase == 5 || phase == 6) {
+                exerciseDrawer(mc, phase == 6);
             }
         } catch (Throwable error) {
             failPending("client tick error: " + error);
@@ -96,10 +114,17 @@ public final class NoMaidClientAcceptanceDriver {
 
     @SubscribeEvent
     public static void frame(RenderFrameEvent.Post event) {
-        if (!Boolean.getBoolean("huhutalk.noMaidSmoke") || finished || phase != 4) return;
+        if (!Boolean.getBoolean("huhutalk.noMaidSmoke") || finished) return;
         try {
+            frames++;
+            if ((phase == 5 || phase == 6) && drawerStep == 2
+                    && field(PhoneOverlay.class, "transTween", null) != null
+                    && (Boolean) field(PhoneOverlay.class, "transFromLeft", null)
+                    && (Boolean) field(PhoneOverlay.class, "transIsPush", null)) {
+                leftTransition = true;
+            }
             long redraw = redrawTime();
-            if (redraw > baselineRedraw && PhoneOverlay.hasModelScreen()) {
+            if (phase == 4 && redraw > baselineRedraw && PhoneOverlay.hasModelScreen()) {
                 Map<String, Object> seen = observations();
                 seen.put("redrawBefore", baselineRedraw);
                 seen.put("redrawAfter", redraw);
@@ -107,11 +132,114 @@ public final class NoMaidClientAcceptanceDriver {
                 boolean ok = PhoneOverlay.isVisible() && PhoneOverlay.isModelScreen()
                         && PhoneOverlay.getCurrentPage() instanceof MainPage && PhoneOverlay.hasModelScreen();
                 record("held-phone", ok, "held Pro model desktop must be visible after a redraw frame", seen);
-                finish(Minecraft.getInstance());
+                if (!ok) { failPending("held desktop unavailable"); finish(Minecraft.getInstance()); return; }
+                phase = 6;
+                drawerStep = 0;
             }
         } catch (Throwable error) {
             failPending("render observation error: " + error);
             finish(Minecraft.getInstance());
+        }
+    }
+
+    private static Object field(Class<?> owner, String name, Object instance) throws ReflectiveOperationException {
+        Field f = owner.getDeclaredField(name);
+        f.setAccessible(true);
+        return f.get(instance);
+    }
+
+    private static int topBar(Object page) throws ReflectiveOperationException {
+        var method = PhonePage.class.getDeclaredMethod("topBarHeight");
+        method.setAccessible(true);
+        return (Integer) method.invoke(page);
+    }
+
+    private static boolean idle() throws ReflectiveOperationException {
+        return field(PhoneOverlay.class, "transTween", null) == null
+                && !(Boolean) field(PhoneOverlay.class, "launchActive", null)
+                && field(PhoneOverlay.class, "containerAnim", null).toString().equals("IDLE");
+    }
+
+    private static void click(double x, double y, int button) {
+        PhoneOverlay.handlePhoneLocalMouse(x, y, button, GLFW.GLFW_PRESS);
+        PhoneOverlay.handlePhoneLocalMouse(x, y, button, GLFW.GLFW_RELEASE);
+    }
+
+    private static void exerciseDrawer(Minecraft mc, boolean held) throws ReflectiveOperationException {
+        if (!idle() && drawerStep != 2) return;
+        if (drawerStep == 0) {
+            if (!(PhoneOverlay.getCurrentPage() instanceof MainPage)) throw new IllegalStateException("desktop missing");
+            int[] icon = MainPage.appIconCenterScreen(MainPage.SLOT_TALK);
+            if (icon == null) throw new IllegalStateException("talk icon missing");
+            drawerEvidence = new LinkedHashMap<>();
+            drawerEvidence.put("mode", held ? "held" : "floating");
+            drawerEvidence.put("appInput", List.of(icon[0] - PhoneOverlay.getPhoneX(),
+                    icon[1] - PhoneOverlay.getPhoneY()));
+            click(icon[0] - PhoneOverlay.getPhoneX(), icon[1] - PhoneOverlay.getPhoneY(), GLFW.GLFW_MOUSE_BUTTON_LEFT);
+            drawerStep = 1;
+        } else if (drawerStep == 1) {
+            if (!(PhoneOverlay.getCurrentPage() instanceof MessageListPage)) throw new IllegalStateException("talk app did not open message page");
+            originalPage = PhoneOverlay.getCurrentPage();
+            drawerEvidence.put("originalPage", observations());
+            int bar = topBar(originalPage);
+            int size = Math.max(1, bar - PhoneText.px(4));
+            double x = PhoneText.px(6) + size / 2.0;
+            double y = PhoneOverlay.getStatusBarHeight() + bar / 2.0;
+            drawerEvidence.put("avatarInput", List.of(x, y));
+            click(x, y, GLFW.GLFW_MOUSE_BUTTON_LEFT);
+            if (!(PhoneOverlay.getCurrentPage() instanceof SettingsPage)
+                    || !PhoneOverlay.isSettingsDrawer(PhoneOverlay.getCurrentPage()))
+                throw new IllegalStateException("avatar did not open drawer");
+            if (!(Boolean) field(PhoneOverlay.class, "transFromLeft", null)
+                    || !(Boolean) field(PhoneOverlay.class, "transIsPush", null)
+                    || field(PhoneOverlay.class, "transTween", null) == null)
+                throw new IllegalStateException("left push transition did not start");
+            leftTransition = false;
+            frameBaseline = frames;
+            drawerStep = 2;
+        } else if (drawerStep == 2) {
+            if (!idle() || frames <= frameBaseline) return;
+            if (!leftTransition) throw new IllegalStateException("left transition was not observed in a rendered frame");
+            frameBaseline = frames;
+            drawerStep = 3;
+        } else if (drawerStep == 3) {
+            if (frames <= frameBaseline) return;
+            Object page = PhoneOverlay.getCurrentPage();
+            if (!(page instanceof SettingsPage) || !PhoneOverlay.isSettingsDrawer(PhoneOverlay.getCurrentPage()))
+                throw new IllegalStateException("drawer missing after render");
+            PhoneSwitch control = (PhoneSwitch) field(SettingsPage.class, "dndSwitch", page);
+            if (control.width() <= 0 || control.height() <= 0) throw new IllegalStateException("drawer switch was not laid out by rendering");
+            double x = control.x() + control.width() / 2.0;
+            double y = PhoneOverlay.getStatusBarHeight() + topBar(page) + control.y() + control.height() / 2.0;
+            originalDnd = HuhuTalkClientSettings.isDndEnabled();
+            drawerEvidence.put("drawer", observations());
+            drawerEvidence.put("leftTransitionRendered", leftTransition);
+            drawerEvidence.put("switchInput", List.of(x, y));
+            drawerEvidence.put("dndBefore", originalDnd);
+            click(x, y, GLFW.GLFW_MOUSE_BUTTON_LEFT);
+            changedDnd = HuhuTalkClientSettings.isDndEnabled();
+            if (changedDnd == originalDnd) throw new IllegalStateException("DND switch did not change");
+            drawerEvidence.put("dndChanged", changedDnd);
+            click(x, y, GLFW.GLFW_MOUSE_BUTTON_LEFT);
+            boolean restored = HuhuTalkClientSettings.isDndEnabled();
+            drawerEvidence.put("dndRestored", restored);
+            if (restored != originalDnd) throw new IllegalStateException("DND switch did not restore");
+            click(1, PhoneOverlay.getStatusBarHeight() + topBar(page) / 2.0, GLFW.GLFW_MOUSE_BUTTON_LEFT);
+            if (PhoneOverlay.getCurrentPage() != originalPage) throw new IllegalStateException("back input did not restore original page");
+            frameBaseline = frames;
+            drawerStep = 4;
+        } else if (drawerStep == 4) {
+            if (frames <= frameBaseline) return;
+            if (PhoneOverlay.getCurrentPage() != originalPage) throw new IllegalStateException("original page missing after return render");
+            drawerEvidence.put("returnedPage", observations());
+            drawerEvidence.put("returnInput", "drawer top-bar back");
+            record(held ? "settings-drawer-held" : "settings-drawer-floating", true, "", drawerEvidence);
+            drawerStep = 0;
+            if (held) finish(mc);
+            else {
+                KeyMapping.click(ClientModEvents.TOGGLE_PHONE.getKey());
+                phase = 3;
+            }
         }
     }
 

@@ -217,6 +217,17 @@ public class MessageListPage extends PhonePage {
     // ==================== 顶栏：玩家头颅 + ID ====================
 
     @Override
+    protected boolean onTopBarClick(double x, double y, int button, int action) {
+        if (button == org.lwjgl.glfw.GLFW.GLFW_MOUSE_BUTTON_LEFT
+                && action == org.lwjgl.glfw.GLFW.GLFW_PRESS
+                && PlayerHeader.hitAvatar(x, y, topBarHeight())) {
+            PhoneOverlay.openSettingsDrawer();
+            return true;
+        }
+        return false;
+    }
+
+    @Override
     protected void renderTopBarExtras(GuiGraphics g, int baseX, int baseY, int w, int barH, int textY) {
         PlayerHeader.render(g, baseX, baseY, barH, textY, colors().topBarText());
     }
