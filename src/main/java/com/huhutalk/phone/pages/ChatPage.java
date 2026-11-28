@@ -5,6 +5,8 @@ import com.huhutalk.api.phone.ui.PhoneImages;
 import com.huhutalk.client.ChatHistoryStorage;
 import com.huhutalk.client.chat.PlayerConversationClient;
 import com.huhutalk.client.voice.PlayerVoiceMessageClient;
+import com.huhutalk.client.voice.PlayerCallClient;
+import com.huhutalk.common.voice.PlayerCallState;
 import java.util.UUID;
 import com.huhutalk.client.MaidAvatarManager;
 import com.huhutalk.client.MaidStatusCache;
@@ -2503,6 +2505,12 @@ public class ChatPage implements PhoneCameraHost {
     private static final int EXTRA_TOOL_VOICE_PREVIEW = 1;
     private static final int EXTRA_TOOL_AUDIO_CALL = 2;
     private static final int EXTRA_TOOL_VIDEO_CALL = 3;
+    private static final int[] MAID_EXTRA_TOOLS = {0, 1, 2, 3};
+    private static final int[] PLAYER_EXTRA_TOOLS = {EXTRA_TOOL_AUDIO_CALL, EXTRA_TOOL_VIDEO_CALL};
+
+    private int[] visibleExtraTools() {
+        return playerId == null ? MAID_EXTRA_TOOLS : PLAYER_EXTRA_TOOLS;
+    }
 
     /** 附加栏工具的圆角方框理想边长：跟随默认字体行高变化（约两倍行高），不写死像素。 */
     private static int toolTile() {
@@ -2539,7 +2547,7 @@ public class ChatPage implements PhoneCameraHost {
         int idealTile = toolTile();
         int availW = Math.max(1, phoneW() - padX * 2);
         int cols = Math.max(1, (availW + gap) / (idealTile + gap));
-        int rows = (EXTRA_TOOLS.length + cols - 1) / cols;
+        int rows = (visibleExtraTools().length + cols - 1) / cols;
         // 面板最多占到这里：当前输入框（含多行）和导航栏仍留在屏内，不会被无限挤压。
         int maxPanelH = Math.max(0, extBarTop(0) - inputHeight() - navH());
         int tileByW = Math.max(1, (availW - (cols - 1) * gap) / cols);
@@ -2560,7 +2568,8 @@ public class ChatPage implements PhoneCameraHost {
         ExtraToolLayout layout = extraToolLayout();
         int tileS = layout.tileS();
         g.enableScissor(baseX, pTop, baseX + w, pBottom);
-        for (int i = 0; i < EXTRA_TOOLS.length; i++) {
+        int[] tools = visibleExtraTools();
+        for (int i = 0; i < tools.length; i++) {
             int x = baseX + layout.gridX(i);
             int y = layout.gridY(i, pTop);
             // 防御：布局已把磁贴限制在面板内，这里再挡一次，绝不画到可见区域外。
@@ -2568,7 +2577,7 @@ public class ChatPage implements PhoneCameraHost {
                 continue;
             }
             PhoneShapes.fillRoundedRect(g, x, y, tileS, tileS, Math.max(3, tileS / 5), 0xFFFFFFFF);
-            String icon = EXTRA_TOOLS[i][0];
+            String icon = EXTRA_TOOLS[tools[i]][0];
             float ts = PhoneText.scale(1.5f);
             int iconW = font.width(icon);
             if (iconW > 0 && iconW * ts > tileS) {
@@ -2579,7 +2588,7 @@ public class ChatPage implements PhoneCameraHost {
                     x + (tileS - font.width(icon) * ts) / 2f,
                     y + (tileS - lh() * ts) / 2f, 0xFFDE6F8D, ts);
             // 名称按单格实际宽度截断，绝不超过磁贴边界。
-            String toolName = PhoneText.truncate(font, PhoneText.tr(EXTRA_TOOLS[i][1]), tileS,
+            String toolName = PhoneText.truncate(font, PhoneText.tr(EXTRA_TOOLS[tools[i]][1]), tileS,
                     PhoneText.scale(0.8f));
             PhoneText.draw(g, font, toolName,
                     x + (tileS - font.width(toolName) * PhoneText.scale(0.8f)) / 2f,
@@ -2597,7 +2606,7 @@ public class ChatPage implements PhoneCameraHost {
     }
 
     private String voiceToolStatusText() {
-        if (demoIsolated) {
+        if (demoIsolated || playerId != null) {
             return "";
         }
         return switch (VoiceMessageClient.generationState()) {
@@ -2620,7 +2629,8 @@ public class ChatPage implements PhoneCameraHost {
             return -1;
         }
         int tileS = layout.tileS();
-        for (int i = 0; i < EXTRA_TOOLS.length; i++) {
+        int[] tools = visibleExtraTools();
+        for (int i = 0; i < tools.length; i++) {
             int x = layout.gridX(i);
             int y = layout.gridY(i, pTop);
             // 与 renderToolsPanel 使用完全相同的实际磁贴矩形（含可见边界）。
@@ -2628,7 +2638,7 @@ public class ChatPage implements PhoneCameraHost {
                 continue;
             }
             if (relX >= x && relX < x + tileS && relY >= y && relY < y + tileS) {
-                return i;
+                return tools[i];
             }
         }
         return -1;
@@ -2640,7 +2650,14 @@ public class ChatPage implements PhoneCameraHost {
      * 隔离演示页只消费点击，不打开真实通话页也不发包。
      */
     private void openExtraTool(int index) {
-        if (playerId != null) return;
+        if (playerId != null) {
+            if (index == EXTRA_TOOL_AUDIO_CALL || index == EXTRA_TOOL_VIDEO_CALL) {
+                bottomPanelOpen = false;
+                extPanelIcon = -1;
+                openPlayerCall(index == EXTRA_TOOL_VIDEO_CALL ? PlayerCallState.Kind.VIDEO : PlayerCallState.Kind.VOICE);
+            }
+            return;
+        }
         if (index == EXTRA_TOOL_FILE_TRANSFER) {
             PhoneOverlay.pushPage(new FileTransferPage(this));
             bottomPanelOpen = false;
@@ -2676,6 +2693,16 @@ public class ChatPage implements PhoneCameraHost {
             VoiceCallClient.dial(stableId, maidName);
             PhoneOverlay.requestRedraw();
         }
+    }
+
+    private void openPlayerCall(PlayerCallState.Kind kind) {
+        PlayerCallState state = PlayerCallClient.snapshot();
+        boolean own = state != null && state.phase() != PlayerCallState.Phase.ENDED
+                && (state.caller().uuid().equals(playerId) || state.recipient().uuid().equals(playerId));
+        if (!own) PlayerCallClient.dial(playerId, kind);
+        PhoneOverlay.pushPage(kind == PlayerCallState.Kind.VIDEO
+                ? new VideoCallPage(playerId, maidName) : new VoiceCallPage(playerId, maidName));
+        PhoneOverlay.requestRedraw();
     }
 
     /** 绘制语音面板里的圆形"按住说话"大按钮（#de7e7e 底白字，居中，直径 = 扩展栏高度 5/6） */
@@ -3983,8 +4010,9 @@ public class ChatPage implements PhoneCameraHost {
 
         if (hitCallEntry(relX, relY, w)) {
             // 隔离演示页只消费点击：不开真实通话页、不读档案、不发包。
-            if (!demoIsolated && playerId == null) {
-                PhoneOverlay.pushPage(new VoiceCallPage(stableId, maidName));
+            if (!demoIsolated) {
+                if (playerId != null) openPlayerCall(PlayerCallState.Kind.VOICE);
+                else PhoneOverlay.pushPage(new VoiceCallPage(stableId, maidName));
             }
             return true;
         }
@@ -4073,7 +4101,7 @@ public class ChatPage implements PhoneCameraHost {
             int iconSlotW = w / iconCount;
             int clickedIcon = (int)(relX / iconSlotW);
             if (clickedIcon >= 0 && clickedIcon < iconCount) {
-                if (playerId != null) return true;
+                if (playerId != null && clickedIcon != 4) return true;
                 if (clickedIcon == 3) {
                     // 📷 相机：进入拍照界面（替代聊天）
                     enterCameraMode();
