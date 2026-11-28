@@ -36,7 +36,7 @@ public final class PlayerIncomingCallUi {
             mc.getSoundManager().play(sound);
             ticksUntilRing = 40;
         }
-        if (!state.callId().equals(presented)) {
+        if (!state.callId().equals(presented) && mc.screen == null) {
             presented = state.callId();
             mc.setScreen(new PlayerIncomingCallScreen(state, mc.screen));
         }

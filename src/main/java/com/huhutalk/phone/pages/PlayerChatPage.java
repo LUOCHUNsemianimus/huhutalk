@@ -3,6 +3,9 @@ package com.huhutalk.phone.pages;
 import com.huhutalk.api.phone.ui.*;
 import com.huhutalk.client.chat.PlayerConversationClient;
 import com.huhutalk.client.voice.PhoneVoicePlayer;
+import com.huhutalk.client.voice.PlayerCallClient;
+import com.huhutalk.common.voice.PlayerCallState;
+import com.huhutalk.phone.PhoneOverlay;
 import com.huhutalk.client.voice.PlayerVoiceMessageClient;
 import com.huhutalk.common.chat.PlayerVoiceMessage;
 import com.huhutalk.common.voice.VoiceMessageRef;
@@ -62,7 +65,12 @@ public final class PlayerChatPage extends PhonePage {
         rows = PlayerConversationClient.timeline(peer);
         list.invalidateLayout();
         int ih = input.preferredHeight(font()); inputTop = Math.max(0, h - ih - 48);
-        list.setViewport(0, 0, w, inputTop);
+        list.setViewport(0, 24, w, Math.max(0, inputTop - 24));
+        int callW = Math.max(1, (w - 9) / 2);
+        PhoneShapes.fillRoundedRect(g, x + 3, y + 2, callW, 18, 4, colors().accent());
+        PhoneShapes.fillRoundedRect(g, x + 6 + callW, y + 2, callW, 18, 4, colors().accent());
+        PhoneText.drawCenteredIn(g, font(), PhoneText.truncate(font(), PhoneText.tr("gui.huhutalk.player_call.voice"), callW - 4, PhoneText.scale(0.8f)), x + 3, y + 2, callW, 18, colors().topBarText(), PhoneText.scale(0.8f));
+        PhoneText.drawCenteredIn(g, font(), PhoneText.truncate(font(), PhoneText.tr("gui.huhutalk.player_call.video"), callW - 4, PhoneText.scale(0.8f)), x + 6 + callW, y + 2, callW, 18, colors().topBarText(), PhoneText.scale(0.8f));
         if (rows.size() != lastCount) { list.setScrollOffset(list.maxScroll()); lastCount = rows.size(); }
         list.render(g, x, y);
         input.placeholder(Component.translatable("gui.huhutalk.player_chat.placeholder").getString());
@@ -94,6 +102,19 @@ public final class PlayerChatPage extends PhonePage {
     }
     protected boolean onContentClick(double x, double y, int button, int action) {
         if (button != GLFW.GLFW_MOUSE_BUTTON_LEFT || action != GLFW.GLFW_PRESS) return false;
+        if (y >= 2 && y < 20) {
+            int callW = Math.max(1, (width() - 9) / 2);
+            PlayerCallState.Kind kind = x >= 3 && x < 3 + callW ? PlayerCallState.Kind.VOICE
+                    : x >= 6 + callW && x < 6 + 2 * callW ? PlayerCallState.Kind.VIDEO : null;
+            if (kind != null) {
+                PlayerCallState state = PlayerCallClient.snapshot();
+                boolean own = state != null && state.phase() != PlayerCallState.Phase.ENDED
+                        && (state.caller().uuid().equals(peer) || state.recipient().uuid().equals(peer));
+                if (!own) PlayerCallClient.dial(peer, kind);
+                PhoneOverlay.pushPage(new PlayerCallPage(peer, name, kind));
+                return true;
+            }
+        }
         var voiceState = PlayerConversationClient.voiceState(peer);
         if (y >= voiceY && y < voiceY + font().lineHeight && x >= voiceX && x < voiceX + voiceWidth) {
             switch (voiceState) {

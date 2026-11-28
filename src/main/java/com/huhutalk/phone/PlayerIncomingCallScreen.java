@@ -10,7 +10,7 @@ import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
 
-/** A non-pausing call prompt; Esc dismisses it without responding to the invitation. */
+/** A non-pausing call prompt awaiting the authoritative response. */
 public final class PlayerIncomingCallScreen extends Screen {
     private final UUID callId;
     private final PlayerCallState call;
@@ -49,7 +49,7 @@ public final class PlayerIncomingCallScreen extends Screen {
         PhoneShapes.fillRoundedRect(g, x + w - 12 - bw, y + 70, bw, 26, 6, colors.accent());
         PhoneText.drawCenteredIn(g, font, PhoneText.tr("gui.huhutalk.player_call.incoming.reject"), x + 12, y + 70, bw, 26, colors.dangerText(), scale);
         PhoneText.drawCenteredIn(g, font, PhoneText.tr("gui.huhutalk.player_call.incoming.accept"), x + w - 12 - bw, y + 70, bw, 26, colors.topBarText(), scale);
-        PhoneText.drawCenteredIn(g, font, PhoneText.tr("gui.huhutalk.player_call.incoming.dismiss"), x, y + 105, w, 18, colors.textSecondary(), PhoneText.scale(0.8f));
+        PhoneText.drawCenteredIn(g, font, PhoneText.tr(PlayerCallClient.pending() != null ? "gui.huhutalk.player_call.pending" : "gui.huhutalk.player_call.incoming.dismiss"), x, y + 105, w, 18, colors.textSecondary(), PhoneText.scale(0.8f));
     }
 
     @Override public boolean mouseClicked(double mx, double my, int button) {
@@ -58,7 +58,7 @@ public final class PlayerIncomingCallScreen extends Screen {
             boolean sent = false;
             if (mx >= x + 12 && mx < x + 12 + bw) sent = PlayerCallClient.reject();
             else if (mx >= x + w - 12 - bw && mx < x + w - 12) sent = PlayerCallClient.accept();
-            if (sent) closeForStateChange();
+
             return true;
         }
         return super.mouseClicked(mx, my, button);
@@ -67,5 +67,5 @@ public final class PlayerIncomingCallScreen extends Screen {
     public void closeForStateChange() {
         if (minecraft != null && minecraft.screen == this) minecraft.setScreen(previous);
     }
-    @Override public void onClose() { closeForStateChange(); }
+    @Override public void onClose() { if (current()) PlayerCallClient.reject(); else closeForStateChange(); }
 }
