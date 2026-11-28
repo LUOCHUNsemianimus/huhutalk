@@ -1,7 +1,6 @@
 package com.huhutalk.core.agent;
 
 import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
-import com.huhutalk.HuhuTalk;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -17,8 +16,6 @@ import net.minecraft.world.level.block.FallingBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.phys.AABB;
-import net.neoforged.bus.api.SubscribeEvent;
-import net.neoforged.fml.common.EventBusSubscriber;
 import net.neoforged.neoforge.event.level.BlockEvent;
 import net.neoforged.neoforge.event.level.ChunkEvent;
 import net.neoforged.neoforge.event.server.ServerStoppingEvent;
@@ -44,7 +41,6 @@ import java.util.WeakHashMap;
  * 不同维度），不持有全服永久强引用。区块读取全部走 {@code getChunkNow}，绝不触发生成
  * 或加载。</p>
  */
-@EventBusSubscriber(modid = HuhuTalk.MOD_ID)
 public final class AgentProspectGuard {
 
     /** 与既有资源动作相同的触及上限（格），不在本卡放宽。 */
@@ -541,7 +537,6 @@ public final class AgentProspectGuard {
         }
     }
 
-    @SubscribeEvent
     public static void onChunkLoad(ChunkEvent.Load event) {
         if (!(event.getLevel() instanceof ServerLevel level)) {
             return;
@@ -551,14 +546,12 @@ public final class AgentProspectGuard {
         }
     }
 
-    @SubscribeEvent
     public static void onChunkUnload(ChunkEvent.Unload event) {
         if (event.getLevel() instanceof ServerLevel level) {
             LEDGER.forget(level, event.getChunk().getPos().toLong());
         }
     }
 
-    @SubscribeEvent
     public static void onEntityPlace(BlockEvent.EntityPlaceEvent event) {
         if (!(event.getEntity() instanceof Player)) {
             return;
@@ -598,7 +591,6 @@ public final class AgentProspectGuard {
         }
     }
 
-    @SubscribeEvent
     public static void onServerStopping(ServerStoppingEvent event) {
         for (ServerLevel level : event.getServer().getAllLevels()) {
             LEDGER.clear(level);

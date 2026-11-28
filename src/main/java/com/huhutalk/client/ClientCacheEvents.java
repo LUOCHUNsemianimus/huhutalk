@@ -1,5 +1,6 @@
 package com.huhutalk.client;
 
+import com.huhutalk.integration.maid.MaidModPresence;
 import com.huhutalk.integration.maid.client.MaidSelfieClientHooks;
 
 import com.huhutalk.HuhuTalk;
@@ -46,7 +47,9 @@ public class ClientCacheEvents {
         ArchiveAssetClient.onConnectionReset();
         VoiceMessageClient.onConnectionReset();
         VoiceSettingsClient.onConnectionReset();
-        VoiceInput.connectionReset();
+        if (MaidModPresence.isLoaded()) {
+            VoiceInput.connectionReset();
+        }
         PlayerVoiceClient.onConnectionReset();
         MaidCallClientHooks.onConnectionReset();
         MaidSelfieClientHooks.onConnectionReset();
@@ -55,7 +58,9 @@ public class ClientCacheEvents {
         SosBindCache.clear();
         SosTaskCache.clear();
         PhoneChatSourceCache.clear();
-        PhoneAnimation.reset();
+        if (MaidModPresence.isLoaded()) {
+            PhoneAnimation.reset();
+        }
         PhoneOverlay.resetForNewWorld();
         // 重置路径点同步签名 + 同步 JourneyMap 路径点给服务端（可选软依赖，未装时自动跳过）
         WaypointSync.reset();
@@ -105,7 +110,9 @@ public class ClientCacheEvents {
         VoiceMessageClient.tick();
         VoiceSettingsClient.tick();
         PlayerVoiceClient.tick();
-        VoiceInput.tick();
+        if (MaidModPresence.isLoaded()) {
+            VoiceInput.tick();
+        }
         PhoneVoicePlayer.tickActive();
         // 实时语音通话独立于手机页面：即使 overlay 收起/切页也必须继续心跳/播放/麦克风。
         MaidCallClientHooks.tick();
@@ -120,14 +127,18 @@ public class ClientCacheEvents {
         ArchiveAssetClient.onConnectionReset();
         VoiceMessageClient.onConnectionReset();
         VoiceSettingsClient.onConnectionReset();
-        VoiceInput.connectionReset();
+        if (MaidModPresence.isLoaded()) {
+            VoiceInput.connectionReset();
+        }
         PlayerVoiceClient.onConnectionReset();
         MaidCallClientHooks.onConnectionReset();
         MaidSelfieClientHooks.onConnectionReset();
         PhoneVoicePlayer.resetAll();
         MaidLipSyncManager.clearAll();
         PhoneChatSourceCache.clear();
-        PhoneAnimation.reset();
+        if (MaidModPresence.isLoaded()) {
+            PhoneAnimation.reset();
+        }
         PhoneOverlay.resetForNewWorld();
         // 页面实例随世界作废，断句登记表一并清空
         ChatPage.clearPendingSplits();

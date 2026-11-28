@@ -11,6 +11,7 @@ import com.huhutalk.client.MaidStatusCache;
 import com.huhutalk.client.SosBindCache;
 import com.huhutalk.client.settings.HuhuTalkClientSettings;
 import com.huhutalk.common.MaidStatus;
+import com.huhutalk.integration.maid.MaidModPresence;
 import com.huhutalk.network.C2SRequestMaidListPacket;
 import com.huhutalk.network.S2CMaidListPacket;
 import com.huhutalk.phone.PhoneOverlay;
@@ -148,16 +149,23 @@ public class ContactListPage extends PhonePage {
                 refreshRows(); // 行数变了，必须重建（并让行高前缀和失效）
                 return;
             }
-            PhoneOverlay.pushPage(new MaidInfoPage(row.maid().stableId(), row.maid().name()));
+            if (MaidModPresence.isLoaded()) {
+                PhoneOverlay.pushPage(new MaidInfoPage(row.maid().stableId(), row.maid().name()));
+            }
         }
     };
 
     public ContactListPage() {
-        PacketDistributor.sendToServer(new C2SRequestMaidListPacket());
+        if (MaidModPresence.isLoaded()) {
+            PacketDistributor.sendToServer(new C2SRequestMaidListPacket());
+        }
     }
 
     @Override
     public void onOpen() {
+        if (!MaidModPresence.isLoaded()) {
+            return;
+        }
         PacketDistributor.sendToServer(new C2SRequestMaidListPacket());
         // 为未加载头像的女仆触发拍照，保证条目头像能显示（与消息列表页一致）
         for (S2CMaidListPacket.MaidDisplayInfo info : MaidListCache.getList()) {
@@ -166,6 +174,9 @@ public class ContactListPage extends PhonePage {
     }
 
     private static void triggerCaptureIfNeeded(String stableId) {
+        if (!MaidModPresence.isLoaded()) {
+            return;
+        }
         if (MaidAvatarManager.hasAvatar(stableId) || MaidAvatarManager.isCapturing(stableId)) {
             return;
         }
@@ -274,7 +285,7 @@ public class ContactListPage extends PhonePage {
         int avatarX = x + PhoneText.px(10);
         int avatarY = y + (entryH - avatar) / 2;
 
-        ResourceLocation tex = MaidAvatarManager.getOrLoadTexture(info.stableId());
+        ResourceLocation tex = MaidModPresence.isLoaded() ? MaidAvatarManager.getOrLoadTexture(info.stableId()) : null;
         if (tex != null) {
             int[] d = MaidAvatarManager.getTextureSize(info.stableId());
             PhoneImages.draw(g, tex, avatarX, avatarY, avatar, avatar,
@@ -346,6 +357,9 @@ public class ContactListPage extends PhonePage {
 
     /** 将全量女仆列表按分组聚合成行序列；已收起的分组只保留标题行 */
     private List<Row> buildRows() {
+        if (!MaidModPresence.isLoaded()) {
+            return List.of();
+        }
         Map<String, List<S2CMaidListPacket.MaidDisplayInfo>> groups = new LinkedHashMap<>();
         for (String g : HuhuTalkClientSettings.getCustomGroupNames()) {
             groups.computeIfAbsent(g, k -> new ArrayList<>());

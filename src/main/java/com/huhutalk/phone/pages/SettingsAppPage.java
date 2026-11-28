@@ -7,6 +7,7 @@ import com.huhutalk.client.settings.HuhuTalkClientSettings;
 import com.huhutalk.client.theme.ColorScheme;
 import com.huhutalk.common.vision.VisionProvider;
 import com.huhutalk.common.vision.VisionProviders;
+import com.huhutalk.integration.maid.MaidModPresence;
 import com.huhutalk.phone.PhoneOverlay;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphics;
@@ -82,7 +83,11 @@ public class SettingsAppPage extends PhonePage {
             new Section("gui.huhutalk.settings.section.ai", List.of(
                     new Entry("gui.huhutalk.settings.vision_model",
                             SettingsAppPage::visionSummary,
-                            () -> PhoneOverlay.pushPage(new VisionModelSettingsPage())),
+                            () -> {
+                                if (MaidModPresence.isLoaded()) {
+                                    PhoneOverlay.pushPage(new VisionModelSettingsPage());
+                                }
+                            }),
                     new Entry("gui.huhutalk.settings.voice_platform",
                             () -> PhoneText.tr("gui.huhutalk.settings.voice_platform.summary"),
                             () -> PhoneOverlay.pushPage(new VoicePlatformSettingsPage())))),

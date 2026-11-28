@@ -3,6 +3,7 @@ package com.huhutalk.event;
 import com.huhutalk.client.render.PhoneScreenTarget;
 import com.huhutalk.client.render.ProPhoneHandRenderer;
 import com.huhutalk.client.render.SelfieCameraTarget;
+import com.huhutalk.integration.maid.MaidModPresence;
 import com.huhutalk.integration.maid.client.MaidSelfieClientHooks;
 import com.huhutalk.integration.maid.client.MaidVideoFrameHooks;
 import com.huhutalk.client.settings.HuhuTalkClientSettings;
@@ -103,6 +104,9 @@ public class ClientModEvents {
      * 每次在设置里改动都要推一次。
      */
     public static void pushVisionSelection() {
+        if (!MaidModPresence.isLoaded()) {
+            return;
+        }
         String siteId = HuhuTalkClientSettings.getVisionSiteId();
         PacketDistributor.sendToServer(
                 new C2SVisionSelectionPacket(siteId, HuhuTalkClientSettings.getVisionModel(siteId),
@@ -111,12 +115,18 @@ public class ClientModEvents {
 
     /** 把本机的「药水复活」偏好推给服务端（幂等，可重复调用）。 */
     public static void pushPotionRescueSetting() {
+        if (!MaidModPresence.isLoaded()) {
+            return;
+        }
         PacketDistributor.sendToServer(
                 new C2SPotionRescueSettingPacket(HuhuTalkClientSettings.isPotionRescueEnabled()));
     }
 
     /** 把本机的「远程补给触发女仆回复」偏好推给服务端（幂等，可重复调用）。 */
     public static void pushRemoteSupplyReplySetting() {
+        if (!MaidModPresence.isLoaded()) {
+            return;
+        }
         PacketDistributor.sendToServer(
                 new C2SRemoteSupplyReplySettingPacket(HuhuTalkClientSettings.isRemoteSupplyReplyEnabled()));
     }
@@ -273,7 +283,11 @@ public class ClientModEvents {
         // 独立 layer：手机收起时也显示，不放进 PhoneOverlay 的 visible 守卫。
         event.registerAboveAll(
                 ResourceLocation.fromNamespaceAndPath("huhutalk", "voice_call_hud"),
-                (guiGraphics, deltaTracker) -> VoiceCallHud.render(guiGraphics, deltaTracker.getGameTimeDeltaTicks())
+                (guiGraphics, deltaTracker) -> {
+                    if (MaidModPresence.isLoaded()) {
+                        VoiceCallHud.render(guiGraphics, deltaTracker.getGameTimeDeltaTicks());
+                    }
+                }
         );
     }
 

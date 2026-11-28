@@ -11,6 +11,7 @@ import com.huhutalk.client.MaidListCache;
 import com.huhutalk.client.NotificationManager;
 import com.huhutalk.client.theme.ColorScheme;
 import com.huhutalk.common.MaidStatus;
+import com.huhutalk.integration.maid.MaidModPresence;
 import com.huhutalk.network.C2SRequestMaidListPacket;
 import com.huhutalk.network.S2CMaidListPacket;
 import com.huhutalk.phone.PhoneOverlay;
@@ -110,6 +111,9 @@ public class MessageListPage extends PhonePage {
 
         @Override
         protected void onItemClick(int index, String stableId) {
+            if (!MaidModPresence.isLoaded()) {
+                return;
+            }
             // 点击会话条目：清未读 → 直接进入与该女仆的聊天界面。
             // 列表行可保留 ID 占位，但进入聊天/通话链路时缺名用本地化通用名，不能把 UUID 当姓名。
             NotificationManager.clear(stableId);
@@ -123,7 +127,9 @@ public class MessageListPage extends PhonePage {
 
     public MessageListPage() {
         // 进入消息页即向服务端请求最新女仆列表（用于名字映射、检测新增会话）
-        PacketDistributor.sendToServer(new C2SRequestMaidListPacket());
+        if (MaidModPresence.isLoaded()) {
+            PacketDistributor.sendToServer(new C2SRequestMaidListPacket());
+        }
         // 打开时对已加载且未缓存头像的女仆触发拍照（先验证离屏渲染）
         for (String stableId : ChatHistoryStorage.getConversationIds()) {
             triggerCaptureIfNeeded(stableId);
@@ -163,6 +169,9 @@ public class MessageListPage extends PhonePage {
 
     /** 触发未缓存头像的女仆拍照（女仆必须在场且未在拍照中） */
     private static void triggerCaptureIfNeeded(String stableId) {
+        if (!MaidModPresence.isLoaded()) {
+            return;
+        }
         if (MaidAvatarManager.hasAvatar(stableId) || MaidAvatarManager.isCapturing(stableId)) {
             return;
         }
@@ -255,7 +264,7 @@ public class MessageListPage extends PhonePage {
 
         // 头像：使用缓存的头像纹理，否则占位色块
         S2CMaidListPacket.MaidDisplayInfo info = getMaidInfo(stableId);
-        ResourceLocation tex = MaidAvatarManager.getOrLoadTexture(stableId);
+        ResourceLocation tex = MaidModPresence.isLoaded() ? MaidAvatarManager.getOrLoadTexture(stableId) : null;
         if (tex != null) {
             int[] d = MaidAvatarManager.getTextureSize(stableId);
             PhoneImages.draw(g, tex, avatarX, top, avatar, avatar,

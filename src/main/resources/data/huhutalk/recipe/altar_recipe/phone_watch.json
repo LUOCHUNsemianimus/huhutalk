@@ -1,4 +1,10 @@
 {
+  "neoforge:conditions": [
+    {
+      "type": "neoforge:mod_loaded",
+      "modid": "touhou_little_maid"
+    }
+  ],
   "type": "touhou_little_maid:altar_recipe_serializers",
   "category": "misc",
   "entity": "minecraft:item",

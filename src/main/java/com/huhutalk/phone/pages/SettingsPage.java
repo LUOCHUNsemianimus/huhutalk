@@ -11,8 +11,8 @@ import com.huhutalk.api.phone.ui.PhoneWidget;
 import com.huhutalk.client.settings.HuhuTalkClientSettings;
 import com.huhutalk.client.theme.ColorScheme;
 import com.huhutalk.client.theme.ThemeManager;
-import com.huhutalk.network.C2SPotionRescueSettingPacket;
-import com.huhutalk.network.C2SRemoteSupplyReplySettingPacket;
+import com.huhutalk.event.ClientModEvents;
+import com.huhutalk.integration.maid.MaidModPresence;
 import com.huhutalk.network.C2SSOSPacket;
 import com.huhutalk.phone.PhoneOverlay;
 import net.minecraft.client.Minecraft;
@@ -165,10 +165,8 @@ public class SettingsPage extends PhonePage {
      */
     @Override
     public void onOpen() {
-        PacketDistributor.sendToServer(
-                new C2SPotionRescueSettingPacket(HuhuTalkClientSettings.isPotionRescueEnabled()));
-        PacketDistributor.sendToServer(
-                new C2SRemoteSupplyReplySettingPacket(HuhuTalkClientSettings.isRemoteSupplyReplyEnabled()));
+        ClientModEvents.pushPotionRescueSetting();
+        ClientModEvents.pushRemoteSupplyReplySetting();
     }
 
     // ==================== 骨架钩子 ====================
@@ -235,12 +233,12 @@ public class SettingsPage extends PhonePage {
         potionRescueSwitch.on(HuhuTalkClientSettings.isPotionRescueEnabled())
                 .onChange(v -> {
                     HuhuTalkClientSettings.setPotionRescueEnabled(v);
-                    PacketDistributor.sendToServer(new C2SPotionRescueSettingPacket(v));
+                    ClientModEvents.pushPotionRescueSetting();
                 });
         supplyReplySwitch.on(HuhuTalkClientSettings.isRemoteSupplyReplyEnabled())
                 .onChange(v -> {
                     HuhuTalkClientSettings.setRemoteSupplyReplyEnabled(v);
-                    PacketDistributor.sendToServer(new C2SRemoteSupplyReplySettingPacket(v));
+                    ClientModEvents.pushRemoteSupplyReplySetting();
                 });
 
         messageAnimSwitch.on(HuhuTalkClientSettings.isMessageAnimationEnabled())
@@ -490,7 +488,9 @@ public class SettingsPage extends PhonePage {
 
         if (action == GLFW.GLFW_PRESS
                 && hit(sosX(), scrollY(sosY()), sosW(), sosH(), localX, localY)) {
-            PacketDistributor.sendToServer(new C2SSOSPacket());
+            if (MaidModPresence.isLoaded()) {
+                PacketDistributor.sendToServer(new C2SSOSPacket());
+            }
             return true;
         }
         for (Section section : sections) {

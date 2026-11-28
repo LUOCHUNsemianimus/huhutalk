@@ -20,8 +20,6 @@ import com.huhutalk.common.SystemText;
 import com.huhutalk.common.voice.VoiceProtocol;
 import com.huhutalk.core.chat.PhoneMessageQuote;
 import com.huhutalk.init.HuhuTalkSounds;
-import com.huhutalk.integration.maid.client.MaidCallClientPayloadRegistration;
-import com.huhutalk.integration.maid.client.MaidSelfiePayloadRegistration;
 import com.huhutalk.network.S2CVisionSitesPacket;
 import com.huhutalk.network.S2CArchiveHistoryPacket;
 import com.huhutalk.network.S2CArchiveAssetPacket;
@@ -47,13 +45,8 @@ import com.huhutalk.phone.voice.VoiceInput;
 import com.huhutalk.util.MessageSplitter;
 import com.huhutalk.core.archive.ArchiveHistoryProtocol;
 import com.huhutalk.core.archive.ArchiveHistoryResponse;
-import net.neoforged.api.distmarker.Dist;
-import net.neoforged.bus.api.SubscribeEvent;
-import net.neoforged.fml.common.EventBusSubscriber;
-import net.neoforged.neoforge.network.event.RegisterPayloadHandlersEvent;
 import net.neoforged.neoforge.network.handling.IPayloadContext;
 
-@EventBusSubscriber(modid = HuhuTalk.MOD_ID, value = Dist.CLIENT)
 public class ClientPayloadSetup {
     /** 两条固定到达通知的精确编码；只有 info 与之完全相等才按到达通知处理（参数化/普通 info 不受影响）。 */
     private static final String ARRIVED_GUARD = SystemText.of("message.huhutalk.move.arrived_guard");
@@ -62,47 +55,8 @@ public class ClientPayloadSetup {
     private static final String SELFIE_UNAVAILABLE =
             SystemText.of("message.huhutalk.chat.selfie_unavailable");
 
-    @SubscribeEvent
-    public static void onRegisterPayloads(RegisterPayloadHandlersEvent event) {
-        var registrar = event.registrar(HuhuTalk.NETWORK_VERSION);
-        registrar.playToClient(S2CMaidChatResponsePacket.TYPE, S2CMaidChatResponsePacket.STREAM_CODEC, ClientPayloadSetup::handleResponse);
-        registrar.playToClient(S2CMaidChatErrorPacket.TYPE, S2CMaidChatErrorPacket.STREAM_CODEC, ClientPayloadSetup::handleError);
-        registrar.playToClient(S2CMaidChatInfoPacket.TYPE, S2CMaidChatInfoPacket.STREAM_CODEC, ClientPayloadSetup::handleInfo);
-        registrar.playToClient(S2CMaidDeliveredPacket.TYPE, S2CMaidDeliveredPacket.STREAM_CODEC, ClientPayloadSetup::handleDelivered);
-        registrar.playToClient(S2CMaidItemTransferPacket.TYPE, S2CMaidItemTransferPacket.STREAM_CODEC, ClientPayloadSetup::handleItemTransfer);
-        registrar.playToClient(S2CMaidItemClaimResultPacket.TYPE, S2CMaidItemClaimResultPacket.STREAM_CODEC, ClientPayloadSetup::handleItemClaimResult);
-        registrar.playToClient(S2CMaidItemsSendResultPacket.TYPE, S2CMaidItemsSendResultPacket.STREAM_CODEC, ClientPayloadSetup::handleItemsSendResult);
-        registrar.playToClient(S2CMaidListPacket.TYPE, S2CMaidListPacket.STREAM_CODEC, ClientPayloadSetup::handleMaidList);
-        registrar.playToClient(S2CMaidStatusPacket.TYPE, S2CMaidStatusPacket.STREAM_CODEC, ClientPayloadSetup::handleStatus);
-        registrar.playToClient(S2CSosBindPacket.TYPE, S2CSosBindPacket.STREAM_CODEC, ClientPayloadSetup::handleSosBind);
-        registrar.playToClient(S2CSosTaskListPacket.TYPE, S2CSosTaskListPacket.STREAM_CODEC, ClientPayloadSetup::handleSosTaskList);
-        // 服务端 → 客户端：手机聊天来源窗口（驱动「使用手机」附加动画）
-        registrar.playToClient(S2CPhoneChatSourcePacket.TYPE, S2CPhoneChatSourcePacket.STREAM_CODEC, ClientPayloadSetup::handlePhoneChatSource);
-        // 服务端 → 客户端：识图平台列表快照（不含密钥）
-        registrar.playToClient(S2CVisionSitesPacket.TYPE, S2CVisionSitesPacket.STREAM_CODEC, ClientPayloadSetup::handleVisionSites);
-        // 服务端 → 客户端：手机聊天档案的一页只读响应
-        registrar.playToClient(S2CArchiveHistoryPacket.TYPE, S2CArchiveHistoryPacket.STREAM_CODEC,
-                ClientPayloadSetup::handleArchiveHistory);
-        // 服务端 → 客户端：按需读取的单张档案图片（二进制，非 base64 JSON）
-        registrar.playToClient(S2CArchiveAssetPacket.TYPE, S2CArchiveAssetPacket.STREAM_CODEC,
-                ClientPayloadSetup::handleArchiveAsset);
-        // 服务端 → 客户端：语音状态/引用元数据 + 可选音频块
-        registrar.playToClient(S2CVoiceMessagePacket.TYPE, S2CVoiceMessagePacket.STREAM_CODEC,
-                ClientPayloadSetup::handleVoiceMessage);
-        // 服务端 → 客户端：语音设置安全快照/创建 id/预览分块/ACK/固定错误
-        registrar.playToClient(S2CVoiceSettingsPacket.TYPE,
-                S2CVoiceSettingsPacket.STREAM_CODEC,
-                ClientPayloadSetup::handleVoiceSettings);
-        // 服务端 → 客户端：主动投递的已持久化独立语音（READY 元数据，无音频、不自动播放）
-        registrar.playToClient(S2CPhoneVoiceMessagePacket.TYPE,
-                S2CPhoneVoiceMessagePacket.STREAM_CODEC,
-                ClientPayloadSetup::handlePhoneVoiceMessage);
-        MaidCallClientPayloadRegistration.register(registrar);
-        MaidSelfiePayloadRegistration.register(registrar);
-    }
-
     /** 非法投递包只记录固定类别；即使解码成功也再走客户端 READY/ref 校验。 */
-    private static void handlePhoneVoiceMessage(S2CPhoneVoiceMessagePacket packet,
+    public static void handlePhoneVoiceMessage(S2CPhoneVoiceMessagePacket packet,
                                                 IPayloadContext context) {
         context.enqueueWork(() -> {
             try {
@@ -112,7 +66,9 @@ public class ClientPayloadSetup {
                 if (packet.isPlayer()) {
                     // 上传 READY：历史已落盘/加未读后清理对应 pending，并通知录音会话。
                     if (PlayerVoiceClient.onDelivered(response)) {
-                        VoiceInput.onUploadDelivered(response);
+                        if (com.huhutalk.integration.maid.MaidModPresence.isLoaded()) {
+                            VoiceInput.onUploadDelivered(response);
+                        }
                     }
                 }
             } catch (RuntimeException exception) {
@@ -123,7 +79,7 @@ public class ClientPayloadSetup {
     }
 
     /** 非法语音包只记录固定类别，绝不把 raw JSON 或异常正文写进日志。 */
-    private static void handleVoiceMessage(S2CVoiceMessagePacket packet, IPayloadContext context) {
+    public static void handleVoiceMessage(S2CVoiceMessagePacket packet, IPayloadContext context) {
         context.enqueueWork(() -> {
             try {
                 VoiceProtocol.Response response =
@@ -132,7 +88,9 @@ public class ClientPayloadSetup {
                 // 手动生成/读取的 ERROR 也可能属于玩家上传；上传状态机按 request/message/maid 匹配。
                 if (response.status() == VoiceProtocol.Status.ERROR
                         && PlayerVoiceClient.onError(response)) {
-                    VoiceInput.onUploadError(response);
+                    if (com.huhutalk.integration.maid.MaidModPresence.isLoaded()) {
+                        VoiceInput.onUploadError(response);
+                    }
                 }
             } catch (RuntimeException exception) {
                 HuhuTalk.LOGGER.warn("[HuhuTalk] ignored malformed voice response: {}",
@@ -142,7 +100,7 @@ public class ClientPayloadSetup {
     }
 
     /** 语音设置响应：先在客户端主线程校验 nonce/连接代次，再交给设置客户端。 */
-    private static void handleVoiceSettings(S2CVoiceSettingsPacket packet,
+    public static void handleVoiceSettings(S2CVoiceSettingsPacket packet,
                                             IPayloadContext context) {
         context.enqueueWork(() -> {
             try {
@@ -158,7 +116,7 @@ public class ClientPayloadSetup {
     }
 
     /** 图片响应先在客户端主线程过状态机/预算校验，再交给图片控制器解码。 */
-    private static void handleArchiveAsset(S2CArchiveAssetPacket packet, IPayloadContext context) {
+    public static void handleArchiveAsset(S2CArchiveAssetPacket packet, IPayloadContext context) {
         context.enqueueWork(() -> {
             try {
                 com.huhutalk.core.archive.ArchiveAssetResponse response = packet.toResponse();
@@ -176,7 +134,7 @@ public class ClientPayloadSetup {
     }
 
     /** 档案响应先在客户端主线程完成 schema/预算/状态校验，再交给独立控制器。 */
-    private static void handleArchiveHistory(S2CArchiveHistoryPacket packet, IPayloadContext context) {
+    public static void handleArchiveHistory(S2CArchiveHistoryPacket packet, IPayloadContext context) {
         context.enqueueWork(() -> {
             try {
                 ArchiveHistoryResponse response = ArchiveHistoryProtocol.decodeResponse(packet.payloadJson());
@@ -188,12 +146,12 @@ public class ClientPayloadSetup {
     }
 
     /** 识图平台列表快照：只写客户端缓存，由「识图模型」页自己取用。 */
-    private static void handleVisionSites(S2CVisionSitesPacket packet, IPayloadContext context) {
+    public static void handleVisionSites(S2CVisionSitesPacket packet, IPayloadContext context) {
         context.enqueueWork(() -> VisionSiteCache.set(packet.sites(), packet.canEdit()));
     }
 
     /** 手机来源窗口同步：只有窗口内的女仆才播放手机动画。 */
-    private static void handlePhoneChatSource(S2CPhoneChatSourcePacket packet, IPayloadContext context) {
+    public static void handlePhoneChatSource(S2CPhoneChatSourcePacket packet, IPayloadContext context) {
         context.enqueueWork(() -> {
             // 诊断：与 PhoneAnimation 的"窗口状态"日志对时间，可判断动画重播是否由服务端开/关窗引起
             HuhuTalk.LOGGER.info("[HuhuTalk] 收到窗口包: stableId={} active={}",
@@ -202,7 +160,7 @@ public class ClientPayloadSetup {
         });
     }
 
-    private static void handleResponse(S2CMaidChatResponsePacket packet, IPayloadContext context) {
+    public static void handleResponse(S2CMaidChatResponsePacket packet, IPayloadContext context) {
         // AI 回复原文原样投递：绝不经过 SystemText，即使正文看起来像系统文案编码
         context.enqueueWork(() -> deliverResponse(packet.stableId(), packet.responseText(), packet.emote(),
                 packet.quote()));
@@ -243,7 +201,7 @@ public class ClientPayloadSetup {
         }
     }
 
-    private static void handleError(S2CMaidChatErrorPacket packet, IPayloadContext context) {
+    public static void handleError(S2CMaidChatErrorPacket packet, IPayloadContext context) {
         context.enqueueWork(() -> {
             // 系统字段用可翻译表示：PhoneText.system 解析 => 当前语言；再加已翻译的「错误」前缀。
             // 只算一次，历史落盘与页面通知共用同一行，避免重复翻译/前缀不一致。
@@ -259,7 +217,7 @@ public class ClientPayloadSetup {
         });
     }
 
-    private static void handleInfo(S2CMaidChatInfoPacket packet, IPayloadContext context) {
+    public static void handleInfo(S2CMaidChatInfoPacket packet, IPayloadContext context) {
         context.enqueueWork(() -> {
             IPhonePage current = PhoneOverlay.getCurrentPage();
             ChatPage chatPage = (current instanceof ChatPage cp && cp.getStableId().equals(packet.stableId())) ? cp : null;
@@ -296,7 +254,7 @@ public class ClientPayloadSetup {
         });
     }
 
-    private static void handleDelivered(S2CMaidDeliveredPacket packet, IPayloadContext context) {
+    public static void handleDelivered(S2CMaidDeliveredPacket packet, IPayloadContext context) {
         context.enqueueWork(() -> {
             // 离线消息已送达女仆 → 清除该女仆所有未送达"!"标记（不等女仆回复）
             ChatHistoryStorage.clearPending(packet.stableId());
@@ -308,7 +266,7 @@ public class ClientPayloadSetup {
     }
 
     /** 收到女仆发来的一批文件（M→P）：落盘 + 若正打开该聊天则实时显示物品气泡。 */
-    private static void handleItemTransfer(S2CMaidItemTransferPacket packet, IPayloadContext context) {
+    public static void handleItemTransfer(S2CMaidItemTransferPacket packet, IPayloadContext context) {
         context.enqueueWork(() -> {
             ChatHistoryStorage.appendItemTransfer(packet.stableId(), packet.toPayload());
             IPhonePage current = PhoneOverlay.getCurrentPage();
@@ -324,7 +282,7 @@ public class ClientPayloadSetup {
     }
 
     /** 领取结果回包：更新该物品气泡的待领取数（0 = 已接收）。 */
-    private static void handleItemClaimResult(S2CMaidItemClaimResultPacket packet, IPayloadContext context) {
+    public static void handleItemClaimResult(S2CMaidItemClaimResultPacket packet, IPayloadContext context) {
         context.enqueueWork(() -> {
             ChatHistoryStorage.updateItemTransfer(packet.stableId(), packet.transferId(), packet.pending());
             IPhonePage current = PhoneOverlay.getCurrentPage();
@@ -335,7 +293,7 @@ public class ClientPayloadSetup {
     }
 
     /** P→M "文字+物品"发送结果：ok=整条已发(补文字气泡+清队列)，否则保留队列并提示。 */
-    private static void handleItemsSendResult(S2CMaidItemsSendResultPacket packet, IPayloadContext context) {
+    public static void handleItemsSendResult(S2CMaidItemsSendResultPacket packet, IPayloadContext context) {
         context.enqueueWork(() -> {
             String text = packet.text() == null ? "" : packet.text();
             IPhonePage current = PhoneOverlay.getCurrentPage();
@@ -373,25 +331,25 @@ public class ClientPayloadSetup {
         });
     }
 
-    private static void handleMaidList(S2CMaidListPacket packet, IPayloadContext context) {
+    public static void handleMaidList(S2CMaidListPacket packet, IPayloadContext context) {
         context.enqueueWork(() -> {
             MaidListCache.setList(packet.maids());
         });
     }
 
-    private static void handleStatus(S2CMaidStatusPacket packet, IPayloadContext context) {
+    public static void handleStatus(S2CMaidStatusPacket packet, IPayloadContext context) {
         context.enqueueWork(() -> {
             MaidStatusCache.set(packet.stableId(), packet.statusText());
         });
     }
 
-    private static void handleSosBind(S2CSosBindPacket packet, IPayloadContext context) {
+    public static void handleSosBind(S2CSosBindPacket packet, IPayloadContext context) {
         context.enqueueWork(() -> {
             SosBindCache.set(packet.bindings());
         });
     }
 
-    private static void handleSosTaskList(S2CSosTaskListPacket packet, IPayloadContext context) {
+    public static void handleSosTaskList(S2CSosTaskListPacket packet, IPayloadContext context) {
         context.enqueueWork(() -> {
             SosTaskCache.set(packet.taskUids());
         });

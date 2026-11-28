@@ -1,6 +1,7 @@
 package com.huhutalk.integration.maid.client;
 
 import com.huhutalk.client.MaidSelfieClient;
+import com.huhutalk.integration.maid.MaidModPresence;
 import net.minecraft.client.DeltaTracker;
 
 public final class MaidSelfieClientHooks {
@@ -8,11 +9,15 @@ public final class MaidSelfieClientHooks {
     }
 
     public static void onRenderFramePre(DeltaTracker deltaTracker) {
-        MaidSelfieClient.onRenderFramePre(deltaTracker);
+        if (MaidModPresence.isLoaded()) {
+            MaidSelfieClient.onRenderFramePre(deltaTracker);
+        }
     }
 
     public static void onConnectionReset() {
-        MaidSelfieClient.onConnectionReset();
+        if (MaidModPresence.isLoaded()) {
+            MaidSelfieClient.onConnectionReset();
+        }
     }
 
     public static void onServerUnavailable(String stableId) {

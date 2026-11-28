@@ -3,6 +3,8 @@ package com.huhutalk.integration.maid.client;
 import com.huhutalk.client.MaidSelfieClient;
 import com.huhutalk.network.S2CMaidFramedSelfiePacket;
 import com.huhutalk.network.S2CMaidSelfiePacket;
+import net.neoforged.api.distmarker.Dist;
+import net.neoforged.fml.loading.FMLEnvironment;
 import net.neoforged.neoforge.network.handling.IPayloadContext;
 import net.neoforged.neoforge.network.registration.PayloadRegistrar;
 
@@ -14,11 +16,15 @@ public final class MaidSelfiePayloadRegistration {
         // 服务端 → 客户端：一次有界女仆自拍请求（只含身份，不含图片）
         registrar.playToClient(S2CMaidSelfiePacket.TYPE,
                 S2CMaidSelfiePacket.STREAM_CODEC,
-                MaidSelfiePayloadRegistration::handleMaidSelfie);
+                (packet, context) -> {
+                    if (FMLEnvironment.dist == Dist.CLIENT) handleMaidSelfie(packet, context);
+                });
         // 服务端发送前用 NetworkRegistry.hasChannel 决定是否允许取景选项通道。
         registrar.optional().playToClient(S2CMaidFramedSelfiePacket.TYPE,
                 S2CMaidFramedSelfiePacket.STREAM_CODEC,
-                MaidSelfiePayloadRegistration::handleMaidFramedSelfie);
+                (packet, context) -> {
+                    if (FMLEnvironment.dist == Dist.CLIENT) handleMaidFramedSelfie(packet, context);
+                });
     }
 
     /** 女仆自拍请求：主线程登记；未通过当前世界/实体校验的在客户端明确失败。 */
