@@ -63,7 +63,8 @@ public final class NoMaidPlayerChatAcceptanceDriver {
 
     @SubscribeEvent(priority = EventPriority.HIGHEST)
     public static void tick(ClientTickEvent.Post event) {
-        if (System.getProperty("huhutalk.playerChatSmokeRole") == null || finished) return;
+        if ((!"no-maid-player-chat".equals(System.getProperty("huhutalk.playerChatSmokeProfile"))
+                && !offlineProfile()) || System.getProperty("huhutalk.playerChatSmokeRole") == null || finished) return;
         Minecraft mc = Minecraft.getInstance();
         if (started == 0) started = System.nanoTime();
         try {
