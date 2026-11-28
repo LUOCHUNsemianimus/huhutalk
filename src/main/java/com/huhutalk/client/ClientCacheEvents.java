@@ -53,6 +53,7 @@ public class ClientCacheEvents {
         if (MaidModPresence.isLoaded()) {
             VoiceInput.connectionReset();
         }
+        com.huhutalk.client.voice.PlayerCallClient.onConnectionReset();
         PlayerVoiceClient.onConnectionReset();
         com.huhutalk.client.voice.PlayerVoiceMessageClient.onConnectionReset();
         MaidCallClientHooks.onConnectionReset();
@@ -114,6 +115,7 @@ public class ClientCacheEvents {
         // 语音生成/读取超时与 active 播放器的离页/收机释放。
         VoiceMessageClient.tick();
         VoiceSettingsClient.tick();
+        com.huhutalk.client.voice.PlayerCallClient.tick();
         PlayerVoiceClient.tick();
         com.huhutalk.client.voice.PlayerVoiceMessageClient.tick();
         if (MaidModPresence.isLoaded()) {
@@ -139,6 +141,7 @@ public class ClientCacheEvents {
         if (MaidModPresence.isLoaded()) {
             VoiceInput.connectionReset();
         }
+        com.huhutalk.client.voice.PlayerCallClient.onConnectionReset();
         PlayerVoiceClient.onConnectionReset();
         com.huhutalk.client.voice.PlayerVoiceMessageClient.onConnectionReset();
         MaidCallClientHooks.onConnectionReset();

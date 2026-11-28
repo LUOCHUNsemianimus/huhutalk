@@ -34,7 +34,7 @@ public class PlayerCallSessionsTest {
         assertTrue(sessions.permitsMedia(s.callId(), a, b, Kind.VOICE));
         assertTrue(sessions.permitsMedia(s.callId(), b, a, Kind.VIDEO));
         assertFalse(sessions.permitsMedia(s.callId(), a, c, Kind.VIDEO));
-        assertEquals(WRONG_PHASE, sessions.cancel(a, s.callId()).code());
+        assertEquals(FORBIDDEN, sessions.cancel(b, s.callId()).code());
         PlayerCallState ended = sessions.hangup(a, s.callId()).state();
         assertEquals(EndReason.HUNG_UP, ended.endReason()); assertTrue(ended.newerThan(connected));
         assertFalse(sessions.permitsMedia(s.callId(), a, b, Kind.VOICE));
@@ -64,6 +64,15 @@ public class PlayerCallSessionsTest {
         online.add(b); sessions.invite(a, b, Kind.VIDEO);
         assertEquals(EndReason.SERVER_STOPPED, sessions.stop().get(0).endReason());
         assertEquals(INVALID, sessions.invite(a, b, Kind.VOICE).code());
+    }
+    @Test public void callerCancelAfterAcceptEndsRace() {
+        PlayerCallState ringing = sessions.invite(a, b, Kind.VOICE).state();
+        PlayerCallState connected = sessions.accept(b, ringing.callId()).state();
+        PlayerCallState ended = sessions.cancel(a, ringing.callId()).state();
+        assertEquals(EndReason.CANCELED, ended.endReason());
+        assertTrue(ended.newerThan(connected));
+        assertFalse(sessions.hasCall(a));
+        assertFalse(sessions.hasCall(b));
     }
     @Test public void independentServersAndStaleSnapshots() {
         PlayerCallSessions other = new PlayerCallSessions(online::contains, now::get, 10);

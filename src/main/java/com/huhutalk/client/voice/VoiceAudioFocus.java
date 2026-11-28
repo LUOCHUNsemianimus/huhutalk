@@ -10,17 +10,22 @@ package com.huhutalk.client.voice;
 public final class VoiceAudioFocus {
 
     private static volatile boolean callActive;
+    private static volatile boolean playerCallActive;
 
     private VoiceAudioFocus() {
     }
 
     public static boolean isCallActive() {
-        return callActive;
+        return callActive || playerCallActive;
     }
 
     static void acquire() {
         callActive = true;
     }
+
+    static void acquirePlayer() { playerCallActive = true; }
+
+    static void releasePlayer() { playerCallActive = false; }
 
     static void release() {
         callActive = false;

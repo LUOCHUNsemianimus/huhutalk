@@ -65,7 +65,8 @@ public final class PlayerCallSessions {
         if (!s.contains(actor)) return new Result(Code.FORBIDDEN, null);
         if (accept && s.phase() == Phase.CONNECTED && s.recipient().equals(actor)) return new Result(Code.OK, s);
         if ((accept || reason == EndReason.REJECTED) && !s.recipient().equals(actor)) return new Result(Code.FORBIDDEN, null);
-        if ((accept || reason == EndReason.REJECTED || reason == EndReason.CANCELED) && s.phase() != Phase.RINGING
+        if (reason == EndReason.CANCELED && s.phase() == Phase.CONNECTED && !s.caller().equals(actor)) return new Result(Code.FORBIDDEN, null);
+        if ((accept || reason == EndReason.REJECTED) && s.phase() != Phase.RINGING
                 || reason == EndReason.HUNG_UP && s.phase() != Phase.CONNECTED) return new Result(Code.WRONG_PHASE, null);
         if (accept) {
             PlayerCallState next = snapshot(s, Phase.CONNECTED, null);
