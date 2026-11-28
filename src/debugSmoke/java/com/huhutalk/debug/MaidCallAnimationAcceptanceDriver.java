@@ -950,6 +950,7 @@ public final class MaidCallAnimationAcceptanceDriver {
         }
         stabilizeCamera(mc, clientMaid);
         videoFramingProbe = captureVideoFraming(mc, page, feedsReady);
+        videoFramingProbe.put("contactPortrait", com.huhutalk.client.MaidAvatarManager.hasAvatar(stableId));
         SCENE.put("videoFramingProbe", videoFramingProbe);
         SCENE.put("videoFramingCameraState", cameraState(mc, clientMaid));
         recordTransition("videoPageFraming");
@@ -4957,6 +4958,7 @@ public final class MaidCallAnimationAcceptanceDriver {
                 && Boolean.TRUE.equals(videoFramingProbe.get("realisticLayout"))
                 && Boolean.TRUE.equals(videoFramingProbe.get("showsPlayerVideo"))
                 && Boolean.TRUE.equals(videoFramingProbe.get("realisticVideoSetting"))
+                && Boolean.TRUE.equals(videoFramingProbe.get("contactPortrait"))
                 && feeds != null
                 && Boolean.TRUE.equals(feeds.get("maidReady"))
                 && Boolean.TRUE.equals(feeds.get("playerReady"))
@@ -4974,6 +4976,7 @@ public final class MaidCallAnimationAcceptanceDriver {
                 ? null : videoFramingProbe.get("realisticLayout"));
         scenario.put("showsPlayerVideo", videoFramingProbe == null
                 ? null : videoFramingProbe.get("showsPlayerVideo"));
+        scenario.put("contactPortrait", videoFramingProbe != null && Boolean.TRUE.equals(videoFramingProbe.get("contactPortrait")));
         scenario.put("mainPicture", videoFramingProbe == null
                 ? null : videoFramingProbe.get("mainPicture"));
         scenario.put("playerSmallWindow", videoFramingProbe == null

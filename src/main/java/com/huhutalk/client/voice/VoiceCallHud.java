@@ -3,7 +3,6 @@ package com.huhutalk.client.voice;
 import com.huhutalk.api.phone.ui.PhoneImages;
 import com.huhutalk.api.phone.ui.PhoneShapes;
 import com.huhutalk.api.phone.ui.PhoneText;
-import com.huhutalk.client.MaidAvatarManager;
 import com.huhutalk.client.render.PhoneStatusBanner;
 import com.huhutalk.client.settings.HuhuTalkClientSettings;
 import com.huhutalk.client.theme.ThemeManager;
@@ -29,6 +28,7 @@ public final class VoiceCallHud {
         return s != null && s.phase() != PlayerCallState.Phase.ENDED ? s : null;
     }
     private static boolean maid() { return MaidModPresence.isLoaded() && VoiceCallClient.snapshot().active(); }
+    public static String activeMaidId() { return maid() ? VoiceCallClient.maidId() : null; }
     public static boolean hasCall() {
         boolean active = player() != null || PlayerCallClient.pending() != null
                 && PlayerCallClient.pending().operation() == com.huhutalk.network.C2SPlayerCallPacket.Operation.DIAL || maid();
@@ -60,10 +60,7 @@ public final class VoiceCallHud {
             name = info == null ? peer.toString() : info.getProfile().getName();
         } else {
             var snap = VoiceCallClient.snapshot(); name = snap.displayName();
-            var texture = MaidAvatarManager.getOrLoadTexture(snap.maidId());
-            int[] size = texture == null ? null : MaidAvatarManager.getTextureSize(snap.maidId());
-            if (texture != null && size != null) PhoneImages.draw(g, texture, ax, ay, avatar, avatar, size[0], size[1]);
-            else g.fill(ax, ay, ax + avatar, ay + avatar, 0xFFB0BEC5);
+            PhoneStatusBanner.drawMaidAvatar(g, snap.maidId(), name, ax, ay, avatar, colors);
         }
         int button = PhoneText.px(20), gap = PhoneText.px(3), right = x + w - inset;
         int bx = right - button, by = y + (h - button) / 2;

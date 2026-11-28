@@ -1,9 +1,7 @@
 package com.huhutalk.client.render;
 
 import com.huhutalk.api.phone.ui.PhoneImages;
-import com.huhutalk.client.MaidAvatarManager;
 import com.huhutalk.client.voice.VoiceCallHud;
-import com.huhutalk.integration.maid.MaidModPresence;
 import java.util.UUID;
 import com.huhutalk.api.phone.ui.PhoneText;
 import com.huhutalk.client.MaidListCache;
@@ -71,6 +69,13 @@ public final class PhoneMessageNotificationHud {
         } else if (!PhoneOverlay.isVisible()) {
             lastFrame = 0;
         }
+        if (mc.player != null && mc.level != null && !mc.options.hideGui && PhoneOverlay.isVisible()) {
+            String maid = VoiceCallHud.activeMaidId();
+            if (maid == null && current != null && current.type() == NotificationManager.ContactType.MAID) {
+                maid = current.contactId();
+            }
+            PhoneStatusBanner.prepareMaidAvatar(maid);
+        }
     }
 
     public static boolean hasActiveAnimation() {
@@ -106,14 +111,7 @@ public final class PhoneMessageNotificationHud {
         if (current.type() == NotificationManager.ContactType.PLAYER) {
             PhoneImages.drawPlayerHead(g, UUID.fromString(current.contactId()), avatarX, avatarY, avatar);
         } else {
-            var texture = MaidModPresence.isLoaded() ? MaidAvatarManager.getOrLoadTexture(current.contactId()) : null;
-            if (texture != null) {
-                int[] size = MaidAvatarManager.getTextureSize(current.contactId());
-                PhoneImages.draw(g, texture, avatarX, avatarY, avatar, avatar,
-                        size != null ? size[0] : avatar, size != null ? size[1] : avatar);
-            } else {
-                g.fill(avatarX, avatarY, avatarX + avatar, avatarY + avatar, 0xFFB0BEC5);
-            }
+            PhoneStatusBanner.drawMaidAvatar(g, current.contactId(), currentName, avatarX, avatarY, avatar, colors);
         }
         float scale = PhoneText.scale(0.75f);
         int lineH = Math.max(1, PhoneText.height(mc.font, scale));

@@ -4,6 +4,7 @@ import com.google.gson.GsonBuilder;
 import com.huhutalk.api.phone.ui.PhonePage;
 import com.huhutalk.client.voice.PlayerCallClient;
 import com.huhutalk.client.voice.PlayerIncomingCallUi;
+import com.huhutalk.client.voice.VoiceCallHud;
 import com.huhutalk.common.voice.PlayerCallState;
 import com.huhutalk.phone.PhoneOverlay;
 import com.huhutalk.phone.pages.VoiceCallPage;
@@ -86,7 +87,7 @@ public final class NoMaidPlayerCallAcceptanceDriver {
             SimpleSoundInstance sound = (SimpleSoundInstance) field.get(null);
             if (sound == null || !mc.getSoundManager().isActive(sound)) return;
             if (!PhoneOverlay.isVisible()) { PhoneOverlay.toggle(); return; }
-            if (!ready()) return;
+            if (!ready() || !bannerReady(s.callId())) return;
             Path output = Path.of(System.getProperty("huhutalk.playerChatSmokeOutput"));
             Files.createDirectories(output);
             try (var image = Screenshot.takeScreenshot(mc.getMainRenderTarget())) {
@@ -112,7 +113,7 @@ public final class NoMaidPlayerCallAcceptanceDriver {
         } else if (phase == 3 && matches(s, PlayerCallState.Kind.VIDEO, PlayerCallState.Phase.RINGING)
                 && mc.screen == null) {
             if (!PhoneOverlay.isVisible()) { PhoneOverlay.toggle(); return; }
-            if (!ready()) return;
+            if (!ready() || !bannerReady(s.callId())) return;
             videoId = s.callId(); click(PhoneOverlay.getPhoneWidth() - com.huhutalk.api.phone.ui.PhoneText.px(20), com.huhutalk.api.phone.ui.PhoneText.px(22)); next("banner rejected video " + videoId);
         } else if (phase == 4 && ended(s, videoId, PlayerCallState.EndReason.REJECTED)
                 && mc.screen == null) {
@@ -124,6 +125,13 @@ public final class NoMaidPlayerCallAcceptanceDriver {
     }
     private static boolean ended(PlayerCallState s, UUID id, PlayerCallState.EndReason reason) {
         return s != null && s.callId().equals(id) && s.phase() == PlayerCallState.Phase.ENDED && s.endReason() == reason;
+    }
+    private static boolean bannerReady(UUID callId) throws Exception {
+        Field identity = VoiceCallHud.class.getDeclaredField("identity");
+        Field started = VoiceCallHud.class.getDeclaredField("started");
+        identity.setAccessible(true);
+        started.setAccessible(true);
+        return callId.equals(identity.get(null)) && System.nanoTime() - started.getLong(null) >= 250_000_000L;
     }
     private static boolean ready() throws Exception {
         for (String name : List.of("transTween", "launchActive", "containerAnim")) {
