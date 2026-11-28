@@ -119,6 +119,27 @@ public final class PlayerTextMessageStore {
         return List.copyOf(result);
     }
 
+    /** Find only voice metadata recorded in this authenticated conversation. */
+    public PlayerVoiceMessage voiceMessage(UUID operator, UUID peer, UUID messageId) throws IOException {
+        Objects.requireNonNull(messageId, "messageId");
+        for (Entry entry : load(key(operator, peer))) {
+            if (entry.voice != null && entry.voice.messageId().equals(messageId)) return entry.voice;
+        }
+        throw new NoSuchFileException("Voice message not found in conversation");
+    }
+
+    /** Locate a previously persisted upload for an idempotent commit retry. */
+    public PlayerVoiceMessage voiceByRequest(UUID operator, UUID peer, UUID requestId) throws IOException {
+        Objects.requireNonNull(requestId, "requestId");
+        for (Entry entry : load(key(operator, peer))) {
+            if (entry.requestId.equals(requestId) && entry.sender().equals(operator)) {
+                if (entry.voice == null) throw new IllegalStateException("Request ID belongs to text");
+                return entry.voice;
+            }
+        }
+        throw new NoSuchFileException("Voice request not found in conversation");
+    }
+
     public byte[] readVoice(UUID operator, UUID peer, UUID messageId) throws IOException {
         Objects.requireNonNull(messageId, "messageId");
         PlayerConversationKey conversation = key(operator, peer);
