@@ -4,6 +4,7 @@ import com.huhutalk.client.render.PhoneMessageNotificationHud;
 import com.huhutalk.client.render.PhoneScreenTarget;
 import com.huhutalk.client.render.ProPhoneHandRenderer;
 import com.huhutalk.client.render.SelfieCameraTarget;
+import com.huhutalk.client.render.PlayerCallVideoCapture;
 import com.huhutalk.integration.maid.MaidModPresence;
 import com.huhutalk.integration.maid.client.MaidSelfieClientHooks;
 import com.huhutalk.integration.maid.client.MaidVideoFrameHooks;
@@ -186,6 +187,7 @@ public class ClientModEvents {
     @SubscribeEvent
     public static void onClientTick(ClientTickEvent.Post event) {
         Minecraft mc = Minecraft.getInstance();
+        PlayerCallVideoCapture.tick();
         PhoneMessageNotificationHud.tick();
         if (mc.player == null) return;
 
@@ -332,6 +334,7 @@ public class ClientModEvents {
         // 先兑现拍照抓图：抓到的必须是「不含手机 UI」的干净世界；
         // 再补画本帧 Iris 世界 pass 中暂存的手机屏幕（机身/手仍已由 Iris 世界 pass 绘制）。
         PhoneOverlay.consumeWorldCapture();
+        PlayerCallVideoCapture.capture();
         PhoneScreenTarget.renderAfterLevel();
     }
 }

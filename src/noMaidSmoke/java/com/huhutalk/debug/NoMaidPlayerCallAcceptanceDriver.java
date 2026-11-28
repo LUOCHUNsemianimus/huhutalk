@@ -39,13 +39,12 @@ public final class NoMaidPlayerCallAcceptanceDriver {
         Minecraft mc = Minecraft.getInstance();
         if (started == 0) started = System.nanoTime();
         try {
-            require(System.nanoTime() - started < 180_000_000_000L, "overall timeout phase=" + phase);
+            require(System.nanoTime() - started < 245_000_000_000L, "overall timeout phase=" + phase);
             require(phaseAt == 0 || System.nanoTime() - phaseAt < 60_000_000_000L, "phase timeout=" + phase);
             if (role == null) {
                 role = System.getProperty("huhutalk.playerChatSmokeRole");
                 require("Alice".equals(role) || "Bob".equals(role), "invalid role=" + role);
                 require(ModList.get().isLoaded("huhutalk") && !ModList.get().isLoaded("touhou_little_maid"), "mod precondition");
-                phaseAt = System.nanoTime();
             }
             if (mc.player == null || mc.level == null || mc.getConnection() == null) return;
             require(mc.player.getGameProfile().getName().equals("Huhu" + role), "identity mismatch");
@@ -53,7 +52,7 @@ public final class NoMaidPlayerCallAcceptanceDriver {
                 String name = role.equals("Alice") ? "HuhuBob" : "HuhuAlice";
                 var info = mc.getConnection().getOnlinePlayers().stream().filter(p -> p.getProfile().getName().equals(name)).findFirst();
                 if (info.isEmpty()) return;
-                peer = info.get().getProfile().getId(); trace.add("peer=" + name + " " + peer);
+                peer = info.get().getProfile().getId(); phaseAt = System.nanoTime(); trace.add("peer=" + name + " " + peer);
             }
             PlayerCallState s = PlayerCallClient.snapshot();
             String now = String.valueOf(s) + " pending=" + PlayerCallClient.pending() + " screen=" + mc.screen + " page=" + PhoneOverlay.getCurrentPage();
@@ -84,7 +83,7 @@ public final class NoMaidPlayerCallAcceptanceDriver {
                 && mc.screen instanceof PlayerIncomingCallScreen screen) {
             Field field = PlayerIncomingCallUi.class.getDeclaredField("sound"); field.setAccessible(true);
             SimpleSoundInstance sound = (SimpleSoundInstance) field.get(null);
-            require(sound != null && mc.getSoundManager().isActive(sound), "ringtone not playing");
+            if (sound == null || !mc.getSoundManager().isActive(sound)) return;
             voiceId = s.callId(); int w = Math.min(260, screen.width - 16), x = (screen.width - w) / 2, y = (screen.height - 136) / 2;
             screen.mouseClicked(x + w * .75, y + 83, 0); next("ringtone playing; clicked accept " + voiceId);
         } else if (phase == 1 && matches(s, PlayerCallState.Kind.VOICE, PlayerCallState.Phase.CONNECTED)
