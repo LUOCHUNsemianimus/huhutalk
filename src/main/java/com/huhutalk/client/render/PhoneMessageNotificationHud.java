@@ -18,6 +18,7 @@ import net.minecraft.client.gui.GuiGraphics;
 public final class PhoneMessageNotificationHud {
     private static NotificationManager.NewNotification current;
     private static AnimTween transition;
+    private static String currentName;
     private static long shownAt;
     private static boolean leaving;
     private static boolean registered;
@@ -37,6 +38,7 @@ public final class PhoneMessageNotificationHud {
         if (mc.player == null || mc.level == null || mc.options.hideGui || HuhuTalkClientSettings.isDndEnabled()
                 || isOpen(notification)) return;
         current = notification;
+        currentName = sourceName(notification, mc);
         shownAt = System.nanoTime();
         leaving = false;
         transition = new AnimTween();
@@ -53,14 +55,13 @@ public final class PhoneMessageNotificationHud {
 
     public static void reset() {
         current = null;
+        currentName = null;
         transition = null;
         leaving = false;
     }
 
     public static void tick() {
         Minecraft mc = Minecraft.getInstance();
-        var peer = PlayerConversationClient.activePeer();
-        if (peer != null) NotificationManager.clearPlayerUnread(peer);
         if (mc.player == null || mc.level == null || mc.options.hideGui || HuhuTalkClientSettings.isDndEnabled()) {
             reset();
         } else if (current != null && isOpen(current)) {
@@ -97,18 +98,24 @@ public final class PhoneMessageNotificationHud {
         PhoneShapes.fillRoundedRect(g, x, y, width, height, PhoneText.px(6), background);
         float scale = PhoneText.scale(0.75f);
         int inset = PhoneText.px(6), lineH = Math.max(1, PhoneText.height(mc.font, scale));
-        PhoneText.draw(g, mc.font, PhoneText.truncate(mc.font, sourceName(), width - inset * 2, scale), x + inset, y + PhoneText.px(4), foreground, scale);
+        PhoneText.draw(g, mc.font, PhoneText.truncate(mc.font, currentName, width - inset * 2, scale), x + inset, y + PhoneText.px(4), foreground, scale);
         PhoneText.draw(g, mc.font, PhoneText.truncate(mc.font, PhoneText.tr("gui.huhutalk.notification.new_message"), width - inset * 2, scale), x + inset, y + PhoneText.px(5) + lineH, foreground, scale);
     }
 
-    private static String sourceName() {
-        if (current.type() == NotificationManager.ContactType.MAID) {
+    private static String sourceName(NotificationManager.NewNotification notification, Minecraft mc) {
+        if (notification.type() == NotificationManager.ContactType.MAID) {
             for (var maid : MaidListCache.getList()) {
-                if (current.contactId().equals(maid.stableId()) && maid.name() != null && !maid.name().isBlank()) return maid.name();
+                if (notification.contactId().equals(maid.stableId()) && maid.name() != null && !maid.name().isBlank()) return maid.name();
             }
         } else {
             for (var player : PlayerConversationClient.conversations()) {
-                if (player.peer().toString().equals(current.contactId()) && player.name() != null && !player.name().isBlank()) return player.name();
+                if (player.peer().toString().equals(notification.contactId()) && player.name() != null && !player.name().isBlank()) return player.name();
+            }
+            if (mc.getConnection() != null) {
+                for (var player : mc.getConnection().getOnlinePlayers()) {
+                    if (player.getProfile().getId().toString().equals(notification.contactId())
+                            && !player.getProfile().getName().isBlank()) return player.getProfile().getName();
+                }
             }
         }
         return PhoneText.tr("gui.huhutalk.call.unknown_name");

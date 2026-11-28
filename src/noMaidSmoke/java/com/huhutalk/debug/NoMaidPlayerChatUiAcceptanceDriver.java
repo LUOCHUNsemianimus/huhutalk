@@ -4,6 +4,10 @@ import com.google.gson.GsonBuilder;
 import com.huhutalk.api.phone.ui.PhonePage;
 import com.huhutalk.api.phone.ui.PhoneText;
 import com.huhutalk.event.ClientModEvents;
+import com.huhutalk.client.NotificationManager;
+import com.huhutalk.client.render.PhoneMessageNotificationHud;
+import com.huhutalk.client.settings.HuhuTalkClientSettings;
+import com.huhutalk.phone.anim.AnimTween;
 import com.huhutalk.client.chat.PlayerConversationClient;
 import com.huhutalk.common.contact.PlayerContactProtocol.Entry;
 import com.huhutalk.phone.PhoneOverlay;
@@ -27,21 +31,38 @@ import org.lwjgl.glfw.GLFW;
 @EventBusSubscriber(modid = "huhutalk", value = Dist.CLIENT)
 public final class NoMaidPlayerChatUiAcceptanceDriver {
     private static final String PROFILE = "no-maid-player-ui";
+    private static final String NOTIFICATION_PROFILE = "no-maid-player-notification";
     private static final String ALICE = "你好 Bob，测试私聊。", BOB = "Bob 回复：收到！";
     private static final List<String> trace = new ArrayList<>();
     private static long started, frames, frameAt;
     private static int phase;
-    private static boolean finished, contactOk, chatOk, peerOk, bobSent;
+    private static boolean finished, contactOk, chatOk, peerOk, bobSent, notificationOk;
+    private static boolean entered, held, exited, disappeared;
     private static String role;
     private static String pickerState = "";
     private static UUID self, peer;
 
     private NoMaidPlayerChatUiAcceptanceDriver() {}
     @SubscribeEvent public static void frame(RenderFrameEvent.Post event) {
-        if (PROFILE.equals(System.getProperty("huhutalk.playerChatSmokeProfile")) && !finished) frames++;
+        if (!enabled() || finished) return;
+        frames++;
+        if (!notificationProfile() || !"Bob".equals(role) || peer == null) return;
+        try {
+            Object current = staticField(PhoneMessageNotificationHud.class, "current");
+            if (current instanceof NotificationManager.NewNotification n && n.type() == NotificationManager.ContactType.PLAYER && n.contactId().equals(peer.toString())) {
+                boolean leaving = (boolean) staticField(PhoneMessageNotificationHud.class, "leaving");
+                AnimTween tween = (AnimTween) staticField(PhoneMessageNotificationHud.class, "transition");
+                float progress = tween.raw();
+                if (!leaving && progress > 0 && progress < 1 && !entered) { entered = true; trace.add("frame " + frames + " bubble entering progress=" + progress); }
+                if (!leaving && progress >= 1 && !held) { held = true; trace.add("frame " + frames + " bubble held name=" + staticField(PhoneMessageNotificationHud.class, "currentName")); }
+                if (leaving && progress > 0 && progress < 1 && !exited) { exited = true; trace.add("frame " + frames + " bubble exiting progress=" + progress); }
+            } else if (entered && held && exited && current == null && !disappeared) {
+                disappeared = true; trace.add("frame " + frames + " bubble disappeared");
+            }
+        } catch (ReflectiveOperationException e) { trace.add("frame inspection failed: " + e); finish(Minecraft.getInstance(), e.toString()); }
     }
     @SubscribeEvent public static void tick(ClientTickEvent.Post event) {
-        if (!PROFILE.equals(System.getProperty("huhutalk.playerChatSmokeProfile")) || finished) return;
+        if (!enabled() || finished) return;
         Minecraft mc = Minecraft.getInstance();
         if (started == 0) started = System.nanoTime();
         try {
@@ -54,6 +75,7 @@ public final class NoMaidPlayerChatUiAcceptanceDriver {
             if (mc.player == null || mc.level == null || mc.getConnection() == null) return;
             if (self == null) {
                 require(mc.player.getGameProfile().getName().equals("Huhu" + role), "unexpected identity");
+                if (notificationProfile()) require(HuhuTalkClientSettings.isUiAnimationEnabled() && !HuhuTalkClientSettings.isDndEnabled(), "notification settings precondition");
                 self = mc.player.getUUID(); trace.add("connected " + role + " UUID=" + self);
             }
             if (peer == null) {
@@ -114,6 +136,7 @@ public final class NoMaidPlayerChatUiAcceptanceDriver {
                 require(messages.get(0).sender().equals(self) && messages.get(0).text().equals(ALICE)
                     && messages.get(1).sender().equals(peer) && messages.get(1).text().equals(BOB) && rows.equals(PlayerConversationClient.timeline(peer))
                     && rows.stream().allMatch(row -> row instanceof PlayerConversationClient.TimelineRow timelineRow && timelineRow.text() != null), "rendered conversation mismatch " + messages);
+                if (notificationProfile()) require(NotificationManager.getPlayerUnread(peer) == 0, "Alice active conversation unread");
                 trace.add("rendered chat page=" + page() + " peer=" + peer + " messages=" + messages);
                 click(1, PhoneOverlay.getStatusBarHeight() + 2, "back"); next();
             } else if (phase == 11 && PhoneOverlay.getCurrentPage() instanceof PlayerContactsPage && ready()) {
@@ -126,15 +149,51 @@ public final class NoMaidPlayerChatUiAcceptanceDriver {
             trace.add("failure phase=" + phase + " page=" + page() + " " + e); finish(mc, e.toString());
         }
     }
-    private static void bob(Minecraft mc) {
+    private static void bob(Minecraft mc) throws ReflectiveOperationException {
         var messages = PlayerConversationClient.messages(peer);
-        if (!bobSent && messages.stream().anyMatch(m -> m.sender().equals(peer) && m.text().equals(ALICE))) {
+        boolean received = messages.stream().anyMatch(m -> m.sender().equals(peer) && m.text().equals(ALICE));
+        if (notificationProfile() && received && !bobSent) {
+            if (phase == 0) {
+                require(!PhoneOverlay.isVisible(), "Bob phone should be closed on receipt");
+                require(NotificationManager.getPlayerUnread(peer) == 1, "Bob expected one unread on receipt");
+                if (!disappeared) return;
+                trace.add("received with phone closed unread=1; bubble entered, held, exited and disappeared");
+                KeyMapping.click(ClientModEvents.TOGGLE_PHONE.getKey()); next(); return;
+            }
+            if (phase == 1 && PhoneOverlay.isFloatingScreen() && PhoneOverlay.getCurrentPage() instanceof MainPage && ready()) {
+                int[] icon = MainPage.appIconCenterScreen(MainPage.SLOT_TALK);
+                require(icon != null, "Talk icon unavailable");
+                click(icon[0] - PhoneOverlay.getPhoneX(), icon[1] - PhoneOverlay.getPhoneY(), "Bob Talk"); next(); return;
+            }
+            if (phase == 2 && PhoneOverlay.getCurrentPage() instanceof MessageListPage p && ready()) {
+                List<?> rows = (List<?>) field(p, "conversationIds");
+                int index = -1;
+                for (int i = 0; i < rows.size(); i++) {
+                    var method = rows.get(i).getClass().getDeclaredMethod("player"); method.setAccessible(true);
+                    Object player = method.invoke(rows.get(i));
+                    if (player instanceof PlayerConversationClient.Conversation c && c.peer().equals(peer)) { index = i; break; }
+                }
+                if (index < 0) return;
+                int itemHeight = (int) (mc.font.lineHeight * (PhoneText.scale(1.25f) + PhoneText.scale(.75f))) + PhoneText.px(12);
+                click(PhoneText.px(10), contentTop() + itemHeight * index + itemHeight / 2.0, "Bob conversation"); next(); return;
+            }
+            if (phase != 3 || !(PhoneOverlay.getCurrentPage() instanceof PlayerChatPage p) || !ready()) return;
+            require(peer.equals(field(p, "peer")), "Bob chat peer mismatch");
+            require(NotificationManager.getPlayerUnread(peer) == 0, "Bob unread did not clear on opening conversation");
+            notificationOk = true; trace.add("Bob opened conversation unread=0");
+        }
+        if (!bobSent && received) {
             trace.add("received from=" + peer + " text=" + ALICE);
             PlayerConversationClient.draft(peer, BOB); PlayerConversationClient.send(peer); bobSent = true;
         }
         if (bobSent && messages.stream().anyMatch(m -> m.sender().equals(self) && m.text().equals(BOB))) {
             peerOk = true; trace.add("sent from=" + self + " text=" + BOB + " messages=" + messages); finish(mc, "completed");
         }
+    }
+    private static boolean notificationProfile() { return NOTIFICATION_PROFILE.equals(System.getProperty("huhutalk.playerChatSmokeProfile")); }
+    private static boolean enabled() { return PROFILE.equals(System.getProperty("huhutalk.playerChatSmokeProfile")) || notificationProfile(); }
+    private static Object staticField(Class<?> type, String name) throws ReflectiveOperationException {
+        Field f = type.getDeclaredField(name); f.setAccessible(true); return f.get(null);
     }
     private static int indexOf(List<?> rows, UUID id) {
         for (int i = 0; i < rows.size(); i++) if (rows.get(i) instanceof Entry e && e.id().equals(id) && e.name().equals("HuhuBob")) return i;
@@ -180,12 +239,15 @@ public final class NoMaidPlayerChatUiAcceptanceDriver {
             Path dir = Path.of(System.getProperty("huhutalk.playerChatSmokeOutput")); Files.createDirectories(dir);
             var gson = new GsonBuilder().setPrettyPrinting().create(); Map<String, Object> checks = new LinkedHashMap<>();
             Map<String, Boolean> outcomes = "Alice".equals(role) ? Map.of("alice-contact-ui", contactOk, "alice-chat-ui", chatOk) : Map.of("bob-ui-peer", peerOk);
+            if (notificationProfile() && "Bob".equals(role)) {
+                outcomes = new LinkedHashMap<>(outcomes); outcomes.put("bob-notification", notificationOk);
+            }
             for (var e : outcomes.entrySet()) {
                 String file = e.getKey() + ".json";
                 Files.writeString(dir.resolve(file), gson.toJson(Map.of("ok", e.getValue(), "reason", reason, "trace", trace)));
                 checks.put(e.getKey(), Map.of("status", e.getValue() ? "passed" : "failed", "evidence", List.of(file)));
             }
-            Files.writeString(dir.resolve("acceptance.json"), gson.toJson(Map.of("schema", 1, "profile", PROFILE, "completed", true, "checks", checks)));
+            Files.writeString(dir.resolve("acceptance.json"), gson.toJson(Map.of("schema", 1, "profile", System.getProperty("huhutalk.playerChatSmokeProfile"), "completed", true, "checks", checks)));
         } catch (Throwable e) { System.err.println("UI acceptance receipt failed: " + e); } finally { mc.stop(); }
     }
 }
