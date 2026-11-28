@@ -2,6 +2,7 @@ package com.huhutalk.debug;
 
 import com.google.gson.GsonBuilder;
 import com.huhutalk.api.phone.ui.PhonePage;
+import com.huhutalk.api.phone.ui.PhoneList;
 import com.huhutalk.api.phone.ui.PhoneText;
 import com.huhutalk.event.ClientModEvents;
 import com.huhutalk.client.NotificationManager;
@@ -12,6 +13,7 @@ import com.huhutalk.client.chat.PlayerConversationClient;
 import com.huhutalk.common.contact.PlayerContactProtocol.Entry;
 import com.huhutalk.phone.PhoneOverlay;
 import com.huhutalk.phone.PhoneTextCaptureScreen;
+import com.huhutalk.phone.PhoneInputScreen;
 import com.huhutalk.phone.pages.*;
 import java.lang.reflect.Field;
 import java.nio.file.Files;
@@ -44,6 +46,7 @@ public final class NoMaidPlayerChatUiAcceptanceDriver {
     private static String role;
     private static String pickerState = "";
     private static UUID self, peer;
+    private static ContactListPage aliceContacts;
 
     private NoMaidPlayerChatUiAcceptanceDriver() {}
     @SubscribeEvent public static void frame(RenderFrameEvent.Post event) {
@@ -99,12 +102,9 @@ public final class NoMaidPlayerChatUiAcceptanceDriver {
                 int navH = Math.round(mc.font.lineHeight * PhoneText.scale(1.5f));
                 int raise = Math.round(mc.font.lineHeight * PhoneText.scale(.25f));
                 click(PhoneOverlay.getPhoneWidth() / 2.0, PhoneOverlay.getStatusBarHeight() + PhoneOverlay.getPhoneHeight() - raise - navH / 2.0, "contact tab"); next();
-            } else if (phase == 3 && PhoneOverlay.getCurrentPage() instanceof ContactListPage && ready()) {
-                click(PhoneText.px(10), contentTop() + PhoneText.px(8), "player contacts"); next();
-            } else if (phase == 4 && PhoneOverlay.getCurrentPage() instanceof PlayerContactsPage p && ready()) {
-                if (field(p, "savedRequest") != null || (long) field(p, "refreshAt") != 0) return;
-                int h = (int) field(p, "viewHeight");
-                click(PhoneOverlay.getPhoneWidth() / 2.0, contentTop() + h - PhoneText.px(13), "add contact"); next();
+            } else if (phase == 3 && PhoneOverlay.getCurrentPage() instanceof ContactListPage p && ready()) {
+                if (!contactsReady(p)) return;
+                if (contactClick(p, null)) { phase = 5; frameAt = frames; }
             } else if (phase == 5 && PhoneOverlay.getCurrentPage() instanceof PlayerContactPickerPage && ready()) {
                 click(10, contentTop() + PhoneText.px(13), "search input");
                 type(mc, "HuhuBob"); next();
@@ -122,30 +122,29 @@ public final class NoMaidPlayerChatUiAcceptanceDriver {
                     require(((String) field(p, "error")).isEmpty(), "candidate add failed: " + pickerState(p));
                     require(false, "candidate add has no request, retry, or error: " + pickerState(p));
                 }
-            } else if (phase == 7 && PhoneOverlay.getCurrentPage() instanceof PlayerContactsPage p && ready()) {
-                if (field(p, "savedRequest") != null || (long) field(p, "refreshAt") != 0) return;
-                int index = indexOf((List<?>) field(p, "rows"), peer);
-                if (index < 0) return;
-                contactOk = true;
-                click(PhoneText.px(10), contentTop() + PhoneText.px(32 * index + 16), "saved contact UUID=" + peer); next();
-            } else if (phase == 8 && PhoneOverlay.getCurrentPage() instanceof PlayerChatPage p && ready()) {
-                require(peer.equals(field(p, "peer")), "chat peer mismatch");
-                click(10, contentTop() + (int) field(p, "inputTop") + 4, "chat input"); type(mc, ALICE); next();
-            } else if (phase == 9 && PhoneOverlay.getCurrentPage() instanceof PlayerChatPage p && ready()) {
+            } else if (phase == 7 && PhoneOverlay.getCurrentPage() instanceof ContactListPage p && ready()) {
+                if (!contactsReady(p) || !contactClick(p, peer)) return;
+                aliceContacts = p; contactOk = true; next();
+            } else if (phase == 8 && PhoneOverlay.getCurrentPage() instanceof ChatPage p && ready()) {
+                require(p.matchesPlayer(peer), "chat peer mismatch");
+                chatInput(p, mc, ALICE); next();
+            } else if (phase == 9 && PhoneOverlay.getCurrentPage() instanceof ChatPage p && ready()) {
                 if (notificationProfile() && !Files.exists(readinessSignal())) return;
                 if (notificationProfile() && !aliceReadyLogged) { trace.add("Bob closed-phone readiness signal received"); aliceReadyLogged = true; }
-                click((int) field(p, "sendX") + 1, contentTop() + (int) field(p, "sendY") + 1, "send"); next();
-            } else if (phase == 10 && PhoneOverlay.getCurrentPage() instanceof PlayerChatPage p && ready()) {
-                List<?> rows = (List<?>) field(p, "rows");
+                chatSend(p); next();
+            } else if (phase == 10 && PhoneOverlay.getCurrentPage() instanceof ChatPage p && ready()) {
+                List<?> rows = (List<?>) field(p, "playerRows");
+                List<?> bubbles = (List<?>) field(p, "messages");
                 var messages = PlayerConversationClient.messages(peer);
-                if (messages.size() != 2 || rows.size() != 2) return;
+                if (messages.size() != 2 || rows.size() != 2 || bubbles.size() != 2) return;
                 require(messages.get(0).sender().equals(self) && messages.get(0).text().equals(ALICE)
                     && messages.get(1).sender().equals(peer) && messages.get(1).text().equals(BOB) && rows.equals(PlayerConversationClient.timeline(peer))
-                    && rows.stream().allMatch(row -> row instanceof PlayerConversationClient.TimelineRow timelineRow && timelineRow.text() != null), "rendered conversation mismatch " + messages);
+                    && rows.stream().allMatch(row -> row instanceof PlayerConversationClient.TimelineRow timelineRow && timelineRow.text() != null) && ALICE.equals(call(bubbles.get(0), "text")) && BOB.equals(call(bubbles.get(1), "text")), "rendered conversation mismatch " + messages);
                 if (notificationProfile()) require(NotificationManager.getPlayerUnread(peer) == 0, "Alice active conversation unread");
                 trace.add("rendered chat page=" + page() + " peer=" + peer + " messages=" + messages);
                 click(1, PhoneOverlay.getStatusBarHeight() + 2, "back"); next();
-            } else if (phase == 11 && PhoneOverlay.getCurrentPage() instanceof PlayerContactsPage && ready()) {
+            } else if (phase == 11 && PhoneOverlay.getCurrentPage() instanceof ContactListPage p && ready()) {
+                require(p == aliceContacts, "returned to different contacts page");
                 chatOk = true; trace.add("returned page=" + page()); finish(mc, "completed");
             }
         } catch (Throwable e) {
@@ -180,45 +179,63 @@ public final class NoMaidPlayerChatUiAcceptanceDriver {
         }
         var messages = PlayerConversationClient.messages(peer);
         boolean received = messages.stream().anyMatch(m -> m.sender().equals(peer) && m.text().equals(ALICE));
-        if (notificationProfile() && received && !bobSent) {
+        if (received && !bobSent) {
             if (phase == 0) {
-                require(!PhoneOverlay.isVisible(), "Bob phone should be closed on receipt");
-                int unread = NotificationManager.getPlayerUnread(peer);
-                require(unread <= 1, "Bob expected one unread on receipt, got " + unread);
-                if (unread == 0) {
-                    if (!unreadObserved) { trace.add("message received; waiting for unread=1"); unreadObserved = true; }
-                    return;
+                if (notificationProfile()) {
+                    require(!PhoneOverlay.isVisible(), "Bob phone should be closed on receipt");
+                    int unread = NotificationManager.getPlayerUnread(peer);
+                    require(unread <= 1, "Bob expected one unread on receipt, got " + unread);
+                    if (unread == 0) { if (!unreadObserved) { trace.add("message received; waiting for unread=1"); unreadObserved = true; } return; }
+                    if (!disappeared) return;
+                    trace.add("received with phone closed unread=1; bubble entered, held, exited and disappeared");
                 }
-                require(unread == 1, "Bob expected one unread on receipt");
-                if (!disappeared) return;
-                trace.add("received with phone closed unread=1; bubble entered, held, exited and disappeared");
-                KeyMapping.click(ClientModEvents.TOGGLE_PHONE.getKey()); next(); return;
+                if (!PhoneOverlay.isVisible()) KeyMapping.click(ClientModEvents.TOGGLE_PHONE.getKey());
+                next(); return;
             }
             if (phase == 1 && PhoneOverlay.isFloatingScreen() && PhoneOverlay.getCurrentPage() instanceof MainPage && ready()) {
                 int[] icon = MainPage.appIconCenterScreen(MainPage.SLOT_TALK);
                 require(icon != null, "Talk icon unavailable");
                 click(icon[0] - PhoneOverlay.getPhoneX(), icon[1] - PhoneOverlay.getPhoneY(), "Bob Talk"); next(); return;
             }
-            if (phase == 2 && PhoneOverlay.getCurrentPage() instanceof MessageListPage p && ready()) {
-                List<?> rows = (List<?>) field(p, "conversationIds");
-                int index = -1;
-                for (int i = 0; i < rows.size(); i++) {
-                    var method = rows.get(i).getClass().getDeclaredMethod("player"); method.setAccessible(true);
-                    Object player = method.invoke(rows.get(i));
-                    if (player instanceof PlayerConversationClient.Conversation c && c.peer().equals(peer)) { index = i; break; }
-                }
-                if (index < 0) return;
-                int itemHeight = (int) (mc.font.lineHeight * (PhoneText.scale(1.25f) + PhoneText.scale(.75f))) + PhoneText.px(12);
-                click(PhoneText.px(10), contentTop() + itemHeight * index + itemHeight / 2.0, "Bob conversation"); next(); return;
+            if (phase == 2 && PhoneOverlay.getCurrentPage() instanceof MessageListPage && ready()) {
+                int navH = Math.round(mc.font.lineHeight * PhoneText.scale(1.5f));
+                int raise = Math.round(mc.font.lineHeight * PhoneText.scale(.25f));
+                click(PhoneOverlay.getPhoneWidth() / 2.0, PhoneOverlay.getStatusBarHeight() + PhoneOverlay.getPhoneHeight() - raise - navH / 2.0, "Bob contact tab"); next(); return;
             }
-            if (phase != 3 || !(PhoneOverlay.getCurrentPage() instanceof PlayerChatPage p) || !ready()) return;
-            require(peer.equals(field(p, "peer")), "Bob chat peer mismatch");
-            require(NotificationManager.getPlayerUnread(peer) == 0, "Bob unread did not clear on opening conversation");
-            notificationOk = true; trace.add("Bob opened conversation unread=0");
-        }
-        if (!bobSent && received) {
-            trace.add("received from=" + peer + " text=" + ALICE);
-            PlayerConversationClient.draft(peer, BOB); PlayerConversationClient.send(peer); bobSent = true;
+            if (phase == 3 && PhoneOverlay.getCurrentPage() instanceof ContactListPage p && ready()) {
+                if (!contactsReady(p)) return;
+                if (contactClick(p, peer)) { phase = 7; frameAt = frames; return; }
+                if (contactClick(p, null)) next(); return;
+            }
+            if (phase == 4 && PhoneOverlay.getCurrentPage() instanceof PlayerContactPickerPage && ready()) {
+                click(10, contentTop() + PhoneText.px(13), "Bob search input"); type(mc, "HuhuAlice"); next(); return;
+            }
+            if (phase == 5 && PhoneOverlay.getCurrentPage() instanceof PlayerContactPickerPage p && ready()) {
+                if (!"HuhuAlice".equals(field(p, "prefix")) || field(p, "onlineRequest") != null || (long) field(p, "searchAt") != 0) return;
+                int index = indexOf((List<?>) field(p, "rows"), peer);
+                if (index < 0) return;
+                click(PhoneOverlay.getPhoneWidth() - PhoneText.px(25), contentTop() + PhoneText.px(26 + 32 * index + 16), "Bob candidate add UUID=" + peer);
+                require(peer.equals(field(p, "addTarget")) && field(p, "addRequest") != null, "Bob candidate add request missing: " + pickerState(p));
+                recordPickerState(p); next(); return;
+            }
+            if (phase == 6 && PhoneOverlay.getCurrentPage() instanceof PlayerContactPickerPage p) {
+                recordPickerState(p);
+                if (field(p, "addRequest") == null && (long) field(p, "addRetryAt") == 0) {
+                    require(((String) field(p, "error")).isEmpty(), "Bob candidate add failed: " + pickerState(p));
+                    require(false, "Bob candidate add has no request, retry, or error: " + pickerState(p));
+                }
+                return;
+            }
+            if (phase == 6 && PhoneOverlay.getCurrentPage() instanceof ContactListPage p && ready()) {
+                if (!contactsReady(p) || !contactClick(p, peer)) return;
+                next(); return;
+            }
+            if (phase == 7 && PhoneOverlay.getCurrentPage() instanceof ChatPage p && ready()) {
+                require(p.matchesPlayer(peer), "Bob chat peer mismatch");
+                if (notificationProfile()) { require(NotificationManager.getPlayerUnread(peer) == 0, "Bob unread did not clear"); notificationOk = true; trace.add("Bob opened conversation unread=0"); }
+                chatInput(p, mc, BOB); next(); return;
+            }
+            if (phase == 8 && PhoneOverlay.getCurrentPage() instanceof ChatPage p && ready()) { chatSend(p); bobSent = true; return; }
         }
         if (bobSent && messages.stream().anyMatch(m -> m.sender().equals(self) && m.text().equals(BOB))) {
             peerOk = true; trace.add("sent from=" + self + " text=" + BOB + " messages=" + messages); finish(mc, "completed");
@@ -231,8 +248,37 @@ public final class NoMaidPlayerChatUiAcceptanceDriver {
         Field f = type.getDeclaredField(name); f.setAccessible(true); return f.get(null);
     }
     private static int indexOf(List<?> rows, UUID id) {
-        for (int i = 0; i < rows.size(); i++) if (rows.get(i) instanceof Entry e && e.id().equals(id) && e.name().equals("HuhuBob")) return i;
+        for (int i = 0; i < rows.size(); i++) if (rows.get(i) instanceof Entry e && e.id().equals(id)) return i;
         return -1;
+    }
+    private static Object call(Object obj, String name, Class<?>[] types, Object... args) throws ReflectiveOperationException {
+        var method = obj.getClass().getDeclaredMethod(name, types); method.setAccessible(true); return method.invoke(obj, args);
+    }
+    private static Object call(Object obj, String name) throws ReflectiveOperationException { return call(obj, name, new Class<?>[0]); }
+    private static int layout(ChatPage p, String name) throws ReflectiveOperationException { return (int) call(p, name, new Class<?>[] { int.class }, 0); }
+    private static void chatInput(ChatPage p, Minecraft mc, String text) throws ReflectiveOperationException {
+        click(layout(p, "inputLeft") + 2, PhoneOverlay.getStatusBarHeight() + layout(p, "inputTop") + 2, "chat input");
+        require(mc.screen instanceof PhoneInputScreen, "chat input screen missing");
+        for (char ch : text.toCharArray()) require(mc.screen.charTyped(ch, 0), "character rejected: " + ch);
+        mc.screen.keyPressed(GLFW.GLFW_KEY_ESCAPE, 0, 0); trace.add("typed chat draft=" + text);
+    }
+    private static void chatSend(ChatPage p) throws ReflectiveOperationException {
+        click(layout(p, "sendX") + 1, PhoneOverlay.getStatusBarHeight() + layout(p, "sendY") + 1, "send");
+    }
+    private static boolean contactsReady(ContactListPage p) throws ReflectiveOperationException {
+        return field(p, "savedRequest") == null && (long) field(p, "refreshAt") == 0 && (boolean) field(p, "playerInitialized");
+    }
+    private static boolean contactClick(ContactListPage p, UUID id) throws ReflectiveOperationException {
+        List<?> rows = (List<?>) field(p, "rows"); PhoneList<?> list = (PhoneList<?>) field(p, "list");
+        for (int i = 0; i < rows.size(); i++) {
+            Object row = rows.get(i); Entry player = (Entry) call(row, "player");
+            boolean target = id == null ? !(boolean) call(row, "header") && call(row, "group") == null && call(row, "maid") == null && player == null : player != null && player.id().equals(id);
+            if (!target) continue;
+            int height = (int) call(list, "itemHeight", new Class<?>[] { int.class }, i);
+            click(id == null ? PhoneOverlay.getPhoneWidth() - PhoneText.px(10) : PhoneText.px(10), contentTop() + list.itemY(i) + height / 2.0, id == null ? "add contact" : "saved contact UUID=" + id);
+            return true;
+        }
+        return false;
     }
     private static Object field(Object instance, String name) throws ReflectiveOperationException {
         Field f = instance.getClass().getDeclaredField(name); f.setAccessible(true); return f.get(instance);
