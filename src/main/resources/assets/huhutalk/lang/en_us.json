@@ -690,5 +690,11 @@
   "gui.huhutalk.player_chat.playback.playing": "Pause",
   "gui.huhutalk.player_chat.playback.paused": "Resume",
   "gui.huhutalk.player_chat.playback.failed": "Retry",
-  "gui.huhutalk.notification.new_message": "New message"
+  "gui.huhutalk.notification.new_message": "New message",
+  "gui.huhutalk.player_call.incoming.title": "Incoming call",
+  "gui.huhutalk.player_call.incoming.voice": "Voice call",
+  "gui.huhutalk.player_call.incoming.video": "Video call",
+  "gui.huhutalk.player_call.incoming.accept": "Accept",
+  "gui.huhutalk.player_call.incoming.reject": "Decline",
+  "gui.huhutalk.player_call.incoming.dismiss": "Esc: dismiss (call keeps ringing)"
 }

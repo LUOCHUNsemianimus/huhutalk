@@ -690,5 +690,11 @@
   "gui.huhutalk.player_chat.playback.playing": "暂停",
   "gui.huhutalk.player_chat.playback.paused": "继续",
   "gui.huhutalk.player_chat.playback.failed": "重试",
-  "gui.huhutalk.notification.new_message": "新消息"
+  "gui.huhutalk.notification.new_message": "新消息",
+  "gui.huhutalk.player_call.incoming.title": "来电",
+  "gui.huhutalk.player_call.incoming.voice": "语音来电",
+  "gui.huhutalk.player_call.incoming.video": "视频来电",
+  "gui.huhutalk.player_call.incoming.accept": "接听",
+  "gui.huhutalk.player_call.incoming.reject": "拒接",
+  "gui.huhutalk.player_call.incoming.dismiss": "Esc：收起（继续响铃）"
 }

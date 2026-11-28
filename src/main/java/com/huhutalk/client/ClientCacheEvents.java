@@ -53,6 +53,7 @@ public class ClientCacheEvents {
         if (MaidModPresence.isLoaded()) {
             VoiceInput.connectionReset();
         }
+        com.huhutalk.client.voice.PlayerIncomingCallUi.reset();
         com.huhutalk.client.voice.PlayerCallClient.onConnectionReset();
         PlayerVoiceClient.onConnectionReset();
         com.huhutalk.client.voice.PlayerVoiceMessageClient.onConnectionReset();
@@ -116,6 +117,7 @@ public class ClientCacheEvents {
         VoiceMessageClient.tick();
         VoiceSettingsClient.tick();
         com.huhutalk.client.voice.PlayerCallClient.tick();
+        com.huhutalk.client.voice.PlayerIncomingCallUi.tick();
         PlayerVoiceClient.tick();
         com.huhutalk.client.voice.PlayerVoiceMessageClient.tick();
         if (MaidModPresence.isLoaded()) {
@@ -141,6 +143,7 @@ public class ClientCacheEvents {
         if (MaidModPresence.isLoaded()) {
             VoiceInput.connectionReset();
         }
+        com.huhutalk.client.voice.PlayerIncomingCallUi.reset();
         com.huhutalk.client.voice.PlayerCallClient.onConnectionReset();
         PlayerVoiceClient.onConnectionReset();
         com.huhutalk.client.voice.PlayerVoiceMessageClient.onConnectionReset();
