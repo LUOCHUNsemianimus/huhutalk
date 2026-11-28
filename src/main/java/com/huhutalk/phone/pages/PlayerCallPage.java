@@ -50,7 +50,7 @@ public final class PlayerCallPage extends PhonePage {
         var video = connected && kind == PlayerCallState.Kind.VIDEO ? PlayerCallRemoteVideoTexture.location(s.callId()) : null;
         if (video != null) {
             int tw = PlayerCallRemoteVideoTexture.width(), th = PlayerCallRemoteVideoTexture.height();
-            int availableW = Math.max(1, w - 12), availableH = Math.max(1, panelH - 29);
+            int availableW = Math.max(1, w - 12), availableH = Math.max(1, panelH - 49);
             double fit = Math.min((double) availableW / tw, (double) availableH / th);
             int dw = Math.max(1, (int) (tw * fit)), dh = Math.max(1, (int) (th * fit));
             g.blit(video, x + (w - dw) / 2, y + 25 + (availableH - dh) / 2, dw, dh, 0f, 0f, tw, th, tw, th);
