@@ -301,15 +301,7 @@ public class ClientModEvents {
                 ResourceLocation.fromNamespaceAndPath("huhutalk", "phone_overlay"),
                 (guiGraphics, deltaTracker) -> PhoneOverlay.render(guiGraphics, deltaTracker.getGameTimeDeltaTicks())
         );
-        // 独立 layer：手机收起时也显示，不放进 PhoneOverlay 的 visible 守卫。
-        event.registerAboveAll(
-                ResourceLocation.fromNamespaceAndPath("huhutalk", "voice_call_hud"),
-                (guiGraphics, deltaTracker) -> {
-                    if (MaidModPresence.isLoaded()) {
-                        VoiceCallHud.render(guiGraphics, deltaTracker.getGameTimeDeltaTicks());
-                    }
-                }
-        );
+
     }
 
     /**

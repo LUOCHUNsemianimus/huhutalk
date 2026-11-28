@@ -2,6 +2,7 @@ package com.huhutalk.client.render;
 
 import com.huhutalk.api.phone.ui.PhoneImages;
 import com.huhutalk.client.MaidAvatarManager;
+import com.huhutalk.client.voice.VoiceCallHud;
 import com.huhutalk.integration.maid.MaidModPresence;
 import java.util.UUID;
 import com.huhutalk.api.phone.ui.PhoneText;
@@ -78,6 +79,7 @@ public final class PhoneMessageNotificationHud {
 
     public static void render(GuiGraphics g, int phoneX, int phoneY, int phoneWidth, int phoneHeight) {
         Minecraft mc = Minecraft.getInstance();
+        if (VoiceCallHud.hasCall()) { lastFrame = 0; VoiceCallHud.renderPhone(g, phoneX, phoneY, phoneWidth, phoneHeight); return; }
         if (current == null || mc.player == null || mc.level == null || mc.options.hideGui) return;
         long now = System.nanoTime();
         if (lastFrame != 0) visibleNanos += now - lastFrame;

@@ -81,12 +81,13 @@ public final class NoMaidPlayerCallAcceptanceDriver {
     }
     private static void bob(Minecraft mc, PlayerCallState s) throws Exception {
         if (phase == 0 && matches(s, PlayerCallState.Kind.VOICE, PlayerCallState.Phase.RINGING)
-                && mc.screen instanceof PlayerIncomingCallScreen screen) {
+                && mc.screen == null) {
             Field field = PlayerIncomingCallUi.class.getDeclaredField("sound"); field.setAccessible(true);
             SimpleSoundInstance sound = (SimpleSoundInstance) field.get(null);
             if (sound == null || !mc.getSoundManager().isActive(sound)) return;
-            voiceId = s.callId(); int w = Math.min(260, screen.width - 16), x = (screen.width - w) / 2, y = (screen.height - 136) / 2;
-            screen.mouseClicked(x + w * .75, y + 83, 0); next("ringtone playing; clicked accept " + voiceId);
+            if (!PhoneOverlay.isVisible()) { PhoneOverlay.toggle(); return; }
+            if (!ready()) return;
+            voiceId = s.callId(); click(PhoneOverlay.getPhoneWidth() - com.huhutalk.api.phone.ui.PhoneText.px(38), com.huhutalk.api.phone.ui.PhoneText.px(22)); next("ringtone playing; clicked accept " + voiceId);
         } else if (phase == 1 && matches(s, PlayerCallState.Kind.VOICE, PlayerCallState.Phase.CONNECTED)
                 && s.callId().equals(voiceId) && PhoneOverlay.getCurrentPage() instanceof VoiceCallPage && ready()) {
             require(mc.screen == null && PhoneOverlay.isVisible(), "connected call page not visible");
@@ -104,8 +105,10 @@ public final class NoMaidPlayerCallAcceptanceDriver {
         } else if (phase == 2 && ended(s, voiceId, PlayerCallState.EndReason.HUNG_UP)) {
             voiceOk = true; next("voice ended after page control");
         } else if (phase == 3 && matches(s, PlayerCallState.Kind.VIDEO, PlayerCallState.Phase.RINGING)
-                && mc.screen instanceof PlayerIncomingCallScreen screen) {
-            videoId = s.callId(); screen.keyPressed(GLFW.GLFW_KEY_ESCAPE, 0, 0); next("Esc rejected video " + videoId);
+                && mc.screen == null) {
+            if (!PhoneOverlay.isVisible()) { PhoneOverlay.toggle(); return; }
+            if (!ready()) return;
+            videoId = s.callId(); click(PhoneOverlay.getPhoneWidth() - com.huhutalk.api.phone.ui.PhoneText.px(20), com.huhutalk.api.phone.ui.PhoneText.px(22)); next("banner rejected video " + videoId);
         } else if (phase == 4 && ended(s, videoId, PlayerCallState.EndReason.REJECTED)
                 && !(mc.screen instanceof PlayerIncomingCallScreen)) {
             videoOk = true; finish(mc, "completed");

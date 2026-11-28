@@ -27,19 +27,17 @@ public final class PlayerIncomingCallUi {
                 && state.recipient().uuid().equals(mc.player.getUUID());
         if (!incoming) {
             stopRinging();
-            if (mc.screen instanceof PlayerIncomingCallScreen screen) {
-                if (state != null && mc.player != null && PlayerCallClient.available()
-                        && state.callId().equals(presented) && state.phase() == PlayerCallState.Phase.CONNECTED
-                        && state.recipient().uuid().equals(mc.player.getUUID())) {
-                    String name = state.caller().uuid().toString();
-                    var info = mc.getConnection().getPlayerInfo(state.caller().uuid());
-                    if (info != null) name = info.getProfile().getName();
-                    screen.closeForStateChange();
-                    PhoneOverlay.openIncomingCallPage(state.kind() == PlayerCallState.Kind.VOICE
-                            ? new VoiceCallPage(state.caller().uuid(), name)
-                            : new VideoCallPage(state.caller().uuid(), name));
-                } else screen.closeForStateChange();
-            }
+            if (presented != null && state != null && mc.player != null && PlayerCallClient.available()
+                    && state.callId().equals(presented) && state.phase() == PlayerCallState.Phase.CONNECTED
+                    && state.recipient().uuid().equals(mc.player.getUUID())) {
+                String name = state.caller().uuid().toString();
+                var info = mc.getConnection().getPlayerInfo(state.caller().uuid());
+                if (info != null) name = info.getProfile().getName();
+                presented = null;
+                PhoneOverlay.openIncomingCallPage(state.kind() == PlayerCallState.Kind.VOICE
+                        ? new VoiceCallPage(state.caller().uuid(), name)
+                        : new VideoCallPage(state.caller().uuid(), name));
+            } else if (state == null || state.phase() == PlayerCallState.Phase.ENDED) presented = null;
             return;
         }
         if (!state.callId().equals(ringing)) {
@@ -51,10 +49,11 @@ public final class PlayerIncomingCallUi {
             mc.getSoundManager().play(sound);
             ticksUntilRing = 40;
         }
-        if (!state.callId().equals(presented) && mc.screen == null) {
-            presented = state.callId();
-            mc.setScreen(new PlayerIncomingCallScreen(state, mc.screen));
-        }
+    }
+
+    public static void accept() {
+        PlayerCallState state = PlayerCallClient.snapshot();
+        if (state != null && PlayerCallClient.accept()) presented = state.callId();
     }
 
     private static void stopRinging() {

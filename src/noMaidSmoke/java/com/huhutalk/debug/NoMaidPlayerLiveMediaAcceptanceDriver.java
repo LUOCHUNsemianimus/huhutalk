@@ -74,10 +74,11 @@ public final class NoMaidPlayerLiveMediaAcceptanceDriver {
             } else if (phase == 1 && role.equals("Alice") && ready()) {
                 dialTool(1); if (PhoneOverlay.getCurrentPage() instanceof VideoCallPage) next("video dial clicked");
             } else if (role.equals("Bob") && phase == 0 && s != null && s.kind() == PlayerCallState.Kind.VIDEO
-                    && s.phase() == PlayerCallState.Phase.RINGING && mc.screen instanceof PlayerIncomingCallScreen screen) {
+                    && s.phase() == PlayerCallState.Phase.RINGING && mc.screen == null) {
+                if (!PhoneOverlay.isVisible()) { PhoneOverlay.toggle(); return; }
+                if (!ready()) return;
                 call = s.callId();
-                int w = Math.min(260, screen.width - 16), x = (screen.width - w) / 2, y = (screen.height - 136) / 2;
-                screen.mouseClicked(x + w * .75, y + 83, 0); phase = 2; phaseAt = System.nanoTime(); trace.add("accepted " + call);
+                click(PhoneOverlay.getPhoneWidth() - com.huhutalk.api.phone.ui.PhoneText.px(38), com.huhutalk.api.phone.ui.PhoneText.px(22)); phase = 2; phaseAt = System.nanoTime(); trace.add("accepted " + call);
             }
             if (phase == 2 && s != null && s.kind() == PlayerCallState.Kind.VIDEO && s.phase() == PlayerCallState.Phase.CONNECTED
                     && PhoneOverlay.getCurrentPage() instanceof VideoCallPage && ready() && mc.screen == null) {

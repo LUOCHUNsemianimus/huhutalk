@@ -1,6 +1,7 @@
 package com.huhutalk.phone;
 
 import com.huhutalk.client.render.PhoneMessageNotificationHud;
+import com.huhutalk.client.voice.VoiceCallHud;
 
 import com.huhutalk.HuhuTalk;
 import com.huhutalk.api.phone.camera.PhoneCameraHost;
@@ -1999,7 +2000,7 @@ public class PhoneOverlay {
      * 省掉绝大部分 GPU/CPU 开销）。
      */
     public static boolean hasActiveAnimation() {
-        if (dragging || PhoneMessageNotificationHud.hasActiveAnimation()) {
+        if (dragging || VoiceCallHud.hasCall() || PhoneMessageNotificationHud.hasActiveAnimation()) {
             return true;
         }
         // 气泡有淡入/淡出：让它期间逐帧重绘，否则只按 MAX_IDLE_MS 空转刷新（约 10fps）会显得一顿一顿
@@ -2246,6 +2247,8 @@ public class PhoneOverlay {
         if (relX < 0 || relY < 0 || relX >= phoneWidth || relY >= phoneHeight + PhoneText.px(STATUSBAR_H) + PhoneText.px(WATERMARK_H)) {
             return false;
         }
+
+        if (VoiceCallHud.handleClick(relX, relY, phoneWidth, button, action)) return true;
 
         // 状态栏 / 底部导航 / 水印栏 / 右键返回：仅在按下时处理
         if (action == GLFW.GLFW_PRESS) {
