@@ -4,6 +4,8 @@ import com.huhutalk.common.chat.PlayerTextMessage;
 import com.huhutalk.network.C2SPlayerTextHistoryPacket;
 import com.huhutalk.network.C2SPlayerTextSendPacket;
 import com.huhutalk.network.S2CPlayerTextPacket;
+import com.huhutalk.network.C2SPlayerConversationListPacket;
+import com.huhutalk.network.S2CPlayerConversationListPacket;
 import java.util.*;
 import net.minecraft.client.Minecraft;
 import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
@@ -17,8 +19,27 @@ public final class PlayerTextMessageClient {
     private static final Map<UUID, Pending> pending = new HashMap<>();
     private static final Map<UUID, LinkedHashMap<UUID, PlayerTextMessage>> messages = new HashMap<>();
     private static final List<Event> events = new ArrayList<>();
+    private static final Map<UUID, String> listPending = new HashMap<>();
+    private static final List<S2CPlayerConversationListPacket> listEvents = new ArrayList<>();
     private PlayerTextMessageClient() {}
-    public static void onConnectionReset() { pending.clear(); messages.clear(); events.clear(); }
+    public static boolean discover(UUID requestId, String after, int limit) {
+        if (requestId == null || after == null || limit < 1 || limit > 20) return false;
+        try { if (!after.isEmpty() && !UUID.fromString(after).toString().equals(after)) return false; }
+        catch (IllegalArgumentException e) { return false; }
+        var connection = Minecraft.getInstance().getConnection();
+        if (connection == null || !NetworkRegistry.hasChannel(connection, C2SPlayerConversationListPacket.TYPE.id())
+                || !NetworkRegistry.hasChannel(connection, S2CPlayerConversationListPacket.TYPE.id())) return false;
+        if (listPending.putIfAbsent(requestId, after) != null) return false;
+        PacketDistributor.sendToServer(new C2SPlayerConversationListPacket(requestId, after, limit));
+        return true;
+    }
+    public static void receive(S2CPlayerConversationListPacket packet) {
+        if (listPending.remove(packet.requestId()) != null) listEvents.add(packet);
+    }
+    public static List<S2CPlayerConversationListPacket> drainConversationEvents() {
+        var result = List.copyOf(listEvents); listEvents.clear(); return result;
+    }
+    public static void onConnectionReset() { pending.clear(); messages.clear(); events.clear(); listPending.clear(); listEvents.clear(); }
     private static boolean available(CustomPacketPayload.Type<?> type) {
         var connection = Minecraft.getInstance().getConnection();
         return connection != null && NetworkRegistry.hasChannel(connection, type.id())
@@ -56,11 +77,11 @@ public final class PlayerTextMessageClient {
         var conversation = messages.computeIfAbsent(packet.peer(), ignored -> new LinkedHashMap<>());
         List<PlayerTextMessage> added = new ArrayList<>();
         for (var message : packet.messages()) if (conversation.putIfAbsent(message.messageId(), message) == null) added.add(message);
-        if (packet.kind() == S2CPlayerTextPacket.Kind.HISTORY || packet.status() != S2CPlayerTextPacket.Status.OK || !added.isEmpty())
+        if (packet.kind() != S2CPlayerTextPacket.Kind.DELIVERY || packet.status() != S2CPlayerTextPacket.Status.OK || !added.isEmpty())
             events.add(new Event(packet.kind(), packet.status(), packet.requestId(), packet.peer(), List.copyOf(added)));
     }
     public static List<PlayerTextMessage> messages(UUID peer) {
-        var conversation = messages.get(peer); return conversation == null ? List.of() : List.copyOf(conversation.values());
+        var conversation = messages.get(peer); return conversation == null ? List.of() : conversation.values().stream().sorted(Comparator.comparingLong(PlayerTextMessage::sequence)).toList();
     }
     public static List<Event> drainEvents() { var result = List.copyOf(events); events.clear(); return result; }
 }

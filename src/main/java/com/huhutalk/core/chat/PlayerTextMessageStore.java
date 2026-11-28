@@ -67,6 +67,36 @@ public final class PlayerTextMessageStore {
         return List.copyOf(result);
     }
 
+    /** Discover only nonempty, validated conversations containing the authenticated player. */
+    public List<UUID> conversations(UUID operator, String after, int limit) throws IOException {
+        Objects.requireNonNull(operator, "operator");
+        if (after == null || limit < 1 || limit > 20) throw new IllegalArgumentException("Invalid page");
+        if (!after.isEmpty() && !UUID.fromString(after).toString().equals(after)) throw new IllegalArgumentException("Invalid cursor");
+        List<UUID> peers = new ArrayList<>();
+        if (!Files.isDirectory(root)) return List.of();
+        try (var paths = Files.list(root)) {
+            for (Path path : (Iterable<Path>) paths::iterator) {
+                String name = path.getFileName().toString();
+                if (name.length() != 78 || name.charAt(36) != '_' || !name.endsWith(".json")) continue;
+                UUID first, second;
+                try { first = UUID.fromString(name.substring(0, 36)); second = UUID.fromString(name.substring(37, 73)); }
+                catch (IllegalArgumentException invalid) { continue; }
+                if (!first.equals(operator) && !second.equals(operator)) continue;
+                UUID peer = first.equals(operator) ? second : first;
+                if (peer.equals(operator)) continue;
+                PlayerConversationKey conversation = key(operator, peer);
+                if (!file(conversation).equals(path) || peer.toString().compareTo(after) <= 0) continue;
+                if (!load(conversation).isEmpty()) peers.add(peer);
+            }
+        }
+        peers.sort(java.util.Comparator.comparing(UUID::toString));
+        return List.copyOf(peers.subList(0, Math.min(limit, peers.size())));
+    }
+
+    public boolean hasConversation(UUID operator, UUID peer) throws IOException {
+        return !load(key(operator, peer)).isEmpty();
+    }
+
     private static PlayerConversationKey key(UUID operator, UUID peer) {
         return new PlayerConversationKey(new PlayerIdentity(operator), new PlayerIdentity(peer));
     }

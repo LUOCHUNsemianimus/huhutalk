@@ -36,6 +36,21 @@ public class PlayerTextMessageStoreTest {
         assertEquals(104, reopened.send(b, a, UUID.randomUUID(), "next").sequence());
     }
 
+    @Test public void discoveryIsParticipantScopedAndPaged() throws Exception {
+        var store = new PlayerTextMessageStore(folder.getRoot().toPath());
+        UUID a = UUID.randomUUID(), b = UUID.randomUUID(), c = UUID.randomUUID(), outsider = UUID.randomUUID();
+        store.send(a, b, UUID.randomUUID(), "offline");
+        store.send(c, b, UUID.randomUUID(), "also offline");
+        var first = store.conversations(b, "", 1);
+        var second = store.conversations(b, first.get(0).toString(), 1);
+        assertEquals(2, java.util.Set.of(first.get(0), second.get(0)).size());
+        assertTrue(store.conversations(outsider, "", 20).isEmpty());
+        assertEquals(List.of(b), store.conversations(a, "", 20));
+        assertTrue(store.hasConversation(b, a));
+        assertFalse(store.hasConversation(outsider, a));
+        assertEquals("offline", store.history(b, a, 0, 1).get(0).text());
+    }
+
     @Test public void validationAndUnreadableFilesDoNotOverwrite() throws Exception {
         Path root = folder.getRoot().toPath();
         UUID a = UUID.randomUUID(), b = UUID.randomUUID(), request = UUID.randomUUID();

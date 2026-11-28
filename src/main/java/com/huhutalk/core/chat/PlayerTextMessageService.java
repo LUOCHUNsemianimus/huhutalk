@@ -16,6 +16,36 @@ public final class PlayerTextMessageService {
         var server = player.getServer();
         return server.getPlayerList().getPlayer(peer) != null || server.getProfileCache().get(peer).isPresent();
     }
+    private static boolean related(ServerPlayer player, UUID peer) throws IOException {
+        var contacts = com.huhutalk.core.contact.PlayerContactBook.get(player.getServer())
+                .list(new com.huhutalk.common.contact.PlayerIdentity(player.getUUID()));
+        return contacts.containsKey(new com.huhutalk.common.contact.PlayerIdentity(peer))
+                || store(player).hasConversation(player.getUUID(), peer);
+    }
+    private static final java.util.Map<ServerPlayer, Long> listRequests = new java.util.WeakHashMap<>();
+    public static void conversations(ServerPlayer player, C2SPlayerConversationListPacket p) {
+        if (!NetworkRegistry.hasChannel(player.connection, S2CPlayerConversationListPacket.TYPE.id())) return;
+        long now = System.nanoTime();
+        Long last = listRequests.get(player);
+        if (last != null && now - last < 250_000_000L) return;
+        listRequests.put(player, now);
+        try {
+            var peers = store(player).conversations(player.getUUID(), p.after(), p.limit());
+            var contacts = com.huhutalk.core.contact.PlayerContactBook.get(player.getServer())
+                    .list(new com.huhutalk.common.contact.PlayerIdentity(player.getUUID()));
+            var entries = new java.util.ArrayList<S2CPlayerConversationListPacket.Entry>();
+            for (UUID peer : peers) {
+                var online = player.getServer().getPlayerList().getPlayer(peer);
+                var profile = online != null ? online.getGameProfile() : player.getServer().getProfileCache().get(peer).orElse(null);
+                String name = profile != null ? profile.getName() : contacts.get(new com.huhutalk.common.contact.PlayerIdentity(peer));
+                if (name == null || name.length() > 16) name = "";
+                entries.add(new S2CPlayerConversationListPacket.Entry(peer, name));
+            }
+            PacketDistributor.sendToPlayer(player, new S2CPlayerConversationListPacket(p.requestId(), true, entries));
+        } catch (IOException | RuntimeException e) {
+            PacketDistributor.sendToPlayer(player, new S2CPlayerConversationListPacket(p.requestId(), false, List.of()));
+        }
+    }
     private static PlayerTextMessageStore store(ServerPlayer player) {
         return new PlayerTextMessageStore(player.getServer().getWorldPath(LevelResource.ROOT));
     }
@@ -27,7 +57,7 @@ public final class PlayerTextMessageService {
         var status = S2CPlayerTextPacket.Status.OK;
         try {
             if (p.peer().equals(player.getUUID()) || p.text().isBlank() || p.text().length() > 2048) status = S2CPlayerTextPacket.Status.INVALID_REQUEST;
-            else if (!known(player, p.peer())) status = S2CPlayerTextPacket.Status.UNKNOWN_PLAYER;
+            else if (!known(player, p.peer()) && !related(player, p.peer())) status = S2CPlayerTextPacket.Status.UNKNOWN_PLAYER;
             else {
                 var message = store(player).send(player.getUUID(), p.peer(), p.requestId(), p.text());
                 reply(player, new S2CPlayerTextPacket(kind, status, p.requestId(), p.peer(), List.of(message)));
@@ -44,7 +74,7 @@ public final class PlayerTextMessageService {
         var status = S2CPlayerTextPacket.Status.OK;
         try {
             if (p.peer().equals(player.getUUID()) || p.afterSequence() < 0 || p.limit() < 1 || p.limit() > 100) status = S2CPlayerTextPacket.Status.INVALID_REQUEST;
-            else if (!known(player, p.peer())) status = S2CPlayerTextPacket.Status.UNKNOWN_PLAYER;
+            else if (!known(player, p.peer()) && !related(player, p.peer())) status = S2CPlayerTextPacket.Status.UNKNOWN_PLAYER;
             else {
                 var messages = store(player).history(player.getUUID(), p.peer(), p.afterSequence(), p.limit());
                 reply(player, new S2CPlayerTextPacket(kind, status, p.requestId(), p.peer(), messages)); return;
