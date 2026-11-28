@@ -4,6 +4,7 @@ import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
 import net.minecraft.core.BlockPos;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.tags.FluidTags;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.ai.behavior.EntityTracker;
 import net.minecraft.world.entity.ai.memory.MemoryModuleType;
@@ -55,6 +56,10 @@ final class AgentNavigation {
     private Path path;
     private AgentNativePathBinding nativeBinding;
     private String nativePathChange;
+    private boolean yieldingExternal;
+    boolean yieldingExternal() { return yieldingExternal; }
+    void yieldExternal() { yieldingExternal = true; clearEvidence(); }
+    void resumedExternal() { yieldingExternal = false; }
     AgentNativePathBinding nativeBinding() { return nativeBinding; }
     void bindNativePath(AgentNativePathBinding binding) { nativeBinding = binding; }
     void recordNativePathChange(NativePathObservation.Evidence<Path> evidence, BlockPos feet) {
@@ -102,6 +107,7 @@ final class AgentNavigation {
         nativeRecoveryResult = result;
         nativeRecoveryTargetSafe = targetSafe;
     }
+    final AgentSurfaceSwim.DipWindow surfaceDipWindow = new AgentSurfaceSwim.DipWindow();
     private boolean surfaceSwim;
     private boolean fluidEgress;
     private net.neoforged.neoforge.fluids.FluidType egressFluid;
@@ -134,6 +140,11 @@ final class AgentNavigation {
     private BlockPos surfaceTerminalFeet;
     private boolean surfaceTerminalWater;
     private boolean surfaceTerminalGround;
+    private double surfaceTerminalY, surfaceTerminalEyeY;
+    private int surfaceTerminalAir;
+    private boolean surfaceTerminalUnderWater, surfaceTerminalBreath;
+    private Boolean surfaceTerminalHeadWater, surfaceTerminalEyeWater;
+    private Double surfaceTerminalEyeWaterSurfaceY;
     private int surfaceAttempts;
     private boolean surfaceDriftConfirmed;
     private long surfaceAttemptTime = -1, surfaceSampleTime = -1;
@@ -420,6 +431,14 @@ final class AgentNavigation {
                 && (target.equals(stair.entrance()) || target.equals(stair.nextStand()));
     }
 
+    static boolean requiresExactStand(boolean firstIron, String goalId,
+                                      AgentProspectStair.State stair, BlockPos feet, BlockPos target) {
+        return requiresExactStand(firstIron, goalId, stair, target)
+                || firstIron && stair != null && stair.started() && goalId != null
+                && goalId.equals(stair.goalId()) && target != null
+                && (target.equals(stair.followingStand(feet)) || target.equals(stair.previousStand(feet)));
+    }
+
     static boolean arrived(boolean exact, BlockPos feet, boolean onGround, BlockPos target,
                            double horizontalSq, double vertical) {
         return exact ? onGround && target.equals(feet)
@@ -440,12 +459,44 @@ final class AgentNavigation {
     }
 
     void useSurfaceSwim() { surfaceSwim = true; }
+    void useRecoveredSurfaceSwim() {
+        if (!surfaceSwim) {
+            surfaceAttempts = nativeRecoveryAttempts;
+            surfaceAttemptTime = nativeRecoveryTime;
+            surfaceAttemptFeet = nativeRecoveryFeet;
+            surfaceSwim = true;
+        }
+        surfaceDryContinuation = false;
+    }
     boolean surfaceSwim() { return surfaceSwim; }
     void captureSurfaceTerminal(EntityMaid maid) {
         if (surfaceSwim && maid != null) {
             surfaceTerminalFeet = maid.blockPosition().immutable();
             surfaceTerminalWater = maid.isInWater();
             surfaceTerminalGround = maid.onGround();
+            surfaceTerminalY = maid.getY();
+            surfaceTerminalEyeY = maid.getEyeY();
+            surfaceTerminalAir = maid.getAirSupply();
+            surfaceTerminalUnderWater = maid.isUnderWater();
+            surfaceTerminalBreath = maid.getSwimManager().isGoingToBreath();
+            surfaceTerminalHeadWater = null;
+            surfaceTerminalEyeWater = null;
+            surfaceTerminalEyeWaterSurfaceY = null;
+            if (maid.level() instanceof ServerLevel level) {
+                BlockPos head = surfaceTerminalFeet.above();
+                BlockPos eye = BlockPos.containing(maid.getX(), surfaceTerminalEyeY, maid.getZ());
+                if (!level.isOutsideBuildHeight(head) && isChunkLoaded(level, head)) {
+                    surfaceTerminalHeadWater = level.getFluidState(head).is(FluidTags.WATER);
+                }
+                if (!level.isOutsideBuildHeight(eye) && isChunkLoaded(level, eye)) {
+                    var fluid = level.getFluidState(eye);
+                    surfaceTerminalEyeWater = fluid.is(FluidTags.WATER);
+                    if (surfaceTerminalEyeWater && !level.isOutsideBuildHeight(eye.above())
+                            && isChunkLoaded(level, eye.above())) {
+                        surfaceTerminalEyeWaterSurfaceY = eye.getY() + (double) fluid.getHeight(level, eye);
+                    }
+                }
+            }
         }
     }
     void recordHandoff(PathNavigation oldNavigation, Path oldPath, long oldWrites,
@@ -494,6 +545,10 @@ final class AgentNavigation {
     /** 已结束/运行中的真实导航状态；供上层组合动作读取，不改变路径所有权。 */
     Status status() {
         return status;
+    }
+
+    String reason() {
+        return reason;
     }
 
     /** 当前导航路径是否仍是本动作设置的那一条；调用方据此只停止自己的路。 */
@@ -753,7 +808,15 @@ final class AgentNavigation {
         if (surfaceSwim && surfaceTerminalFeet != null) {
             json.append(",\"surface_terminal\":{\"feet\":").append(positionJson(surfaceTerminalFeet))
                     .append(",\"in_water\":").append(surfaceTerminalWater)
-                    .append(",\"on_ground\":").append(surfaceTerminalGround).append('}');
+                    .append(",\"on_ground\":").append(surfaceTerminalGround)
+                    .append(",\"body_y\":").append(surfaceTerminalY)
+                    .append(",\"eye_y\":").append(surfaceTerminalEyeY)
+                    .append(",\"air\":").append(surfaceTerminalAir)
+                    .append(",\"under_water\":").append(surfaceTerminalUnderWater)
+                    .append(",\"going_to_breath\":").append(surfaceTerminalBreath)
+                    .append(",\"head_water\":").append(surfaceTerminalHeadWater)
+                    .append(",\"eye_water\":").append(surfaceTerminalEyeWater)
+                    .append(",\"eye_water_surface_y\":").append(surfaceTerminalEyeWaterSurfaceY).append('}');
         }
         return json.append('}').toString();
     }

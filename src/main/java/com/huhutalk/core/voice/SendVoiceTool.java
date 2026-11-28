@@ -35,7 +35,7 @@ public class SendVoiceTool implements ITool<SendVoiceTool.Result> {
             first affected line to exactly one other matching control tag. At most one control tag per
             switch point, never stacked. Consecutive sentences with the same tone keep the existing tag
             without marking it again; with no clear turn, plain natural speech is enough.
-            Keep [asmr] and [whispers] off by default. A nonverbal tag such as [giggles], [sighing] or
+            Use only the listed tags. A nonverbal tag such as [giggles], [sighing] or
             [clears throat] only points to a concrete sound action at that exact spot, which is a
             separate purpose from switching emotional tone; never add either kind of tag mechanically or
             on every sentence.

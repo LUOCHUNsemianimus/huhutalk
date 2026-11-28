@@ -2,6 +2,7 @@ package com.huhutalk.core.agent;
 
 import net.minecraft.core.BlockPos;
 import java.util.HashSet;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.function.Predicate;
@@ -18,10 +19,12 @@ final class AgentAreaSearch {
     private final Set<BlockPos> visited = new HashSet<>();
     private final Set<Edge> failed = new HashSet<>();
     private boolean failuresFull;
+    private final AgentSearchProgress progress;
 
     AgentAreaSearch(BlockPos initial, int limit) {
         if (initial == null || limit < 1) throw new IllegalArgumentException("invalid search memory");
         this.limit = limit;
+        this.progress = new AgentSearchProgress(initial, 8);
         visited.add(initial.immutable());
     }
 
@@ -37,12 +40,15 @@ final class AgentAreaSearch {
         if (previous != null && !adjacent(route.get(0), previous))
             throw new IllegalArgumentException("invalid predecessor");
         if (visited.size() < limit && !failuresFull) {
+            List<BlockPos> candidates = new ArrayList<>();
             for (int dy : HEIGHTS) for (int[] direction : DIRECTIONS) {
                 BlockPos candidate = current.offset(direction[0], dy, direction[1]);
                 if (inArea.test(candidate) && !visited.contains(candidate)
                         && !failed.contains(new Edge(current, candidate)) && safeStand.test(candidate))
-                    return new Choice(Kind.EXPLORE, candidate);
+                    candidates.add(candidate);
             }
+            List<BlockPos> ranked = progress.rank(candidates, pos -> true);
+            if (!ranked.isEmpty()) return new Choice(Kind.EXPLORE, ranked.getFirst());
         }
         BlockPos back = route.size() > 1 ? route.get(route.size() - 2) : previous;
         // A confirmed predecessor explicitly permits crossing the root boundary.
@@ -66,6 +72,7 @@ final class AgentAreaSearch {
         if (!landedSafe || !target.equals(actual)) return false;
         if (!visited.contains(target) && visited.size() == limit) return false;
         visited.add(target.immutable());
+        progress.observe(actual);
         failed.remove(new Edge(from, target));
         return true;
     }

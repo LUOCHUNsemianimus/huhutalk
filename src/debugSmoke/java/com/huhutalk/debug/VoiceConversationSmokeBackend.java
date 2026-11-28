@@ -17,7 +17,10 @@ import com.github.tartaricacid.touhoulittlemaid.ai.service.stt.siliconflow.STTSi
 import com.github.tartaricacid.touhoulittlemaid.client.gui.entity.maid.ai.layout.STTSiteFormLayout;
 import com.github.tartaricacid.touhoulittlemaid.config.subconfig.AIConfig;
 import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
+import com.google.gson.Gson;
 import com.google.gson.JsonArray;
+import com.github.tartaricacid.touhoulittlemaid.ai.service.llm.openai.response.Message;
+import com.huhutalk.core.voice.AdjustVideoCameraTool;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
@@ -70,6 +73,12 @@ public final class VoiceConversationSmokeBackend {
     public static final String ACCEPTANCE_PROFILE_PROP = "huhutalk.acceptanceProfile";
     public static final String MAID_CALL_PROFILE = "maid-call-animation";
     public static final String VISUAL_TRANSCRIPT_PREFIX = "MAIDCALL-VISUAL:";
+    /**
+     * 手动动作验收开关。为 true 时，固定夹具的 Mock LLM 只把视觉 token 附加到真实
+     * 通话回调上，不再派发 AdjustVideoCameraTool；固定自动验收不设置该属性，仍验证
+     * 原三条真实镜头角度工具调用。
+     */
+    public static final String PROP_MANUAL = "huhutalk.maidCallManual";
     public static final String STT_SITE_ID = STTApiType.SILICONFLOW.getName();
     public static final String TOOL_ID = SendVoiceTool.TOOL_ID;
     public static final String PLAYER_TRANSCRIPT = "主人，这是模拟语音识别文本。";
@@ -206,6 +215,11 @@ public final class VoiceConversationSmokeBackend {
 
     public static String lastVisualExpression() {
         return lastVisualExpression;
+    }
+
+    /** 手动动作验收模式：true 时不派发固定夹具的镜头角度工具。 */
+    public static boolean manualMode() {
+        return Boolean.getBoolean(PROP_MANUAL);
     }
 
     public static void restoreMockLlm(MinecraftServer server) {
@@ -856,7 +870,14 @@ public final class VoiceConversationSmokeBackend {
         }
     }
 
+    private static final Map<String, String> CAMERA_RESULTS = new java.util.concurrent.ConcurrentHashMap<>();
+
+    public static String cameraToolResult(String transcript) {
+        return transcript == null ? null : CAMERA_RESULTS.get(transcript);
+    }
+
     private static final class MockLlmClient implements LLMClient {
+        private final java.util.Set<String> cameraTranscripts = new java.util.HashSet<>();
         private int chatCalls;
         private String lastUser;
 
@@ -871,6 +892,32 @@ public final class VoiceConversationSmokeBackend {
             }
             VoiceBubbleSmokeBackend.check("llmOnServerThread", true,
                     "mock LLM invoked from real MaidChatHandler on server thread");
+            VoiceExpression.Visual visual = maidCallVisual(lastUser);
+            String arguments = visual == VoiceExpression.Visual.SMILE2 ? "{\"yaw\":-10}"
+                    : visual == VoiceExpression.Visual.CURIOUS ? "{\"pitch\":30,\"yaw\":-30,\"roll\":30}"
+                    : visual == VoiceExpression.Visual.LOOK_AROUND ? "{\"reset\":true}" : null;
+            if (arguments != null && !VoiceConversationSmokeBackend.manualMode()
+                    && callback instanceof VoiceCallChatCallback && cameraTranscripts.add(lastUser)) {
+                JsonObject function = new JsonObject();
+                function.addProperty("name", AdjustVideoCameraTool.TOOL_ID);
+                function.addProperty("arguments", arguments);
+                JsonObject call = new JsonObject();
+                call.addProperty("id", "camera-" + chatCalls);
+                call.addProperty("type", "function");
+                call.add("function", function);
+                JsonArray calls = new JsonArray();
+                calls.add(call);
+                JsonObject message = new JsonObject();
+                message.addProperty("role", "assistant");
+                message.add("tool_calls", calls);
+                callback.onFunctionCall(new Gson().fromJson(message, Message.class), this);
+                return;
+            }
+            if (arguments != null && lastUser != null) {
+                for (LLMMessage message : callback.getMessages()) {
+                    if ("TOOL".equals(message.role().name())) CAMERA_RESULTS.put(lastUser, message.message());
+                }
+            }
             String reply = "Mock phone reply " + chatCalls + ".";
             attachMaidCallVisual(callback, lastUser);
             callback.onSuccess(new ResponseChat(reply, reply));

@@ -2,6 +2,7 @@ package com.huhutalk.core.agent;
 
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.pathfinder.Path;
+import net.minecraft.world.phys.Vec3;
 import java.util.List;
 import java.util.ArrayList;
 import java.util.function.Predicate;
@@ -12,6 +13,7 @@ final class AgentCaveRouteAction {
     final List<BlockPos> visited = new ArrayList<>();
     final List<BlockPos> failed = new ArrayList<>();
     private final List<BlockPos> surfaceTrail = new ArrayList<>();
+    private AgentSearchProgress progress;
     boolean surfaceMove;
     AgentAreaSearch area;
     int areaRootLength;
@@ -28,12 +30,20 @@ final class AgentCaveRouteAction {
 
     /** Record only the actual safe endpoint. Returning to a previous branch folds the trail. */
     void confirmSurfaceStand(BlockPos feet) {
+        if (progress == null) progress = new AgentSearchProgress(feet, 16);
+        else progress.observe(feet);
+        remember(visited, feet);
         int previous = surfaceTrail.indexOf(feet);
         if (previous >= 0) {
             surfaceTrail.subList(previous + 1, surfaceTrail.size()).clear();
             return;
         }
         remember(surfaceTrail, feet);
+    }
+
+    List<BlockPos> rankSurface(List<BlockPos> candidates, BlockPos visibleHint) {
+        List<BlockPos> ordered = new ArrayList<>(candidates);
+        return progress.rank(ordered, pos -> !excluded(pos) && !pos.equals(surfaceTrail.getLast()), visibleHint);
     }
 
     void restartSurfaceTrail(BlockPos actual) {
@@ -57,6 +67,7 @@ final class AgentCaveRouteAction {
     boolean excluded(BlockPos pos) {
         return visited.contains(pos) || failed.contains(pos);
     }
+
     List<BlockPos> path;
     int index;
     String actionId;
@@ -67,11 +78,43 @@ final class AgentCaveRouteAction {
     Path landingPath;
     BlockPos correctionMiddle;
     long externalWaitStart = -1L;
-    long surfaceAnchorUnstableSince = -1L;
+    private Vec3 lastSurfaceMotion;
+    private long lastSurfaceMotionTick;
     boolean observedDescent;
+    private Vec3 landingPosition;
+    private long landingStableSince = -1L;
+    AgentNativePathBinding.Before landingIdle;
     long landingReplanStart;
     int planningRequestsBeforeLandingReplan;
     AgentCaveRoute.Phase phaseAfterLandingReplan;
+
+    String heldRecoveryId;
+    private String failedReturnJson;
+    private java.util.UUID failedReturnMaid;
+    private net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> failedReturnDimension;
+
+    String failedReturnJson(AgentGoal goal) {
+        return goal != null && goalId.equals(goal.id()) && goal.maidUuid().equals(failedReturnMaid)
+                && goal.dimension().equals(failedReturnDimension) ? failedReturnJson : null;
+    }
+
+    AgentCaveRoute preserveFailedReturn(AgentGoal goal, AgentNavigation terminal, long now) {
+        AgentCaveRoute route = goal.caveRoute();
+        if (!AgentGoalService.isSingleIronIngotGoal(goal) || route == null || areaRetreat
+                || (route.phase() != AgentCaveRoute.Phase.AREA_SEARCH
+                && route.phase() != AgentCaveRoute.Phase.EXPLORING)
+                || !goalId.equals(goal.id()) || actionId == null || target == null || terminal == null
+                || !actionId.equals(terminal.actionId()) || !goal.id().equals(terminal.goalId())
+                || !goal.maidUuid().equals(terminal.maidUuid()) || !goal.dimension().equals(terminal.dimension())
+                || !target.equals(terminal.target()) || terminal.status() != AgentNavigation.Status.BLOCKED
+                || !"cave_return_unreachable".equals(terminal.reason())) return route;
+        if (failedReturnJson == null) {
+            failedReturnJson = terminal.toJson(now);
+            failedReturnMaid = terminal.maidUuid();
+            failedReturnDimension = terminal.dimension();
+        }
+        return route.returnUnverified();
+    }
 
     static boolean nearLanding(double x, double y, double z, BlockPos target) {
         return Math.abs(x - target.getX() - 0.5D) <= 3.0D
@@ -100,6 +143,18 @@ final class AgentCaveRouteAction {
         return !safeFooting && now >= terminalTick && now - terminalTick < 20;
     }
 
+    boolean waitingForSurfaceMotion(Vec3 actual, long now) {
+        if (lastSurfaceMotion == null || actual.subtract(lastSurfaceMotion).horizontalDistanceSqr() >= .0025D) {
+            lastSurfaceMotion = actual;
+            lastSurfaceMotionTick = now;
+        }
+        return now - lastSurfaceMotionTick < 20;
+    }
+
+    void clearSurfaceMotion() {
+        lastSurfaceMotion = null;
+    }
+
     void clearSegment(long now) {
         actionId = null;
         landingStart = -1L;
@@ -107,7 +162,19 @@ final class AgentCaveRouteAction {
         correctionAttempted = false;
         correctionMiddle = null;
         observedDescent = false;
+        landingPosition = null;
+        landingStableSince = -1L;
+        landingIdle = null;
         handoffStart = now;
+    }
+
+    boolean stableLanding(Vec3 position, long now) {
+        if (landingPosition == null || position.distanceToSqr(landingPosition) >= .0025D
+                || now < landingStableSince) {
+            landingPosition = position;
+            landingStableSince = now;
+        }
+        return now - landingStableSince >= 2;
     }
 
     static boolean countsSearchTick(AgentCaveRoute.Phase phase, boolean phoneActive,
@@ -146,6 +213,38 @@ final class AgentCaveRouteAction {
     static boolean confirmedArrival(boolean caveOwned, boolean onGround, boolean supportValid,
                                     BlockPos target, BlockPos feet) {
         return caveOwned && onGround && supportValid && target.equals(feet);
+    }
+
+    static boolean confirmedDryArrival(boolean caveOwned, boolean onGround, boolean dry, boolean supportValid,
+                                       BlockPos target, BlockPos feet) {
+        return dry && confirmedArrival(caveOwned, onGround, supportValid, target, feet);
+    }
+
+    static String heldRecoveryResult(boolean owned, boolean workActive, boolean safe, boolean arrived,
+                                     boolean pathDone, boolean timedOut) {
+        if (!owned) return "navigation_replaced";
+        if (!workActive) return "cave_recovery_work_interrupted";
+        if (!safe) return "native_recovery_unsafe_route";
+        if (timedOut) return "timeout";
+        if (arrived) return "arrived";
+        if (pathDone) return "path_ended_before_target";
+        return null;
+    }
+
+    AgentCaveRoute consumeHeldRecovery(AgentGoal goal, AgentNavigation terminal, boolean onGround,
+                                       boolean dry, boolean safe, BlockPos feet, long now) {
+        AgentCaveRoute route = goal.caveRoute();
+        if (route == null || route.phase() != AgentCaveRoute.Phase.RETURN_UNVERIFIED
+                || !"cave_return_unreachable".equals(route.returnReason())
+                || failedReturnJson(goal) == null || heldRecoveryId == null || terminal == null
+                || !heldRecoveryId.equals(terminal.actionId()) || !goal.id().equals(terminal.goalId())
+                || !goal.maidUuid().equals(terminal.maidUuid()) || !goal.dimension().equals(terminal.dimension())
+                || terminal.status() != AgentNavigation.Status.ARRIVED || !"arrived".equals(terminal.reason())
+                || !terminal.target().equals(route.route().getLast())
+                || !confirmedDryArrival(true, onGround, dry, safe, terminal.target(), feet)) return route;
+        heldRecoveryId = null;
+        clearSegment(now);
+        return route.beginReturn("cave_recovery_return", false);
     }
 
     static boolean correctionEdge(BlockPos previous, BlockPos node, BlockPos start, BlockPos end) {

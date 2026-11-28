@@ -3,6 +3,12 @@ package com.huhutalk.client.voice;
 import com.huhutalk.HuhuTalk;
 import com.huhutalk.client.render.MaidCallExpression;
 import com.huhutalk.common.voice.VoiceCallCanceledDials;
+import com.huhutalk.common.voice.VideoCameraAngles;
+import com.huhutalk.network.C2SVideoCameraModePacket;
+import com.huhutalk.network.S2CVideoCameraAnglesPacket;
+import com.huhutalk.phone.PhoneOverlay;
+import com.huhutalk.phone.pages.VideoCallPage;
+import net.neoforged.neoforge.network.registration.NetworkRegistry;
 import com.huhutalk.common.voice.VoiceCallClientState;
 import com.huhutalk.common.voice.VoiceCallProtocol;
 import com.huhutalk.common.voice.VoiceCallState;
@@ -82,6 +88,60 @@ public final class VoiceCallClient {
         }
     });
 
+    private static UUID cameraCallId;
+    private static int cameraRevision;
+    private static VideoCallPage cameraPage;
+    private static boolean cameraSynced;
+    private static VideoCameraAngles cameraAngles = VideoCameraAngles.ZERO;
+
+    private static VideoCallPage visibleCameraPage() {
+        if (STATE.status() != VoiceCallClientState.Status.ACTIVE || STATE.callId() == null
+                || !PhoneOverlay.isVisible() || !(PhoneOverlay.getCurrentPage() instanceof VideoCallPage page)
+                || !Objects.equals(page.callMaidId(), STATE.maidId())) return null;
+        return page;
+    }
+
+    private static void updateVideoCamera() {
+        UUID callId = STATE.callId() == null ? null : UUID.fromString(STATE.callId());
+        if (!Objects.equals(cameraCallId, callId)) {
+            cameraCallId = callId;
+            cameraRevision = 0;
+            cameraPage = null;
+            cameraSynced = false;
+            cameraAngles = VideoCameraAngles.ZERO;
+        }
+        VideoCallPage page = visibleCameraPage();
+        if (page != cameraPage) {
+            cameraPage = page;
+            cameraAngles = VideoCameraAngles.ZERO;
+            cameraSynced = false;
+            if (callId != null && cameraRevision < Integer.MAX_VALUE) cameraRevision++;
+        }
+        var connection = Minecraft.getInstance().getConnection();
+        if (callId != null && cameraRevision > 0 && !cameraSynced && connection != null
+                && NetworkRegistry.hasChannel(connection, C2SVideoCameraModePacket.TYPE.id())) {
+            PacketDistributor.sendToServer(new C2SVideoCameraModePacket(callId, cameraRevision, page != null));
+            cameraSynced = true;
+        }
+    }
+
+    public static synchronized void onVideoCameraAngles(S2CVideoCameraAnglesPacket packet) {
+        if (cameraSynced && cameraPage != null && cameraPage == visibleCameraPage()
+                && packet.callId().equals(cameraCallId) && packet.callId().toString().equals(STATE.callId())
+                && packet.revision() == cameraRevision) cameraAngles = packet.angles();
+    }
+
+    public static synchronized VideoCameraAngles videoCameraAngles(String maidStableId) {
+        return cameraSynced && cameraPage != null && cameraPage == visibleCameraPage()
+                && Objects.equals(maidStableId, STATE.maidId()) ? cameraAngles : VideoCameraAngles.ZERO;
+    }
+
+    private static void clearVideoCamera() {
+        cameraPage = null;
+        cameraSynced = false;
+        cameraAngles = VideoCameraAngles.ZERO;
+    }
+
     private static long connectionEpoch;
     private static long pausedShiftNanos;
     private static long lastTickNanos;
@@ -133,6 +193,7 @@ public final class VoiceCallClient {
         // 新通话不复用上一次通话已消费的动作 cue 身份。
         MaidCallExpression.resetGestureState();
         VoiceAudioFocus.release();
+        clearVideoCamera();
         STATE.reset();
         TRANSCRIPTS.clear();
         errorKey = null;
@@ -343,6 +404,7 @@ public final class VoiceCallClient {
         if (minecraft == null) {
             return;
         }
+        updateVideoCamera();
         long rawNow = System.nanoTime();
         boolean nowPaused = minecraft.isPaused();
         if (lastTickNanos != 0L && nowPaused) {
@@ -446,6 +508,7 @@ public final class VoiceCallClient {
         AUDIO.reset();
         MaidCallExpression.resetGestureState();
         VoiceAudioFocus.release();
+        clearVideoCamera();
         STATE.reset();
         TRANSCRIPTS.clear();
         pausedShiftNanos = 0L;
@@ -702,6 +765,7 @@ public final class VoiceCallClient {
         MaidCallExpression.resetGestureState();
         VoiceAudioFocus.release();
         endedAtNanos = System.nanoTime();
+        clearVideoCamera();
         STATE.reset();
         substatus = Substatus.ENDED;
         errorKey = reasonKey;

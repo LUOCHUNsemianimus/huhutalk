@@ -69,6 +69,16 @@ final class AgentGoalObservation {
                         AgentGoalProgress.Report progress, BlockPos rememberedTable,
                         AgentProspectStair.State prospectStair,
                         AgentReachInteract reachAction, boolean planning) {
+        return build(goal, maid, action, terminal, resourceActionJson, activeSmeltJson, progress,
+                rememberedTable, prospectStair, reachAction, planning, null);
+    }
+
+    static String build(AgentGoal goal, EntityMaid maid,
+                        AgentNavigation action, AgentNavigation terminal,
+                        String resourceActionJson, String activeSmeltJson,
+                        AgentGoalProgress.Report progress, BlockPos rememberedTable,
+                        AgentProspectStair.State prospectStair,
+                        AgentReachInteract reachAction, boolean planning, AgentCaveRouteAction caveAction) {
         if (!(maid.level() instanceof ServerLevel level)) {
             return AgentGoalJson.error("chunk_unavailable");
         }
@@ -77,12 +87,22 @@ final class AgentGoalObservation {
             return AgentGoalJson.error("chunk_unavailable");
         }
 
+        if (AgentDecisionLoop.returnUnverified(goal)) {
+            String failure = caveAction == null ? null : caveAction.failedReturnJson(goal);
+            AgentNavigation recovery = caveAction == null || caveAction.heldRecoveryId == null ? null
+                    : action != null && caveAction.heldRecoveryId.equals(action.actionId()) ? action
+                    : terminal != null && caveAction.heldRecoveryId.equals(terminal.actionId()) ? terminal : null;
+            return heldReturnObservation(goal, origin, failure, caveAction != null && caveAction.heldRecoveryId == null,
+                    recovery == null ? null : recovery.toJson(level.getGameTime()));
+        }
+
         StringBuilder json = new StringBuilder(1024);
         TreeSet<String> unknown = new TreeSet<>();
         // 与后台/期限判断使用同一主世界绝对游戏刻，避免跨维度 clock 差异。
         long now = level.getServer() == null
                 ? level.getGameTime() : level.getServer().overworld().getGameTime();
         long ageTicks = Math.max(0L, now - goal.createdGameTime());
+        String prospectStairs = AgentGoalService.prospectStairsSummary(level.getServer(), goal);
 
         String stage = goal.status().terminal() ? goal.status().jsonName() : progress.stage();
         json.append("{\"ok\":true,\"goal\":{\"id\":\"").append(AgentGoalJson.escape(goal.id()))
@@ -98,11 +118,7 @@ final class AgentGoalObservation {
         } else {
             appendNullable(json, progress.blockedReason());
         }
-        if (goal.caveRoute() != null) {
-            json.append(",\"cave_phase\":\"").append(goal.caveRoute().phase().name())
-                    .append("\",\"cave_area_remaining\":").append(goal.caveRoute().remainingAreaTicks())
-                    .append(",\"cave_return_reason\":\"").append(AgentGoalJson.escape(goal.caveRoute().returnReason())).append('"');
-        }
+        appendCaveRoute(json, goal.caveRoute());
         appendContract(json, goal.contract());
         appendProgress(json, progress, goal.deliveries());
         AgentSingleBlockOrder.appendObservation(json, goal);
@@ -122,7 +138,8 @@ final class AgentGoalObservation {
 
         // 活动动作优先；没有活动动作时展示最近一次 terminal summary；都没有时为 null。
         json.append(",\"action\":");
-        AgentNavigation shown = action != null ? action : terminal;
+        AgentNavigation shown = action != null && goal.id().equals(action.goalId()) ? action
+                : terminal != null && goal.id().equals(terminal.goalId()) ? terminal : null;
         if (shown == null) {
             json.append("null");
         } else {
@@ -131,15 +148,18 @@ final class AgentGoalObservation {
         json.append(",\"reach_interact_action\":")
                 .append(reachAction == null || !reachAction.matches(goal)
                         ? "null" : reachAction.toJson(now));
+        json.append(",\"prospect_stairs\":").append(prospectStairs);
 
         // 观察数据先按同一轮世界状态算好，普通与紧凑输出共用，避免超预算时重扫世界。
         AgentOreObservation.ResourceScan scan =
                 AgentOreObservation.scanResources(level, origin, maid.getEyePosition());
+        var places = AgentGoalService.observePlaces(goal, maid, scan);
+        String bedPlace = AgentPlaceMemory.json(places, level, origin, maid.getEyePosition(), maid.getEyeHeight());
         // 首铁前置在规划快照中按当前背包/主手、已观测工作站和同一配方数据重算。
         // 最近动作回执只保留在顶层 last_resource_action，不在前置 JSON 中重复整份大对象。
         AgentFirstIngotPrerequisites.Result prerequisites =
                 AgentFirstIngotPrerequisites.collect(level, maid, goal, progress, scan,
-                        rememberedTable);
+                        places == null ? rememberedTable : places.table());
         AgentScoutObservation.ResourceTarget scoutTarget = AgentScoutObservation.target(
                 prerequisites.hasStoneCapablePickaxe(), prerequisites.hasIronPickaxe(),
                 prerequisites.hasRawIron(), prerequisites.woodChain().needsWood());
@@ -153,11 +173,36 @@ final class AgentGoalObservation {
                 prospectStair != null && goal.id().equals(prospectStair.goalId()) ? prospectStair : null);
         scout = AgentScoutObservation.preferAwayFromOrigin(scout, origin, goal.origin(),
                 level.dimension(), resourceMemory, prerequisites.applicable());
+        var owner = level.getServer().getPlayerList().getPlayer(goal.ownerUuid());
+        var sightRanges = AgentSearchObservation.ranges(level, owner);
+        var sightTarget = AgentSearchObservation.target(scoutTarget, progress);
+        var distantSight = AgentSearchObservation.preciseResources(level, origin, maid.getEyePosition(),
+                sightRanges.precise(), sightTarget, pos -> AgentLookAround.inSector(maid.getEyePosition(), pos, maid.getYHeadRot()));
+        if (scout.approaches().isEmpty() && !distantSight.resources().isEmpty()) {
+            var seen = distantSight.resources().getFirst().position();
+            var preferred = AgentScoutObservation.relayCandidates(scout, origin, seen, resourceMemory, 4);
+            if (!preferred.isEmpty()) {
+                var ordered = new java.util.LinkedHashSet<>(preferred);
+                ordered.addAll(scout.candidates());
+                scout = new AgentScoutObservation.Scan(scout.columnsSampled(), scout.unloadedColumns(),
+                        scout.target(), scout.approaches(), ordered.stream().limit(AgentScoutObservation.MAX_CANDIDATES).toList(),
+                        scout.footholds(), scout.caveStands());
+            }
+        }
         if (planning && goal.dimension().equals(level.dimension())) {
             AgentDecisionLoop.confirmScoutObservation(level.getServer(), maid.getUUID(), goal.id(),
                     level.dimension().location().toString(), origin);
         }
-        resourceMemory = AgentGoalService.rememberObservation(goal, maid, scan, scout);
+        resourceMemory = AgentGoalService.rememberObservation(goal, maid, scan, scout, distantSight, sightTarget);
+        // 编号只为本轮真实识别出的工作台/原木等对象签发；普通与紧凑输出共用同一快照。
+        AgentKnownTargetReference.Registry knownTargets = AgentGoalService.rememberKnownTargets(
+                goal, maid, places == null ? rememberedTable : places.table(), resourceMemory);
+        var consumedMemory = resourceMemory;
+        scout = new AgentScoutObservation.Scan(scout.columnsSampled(), scout.unloadedColumns(), scout.target(),
+                scout.approaches().stream().filter(a -> !("stone".equals(a.kind())
+                        && consumedMemory.stoneConsumed(a.resource()))).toList(),
+                scout.candidates(), scout.footholds(), scout.caveStands());
+        prerequisites = AgentFirstIngotPrerequisites.withMemory(prerequisites, resourceMemory);
         // 放置候选与执行共享同一套触及/可见/可替换/实体碰撞校验；不可用时诚实给空列表。
         AgentCraftAction.PlaceScan placeScan =
                 AgentCraftAction.scanPlaceCandidates(level, maid, unknown);
@@ -172,13 +217,18 @@ final class AgentGoalObservation {
         }
         boolean yieldedStair = AgentGoalService.yieldedStair(goal, maid, prospect, planning);
         if (yieldedStair && prospectStair != null) {
+            AgentScoutRoutes retreatRoutes = new AgentScoutRoutes(level, maid, goal.caveRoute() == null);
+            prospect = AgentProspectAction.yieldedOffer(prospect, prospectStair, resourceMemory,
+                    origin, maid.onGround(), retreatRoutes::reachable);
+        }
+        if (yieldedStair && prospectStair != null && prospect.returnStand() == null) {
             AgentProspectStair.State stair = prospectStair;
             AgentResourceMemory.State currentMemory = resourceMemory;
             List<BlockPos> unexplored = scout.candidates().stream()
-                    .filter(pos -> !pos.equals(stair.entrance()) && !pos.equals(stair.nextStand())
+                    .filter(pos -> !pos.equals(stair.entrance()) && !stair.steps().contains(pos)
                             && !currentMemory.isNearVisit(pos)).toList();
             List<BlockPos> caves = scout.caveStands().stream()
-                    .filter(pos -> !pos.equals(stair.entrance()) && !pos.equals(stair.nextStand())
+                    .filter(pos -> !pos.equals(stair.entrance()) && !stair.steps().contains(pos)
                             && !currentMemory.isNearVisit(pos)).toList();
             scout = new AgentScoutObservation.Scan(scout.columnsSampled(), scout.unloadedColumns(),
                     scout.target(), scout.approaches(), unexplored, scout.footholds(), caves);
@@ -193,12 +243,29 @@ final class AgentGoalObservation {
                 resourceMemory.visits(), 2);
         // 当轮可直接复制的短清单：只复用上面已经算出的前置、资源、探挖与放置事实，
         // 不重扫世界；普通与 compact 输出共用同一份结果。
+        var observedMemory = resourceMemory;
+        var blockedLogs = observedMemory.matching("log").stream()
+                .filter(r -> AgentGoalService.knownLogApproachBlocked(level, maid, observedMemory,
+                        r.position(), r.id())).toList();
+        var blockedPositions = blockedLogs.stream().map(AgentResourceMemory.Resource::position)
+                .collect(java.util.stream.Collectors.toSet());
+        var planningMemory = resourceMemory.withResources(resourceMemory.resources().stream()
+                .filter(r -> !"log".equals(r.kind()) || !blockedPositions.contains(r.position())).toList());
+        var planningScout = new AgentScoutObservation.Scan(scout.columnsSampled(), scout.unloadedColumns(),
+                scout.target(), scout.approaches().stream()
+                .filter(a -> !"log".equals(a.kind()) || !blockedPositions.contains(a.resource())).toList(),
+                scout.candidates(), scout.footholds(), scout.caveStands());
         AgentFirstIngotOptions.Result actionOptions = AgentFirstIngotOptions.collect(
-                level, maid, goal, prerequisites, scan, prospect, scout, placeScan,
-                resourceMemory, tableStand);
-        if (actionOptions.applicable()) {
+                level, maid, goal, prerequisites, scan, prospect, planningScout, placeScan,
+                planningMemory, tableStand);
+        if (actionOptions.applicable() || !blockedLogs.isEmpty()) {
             AgentScoutRoutes routes = new AgentScoutRoutes(level, maid, goal.caveRoute() == null);
+            var logRelay = AgentFirstIngotOptions.blockedLogRelay(origin, scout, resourceMemory, blockedLogs, routes);
             actionOptions = AgentFirstIngotOptions.preflight(actionOptions, routes, resourceMemory);
+            if (logRelay == null) logRelay = AgentFirstIngotOptions.preflightBlockedLogRelay(
+                    origin, resourceMemory, blockedLogs, actionOptions);
+            actionOptions = AgentFirstIngotOptions.withBlockedLogRelay(actionOptions, logRelay);
+            scout = planningScout;
             List<AgentScoutObservation.Approach> reachableApproaches = new ArrayList<>();
             for (AgentScoutObservation.Approach approach : scout.approaches()) {
                 if (!resourceMemory.isFailed(approach.stand(), origin)
@@ -209,8 +276,6 @@ final class AgentGoalObservation {
                 if (!resourceMemory.isFailed(candidate, origin)
                         && routes.reachable(candidate)) reachableCandidates.add(candidate);
             }
-            reachableApproaches.sort(java.util.Comparator.comparingInt(a -> routes.dryRoute(a.stand()) ? 0 : 1));
-            reachableCandidates.sort(java.util.Comparator.comparingInt(p -> routes.dryRoute(p) ? 0 : 1));
             if (actionOptions.options().isEmpty() && reachableCandidates.isEmpty() && goal.caveRoute() == null) {
                 for (AgentScoutObservation.Foothold foothold : scout.footholds()) {
                     BlockPos candidate = foothold.position();
@@ -231,18 +296,25 @@ final class AgentGoalObservation {
         actionOptions = AgentFirstIngotOptions.withRecovery(actionOptions, recoveryCandidate);
         String routeDiagnosis = routeDiagnosis(level, goal, origin, resourceMemory, recoveryExecutable);
         String directionalDrops = directionalDrops(level, maid, goal, resourceMemory, now);
+        String searchEnvironment = AgentSearchObservation.environment(level, origin, maid.getEyePosition(),
+                sightRanges, sightTarget, distantSight);
         // 短清单紧跟当前动作，模型在长环境观察之前先看到本轮真正可以提交的选择。
         json.append(",\"action_options\":").append(actionOptions.toJson());
         json.append(",\"route_diagnosis\":").append(routeDiagnosis)
-                    .append(",\"directional_drops\":").append(directionalDrops);
+                    .append(",\"directional_drops\":").append(directionalDrops)
+                    .append(",\"search_environment\":").append(searchEnvironment)
+                    .append(",\"surface_search_finished\":").append(goal.prospectStair().surfaceSearchFinished());
 
+        json.append(",\"pickaxe_reserve\":").append(AgentPickaxeReserve.observation(level, maid, actionOptions, prospect.remaining()));
         appendMainHand(json, maid);
         appendBackpack(json, maid, unknown);
         appendNearby(json, level, origin, unknown);
         AgentCraftAction.appendPlaceCandidates(json, placeScan);
         appendScoutCandidates(json, scout, unknown);
-        appendResourceMemory(json, resourceMemory);
+        appendResourceMemory(json, resourceMemory, scout.target().jsonName());
+        json.append(",\"known_targets\":").append(knownTargets.toJson());
         json.append(",\"prospect_candidates\":").append(prospectJson);
+        json.append(",\"bed_place\":").append(bedPlace);
         appendResources(json, scan, unknown);
         appendOres(json, scan.ironScan(), unknown);
         AgentCraftAction.appendCraftable(json, level, maid, unknown);
@@ -282,6 +354,7 @@ final class AgentGoalObservation {
                     .append("\",\"request\":\"").append(AgentGoalJson.escape(goal.requestText()))
                     .append("\",\"status_reason\":\"")
                     .append(AgentGoalJson.escape(goal.statusReason())).append('"');
+            appendCaveRoute(minimal, goal.caveRoute());
             appendContract(minimal, goal.contract());
             appendProgress(minimal, progress, goal.deliveries());
             AgentSingleBlockOrder.appendObservation(minimal, goal);
@@ -292,15 +365,21 @@ final class AgentGoalObservation {
                     .append(",\"y\":").append(origin.getY()).append(",\"z\":").append(origin.getZ())
                     .append("},\"health\":{\"current\":").append(round(maid.getHealth()))
                     .append(",\"max\":").append(round(maid.getMaxHealth()))
-                    .append("}},\"action\":\"unknown\",\"action_options\":")
+                    .append("}},\"action\":").append(shown == null ? "null" : shown.toJson(now))
+                    .append(",\"action_options\":")
                     .append(actionOptions.toJson())
                     .append(",\"navigation_recovery\":").append(shown == null ? "null" : shown.recoverySummary())
                     .append(",\"route_diagnosis\":").append(routeDiagnosis)
+                    .append(",\"search_environment\":").append(searchEnvironment)
+                    .append(",\"surface_search_finished\":").append(goal.prospectStair().surfaceSearchFinished())
+                    .append(",\"prospect_stairs\":").append(prospectStairs)
                     .append(",\"directional_drops\":").append(directionalDrops)
+                    .append(",\"pickaxe_reserve\":").append(AgentPickaxeReserve.observation(level, maid, actionOptions, prospect.remaining()))
                     .append(",\"backpack\":\"unknown\",")
                     .append("\"nearby\":\"unknown\",")
                     .append(compactCoordinates(scout, scan, placeScan,
-                            prerequisites.tableMemory(), prospectJson, resourceMemory))
+                            prerequisites.tableMemory(), prospectJson, resourceMemory, knownTargets))
+                    .append(",\"bed_place\":").append(bedPlace)
                     .append(",\"ores\":\"unknown\",\"craftable\":\"unknown\",")
                     .append("\"active_smelt\":\"unknown\",\"first_ingot_prerequisites\":")
                     .append(prerequisites.toJson(true))
@@ -713,6 +792,20 @@ final class AgentGoalObservation {
                                      AgentFirstIngotPrerequisites.TableMemory tableMemory,
                                      String prospectJson,
                                      AgentResourceMemory.State resourceMemory) {
+        return compactCoordinates(scout, scan, placeScan, tableMemory, prospectJson, resourceMemory, null);
+    }
+
+    /**
+     * 紧凑输出仍保留已发布编号，确保截断观察里模型看到的号码与完整观察一致；
+     * 编号快照由同一轮普通输出计算，不重扫世界。
+     */
+    static String compactCoordinates(AgentScoutObservation.Scan scout,
+                                     AgentOreObservation.ResourceScan scan,
+                                     AgentCraftAction.PlaceScan placeScan,
+                                     AgentFirstIngotPrerequisites.TableMemory tableMemory,
+                                     String prospectJson,
+                                     AgentResourceMemory.State resourceMemory,
+                                     AgentKnownTargetReference.Registry knownTargets) {
         StringBuilder json = new StringBuilder(512);
         int scoutLimit = Math.min(scout.candidates().size(), 4);
         int approachLimit = Math.min(scout.approaches().size(), 2);
@@ -772,7 +865,8 @@ final class AgentGoalObservation {
                 tableMemory == null ? AgentFirstIngotPrerequisites.TableMemory.NONE : tableMemory);
         json.append(",\"prospect_candidates\":")
                 .append(prospectJson == null ? "{\"status\":\"unknown\"}" : prospectJson);
-        appendCompactResourceMemory(json, resourceMemory);
+        appendCompactResourceMemory(json, resourceMemory, scout.target().jsonName());
+        json.append(",\"known_targets\":").append(knownTargets == null ? "[]" : knownTargets.toJson());
         return json.toString();
     }
 
@@ -780,11 +874,12 @@ final class AgentGoalObservation {
      * 目标内已见资源/已走站点/已失败导航的有界记忆。条目只来自真实的当轮视线与真实到达
      * 回执；它不代表资源仍在或可采，返回后仍须当前视线复核。
      */
-    private static void appendResourceMemory(StringBuilder json,
-                                             AgentResourceMemory.State memory) {
+    static void appendResourceMemory(StringBuilder json,
+                                     AgentResourceMemory.State memory, String targetKind) {
         AgentResourceMemory.State state = memory == null
                 ? AgentResourceMemory.State.empty(null, null) : memory;
-        int resourceLimit = Math.min(state.resources().size(), 4);
+        var selected = state.selectResources(4, targetKind);
+        int resourceLimit = selected.size();
         int visitLimit = Math.min(state.visits().size(), 4);
         int failureLimit = Math.min(state.failures().size(), 3);
         json.append(",\"resource_memory\":{\"goal_scoped\":true,\"resources\":[");
@@ -792,8 +887,7 @@ final class AgentGoalObservation {
             if (index > 0) {
                 json.append(',');
             }
-            AgentResourceMemory.Resource resource = state.resources()
-                    .get(state.resources().size() - resourceLimit + index);
+            AgentResourceMemory.Resource resource = selected.get(index);
             json.append("{\"kind\":\"").append(AgentGoalJson.escape(resource.kind()))
                     .append("\",\"id\":\"").append(AgentGoalJson.escape(resource.id()))
                     .append("\",\"position\":");
@@ -802,7 +896,8 @@ final class AgentGoalObservation {
             appendPosition(json, resource.stand());
             json.append('}');
         }
-        json.append("],\"visited\":[");
+        appendConsumedStone(json, state);
+        json.append(",\"visited\":[");
         for (int index = 0; index < visitLimit; index++) {
             if (index > 0) {
                 json.append(',');
@@ -830,19 +925,30 @@ final class AgentGoalObservation {
                 .append("a fresh current sight check; hidden blocks are never recorded\"}");
     }
 
+    private static void appendConsumedStone(StringBuilder json, AgentResourceMemory.State state) {
+        json.append("],\"consumed_resources\":[");
+        for (int i = 0; i < state.consumedStone().size(); i++) {
+            if (i > 0) json.append(',');
+            json.append("{\"kind\":\"stone\",\"position\":");
+            appendPosition(json, state.consumedStone().get(i));
+            json.append('}');
+        }
+        json.append(']');
+    }
+
     /** 超预算紧凑输出中的同一记忆，只保留更少条目；不重算世界。 */
     private static void appendCompactResourceMemory(StringBuilder json,
-                                                    AgentResourceMemory.State memory) {
+                                                    AgentResourceMemory.State memory, String targetKind) {
         AgentResourceMemory.State state = memory == null
                 ? AgentResourceMemory.State.empty(null, null) : memory;
-        int resourceLimit = Math.min(state.resources().size(), 2);
+        var selected = state.selectResources(2, targetKind);
+        int resourceLimit = selected.size();
         json.append(",\"resource_memory\":{\"resources\":[");
         for (int index = 0; index < resourceLimit; index++) {
             if (index > 0) {
                 json.append(',');
             }
-            AgentResourceMemory.Resource resource = state.resources()
-                    .get(state.resources().size() - resourceLimit + index);
+            AgentResourceMemory.Resource resource = selected.get(index);
             json.append("{\"kind\":\"").append(AgentGoalJson.escape(resource.kind()))
                     .append("\",\"id\":\"").append(AgentGoalJson.escape(resource.id()))
                     .append("\",\"position\":");
@@ -852,7 +958,8 @@ final class AgentGoalObservation {
             json.append('}');
         }
         int visitLimit = Math.min(state.visits().size(), 2);
-        json.append("],\"visited\":[");
+        appendConsumedStone(json, state);
+        json.append(",\"visited\":[");
         for (int index = 0; index < visitLimit; index++) {
             if (index > 0) {
                 json.append(',');
@@ -860,6 +967,46 @@ final class AgentGoalObservation {
             appendPosition(json, state.visits().get(state.visits().size() - visitLimit + index));
         }
         json.append("]}");
+    }
+
+    static String heldReturnObservation(AgentGoal goal, BlockPos feet, String failedReturnJson) {
+        return heldReturnObservation(goal, feet, failedReturnJson, failedReturnJson != null, null);
+    }
+
+    static String heldReturnObservation(AgentGoal goal, BlockPos feet, String failedReturnJson, boolean available, String recoveryJson) {
+        StringBuilder json = new StringBuilder(512);
+        json.append("{\"ok\":true,\"goal\":{\"id\":\"").append(AgentGoalJson.escape(goal.id()))
+                .append("\",\"request\":\"").append(AgentGoalJson.escape(goal.requestText())).append('"');
+        appendCaveRoute(json, goal.caveRoute());
+        json.append("},\"maid\":{\"dimension\":\"")
+                .append(AgentGoalJson.escape(goal.dimension().location().toString()))
+                .append("\",\"position\":");
+        appendPosition(json, feet);
+        json.append("},\"failed_action\":");
+        if (failedReturnJson != null) {
+            json.append(failedReturnJson);
+        } else {
+            json.append("{\"status\":\"unknown\"}");
+        }
+        json.append(",\"recovery_action\":").append(recoveryJson == null ? "null" : recoveryJson);
+        json.append(",\"action_options\":{\"status\":\"available\",\"reason\":\"cave_return_unverified\",\"options\":[{\"action\":\"wait\",\"reason\":\"cave_return_unverified\"}");
+        if (available && failedReturnJson != null && goal.caveRoute() != null
+                && "cave_return_unreachable".equals(goal.caveRoute().returnReason())
+                && !goal.caveRoute().route().isEmpty()) {
+            BlockPos tail = goal.caveRoute().route().getLast();
+            json.append(",{\"action\":\"navigate\",\"x\":").append(tail.getX())
+                    .append(",\"y\":").append(tail.getY()).append(",\"z\":").append(tail.getZ()).append('}');
+        }
+        return json.append("],\"truncated\":false}}").toString();
+    }
+
+    private static void appendCaveRoute(StringBuilder json, AgentCaveRoute route) {
+        if (route == null) return;
+        json.append(",\"cave_phase\":\"").append(route.phase().name())
+                .append("\",\"cave_area_remaining\":").append(route.remainingAreaTicks())
+                .append(",\"cave_return_reason\":\"").append(AgentGoalJson.escape(route.returnReason())).append('"')
+                .append(",\"cave_route_tail\":");
+        appendPosition(json, route.route().getLast());
     }
 
     private static void appendCaveLanding(StringBuilder json, AgentCaveRoute route) {

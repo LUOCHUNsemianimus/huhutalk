@@ -1,5 +1,7 @@
 package com.huhutalk.client;
 
+import com.huhutalk.integration.maid.client.MaidSelfieClientHooks;
+
 import com.huhutalk.HuhuTalk;
 import com.huhutalk.client.settings.HuhuTalkClientSettings;
 import com.huhutalk.client.animation.PhoneAnimation;
@@ -7,7 +9,7 @@ import com.huhutalk.client.theme.ThemeManager;
 import com.huhutalk.client.voice.MaidLipSyncManager;
 import com.huhutalk.client.voice.PhoneVoicePlayer;
 import com.huhutalk.client.voice.PlayerVoiceClient;
-import com.huhutalk.client.voice.VoiceCallClient;
+import com.huhutalk.integration.maid.client.MaidCallClientHooks;
 import com.huhutalk.client.voice.VoiceMessageClient;
 import com.huhutalk.client.voice.VoiceSettingsClient;
 import com.huhutalk.event.ClientModEvents;
@@ -46,8 +48,8 @@ public class ClientCacheEvents {
         VoiceSettingsClient.onConnectionReset();
         VoiceInput.connectionReset();
         PlayerVoiceClient.onConnectionReset();
-        VoiceCallClient.onConnectionReset();
-        MaidSelfieClient.onConnectionReset();
+        MaidCallClientHooks.onConnectionReset();
+        MaidSelfieClientHooks.onConnectionReset();
         PhoneVoicePlayer.resetAll();
         MaidLipSyncManager.clearAll();
         SosBindCache.clear();
@@ -106,7 +108,7 @@ public class ClientCacheEvents {
         VoiceInput.tick();
         PhoneVoicePlayer.tickActive();
         // 实时语音通话独立于手机页面：即使 overlay 收起/切页也必须继续心跳/播放/麦克风。
-        VoiceCallClient.tick();
+        MaidCallClientHooks.tick();
     }
 
     /** ✅ 退出世界/退出游戏前，把当前世界聊天历史落盘 */
@@ -120,8 +122,8 @@ public class ClientCacheEvents {
         VoiceSettingsClient.onConnectionReset();
         VoiceInput.connectionReset();
         PlayerVoiceClient.onConnectionReset();
-        VoiceCallClient.onConnectionReset();
-        MaidSelfieClient.onConnectionReset();
+        MaidCallClientHooks.onConnectionReset();
+        MaidSelfieClientHooks.onConnectionReset();
         PhoneVoicePlayer.resetAll();
         MaidLipSyncManager.clearAll();
         PhoneChatSourceCache.clear();

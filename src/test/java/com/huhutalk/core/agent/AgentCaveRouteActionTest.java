@@ -2,11 +2,24 @@ package com.huhutalk.core.agent;
 
 import java.util.List;
 import net.minecraft.core.BlockPos;
+import net.minecraft.world.phys.Vec3;
 import org.junit.Test;
 
 import static org.junit.Assert.*;
 
 public class AgentCaveRouteActionTest {
+    @Test
+    public void confirmedSurfaceStandsAreNotNewExplorationButRemainBacktracks() {
+        var run = new AgentCaveRouteAction("goal");
+        BlockPos start = new BlockPos(0, 64, 0);
+        BlockPos next = start.east(8);
+        BlockPos fresh = next.south(8);
+        run.confirmSurfaceStand(start);
+        run.confirmSurfaceStand(next);
+        assertEquals(List.of(fresh), run.rankSurface(List.of(start, next, fresh), null));
+        assertEquals(List.of(start), run.surfaceBacktracks());
+    }
+
     @Test
     public void restartingSurfaceAfterDisplacementCannotBacktrackAcrossTheGap() {
         var run = new AgentCaveRouteAction("goal");
@@ -51,6 +64,18 @@ public class AgentCaveRouteActionTest {
         assertTrue(AgentCaveRouteAction.awaitingSurfaceFooting(110, 100, false));
         assertFalse(AgentCaveRouteAction.awaitingSurfaceFooting(110, 100, true));
         assertFalse(AgentCaveRouteAction.awaitingSurfaceFooting(120, 100, false));
+    }
+
+    @Test
+    public void realHorizontalProgressExtendsTheTimeBeforeSurfaceRecovery() {
+        var run = new AgentCaveRouteAction("goal");
+        assertTrue(run.waitingForSurfaceMotion(Vec3.ZERO, 100));
+        assertTrue(run.waitingForSurfaceMotion(new Vec3(.04D, 0, 0), 115));
+        assertTrue(run.waitingForSurfaceMotion(new Vec3(.08D, 0, 0), 119));
+        assertTrue(run.waitingForSurfaceMotion(new Vec3(.08D, -1, 0), 138));
+        assertFalse(run.waitingForSurfaceMotion(new Vec3(.08D, -2, 0), 139));
+        run.clearSurfaceMotion();
+        assertTrue(run.waitingForSurfaceMotion(new Vec3(.08D, -2, 0), 140));
     }
 
     @Test
@@ -129,5 +154,17 @@ public class AgentCaveRouteActionTest {
         assertFalse(AgentCaveRouteAction.confirmedArrival(true, false, true, target, target));
         assertFalse(AgentCaveRouteAction.confirmedArrival(true, true, false, target, target));
         assertFalse(AgentCaveRouteAction.confirmedArrival(true, true, true, target, target.east()));
+    }
+    @Test public void heldRecoveryReportsOnlySafeRealArrival() {
+        assertEquals("navigation_replaced", AgentCaveRouteAction.heldRecoveryResult(false, true, true, true, true, false));
+        assertEquals("cave_recovery_work_interrupted", AgentCaveRouteAction.heldRecoveryResult(true, false, true, true, false, false));
+        assertEquals("native_recovery_unsafe_route", AgentCaveRouteAction.heldRecoveryResult(true, true, false, false, false, false));
+        assertEquals("native_recovery_unsafe_route", AgentCaveRouteAction.heldRecoveryResult(true, true, false, false, true, false));
+        assertEquals("path_ended_before_target", AgentCaveRouteAction.heldRecoveryResult(true, true, true, false, true, false));
+        assertEquals("arrived", AgentCaveRouteAction.heldRecoveryResult(true, true, true, true, true, false));
+        assertEquals("timeout", AgentCaveRouteAction.heldRecoveryResult(true, true, true, true, true, true));
+        assertEquals("timeout", AgentCaveRouteAction.heldRecoveryResult(true, true, true, false, true, true));
+        assertEquals("navigation_replaced", AgentCaveRouteAction.heldRecoveryResult(false, true, true, true, true, true));
+        assertNull(AgentCaveRouteAction.heldRecoveryResult(true, true, true, false, false, false));
     }
 }

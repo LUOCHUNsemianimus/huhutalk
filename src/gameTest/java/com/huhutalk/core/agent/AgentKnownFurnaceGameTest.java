@@ -33,7 +33,7 @@ public final class AgentKnownFurnaceGameTest {
     @GameTest(template = "workflow_empty", timeoutTicks = 650)
     public static void backgroundKnownFurnace(GameTestHelper h) { new Trial(h, true, 823_136).setup(); }
 
-    private static final class Phone extends HuhuTalkChatCallback {
+    static final class Phone extends HuhuTalkChatCallback {
         String result;
         Phone(MaidAIChatManager manager, ServerPlayer owner, String id, boolean background) {
             super(manager, new ArrayList<>(), owner, id, false, null, background);
@@ -47,10 +47,11 @@ public final class AgentKnownFurnaceGameTest {
         final BlockPos origin, target, ownerStand;
         EntityMaid maid; ServerPlayer owner; Phone phone; String goal, reachId, jobId;
         long requestId = -1; double startDistance; boolean dispatched, lit;
+        net.minecraft.world.phys.Vec3 previous; int stable;
         Trial(GameTestHelper h, boolean background, int x) {
             this.h = h; this.background = background;
             origin = new BlockPos(x, 230, 823_008); target = origin.east(4).above();
-            ownerStand = origin.offset(-1, 0, 3);
+            ownerStand = background ? origin.west(2) : origin.offset(-1, 0, 3);
         }
         void setup() {
             var level = h.getLevel();
@@ -64,27 +65,51 @@ public final class AgentKnownFurnaceGameTest {
             }
             level.setBlockAndUpdate(target, Blocks.FURNACE.defaultBlockState());
             owner = ProbeOwner.register(level); owner.setPos(ownerStand.getX() + .5, ownerStand.getY(), ownerStand.getZ() + .5);
-            maid = new EntityMaid(level); maid.setPos(origin.getX() + .5, origin.getY(), origin.getZ() + .5);
+            maid = new EntityMaid(level); maid.setPos(origin.getX() + (background ? .1 : .5), origin.getY(), origin.getZ() + .5);
             maid.setTame(true, true); maid.setOwnerUUID(owner.getUUID()); maid.setHomeModeEnable(false);
             maid.setPersistenceRequired(); maid.setMaidBackpackType(new BigBackpack());
+            if (background) maid.setOrderedToSit(true);
             maid.getMaidBauble().setStackInSlot(0, new ItemStack(HuhuTalkItems.PHONE_SMART.get()));
             maid.getAvailableBackpackInv().insertItem(0, new ItemStack(Items.RAW_IRON), false);
             maid.getAvailableBackpackInv().insertItem(1, new ItemStack(Items.OAK_PLANKS), false);
             h.assertTrue(level.addFreshEntity(maid), "Could not spawn maid");
             phone = new Phone(maid.getAiChatManager(), owner, MaidStableIdHelper.getOrCreateStableId(maid), background);
             phone.enableAgentGoal("帮我制作石镐");
-            h.runAfterDelay(10, this::start);
+            h.runAfterDelay(1, () -> awaitReady(0));
+        }
+        void awaitReady(int waited) {
+            boolean registered = h.getLevel().getEntity(maid.getUUID()) == maid;
+            String context = "registered=" + registered + " grounded=" + maid.onGround()
+                    + " maid=" + maid.position() + " feet=" + maid.blockPosition() + " origin=" + origin
+                    + " target=" + target + " relative=" + target.subtract(maid.blockPosition())
+                    + " distance=" + distance() + " visible="
+                    + AgentOreObservation.isVisibleTarget(h.getLevel(), maid.getEyePosition(), target);
+            System.out.println("[KnownFurnace] readiness tick=" + waited + " " + context);
+            h.assertTrue(!maid.isNoAi() && maid.blockPosition().equals(origin), "Invalid fixture " + context);
+            var now = maid.position();
+            boolean ready = registered && maid.onGround() && (!background || (waited >= 5 && !maid.isInWater()
+                    && !maid.isInLava() && maid.getNavigation().isDone()
+                    && maid.getDeltaMovement().horizontalDistanceSqr() <= 0.0001));
+            stable = ready && previous != null && now.distanceToSqr(previous) < .000001 ? stable + 1 : 0;
+            previous = now;
+            if (!ready || (background && stable < 2)) {
+                h.assertTrue(waited < 80, "Maid not ready " + context);
+                h.runAfterDelay(1, () -> awaitReady(waited + 1));
+                return;
+            }
+            if (background) maid.setOrderedToSit(false);
+            start();
         }
         void start() {
             var begun = JsonParser.parseString(AgentGoalService.begin(phone)).getAsJsonObject();
             h.assertTrue(begun.get("ok").getAsBoolean(), "Goal failed " + begun);
             goal = begun.get("goal_id").getAsString(); startDistance = distance();
             h.assertTrue(!AgentGoalService.isSingleIronIngotGoal(AgentGoalService.goalFor(h.getLevel().getServer(), maid.getUUID())), "Expected ordinary goal");
-            h.assertTrue(startDistance > AgentResourceAction.MAX_REACH, "Target must require approach " + startDistance);
+            h.assertTrue(startDistance > AgentResourceAction.MAX_REACH + (background ? 0.25 : 0), "Target must require approach with margin " + startDistance);
             var furnace = (AbstractFurnaceBlockEntity) h.getLevel().getBlockEntity(target);
             h.assertTrue(furnace != null && furnace.getItem(0).isEmpty() && furnace.getItem(1).isEmpty() && furnace.getItem(2).isEmpty(), "Expected empty furnace");
             var scan = AgentOreObservation.scanResources(h.getLevel(), maid.blockPosition(), maid.getEyePosition());
-            h.assertTrue(scan.resources().stream().anyMatch(e -> target.equals(e.position()) && "minecraft:furnace".equals(e.id())), "Production scan missing furnace " + scan);
+            h.assertTrue(scan.resources().stream().anyMatch(e -> target.equals(e.position()) && "minecraft:furnace".equals(e.id())), "Production scan missing furnace: maid=" + maid.position() + " target=" + target + " relative=" + target.subtract(maid.blockPosition()) + " visible=" + AgentOreObservation.isVisibleTarget(h.getLevel(), maid.getEyePosition(), target) + " scan=" + scan);
             var snapshot = AgentGoalService.captureForPlanning(h.getLevel().getServer(), maid.getUUID(), goal).orElseThrow();
             System.out.println("[KnownFurnace] background=" + background + " goal=" + goal + " scan=" + scan + " observation=" + snapshot.observationJson());
             if (background) {

@@ -5,6 +5,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.pathfinder.Path;
+import net.minecraft.world.level.material.FlowingFluid;
 
 /** Read-only validation of the path selected by the native navigator. */
 final class AgentSurfaceSwim {
@@ -14,6 +15,7 @@ final class AgentSurfaceSwim {
         // Null means outside the accessible world or an unloaded chunk.
         Cell cell(BlockPos pos);
         boolean stand(BlockPos pos);
+        default boolean falling(BlockPos pos) { return false; }
     }
 
     static Result inspect(ServerLevel level, Path path, BlockPos target) {
@@ -37,6 +39,12 @@ final class AgentSurfaceSwim {
                 return available(level, pos) && available(level, pos.below()) && available(level, pos.above())
                         && AgentScoutObservation.isUsableStand(level, pos);
             }
+            public boolean falling(BlockPos pos) {
+                if (!available(level, pos)) return false;
+                var fluid = level.getFluidState(pos);
+                return fluid.is(FluidTags.WATER) && fluid.hasProperty(FlowingFluid.FALLING)
+                        && fluid.getValue(FlowingFluid.FALLING);
+            }
         };
     }
 
@@ -53,6 +61,7 @@ final class AgentSurfaceSwim {
                 Cell c = grid.cell(pos);
                 if (c != null && c.fluid()) {
                     if (!c.water()) return new Result(false, "surface_path_dangerous_fluid");
+                    if (grid.falling(pos)) return new Result(true, "surface_path_falling_water");
                     water = true;
                 }
             }
@@ -240,6 +249,11 @@ final class AgentSurfaceSwim {
         return flow;
     }
 
+    static boolean waterAtFeet(ServerLevel level, BlockPos feet) {
+        return safeBody(level, feet) && (level.getFluidState(feet).is(FluidTags.WATER)
+                || level.getFluidState(feet.below()).is(FluidTags.WATER));
+    }
+
     static boolean safeBody(ServerLevel level, BlockPos feet) {
         if (!available(level, feet) || !available(level, feet.below()) || !available(level, feet.above())) return false;
         for (BlockPos p : new BlockPos[] {feet.below(), feet, feet.above()}) {
@@ -248,6 +262,62 @@ final class AgentSurfaceSwim {
             if (!state.getFluidState().isEmpty() && !state.getFluidState().is(FluidTags.WATER)) return false;
         }
         return level.getFluidState(feet.above()).isEmpty();
+    }
+
+    // Only for continuing an already owned water path; static path checks stay strict.
+    static boolean safeBreathingBody(ServerLevel level, BlockPos feet, net.minecraft.world.phys.Vec3 eye) {
+        return breathingBody(level, feet, eye, 0);
+    }
+
+    static boolean shallowDipBody(ServerLevel level, BlockPos feet, net.minecraft.world.phys.Vec3 eye) {
+        return breathingBody(level, feet, eye, 1.0D / 32.0D)
+                && !safeBreathingBody(level, feet, eye);
+    }
+
+    private static boolean breathingBody(ServerLevel level, BlockPos feet, net.minecraft.world.phys.Vec3 eye, double margin) {
+        Grid grid = grid(level);
+        Cell below = grid.cell(feet.below()), body = grid.cell(feet), head = grid.cell(feet.above());
+        if (below == null || below.dangerous() || !body(body, true) || !body(head, true)
+                || !head.water() || !(below.water() || body.water())
+                || below.fluid() && !below.water()) return false;
+        for (BlockPos p : new BlockPos[] {feet.below(), feet, feet.above()})
+            if (grid.falling(p)) return false;
+        BlockPos eyePos = BlockPos.containing(eye);
+        Cell eyeCell = grid.cell(eyePos);
+        if (!body(eyeCell, true) || !available(level, eyePos.above()) || grid.falling(eyePos)) return false;
+        var fluid = level.getFluidState(eyePos);
+        return fluid.isEmpty() || fluid.is(FluidTags.WATER)
+                && withinSurfaceMargin(eye.y, eyePos.getY() + fluid.getHeight(level, eyePos), margin);
+    }
+
+    static boolean withinSurfaceMargin(double eyeY, double surfaceY, double margin) {
+        return eyeY >= surfaceY - margin;
+    }
+
+    // State is action-scoped: replacement paths cannot replenish either budget.
+    static final class DipWindow {
+        private Object path, exit;
+        private long writes, lastTick = -1, progressTick = -1;
+        private int lastIndex, lastAir, consecutive, total;
+
+        boolean sample(Object path, long writes, Object exit, int index, int air, long now,
+                       boolean strict, boolean candidate, boolean owned) {
+            boolean same = owned && path != null && path == this.path && writes == this.writes
+                    && exit != null && exit.equals(this.exit);
+            boolean next = same && now == lastTick + 1;
+            if (next && index > lastIndex) progressTick = now;
+            boolean allowed = candidate && next && air > 100 && air >= lastAir
+                    && progressTick >= 0 && now - progressTick <= 20
+                    && consecutive < 2 && total < 4;
+            if (strict && next) consecutive = 0;
+            if (allowed) { consecutive++; total++; }
+            if (!same) progressTick = -1;
+            if (now > lastTick) {
+                this.path = owned ? path : null; this.writes = writes; this.exit = exit;
+                lastIndex = index; lastAir = air; lastTick = now;
+            }
+            return allowed;
+        }
     }
 
     static boolean retryExact(Result result, Path path, BlockPos target, boolean exact) {

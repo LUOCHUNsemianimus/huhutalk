@@ -3,6 +3,7 @@ package com.huhutalk.common.voice;
 import com.huhutalk.core.voice.VoiceException;
 
 import java.util.List;
+import java.util.regex.Pattern;
 
 /**
  * Qwen-Audio TTS 表达能力的纯值定义：官方 control / nonverbal 标签，以及可选的
@@ -140,19 +141,20 @@ public final class VoiceExpression {
             new TagInfo("[tired]", "low energy after effort or before sleep"),
             new TagInfo("[scornful]", "contempt for something beneath notice"),
             new TagInfo("[shouting]", "raised voice to be heard, short of the extreme shout"),
-            new TagInfo("[asmr]", "close-mic ASMR only when explicitly wanted; avoid by default"),
             new TagInfo("[panicked]", "sudden loss of control in an emergency"),
             new TagInfo("[mischievously]", "deliberately teasing or setting up a prank"),
             new TagInfo("[empathetic]", "sincere concern for what the listener feels"),
-            new TagInfo("[whispers]", "quiet at the listener's ear or to stay unheard; avoid by default"),
             new TagInfo("[reluctantly]", "agreeing while not wanting to"),
             new TagInfo("[crying]", "tears actually breaking the voice"),
             new TagInfo("[serious]", "an important matter with no joking"),
             new TagInfo("[very slowly]", "a clearly slow line such as a warning, only when the plot needs it"),
             new TagInfo("[very fast]", "rushed speech, only when the plot clearly needs it"));
 
-    /** 官方 control 标签，保持文档中的精确方括号文本与顺序。 */
+    /** HuhuTalk 支持的 control 标签，保持文档中的精确方括号文本与顺序。 */
     public static final List<String> CONTROL_TAGS = tagsOf(CONTROL_TAG_INFO);
+
+    private static final Pattern DISABLED_TAGS =
+            Pattern.compile("\\[\\h*(?:whispers?|asmr)\\h*\\]", Pattern.CASE_INSENSITIVE);
 
     /** nonverbal 标签的轻量有序元数据：精确方括号文本 + 实际发声情境。 */
     private static final List<TagInfo> NONVERBAL_TAG_INFO = List.of(
@@ -176,9 +178,9 @@ public final class VoiceExpression {
             + ". Nonverbal tags (a real sound at that exact spot, not an emotion switch): "
             + describeTags(NONVERBAL_TAG_INFO)
             + ". Use [deep and loud shouting], [shouting], [panicked], [crying], [very slowly] or [very fast] "
-            + "only when the plot clearly needs it; keep [asmr] and [whispers] off by default. Never tag every "
+            + "only when the plot clearly needs it. Use only the listed tags. Never tag every "
             + "sentence, restate a continuing tone, or put two tags at one switch. Optional instruction controls "
-            + "delivery style and is never read aloud, e.g. \"用中文轻声安慰主人，语速稍慢\".";
+            + "delivery style and is never read aloud, e.g. \"用中文温柔地安慰主人\".";
 
     private static List<String> tagsOf(List<TagInfo> infos) {
         return infos.stream().map(TagInfo::tag).toList();
@@ -267,10 +269,15 @@ public final class VoiceExpression {
         return composed;
     }
 
+    /** 在合成前删除已禁用的标签，保留其余文本。 */
+    public static String stripDisabledTags(String text) {
+        return text == null ? "" : DISABLED_TAGS.matcher(text).replaceAll("");
+    }
+
     /**
      * 从发给 CosyVoice 的文本中删除<b>已知</b> Qwen control / nonverbal 标签。
      *
-     * <p>只按 {@link #CONTROL_TAGS} 与 {@link #NONVERBAL_TAGS} 的精确方括号文本替换，
+     * <p>删除已禁用标签，以及 {@link #CONTROL_TAGS} 与 {@link #NONVERBAL_TAGS} 的精确方括号文本，
      * 未知的 {@code [物品]}、普通中文括号和其余台词原样保留；不 trim、不改写。返回的
      * 文本仅用于本次 HTTP 请求，不写回存档。</p>
      */
@@ -278,7 +285,7 @@ public final class VoiceExpression {
         if (text == null || text.isEmpty()) {
             return "";
         }
-        String stripped = text;
+        String stripped = stripDisabledTags(text);
         for (String tag : CONTROL_TAGS) {
             stripped = stripped.replace(tag, "");
         }

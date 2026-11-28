@@ -33,7 +33,8 @@ final class AgentFirstIngotOptions {
 
     /** 单轮最多展示的动作数；清单本身很短，compact 输出不需要另行裁剪。 */
     enum WoodStep {
-        APPROACH_LOG("approach_known_log"), SEARCH_LOGS("search_for_logs"), RETURN_TO_SURFACE("return_to_surface");
+        APPROACH_LOG("approach_known_log"), OBSERVE_LOG("observe_blocked_log"),
+        SEARCH_LOGS("search_for_logs"), RETURN_TO_SURFACE("return_to_surface");
 
         private final String id;
 
@@ -143,18 +144,6 @@ final class AgentFirstIngotOptions {
                     object.get("y").getAsInt(), object.get("z").getAsInt()));
         });
         direct.addAll(relays);
-        // Keep non-navigation actions in their original slots while preferring known dry routes.
-        List<Option> navigation = direct.stream().filter(option -> "navigate".equals(option.action()))
-                .sorted(Comparator.comparingInt(option -> {
-                    JsonObject object = JsonParser.parseString(option.json()).getAsJsonObject();
-                    BlockPos target = new BlockPos(object.get("x").getAsInt(), object.get("y").getAsInt(),
-                            object.get("z").getAsInt());
-                    return routes.dryRoute(target) ? 0 : 1;
-                })).toList();
-        int navigationIndex = 0;
-        for (int i = 0; i < direct.size(); i++) {
-            if ("navigate".equals(direct.get(i).action())) direct.set(i, navigation.get(navigationIndex++));
-        }
         boolean truncated = result.truncated() || direct.size() > MAX_OPTIONS;
         if (direct.size() > MAX_OPTIONS) direct = new ArrayList<>(direct.subList(0, MAX_OPTIONS));
         String emptyReason = blockedWoodReturn ? "wood_surface_route_unreachable" : "no_executable_action";
@@ -172,6 +161,84 @@ final class AgentFirstIngotOptions {
         List<Option> options = new ArrayList<>(result.options());
         options.add(0, new Option("recover_navigation", "{\"action\":\"recover_navigation\",\"x\":" + target.getX()
                 + ",\"y\":" + target.getY() + ",\"z\":" + target.getZ() + "}"));
+        boolean truncated = result.truncated() || options.size() > MAX_OPTIONS;
+        if (options.size() > MAX_OPTIONS) options = new ArrayList<>(options.subList(0, MAX_OPTIONS));
+        return new Result(true, truncated ? "option_limit" : "", options, truncated);
+    }
+
+    /** Recommend only an independently reachable observation stand for a retained blocked log. */
+    static Option blockedLogRelay(BlockPos origin, AgentScoutObservation.Scan scout,
+                                  AgentResourceMemory.State memory, List<AgentResourceMemory.Resource> blocked,
+                                  AgentScoutRoutes routes) {
+        for (var resource : blocked) {
+            var candidates = new java.util.LinkedHashSet<BlockPos>();
+            candidates.add(resource.stand());
+            if (scout != null) {
+                for (var approach : scout.approaches()) {
+                    if (resource.position().equals(approach.resource())) candidates.add(approach.stand());
+                }
+                candidates.addAll(AgentScoutObservation.relayCandidates(scout, origin, resource.position(), memory, 4));
+                scout.footholds().stream().map(AgentScoutObservation.Foothold::position)
+                        .filter(pos -> pos != null && !pos.equals(origin)
+                                && pos.distSqr(resource.position()) + 1.0D < origin.distSqr(resource.position()))
+                        .sorted(Comparator.comparingDouble(pos -> pos.distSqr(resource.position())))
+                        .forEach(candidates::add);
+            }
+            for (BlockPos stand : candidates) {
+                if (stand == null || stand.equals(origin) || memory.isFailed(stand, origin)) continue;
+                BlockPos destination = stand;
+                if (origin.distSqr(stand) > AgentNavigation.MAX_TARGET_DISTANCE * AgentNavigation.MAX_TARGET_DISTANCE) {
+                    destination = null;
+                    if (scout != null) for (BlockPos relay : AgentScoutObservation.relayCandidates(scout, origin, stand, memory, 4)) {
+                        if (routes.reachable(relay)) { destination = relay; break; }
+                    }
+                }
+                if (destination != null && routes.reachable(destination)) {
+                    return observeBlockedLog(destination, resource.position());
+                }
+            }
+        }
+        return null;
+    }
+
+    private static Option observeBlockedLog(BlockPos stand, BlockPos target) {
+        return woodNavigate(stand, WoodStep.OBSERVE_LOG, true,
+                "after arrival reobserve the known log at " + target.getX() + "," + target.getY()
+                        + "," + target.getZ() + " and use reach_interact gather_log when confirmed");
+    }
+
+    // Only call with the output of this observation's preflight.
+    static Option preflightBlockedLogRelay(BlockPos origin, AgentResourceMemory.State memory,
+                                           List<AgentResourceMemory.Resource> blocked, Result preflight) {
+        for (var resource : blocked) {
+            for (Option option : preflight.options()) {
+                if (!"navigate".equals(option.action())) continue;
+                JsonObject object = JsonParser.parseString(option.json()).getAsJsonObject();
+                BlockPos stand = new BlockPos(object.get("x").getAsInt(), object.get("y").getAsInt(), object.get("z").getAsInt());
+                if (!stand.equals(origin) && !memory.isFailed(stand, origin)
+                        && stand.distSqr(resource.position()) + 1.0D < origin.distSqr(resource.position())) {
+                    return observeBlockedLog(stand, resource.position());
+                }
+            }
+        }
+        return null;
+    }
+
+    static Result withBlockedLogRelay(Result result, Option relay) {
+        if (relay == null) return result;
+        List<Option> options = new ArrayList<>(result.options());
+        JsonObject destination = JsonParser.parseString(relay.json()).getAsJsonObject();
+        options.removeIf(option -> {
+            if (!"navigate".equals(option.action())) return false;
+            JsonObject candidate = JsonParser.parseString(option.json()).getAsJsonObject();
+            return candidate.get("x").equals(destination.get("x"))
+                    && candidate.get("y").equals(destination.get("y"))
+                    && candidate.get("z").equals(destination.get("z"));
+        });
+        // Keep immediately executable actions first, while reserving space for the observation route.
+        int index = 0;
+        while (index < options.size() && !"navigate".equals(options.get(index).action())) index++;
+        options.add(index, relay);
         boolean truncated = result.truncated() || options.size() > MAX_OPTIONS;
         if (options.size() > MAX_OPTIONS) options = new ArrayList<>(options.subList(0, MAX_OPTIONS));
         return new Result(true, truncated ? "option_limit" : "", options, truncated);
@@ -224,10 +291,8 @@ final class AgentFirstIngotOptions {
                 scout.columnsSampled(), scout.unloadedColumns(), scout.target(),
                 scout.approaches().stream().filter(a -> !protectedPosition.test(a.resource())).toList(),
                 scout.candidates(), scout.footholds(), scout.caveStands());
-        AgentResourceMemory.State filteredMemory = memory == null ? null : new AgentResourceMemory.State(
-                memory.goalId(), memory.dimension(),
-                memory.resources().stream().filter(r -> !protectedPosition.test(r.position())).toList(),
-                memory.visits(), memory.failures(), memory.drops());
+        AgentResourceMemory.State filteredMemory = memory == null ? null : memory.withResources(
+                memory.resources().stream().filter(r -> !protectedPosition.test(r.position())).toList());
         return new ResourceInputs(filteredScout, filteredMemory);
     }
 
@@ -303,7 +368,6 @@ final class AgentFirstIngotOptions {
             for (AgentResourceMemory.Resource station : memory.matching("station")) {
                 BlockPos target = station.position();
                 if ("minecraft:furnace".equals(station.id())
-                        && maidPos.distSqr(target) > AgentResourceAction.MAX_REACH * AgentResourceAction.MAX_REACH
                         && !memory.isFailed(target, maidPos)) {
                     options.add(new Option("reach_interact", action("reach_interact", positionFields(target)
                             + ",\"interaction\":\"smelt\",\"item\":\"" + RAW_IRON
@@ -386,8 +450,13 @@ final class AgentFirstIngotOptions {
         // stand and rechecks the target using the maid's current sight and reach.
         boolean seekLog = woodNeeded && reachableLog == null;
         boolean seekIron = hasIronPickaxe && !hasRawIron && reachableIron == null;
-        Option rememberedLog = seekLog && woodReturnStand == null
-                ? rememberedResourceOption("log", "gather_log", maidPos, memory) : null;
+        AgentResourceMemory.State otherLogs = memory;
+        if (memory != null && reachableLog != null) {
+            otherLogs = memory.withResources(memory.resources().stream()
+                    .filter(r -> !"log".equals(r.kind()) || !reachableLog.equals(r.position())).toList());
+        }
+        Option rememberedLog = woodNeeded && woodReturnStand == null
+                ? rememberedResourceOption("log", "gather_log", maidPos, otherLogs) : null;
         if (rememberedLog != null) options.add(rememberedLog);
         if (seekIron) {
             Option rememberedIron = rememberedResourceOption("iron", "mine", maidPos, memory);
@@ -436,6 +505,10 @@ final class AgentFirstIngotOptions {
         if (prospectAvailable && mainHandPickaxe(inventory) != null) {
             options.add(prospect(prospect.candidates().get(0).target(),
                     "this exact safe opening is currently offered by the server guard and budget"));
+            int steps = Math.min(20, Math.min(prospect.remaining(),
+                    prospect.stair() == null ? AgentProspectStair.MAX_LANDINGS : prospect.stair().remainingSlots()));
+            if (steps > 0) options.add(new Option("prospect_stairs",
+                    "{\"action\":\"prospect_stairs\",\"steps\":" + steps + "}"));
         }
 
         // 女仆离开了唯一阶梯时，先回到固定入口或最新已开台阶；不能从当前位置另开新坑。
@@ -445,8 +518,7 @@ final class AgentFirstIngotOptions {
                     memory);
             if (step != null) {
                 options.add(navigate(step,
-                        "the maid is away from the one fixed staircase; this is a legal in-range "
-                                + "relay or the opened entrance/latest step, and the server still checks the route"));
+                        "follow an offered step or relay on the existing staircase; the server still checks the route"));
             }
         }
 

@@ -17,8 +17,10 @@ public class AgentSurfaceSwimTest {
     private static class Grid implements AgentSurfaceSwim.Grid {
         Map<BlockPos, AgentSurfaceSwim.Cell> cells = new HashMap<>();
         Set<BlockPos> stands = new HashSet<>(List.of(p(0,0,0), TARGET));
+        Set<BlockPos> falling = new HashSet<>();
         public AgentSurfaceSwim.Cell cell(BlockPos p) { return cells.getOrDefault(p, AIR); }
         public boolean stand(BlockPos p) { return stands.contains(p); }
+        public boolean falling(BlockPos p) { return falling.contains(p); }
     }
     private static Path path(boolean reach, BlockPos... positions) {
         return new Path(Arrays.stream(positions).map(p -> new Node(p.getX(), p.getY(), p.getZ())).toList(), TARGET, reach);
@@ -40,6 +42,8 @@ public class AgentSurfaceSwimTest {
         assertEquals("surface_path_dangerous_fluid", AgentSurfaceSwim.inspect(full(), TARGET, g).failure());
         g = water(); g.stands.remove(TARGET);
         assertEquals("surface_path_unsafe_target", AgentSurfaceSwim.inspect(full(), TARGET, g).failure());
+        g = water(); g.falling.add(p(1,0,0));
+        assertEquals("surface_path_falling_water", AgentSurfaceSwim.inspect(full(), TARGET, g).failure());
     }
     @Test public void brokenTransitionsAndCorners() {
         Grid g = water();
@@ -138,6 +142,34 @@ public class AgentSurfaceSwimTest {
         assertTrue(AgentSurfaceSwim.downstreamExits(p(2,0,0), p(1,0,3), TARGET, 0, 0).isEmpty());
         Grid g = water(); g.cells.put(p(1,0,2), WATER);
         assertFalse(AgentSurfaceSwim.downstreamPath(path(true, p(1,0,2), TARGET), p(1,0,3), 0, 1, g));
+    }
+
+    @Test public void shallowDipMarginAndActionBudget() {
+        assertTrue(AgentSurfaceSwim.withinSurfaceMargin(-45.12537771425565, -45.11111110448837, 1.0 / 32));
+        assertFalse(AgentSurfaceSwim.withinSurfaceMargin(-45.15, -45.11111110448837, 1.0 / 32));
+        Object path = new Object(), shore = new Object();
+        var w = new AgentSurfaceSwim.DipWindow();
+        assertFalse(w.sample(path, 1, shore, 1, 300, 1, true, false, true));
+        assertTrue(w.sample(path, 1, shore, 2, 300, 2, false, true, true));
+        assertFalse(w.sample(path, 1, shore, 2, 300, 2, false, true, true));
+        assertTrue(w.sample(path, 1, shore, 2, 300, 3, false, true, true));
+        assertFalse(w.sample(path, 1, shore, 2, 300, 4, false, true, true));
+        assertFalse(w.sample(path, 1, shore, 2, 300, 5, true, false, true));
+        assertTrue(w.sample(path, 1, shore, 2, 300, 6, false, true, true));
+        assertFalse(w.sample(path, 1, shore, 2, 299, 7, false, true, true));
+        assertFalse(w.sample(path, 1, shore, 2, 300, 8, true, false, true));
+        assertTrue(w.sample(path, 1, shore, 2, 300, 9, false, true, true));
+        assertFalse(w.sample(path, 1, shore, 2, 300, 10, true, false, true));
+        assertFalse(w.sample(path, 1, shore, 2, 300, 11, false, true, true));
+    }
+    @Test public void dipRequiresOwnedSameInstallationAndRecentProgress() {
+        Object path = new Object(), shore = new Object();
+        var w = new AgentSurfaceSwim.DipWindow();
+        w.sample(path, 1, shore, 1, 300, 1, true, false, true);
+        assertFalse(w.sample(path, 1, shore, 1, 300, 2, false, true, true));
+        assertFalse(w.sample(path, 2, shore, 2, 300, 3, false, true, true));
+        assertFalse(w.sample(path, 2, shore, 3, 300, 4, false, true, false));
+        assertFalse(w.sample(new Object(), 2, shore, 4, 300, 5, false, true, true));
     }
 
 }

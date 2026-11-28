@@ -2,6 +2,8 @@ package com.huhutalk.client.render;
 
 import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
 import com.huhutalk.common.StableIdProvider;
+import com.huhutalk.common.voice.MaidSelfieFraming;
+import com.huhutalk.common.voice.VideoCameraAngles;
 import com.huhutalk.client.settings.HuhuTalkClientSettings;
 import com.huhutalk.phone.PhoneInputScreen;
 import com.huhutalk.phone.PhoneOverlay;
@@ -15,6 +17,7 @@ import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.texture.AbstractTexture;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.packs.resources.ResourceManager;
+import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Entity;
 
 /** Renders visible call previews on this client. Audio stays in the existing call session. */
@@ -42,8 +45,133 @@ public final class VideoCallView {
     private static boolean lastRealistic;
     private static int lastFps;
     private static boolean frameProfileInitialized;
+    /**
+     * 普通女仆自拍的一次性快照作用域：只在 {@link #renderMaidSnapshot} 的探针与世界 pass
+     * 内为 true，且用 {@link #snapshotSubject} 实体身份限定。独立于实时视频页面，不开启
+     * 通话、不写通话 cue，也不会让旁边的女仆误入视频持机/隐藏手机分支。
+     */
+    private static boolean maidSnapshot;
+    private static EntityMaid snapshotSubject;
+    /** 本次快照的取景预设/相对滚转；只在该快照作用域内有效。 */
+    private static MaidSelfieFraming snapshotFraming;
+    private static int snapshotRoll;
 
     private VideoCallView() {}
+
+    /** 指定实体是否就是本次快照的取景主体；旁边的女仆一律返回 false。 */
+    static boolean isMaidSnapshot(Entity entity) {
+        return maidSnapshot && entity != null && entity == snapshotSubject;
+    }
+
+    /** 本次背景自拍快照使用的真实前摄 FOV；普通自拍返回 0，表示沿用原默认。 */
+    static float snapshotFov() {
+        return maidSnapshot && snapshotFraming != null && snapshotFraming.isScenic()
+                ? snapshotFraming.fov() : 0.0F;
+    }
+
+    /**
+     * 本次快照要叠加到前摄上的角度；实时视频始终为 ZERO。普通自拍快照的预设角度为零，
+     * 但每张的 roll 增量同样生效；没有角度时仍返回 ZERO。
+     */
+    static VideoCameraAngles snapshotAngles() {
+        return maidSnapshot && snapshotFraming != null
+                ? snapshotFraming.angles(snapshotRoll) : VideoCameraAngles.ZERO;
+    }
+
+    static boolean isMaidSnapshotSubject(Entity entity) {
+        return entity instanceof EntityMaid;
+    }
+
+    static boolean renderMaidSnapshotSubject(Entity entity, DeltaTracker deltaTracker, TextureTarget output,
+                                             MaidSelfieFraming framing, int roll) {
+        return entity instanceof EntityMaid maid
+                && renderMaidSnapshot(maid, deltaTracker, output, framing, roll);
+    }
+
+    /**
+     * 普通女仆自拍的一次性快照入口：与视频通话女仆主画面复用同一只手部前摄。
+     * <p>
+     * 顺序与实时视频一致：先 {@link MaidVideoCamera#probe} 取本帧手臂/头部标准持机位，
+     * 读不到有效位姿就直接失败（绝不退回外部第三人称机位）；随后
+     * {@link SelfieCameraTarget#renderVideoFrame} 把同一世界 pass 渲染进调用方输出靶。
+     * {@code metricsSegment}/{@code feedName} 都传 {@code null}，因此完全跳过视频诊断窗口。
+     * <p>
+     * {@code finally} 清除快照主体、作用域 flag 与探针结果，不触碰实时视频页面的页面/靶/调度状态。
+     */
+    static boolean renderMaidSnapshot(EntityMaid maid, DeltaTracker deltaTracker, TextureTarget output,
+                                      MaidSelfieFraming framing, int roll) {
+        if (maid == null || output == null || framing == null || maidSnapshot) {
+            return false;
+        }
+        maidSnapshot = true;
+        snapshotSubject = maid;
+        snapshotFraming = framing;
+        snapshotRoll = MaidSelfieFraming.clampRoll(roll);
+        Rotation savedRotation = null;
+        int direction = -1;
+        try {
+            if (framing.isScenic()) {
+                // 只按一次请求取景：索引是相对当前身体朝向的 45° 步进，0 表示不转身。
+                direction = MaidSelfieScenery.selectDirection(maid);
+                if (direction > 0) {
+                    savedRotation = applyRotation(maid,
+                            Mth.wrapDegrees(maid.yBodyRot + direction * 45.0F));
+                }
+            }
+            MaidVideoCamera.probe(Minecraft.getInstance(), maid, deltaTracker);
+            if (MaidVideoCamera.cameraPose(maid) == null && savedRotation != null) {
+                // 选景方向取不到有效手部前摄时，只恢复原身体朝向再探针一次，仍只渲染一张。
+                restoreRotation(maid, savedRotation);
+                savedRotation = null;
+                // debug 必须反映实际采用的原始朝向，而不是被回退掉的候选。
+                direction = 0;
+                MaidVideoCamera.probe(Minecraft.getInstance(), maid, deltaTracker);
+            }
+            if (MaidVideoCamera.cameraPose(maid) == null) {
+                return false;
+            }
+            LogUtils.getLogger().debug("[HuhuTalk/Selfie] snapshot framing={} direction={} fov={} roll={}",
+                    framing.id(), direction, framing.isScenic() ? framing.fov() : 0.0F, snapshotRoll);
+            return SelfieCameraTarget.renderVideoFrame(output, maid, deltaTracker, null, false, null);
+        } finally {
+            if (savedRotation != null) {
+                restoreRotation(maid, savedRotation);
+            }
+            maidSnapshot = false;
+            snapshotSubject = null;
+            snapshotFraming = null;
+            snapshotRoll = 0;
+            MaidVideoCamera.reset();
+        }
+    }
+
+    /**
+     * 仅在本次快照内原地旋转取景主体的身体/头部 yaw 与上一帧值；
+     * 返回快照，退出时由 {@link #restoreRotation} 全量恢复。
+     */
+    private static Rotation applyRotation(EntityMaid maid, float yaw) {
+        Rotation old = new Rotation(maid.yBodyRot, maid.yBodyRotO, maid.yHeadRot, maid.yHeadRotO,
+                maid.getYRot(), maid.yRotO);
+        maid.yBodyRot = yaw;
+        maid.yBodyRotO = yaw;
+        maid.yHeadRot = yaw;
+        maid.yHeadRotO = yaw;
+        maid.setYRot(yaw);
+        maid.yRotO = yaw;
+        return old;
+    }
+
+    private static void restoreRotation(EntityMaid maid, Rotation rotation) {
+        maid.yBodyRot = rotation.bodyRot();
+        maid.yBodyRotO = rotation.bodyRotO();
+        maid.yHeadRot = rotation.headRot();
+        maid.yHeadRotO = rotation.headRotO();
+        maid.setYRot(rotation.yRot());
+        maid.yRotO = rotation.yRotO();
+    }
+
+    private record Rotation(float bodyRot, float bodyRotO, float headRot, float headRotO,
+                            float yRot, float yRotO) {}
 
     /**
      * 当前是否处于可见视频预览状态。update 与诊断主帧窗口共用这一条判定，
@@ -197,8 +325,11 @@ public final class VideoCallView {
             return false;
         }
         // 探针也要应用同一份手臂/头部姿势；它不进行世界绘制，只用于读挂点。
+        // 实时视频用当前离屏 Feed；普通女仆自拍快照用同一次 pass 的主体身份，
+        // 两者都只在“本帧真正作为女仆相机主体”时成立，旁边的女仆不受影响。
         return MaidVideoCamera.isProbeSubject(entity)
-                || (renderingMaid && entity == SelfieCameraTarget.selfiePassSubject());
+                || (renderingMaid && entity == SelfieCameraTarget.selfiePassSubject())
+                || (maidSnapshot && entity == snapshotSubject);
     }
 
     public static boolean drawMaid(VideoCallPage page, GuiGraphics graphics, int x, int y, int w, int h) {

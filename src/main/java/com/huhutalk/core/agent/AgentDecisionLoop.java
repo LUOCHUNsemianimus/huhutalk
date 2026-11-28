@@ -77,7 +77,10 @@ public final class AgentDecisionLoop {
     static void requestLandingReplan(MinecraftServer server, AgentGoal goal, EntityMaid maid, long now) {
         resumeAfterCave(server, goal, maid);
         GoalRun run = findRun(server, maid.getUUID(), goal.id());
-        if (run != null) run.resetProgressBudget(now, "cave_landing_offset");
+        if (run != null) {
+            run.lookAround.navigationArrived();
+            run.resetProgressBudget(now, "cave_landing_offset");
+        }
     }
 
     /** ServerTickEvent.Post 入口：消费导航终态、推进超时/等待并至多派发一次规划。 */
@@ -100,8 +103,20 @@ public final class AgentDecisionLoop {
             runs = new ArrayList<>(state.runs.values());
         }
         for (GoalRun run : runs) {
-            tickRun(server, state, run, AgentBackgroundPlanner.DEFAULT_TRANSPORT);
+            tickRun(server, state, run, run.testTransport == null
+                    ? AgentBackgroundPlanner.DEFAULT_TRANSPORT : run.testTransport);
         }
+    }
+
+    /** Bind a scripted transport only to an existing GameTest goal on its server thread. */
+    static boolean bindGameTestTransport(MinecraftServer server, UUID maidId, String goalId,
+                                         AgentBackgroundPlanner.Transport transport) {
+        if (!(server instanceof net.minecraft.gametest.framework.GameTestServer)
+                || !server.isSameThread() || transport == null) return false;
+        GoalRun run = findRun(server, maidId, goalId);
+        if (run == null || !run.continuable()) return false;
+        run.testTransport = transport;
+        return true;
     }
 
     static void tickGoal(MinecraftServer server, UUID maidId, String goalId, AgentBackgroundPlanner.Transport transport) {
@@ -125,6 +140,8 @@ public final class AgentDecisionLoop {
         long now = context.now();
 
         run.onTick(now);
+        run.observePendingReview(context);
+        if (AgentGoalService.hasRunningProspectStairs(server, run.maidId, run.goalId)) return;
         if (AgentFirstIngotPrerequisites.caveControlsPlanning(AgentGoalService.isSingleIronIngotGoal(context.goal()),
                 context.goal().caveRoute() == null ? null : context.goal().caveRoute().phase())) {
             return;
@@ -150,7 +167,25 @@ public final class AgentDecisionLoop {
                 || AgentGoalService.hasRunningReachInteraction(server, run.maidId, run.goalId))) {
             return;
         }
-        if (!run.interactionHandoff && AgentGoalService.maybeStartFirstIngotCave(server, run.maidId, run.goalId)) {
+        boolean held = returnUnverified(context.goal());
+        if (!held && run.pendingReview == null && !run.interactionHandoff
+                && AgentGoalService.maybeLeaveProtectedProspectArea(context)) return;
+        AgentGoalService.LookGate look;
+        if (held || run.pendingReview != null) {
+            if (!context.maid().onGround() || context.maid().isInLiquid() || context.maid().hurtTime > 0
+                    || !AgentWorkWalk.highPriorityAllowsYield(context.maid())) return;
+            look = AgentGoalService.LookGate.CLEAR;
+        } else {
+            look = AgentGoalService.lookAround(context, run.lookAround);
+            if (run.lookAround.consumeExplicitStart() && run.pendingLookDecision != null) {
+                run.rememberAcceptedIntent(run.pendingLookSubgoal, run.pendingLookDecision, null);
+                run.pendingLookDecision = null;
+                run.pendingLookSubgoal = null;
+            }
+        }
+        if (look == AgentGoalService.LookGate.WAIT) return;
+        if (!held && look == AgentGoalService.LookGate.CLEAR && run.pendingReview == null && !run.interactionHandoff
+                && AgentGoalService.maybeStartFirstIngotCave(server, run.maidId, run.goalId)) {
             return;
         }
         java.util.Optional<AgentGoalService.PlanningSnapshot> snapshot =
@@ -164,11 +199,17 @@ public final class AgentDecisionLoop {
         if (requestId < 0L) {
             return;
         }
+        run.captureReturnAuthorization(requestId, held);
         run.captureScoutOptions(requestId, snapshot.get().observationJson());
         // 请求计数在真正发网络请求前先落入目标存档；正常回读不会重置同一目标用量。
         AgentGoalService.persistPlanningBudget(server, run.maidId, run.goalId,
                 run.planningBudget());
         AgentBackgroundPlanner.request(server, snapshot.get(), requestId, prior, transport);
+    }
+
+    static boolean returnUnverified(AgentGoal goal) {
+        return AgentGoalService.isSingleIronIngotGoal(goal) && goal.caveRoute() != null
+                && goal.caveRoute().phase() == AgentCaveRoute.Phase.RETURN_UNVERIFIED;
     }
 
     /** 普通手机聊天/语音通话优先：后台规划在它们结束前不派发。 */
@@ -182,11 +223,16 @@ public final class AgentDecisionLoop {
     /** 后台模型回调（已在服务端主线程）交付一个结构化决策。 */
     static void onPlanResponse(MinecraftServer server, UUID maidId, String goalId, long requestId,
                                GoalRun.Decision decision) {
+        onPlanResponse(server, maidId, goalId, requestId, decision, null);
+    }
+
+    static void onPlanResponse(MinecraftServer server, UUID maidId, String goalId, long requestId,
+                               GoalRun.Decision decision, String subgoal) {
         if (server == null) {
             return;
         }
         if (!server.isSameThread()) {
-            server.execute(() -> onPlanResponse(server, maidId, goalId, requestId, decision));
+            server.execute(() -> onPlanResponse(server, maidId, goalId, requestId, decision, subgoal));
             return;
         }
         GoalRun run = findRun(server, maidId, goalId);
@@ -201,6 +247,10 @@ public final class AgentDecisionLoop {
         }
         AgentGoalService.BackgroundContext context = maybe.get();
         long now = context.now();
+        if (AgentGoalService.hasRunningProspectStairs(server, maidId, goalId)) {
+            run.onDeferred(requestId, now);
+            return;
+        }
         if (AgentFirstIngotPrerequisites.caveControlsPlanning(AgentGoalService.isSingleIronIngotGoal(context.goal()),
                 context.goal().caveRoute() == null ? null : context.goal().caveRoute().phase())) {
             run.onDeferred(requestId, now);
@@ -230,6 +280,23 @@ public final class AgentDecisionLoop {
             run.onDeferredForNavigation(requestId, now);
             return;
         }
+        if (returnUnverified(context.goal())) {
+            if (busy || !context.maid().onGround() || context.maid().isInLiquid()
+                    || context.maid().hurtTime > 0 || !AgentWorkWalk.highPriorityAllowsYield(context.maid())) {
+                run.onDeferred(requestId, now);
+                return;
+            }
+            if (run.rejectReturnDecision(requestId, decision, now)) return;
+            // A held return response belongs to this request, not an older pending review.
+            run.onDecision(requestId, decision, now, (id, requested) -> {
+                var attempt = AgentGoalService.navigateHeldReturn(server, maidId, id, requested.x(), requested.y(), requested.z());
+                return new GoalRun.ExecResult(attempt.ok(), attempt.reason(), attempt.actionId());
+            }, false);
+            return;
+        } else if (run.returnAuthorization(requestId)) {
+            run.onDeferred(requestId, now);
+            return;
+        }
         String repeatedRejection = !busy
                 ? AgentGoalService.repeatedActionRejection(server, maidId, goalId, decision)
                 : null;
@@ -240,10 +307,23 @@ public final class AgentDecisionLoop {
             return;
         }
         GoalRun.Decision checkedDecision = decision;
+        String actionSubgoal = subgoal;
+        if (!busy && run.pendingReview == null && decision != null
+                && decision.action() == GoalRun.Action.LOOK_AROUND
+                && decision.resource() == AgentResourceAction.Kind.IRON_ORE) {
+            var redirect = AgentGoalService.redirectSurfaceIronLook(context);
+            if (redirect.applies()) {
+                run.onLocallyRejected(requestId, "surface_search_finished_choose_offered_action", now);
+                return;
+            }
+        }
         if (!busy && decision != null && decision.action() == GoalRun.Action.GATHER
                 && AgentGoalService.isSingleIronIngotGoal(context.goal())) {
             checkedDecision = run.resolveOfferedGather(decision);
         }
+        if (!busy && run.rejectUnauthorizedChoice(requestId, checkedDecision, now)) return;
+        if (!busy && run.reviewLongApproach(context, requestId, checkedDecision)) return;
+        boolean exactObservationStand = run.isBlockedLogRelay(requestId, goalId, checkedDecision);
         GoalRun.ActionExecutor executor = (id, requested) -> {
             switch (requested.action()) {
                 case SCAFFOLD_ASCENT -> {
@@ -258,7 +338,8 @@ public final class AgentDecisionLoop {
                 }
                 case NAVIGATE -> {
                     AgentGoalService.NavigationAttempt attempt = AgentGoalService.navigateForGoal(
-                            server, maidId, id, requested.x(), requested.y(), requested.z());
+                            server, maidId, id, requested.x(), requested.y(), requested.z(),
+                            exactObservationStand);
                     return new GoalRun.ExecResult(attempt.ok(), attempt.reason(), attempt.actionId());
                 }
                 case RECOVER_NAVIGATION -> {
@@ -274,6 +355,10 @@ public final class AgentDecisionLoop {
                             ? AgentGoalService.gatherForGoal(server, maidId, id,
                                     requested.x(), requested.y(), requested.z())
                             : AgentGoalService.gatherForGoal(server, maidId, id, requested.resource());
+                    return new GoalRun.ExecResult(attempt.ok(), attempt.reason());
+                }
+                case PROSPECT_STAIRS -> {
+                    var attempt = AgentGoalService.prospectStairsForGoal(server, maidId, id, requested.steps());
                     return new GoalRun.ExecResult(attempt.ok(), attempt.reason());
                 }
                 case PROSPECT -> {
@@ -308,19 +393,62 @@ public final class AgentDecisionLoop {
                     return new GoalRun.ExecResult(attempt.ok(), attempt.reason());
                 }
                 case REACH_INTERACT -> {
-                    AgentGoalService.ResourceAttempt attempt = requested.toolRequest() != null
-                            ? AgentGoalService.reachToolForGoal(server, maidId, id, requested.x(), requested.y(), requested.z(), requested.toolRequest())
-                            : AgentGoalService.reachInteractForGoal(server, maidId, id,
-                                    requested.interaction(), requested.x(), requested.y(),
-                                    requested.z(), requested.recipe(), requested.item(), requested.fuel(), requested.entityId());
-                    return new GoalRun.ExecResult(attempt.ok(), attempt.reason());
+                    AgentGoalService.ResourceAttempt attempt;
+                    if (requested.targetNumber() != null) {
+                        attempt = AgentGoalService.reachNumberedForGoal(server, maidId, id,
+                                requested.interaction(), requested.targetKind(), requested.targetNumber(),
+                                requested.x(), requested.y(), requested.z(),
+                                requested.recipe(), requested.item(), requested.fuel(), true);
+                    } else if (requested.toolRequest() != null) {
+                        attempt = AgentGoalService.reachToolForGoal(server, maidId, id, requested.x(), requested.y(), requested.z(), requested.toolRequest());
+                    } else {
+                        attempt = AgentGoalService.reachInteractForGoal(server, maidId, id,
+                                requested.interaction(), requested.x(), requested.y(),
+                                requested.z(), requested.recipe(), requested.item(), requested.fuel(), requested.entityId());
+                    }
+                    var accepted = attempt.ok() ? JsonParser.parseString(attempt.json()).getAsJsonObject() : null;
+                    String actionId = accepted == null ? "" : accepted.get("action_id").getAsString();
+                    String display = "";
+                    if (accepted != null && accepted.has("target_number")) {
+                        var target = accepted.getAsJsonObject("target");
+                        display = accepted.get("target_kind").getAsString() + "#"
+                                + accepted.get("target_number").getAsInt() + " ("
+                                + target.get("x").getAsInt() + ", " + target.get("y").getAsInt()
+                                + ", " + target.get("z").getAsInt() + ")";
+                    }
+                    return new GoalRun.ExecResult(attempt.ok(), attempt.reason(), actionId, display);
                 }
                 default -> {
                     return new GoalRun.ExecResult(false, "unsupported_action");
                 }
             }
         };
-        run.onDecision(requestId, checkedDecision, now, executor, busy);
+        String executedSubgoal = actionSubgoal;
+        run.onDecision(requestId, checkedDecision, now, (id, requested) -> {
+            var receipt = executor.execute(id, requested);
+            if (receipt != null && receipt.accepted()) {
+                run.rememberAcceptedIntent(executedSubgoal, requested, receipt.actionId());
+                if (requested.action() == GoalRun.Action.LOOK_AROUND) run.lookAround.finishExplicit();
+                if (receipt != null && receipt.targetDisplay() != null && !receipt.targetDisplay().isBlank()) {
+                    AgentActionDebugBubble.show(context.maid(), "准备："
+                            + (executedSubgoal == null || executedSubgoal.isBlank() ? "按编号接近" : executedSubgoal)
+                            + "，目标 " + receipt.targetDisplay());
+                } else if (requested.action() == GoalRun.Action.NAVIGATE && requested.x() != null) {
+                    AgentActionDebugBubble.show(context.maid(), (executedSubgoal == null || executedSubgoal.isBlank() ? "移动到 " : "准备：" + executedSubgoal + "，目标 ") + requested.x() + ", " + requested.y() + ", " + requested.z());
+                } else if (executedSubgoal == null || executedSubgoal.isBlank()) AgentActionDebugBubble.showPlan(context.maid(), requested.action());
+                else {
+                    String object = requested.x() == null || requested.y() == null || requested.z() == null
+                            ? "" : "，目标 " + requested.x() + ", " + requested.y() + ", " + requested.z();
+                    AgentActionDebugBubble.show(context.maid(), "准备：" + executedSubgoal + object);
+                }
+            }
+            return receipt;
+        }, busy);
+        if (!busy && checkedDecision != null && checkedDecision.action() == GoalRun.Action.LOOK_AROUND
+                && "look_around_requested".equals(run.statusReason())) {
+            run.pendingLookDecision = checkedDecision;
+            run.pendingLookSubgoal = subgoal;
+        }
     }
 
     /** 后台模型传输失败/无效响应（已在服务端主线程）。 */
@@ -382,6 +510,23 @@ public final class AgentDecisionLoop {
     }
 
     /** 观察/工具输出使用的当前决策状态；没有运行中的目标时返回空。 */
+    static boolean hasDescribedReachIntent(MinecraftServer server, UUID maidId, String goalId, String actionId, BlockPos parentTarget) {
+        GoalRun run = findRun(server, maidId, goalId);
+        return run != null && run.phase == GoalRun.Phase.WAITING && parentTarget != null
+                && parentTarget.equals(run.describedReachTarget) && actionId.equals(run.describedReachActionId);
+    }
+
+    static String pendingReview(MinecraftServer server, UUID maidId, String goalId) {
+        GoalRun run = findRun(server, maidId, goalId);
+        return run == null || run.pendingReview == null ? "null" : run.pendingReview.invalidated()
+                ? "{\"status\":\"target_changed\"}" : run.decisionJson(run.pendingReview.decision());
+    }
+
+    static String lastAcceptedIntent(MinecraftServer server, UUID maidId, String goalId) {
+        GoalRun run = findRun(server, maidId, goalId);
+        return run == null ? "null" : run.acceptedIntent;
+    }
+
     static Status statusFor(MinecraftServer server, UUID maidId, String goalId) {
         GoalRun run = findRun(server, maidId, goalId);
         return run == null ? null : run.status();
@@ -488,6 +633,9 @@ public final class AgentDecisionLoop {
      * 采集与装备每次只执行一个同步动作，结果写入观察后才允许下一次规划。
      */
     static final class GoalRun {
+        private final AgentLookAround lookAround = new AgentLookAround();
+
+        private AgentBackgroundPlanner.Transport testTransport;
 
         enum Phase {
             AWAITING_FIRST,
@@ -503,8 +651,10 @@ public final class AgentDecisionLoop {
             RETURN_TO_OWNER,
             SCAFFOLD_ASCENT,
             RECOVER_NAVIGATION,
+            LOOK_AROUND,
             GATHER,
             PROSPECT,
+            PROSPECT_STAIRS,
             EQUIP,
             CRAFT,
             PLACE,
@@ -517,14 +667,29 @@ public final class AgentDecisionLoop {
         /** 模型一次结构化决策；各动作只携带自己需要的字段，缺失由解析层拒绝。 */
         record Decision(Action action, Integer x, Integer y, Integer z, String item,
                         String fuel, String recipe, AgentResourceAction.Kind resource, String reason,
-                        String interaction, UUID entityId, AgentReachInteract.ToolRequest toolRequest) {
+                        String interaction, UUID entityId, AgentReachInteract.ToolRequest toolRequest,
+                        Integer steps, Integer targetNumber, String targetKind) {
+            Decision(Action action, Integer x, Integer y, Integer z, String item, String fuel,
+                     String recipe, AgentResourceAction.Kind resource, String reason, String interaction, UUID entityId,
+                     AgentReachInteract.ToolRequest toolRequest, Integer steps) {
+                this(action, x, y, z, item, fuel, recipe, resource, reason, interaction, entityId,
+                        toolRequest, steps, null, null);
+            }
+            Decision(Action action, Integer x, Integer y, Integer z, String item, String fuel,
+                     String recipe, AgentResourceAction.Kind resource, String reason, String interaction, UUID entityId,
+                     AgentReachInteract.ToolRequest toolRequest) {
+                this(action, x, y, z, item, fuel, recipe, resource, reason, interaction, entityId,
+                        toolRequest, null, null, null);
+            }
             Decision(Action action, Integer x, Integer y, Integer z, String item, String fuel,
                      String recipe, AgentResourceAction.Kind resource, String reason, String interaction, UUID entityId) {
-                this(action, x, y, z, item, fuel, recipe, resource, reason, interaction, entityId, null);
+                this(action, x, y, z, item, fuel, recipe, resource, reason, interaction, entityId,
+                        null, null, null, null);
             }
             Decision(Action action, Integer x, Integer y, Integer z, String item, String fuel,
                      String recipe, AgentResourceAction.Kind resource, String reason, String interaction) {
-                this(action, x, y, z, item, fuel, recipe, resource, reason, interaction, null);
+                this(action, x, y, z, item, fuel, recipe, resource, reason, interaction, null,
+                        null, null, null, null);
             }
             static Decision navigate(int x, int y, int z) {
                 return new Decision(Action.NAVIGATE, x, y, z, null, null, null, null, "", null);
@@ -545,6 +710,11 @@ public final class AgentDecisionLoop {
 
             static Decision prospect(int x, int y, int z) {
                 return new Decision(Action.PROSPECT, x, y, z, null, null, null, null, "", null);
+            }
+
+            static Decision prospectStairs(int steps) {
+                return new Decision(Action.PROSPECT_STAIRS, null, null, null, null, null, null, null,
+                        "", null, null, null, steps);
             }
 
             static Decision equip(String item) {
@@ -575,6 +745,14 @@ public final class AgentDecisionLoop {
                         "", interaction);
             }
 
+            /** 按已发布编号绑定对象；x/y/z 只是可选提示，由服务端解析真实方块。 */
+            static Decision reachInteractNumber(String interaction, String kind, int number,
+                                                Integer x, Integer y, Integer z, String recipe,
+                                                String item, String fuel) {
+                return new Decision(Action.REACH_INTERACT, x, y, z, item, fuel, recipe, null,
+                        "", interaction, null, null, null, number, kind);
+            }
+
             static Decision reachTool(int x, int y, int z, AgentReachInteract.ToolRequest request) {
                 return new Decision(Action.REACH_INTERACT, x, y, z, null, null, null, null, "",
                         AgentReachInteract.Interaction.USE_ITEM_ON_BLOCK.id(), null, request);
@@ -596,9 +774,12 @@ public final class AgentDecisionLoop {
             }
         }
 
-        record ExecResult(boolean accepted, String reason, String actionId) {
+        record ExecResult(boolean accepted, String reason, String actionId, String targetDisplay) {
+            ExecResult(boolean accepted, String reason, String actionId) {
+                this(accepted, reason, actionId, "");
+            }
             ExecResult(boolean accepted, String reason) {
-                this(accepted, reason, "");
+                this(accepted, reason, "", "");
             }
         }
 
@@ -619,8 +800,224 @@ public final class AgentDecisionLoop {
         private AgentFirstIngotBudget.Progress planningBudget;
         private long nextRequestId;
         private long activeRequestId = -1L;
+        private long returnRequestId = -1L;
+
+        void captureReturnAuthorization(long requestId, boolean held) {
+            returnRequestId = held && !isStale(requestId) ? requestId : -1L;
+        }
+
+        boolean returnAuthorization(long requestId) {
+            return !isStale(requestId) && returnRequestId == requestId;
+        }
+
+        boolean rejectReturnDecision(long requestId, Decision decision, long now) {
+            if (isStale(requestId)) return true;
+            if (!returnAuthorization(requestId)) {
+                onDeferred(requestId, now);
+                return true;
+            }
+            if (decision != null && decision.action() == Action.NAVIGATE
+                    && decision.x() != null && decision.y() != null && decision.z() != null) return false;
+            if (decision == null || decision.action() != Action.WAIT
+                    || decision.reason() == null || decision.reason().isBlank()
+                    || "unspecified".equals(decision.reason())) {
+                onLocallyRejected(requestId, "cave_return_wait_only", now);
+                return true;
+            }
+            return false;
+        }
+        private record PendingReview(Decision decision, String identity, boolean invalidated) { }
+        private PendingReview pendingReview;
+        private ReviewedTarget confirmedTarget;
+        private String confirmedActionId;
+        private String acceptedReachActionId;
+        private BlockPos acceptedReachTarget;
+        private ReviewedTarget failedTarget;
+        private long failedTargetRequestId = -1L;
+        private record ReviewedTarget(BlockPos position, String identity) { }
+        private final Set<ReviewedTarget> reviewedTargets = new HashSet<>();
+        private final Set<ReviewedTarget> abandonedTargets = new HashSet<>();
+        private Decision pendingLookDecision;
+        private String pendingLookSubgoal;
+
+        void observePendingReview(AgentGoalService.BackgroundContext context) {
+            if (pendingReview == null || pendingReview.invalidated()) return;
+            Decision d = pendingReview.decision();
+            boolean changed = AgentGoalService.reviewTargetChanged(context,
+                    new BlockPos(d.x(), d.y(), d.z()), pendingReview.identity());
+            invalidatePendingReviewIf(changed);
+            if (changed && isInFlight()) {
+                onDeferred(activeRequestId, context.now());
+                retryAtTick = context.now() + 1;
+                statusReason = "long_approach_target_changed";
+            }
+        }
+
+        void invalidatePendingReviewIf(boolean changed) {
+            if (changed && pendingReview != null)
+                pendingReview = new PendingReview(pendingReview.decision(), pendingReview.identity(), true);
+        }
+
+        boolean reviewLongApproach(AgentGoalService.BackgroundContext context, long requestId, Decision decision) {
+            observePendingReview(context);
+            if (isStale(requestId)) return true;
+            invalidateFailedTargetIf(failedTarget != null && AgentGoalService.reviewTargetChanged(context,
+                    failedTarget.position(), failedTarget.identity()));
+            if (handlePendingReview(requestId, decision, context.now())) return true;
+            // 编号请求已是服务端绑定的明确对象意图，一次接单即可出发；不要求模型重复确认。
+            if (decision != null && decision.targetNumber() != null) return false;
+            if (decision == null || decision.action() != Action.REACH_INTERACT
+                    || decision.x() == null || decision.y() == null || decision.z() == null) return false;
+            var interaction = AgentReachInteract.Interaction.fromId(decision.interaction());
+            if (interaction == null || interaction.singleBlockOrder() || decision.entityId() != null) return false;
+            var position = new BlockPos(decision.x(), decision.y(), decision.z());
+            for (var abandoned : abandonedTargets) {
+                if (abandoned.position().equals(position)
+                        && !AgentGoalService.reviewTargetChanged(context, position, abandoned.identity())) {
+                    onLocallyRejected(requestId, "long_approach_abandoned", context.now());
+                    return true;
+                }
+            }
+            double reviewDistance = 2D * AgentNavigation.MAX_TARGET_DISTANCE;
+            if (context.maid().blockPosition().distSqr(position) <= reviewDistance * reviewDistance) return false;
+            var validation = AgentGoalService.validateReachForReview(context.maid().getServer(), maidId, goalId, decision);
+            if (!validation.ok() || validation.json().isBlank()) return false;
+            var reviewed = new ReviewedTarget(position, validation.json());
+            if (abandonedTargets.contains(reviewed)) {
+                onLocallyRejected(requestId, "long_approach_abandoned", context.now());
+                return true;
+            }
+            return beginReview(requestId, decision, validation.json(), context.now());
+        }
+
+        void invalidateFailedTargetIf(boolean changed) {
+            if (changed && failedTarget != null) {
+                failedTarget = null;
+                failedTargetRequestId = -1L;
+            }
+        }
+
+        boolean beginReview(long requestId, Decision decision, String identity, long now) {
+            if (isStale(requestId) || decision == null || identity == null || identity.isBlank()
+                    || decision.x() == null || decision.y() == null || decision.z() == null) return false;
+            var target = new ReviewedTarget(new BlockPos(decision.x(), decision.y(), decision.z()), identity);
+            if (reviewedTargets.contains(target) || abandonedTargets.contains(target)) return false;
+            pendingReview = new PendingReview(decision, identity, false);
+            onDeferred(requestId, now);
+            retryAtTick = now + 1;
+            statusReason = "confirm_long_approach:" + decision.interaction() + "@"
+                    + new BlockPos(decision.x(), decision.y(), decision.z()).toShortString();
+            return true;
+        }
+
+        boolean handlePendingReview(long requestId, Decision decision, long now) {
+            if (isStale(requestId)) return false;
+            if (pendingReview == null) {
+                if (failedTarget != null && failedTargetRequestId == requestId) {
+                    ReviewedTarget target = failedTarget;
+                    failedTarget = null;
+                    failedTargetRequestId = -1L;
+                    if (decision != null && decision.action() == Action.BLOCKED
+                            && "abandon_long_approach".equals(decision.reason())) {
+                        abandonedTargets.add(target);
+                        onDeferred(requestId, now);
+                        statusReason = "long_approach_abandoned";
+                        return true;
+                    }
+                }
+                if (decision != null && decision.action() == Action.BLOCKED
+                        && "abandon_long_approach".equals(decision.reason())) {
+                    onLocallyRejected(requestId, "no_abandonable_target", now);
+                    return true;
+                }
+                return false;
+            }
+            if (pendingReview.invalidated()) {
+                pendingReview = null;
+                onLocallyRejected(requestId, "long_approach_target_changed", now);
+                return true;
+            }
+            if (decision != null && decision.action() == Action.BLOCKED
+                    && "abandon_long_approach".equals(decision.reason())) {
+                Decision abandoned = pendingReview.decision();
+                abandonedTargets.add(new ReviewedTarget(new BlockPos(abandoned.x(), abandoned.y(), abandoned.z()),
+                        pendingReview.identity()));
+                pendingReview = null;
+                onDeferred(requestId, now);
+                statusReason = "long_approach_abandoned";
+                return true;
+            }
+            if (confirmsReview(pendingReview.decision(), decision)) {
+                Decision confirmed = pendingReview.decision();
+                confirmedTarget = new ReviewedTarget(new BlockPos(confirmed.x(), confirmed.y(), confirmed.z()),
+                        pendingReview.identity());
+                reviewedTargets.add(confirmedTarget);
+                pendingReview = null;
+                return false;
+            }
+            onLocallyRejected(requestId, "confirm_or_abandon_long_approach", now);
+            return true;
+        }
+
+        static boolean confirmsReview(Decision pending, Decision reply) {
+            return pending != null && pending.equals(reply);
+        }
+
+        private String acceptedIntent = "null";
+        private BlockPos describedReachTarget;
+        private String describedReachActionId;
+
+        void rememberAcceptedIntent(String subgoal, Decision decision, String actionId) {
+            acceptedReachTarget = decision.action() == Action.REACH_INTERACT && decision.x() != null
+                    && decision.y() != null && decision.z() != null
+                    ? new BlockPos(decision.x(), decision.y(), decision.z()) : null;
+            acceptedReachActionId = acceptedReachTarget == null ? null : actionId;
+            var intent = JsonParser.parseString(decisionJson(decision)).getAsJsonObject();
+            intent.addProperty("goal_id", goalId);
+            if (subgoal != null && !subgoal.isBlank()) intent.addProperty("subgoal", subgoal);
+            describedReachTarget = decision.action() == Action.REACH_INTERACT && subgoal != null && !subgoal.isBlank()
+                    && decision.x() != null && decision.y() != null && decision.z() != null
+                    ? new BlockPos(decision.x(), decision.y(), decision.z()) : null;
+            describedReachActionId = describedReachTarget == null ? null : actionId;
+            if (confirmedTarget != null && decision.action() == Action.REACH_INTERACT
+                    && decision.x() != null && decision.y() != null && decision.z() != null
+                    && confirmedTarget.position().equals(new BlockPos(decision.x(), decision.y(), decision.z())))
+                confirmedActionId = actionId;
+            else {
+                confirmedTarget = null;
+                confirmedActionId = null;
+            }
+            acceptedIntent = intent.toString();
+        }
+
+        String decisionJson(Decision decision) {
+            var intent = new JsonObject();
+            intent.addProperty("action", decision.action().name().toLowerCase(java.util.Locale.ROOT));
+            if (decision.x() != null && decision.y() != null && decision.z() != null) {
+                intent.addProperty("x", decision.x());
+                intent.addProperty("y", decision.y());
+                intent.addProperty("z", decision.z());
+            }
+            if (decision.interaction() != null) intent.addProperty("interaction", decision.interaction());
+            if (decision.item() != null) intent.addProperty("item", decision.item());
+            if (decision.fuel() != null) intent.addProperty("fuel", decision.fuel());
+            if (decision.recipe() != null) intent.addProperty("recipe", decision.recipe());
+            if (decision.resource() != null) intent.addProperty("resource", decision.resource().id());
+            if (decision.steps() != null) intent.addProperty("steps", decision.steps());
+            if (decision.entityId() != null) intent.addProperty("entity_id", decision.entityId().toString());
+            if (decision.toolRequest() != null) {
+                var tool = decision.toolRequest();
+                intent.addProperty("hand", tool.hand().name().toLowerCase(java.util.Locale.ROOT));
+                if (tool.face() != null) intent.addProperty("face", tool.face().getSerializedName());
+                if (tool.expectedItem() != null) intent.addProperty("item", tool.expectedItem());
+                if (tool.expectedBlock() != null) intent.addProperty("expected_block", tool.expectedBlock());
+            }
+            return intent.toString();
+        }
+
         private long scoutRequestId = -1L;
         private Set<BlockPos> scoutOptions = Set.of();
+        private Set<BlockPos> blockedLogRelayOptions = Set.of();
         private Set<BlockPos> recoveryOptions = Set.of();
         private String lastScoutActionId = "";
         private String pendingScoutDimension = "";
@@ -704,10 +1101,16 @@ public final class AgentDecisionLoop {
             interactionHandoff = false;
             planningBudget = planningBudget.reserve();
             activeRequestId = ++nextRequestId;
+            if (failedTarget != null && failedTargetRequestId < 0L) failedTargetRequestId = activeRequestId;
+            else if (failedTargetRequestId >= 0L) {
+                failedTarget = null;
+                failedTargetRequestId = -1L;
+            }
             scoutRequestId = activeRequestId;
             offeredGatherKinds = Set.of();
             offeredBoundGathers = Map.of();
             scoutOptions = Set.of();
+            blockedLogRelayOptions = Set.of();
             recoveryOptions = Set.of();
             scaffoldOffered = false;
             requestStartTick = now;
@@ -735,6 +1138,7 @@ public final class AgentDecisionLoop {
             var ambiguousGathers = EnumSet.noneOf(AgentResourceAction.Kind.class);
             Set<BlockPos> positions = new HashSet<>();
             Set<BlockPos> recoveries = new HashSet<>();
+            Set<BlockPos> blockedLogRelays = new HashSet<>();
             try {
                 JsonObject root = JsonParser.parseString(observationJson).getAsJsonObject();
                 JsonObject actionOptions = root.getAsJsonObject("action_options");
@@ -775,21 +1179,35 @@ public final class AgentDecisionLoop {
                             || !option.has("action") || !"navigate".equals(option.get("action").getAsString())) {
                         continue;
                     }
-                    positions.add(new BlockPos(strictCoordinate(option, "x"),
-                            strictCoordinate(option, "y"), strictCoordinate(option, "z")));
+                    BlockPos position = new BlockPos(strictCoordinate(option, "x"),
+                            strictCoordinate(option, "y"), strictCoordinate(option, "z"));
+                    positions.add(position);
+                    if (AgentFirstIngotOptions.WoodStep.from(option) == AgentFirstIngotOptions.WoodStep.OBSERVE_LOG) {
+                        blockedLogRelays.add(position);
+                    }
                 }
             } catch (RuntimeException ignored) {
                 gathers.clear();
                 boundGathers.clear();
                     positions.clear();
                 recoveries.clear();
+                blockedLogRelays.clear();
                 scaffoldOffered = false;
+                blockedLogRelayOptions = Set.of();
             }
             offeredGatherKinds = Set.copyOf(gathers);
             offeredBoundGathers = Map.copyOf(boundGathers);
             recoveryOptions = Set.copyOf(recoveries);
             scoutRequestId = requestId;
             scoutOptions = Set.copyOf(positions);
+            blockedLogRelayOptions = Set.copyOf(blockedLogRelays);
+        }
+
+        boolean isBlockedLogRelay(long requestId, String requestedGoalId, Decision decision) {
+            return !isStale(requestId) && requestId == scoutRequestId && goalId.equals(requestedGoalId)
+                    && decision != null && decision.action() == Action.NAVIGATE
+                    && decision.x() != null && decision.y() != null && decision.z() != null
+                    && blockedLogRelayOptions.contains(new BlockPos(decision.x(), decision.y(), decision.z()));
         }
 
         private static int strictCoordinate(JsonObject option, String key) {
@@ -992,6 +1410,19 @@ public final class AgentDecisionLoop {
             statusReason = "navigation_idle";
         }
 
+        boolean rejectUnauthorizedChoice(long requestId, Decision decision, long now) {
+            if (isStale(requestId)) return true;
+            if (now >= deadlineTick) { cancel("goal_expired"); return true; }
+            if (decision != null && decision.action() != null
+                    && ((decision.action() == Action.SCAFFOLD_ASCENT && (!scaffoldDelegation || !scaffoldOffered || requestId != scoutRequestId))
+                    || (scaffoldDelegation && decision.action() != Action.SCAFFOLD_ASCENT
+                        && decision.action() != Action.WAIT && decision.action() != Action.BLOCKED))) {
+                onLocallyRejected(requestId, "scaffold_choice_not_authorized", now);
+                return true;
+            }
+            return false;
+        }
+
         void onDecision(long requestId, Decision decision, long now,
                         ActionExecutor executor, boolean phoneChatActive) {
             if (isStale(requestId)) {
@@ -1005,13 +1436,7 @@ public final class AgentDecisionLoop {
                 onDeferred(requestId, now);
                 return;
             }
-            if (decision != null && decision.action() != null
-                    && ((decision.action() == Action.SCAFFOLD_ASCENT && (!scaffoldDelegation || !scaffoldOffered || requestId != scoutRequestId))
-                    || (scaffoldDelegation && decision.action() != Action.SCAFFOLD_ASCENT
-                        && decision.action() != Action.WAIT && decision.action() != Action.BLOCKED))) {
-                onLocallyRejected(requestId, "scaffold_choice_not_authorized", now);
-                return;
-            }
+            if (rejectUnauthorizedChoice(requestId, decision, now)) return;
             activeRequestId = -1L;
             navigationContended = false;
             if (decision == null || decision.action() == null) {
@@ -1098,6 +1523,15 @@ public final class AgentDecisionLoop {
                     } else {
                         fail("gather:" + normalize(result == null ? "no_result" : result.reason()), now);
                     }
+                }
+                case PROSPECT_STAIRS -> {
+                    if (!AgentProspectStairs.validSteps(decision.steps())) {
+                        fail("invalid_response", now);
+                        return;
+                    }
+                    ExecResult result = executor.execute(goalId, decision);
+                    if (result != null && result.accepted()) resetProgressBudget(now, "prospect_stairs_started");
+                    else fail("prospect_stairs:" + normalize(result == null ? "no_result" : result.reason()), now);
                 }
                 case PROSPECT -> {
                     if (decision.x() == null || decision.y() == null || decision.z() == null) {
@@ -1202,9 +1636,33 @@ public final class AgentDecisionLoop {
                         waitUntilTick = now + AgentReachInteract.TIMEOUT_TICKS + 40L;
                         statusReason = "reach_interact_started";
                     } else {
-                        fail("reach_interact:" + normalize(result == null ? "no_result"
-                                : result.reason()), now);
+                        String reason = result == null ? "no_result" : result.reason();
+                        if ("known_log_approach_blocked".equals(reason) && !blockedLogRelayOptions.isEmpty()
+                                && requestId == scoutRequestId) {
+                            // Preserve the existing failure streak; each retry still reserves the normal
+                            // planning budget and expires under the original goal deadline.
+                            if (!planningBudget.canReserve()) {
+                                phase = Phase.BLOCKED;
+                                statusReason = "budget_exhausted";
+                            } else {
+                                phase = Phase.AWAITING_FIRST;
+                                retryAtTick = now + RETRY_DELAY_TICKS;
+                                statusReason = "retry:reach_interact:" + reason;
+                            }
+                        } else {
+                            fail("reach_interact:" + normalize(reason), now);
+                        }
                     }
+                }
+                case LOOK_AROUND -> {
+                    lookAround.request(switch (decision.resource()) {
+                        case LOG -> AgentScoutObservation.ResourceTarget.LOG;
+                        case STONE -> AgentScoutObservation.ResourceTarget.STONE;
+                        case IRON_ORE -> AgentScoutObservation.ResourceTarget.IRON;
+                    });
+                    phase = Phase.AWAITING_FIRST;
+                    retryAtTick = now + 1;
+                    statusReason = "look_around_requested";
                 }
                 case WAIT -> {
                     phase = Phase.WAITING;
@@ -1238,6 +1696,7 @@ public final class AgentDecisionLoop {
             if (phase == Phase.CANCELLED || phase == Phase.COMPLETED || phase == Phase.PLANNING) {
                 return;
             }
+            lookAround.finishExplicit();
             phase = Phase.WAITING;
             activeRequestId = -1L;
             navigationContended = false;
@@ -1296,6 +1755,7 @@ public final class AgentDecisionLoop {
                 return;
             }
             if ("arrived".equals(outcome.status())) {
+                lookAround.navigationArrived();
                 BlockPos target = new BlockPos(outcome.targetX(), outcome.targetY(), outcome.targetZ());
                 recentArrivals.remove(target);
                 recentArrivals.addLast(target);
@@ -1335,6 +1795,22 @@ public final class AgentDecisionLoop {
                 return;
             }
             interactionHandoff = outcome.target() != null;
+            if ("blocked".equals(outcome.status()) && acceptedReachActionId != null
+                    && acceptedReachActionId.equals(outcome.actionId())
+                    && acceptedReachTarget.equals(outcome.target())
+                    && outcome.targetIdentity() != null && !outcome.targetIdentity().isBlank()) {
+                failedTarget = new ReviewedTarget(outcome.target(), outcome.targetIdentity());
+                failedTargetRequestId = -1L;
+            }
+            acceptedReachActionId = null;
+            acceptedReachTarget = null;
+            if (confirmedTarget != null && confirmedActionId != null
+                    && confirmedActionId.equals(outcome.actionId())
+                    && confirmedTarget.position().equals(outcome.target())) {
+                if ("blocked".equals(outcome.status())) failedTarget = confirmedTarget;
+                confirmedTarget = null;
+                confirmedActionId = null;
+            }
             if ("blocked".equals(outcome.status())) {
                 fail("resource_terminal:" + normalize(outcome.reason()), outcome.target(), now);
                 return;
@@ -1355,6 +1831,9 @@ public final class AgentDecisionLoop {
         }
 
         void cancel(String reason) {
+            testTransport = null;
+            pendingReview = null;
+            lookAround.finishExplicit();
             phase = Phase.CANCELLED;
             activeRequestId = -1L;
             navigationContended = false;

@@ -5,6 +5,10 @@ import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
 import com.huhutalk.HuhuTalk;
 import com.huhutalk.common.PhoneHelper;
 import com.huhutalk.common.voice.VoiceCallProtocol;
+import com.huhutalk.common.voice.VideoCameraAngles;
+import com.huhutalk.network.S2CVideoCameraAnglesPacket;
+import com.github.tartaricacid.touhoulittlemaid.api.entity.IMaid;
+import net.neoforged.neoforge.network.registration.NetworkRegistry;
 import com.huhutalk.common.voice.VoiceCallState;
 import com.huhutalk.common.voice.VoiceCallText;
 import com.huhutalk.common.voice.VoiceExpression;
@@ -115,6 +119,45 @@ public final class VoiceCallService {
         return state != null && state.server.isSameThread()
                 && call.turn == token.turn()
                 && call.phase == VoiceCallState.Phase.THINKING;
+    }
+
+    public static void setVideoCameraMode(ServerPlayer player, UUID callId, int revision, boolean enabled) {
+        MinecraftServer server = player.getServer();
+        if (server == null || !server.isSameThread() || !isCurrentPlayer(server, player)) return;
+        State state = STATES.get(server);
+        Call call = state == null ? null : state.byPlayer.get(player.getUUID());
+        if (call == null || !call.callId.equals(callId) || revision <= call.cameraRevision) return;
+        call.cameraRevision = revision;
+        call.videoCameraEnabled = enabled;
+        call.cameraAngles = VideoCameraAngles.ZERO;
+    }
+
+    private static Call videoCameraCall(CallToken token, ServerPlayer player) {
+        if (player == null || token == null) return null;
+        MinecraftServer server = player.getServer();
+        if (server == null || !server.isSameThread() || !isCurrentPlayer(server, player)) return null;
+        State state = STATES.get(server);
+        Call call = state == null ? null : state.byPlayer.get(player.getUUID());
+        if (call == null || state.byCallId.get(token.callId()) != call || call.turn != token.turn()
+                || call.phase != VoiceCallState.Phase.THINKING || !call.videoCameraEnabled
+                || !NetworkRegistry.hasChannel(player.connection, S2CVideoCameraAnglesPacket.TYPE.id())) return null;
+        EntityMaid maid = MaidChatHandler.findMaidByStableId(server, call.maidStableId);
+        if (maid == null || !maid.isAlive() || !maid.isOwnedBy(player) || !PhoneHelper.hasPhone(maid)
+                || !(maid instanceof IMaid model) || !"geckolib:winefox".equals(model.getModelId())) return null;
+        return call;
+    }
+
+    public static boolean hasVideoCamera(CallToken token, ServerPlayer player) {
+        return videoCameraCall(token, player) != null;
+    }
+
+    public static VideoCameraAngles adjustVideoCamera(CallToken token, ServerPlayer player,
+            int pitchDelta, int yawDelta, int rollDelta, boolean reset) {
+        Call call = videoCameraCall(token, player);
+        if (call == null) return null;
+        call.cameraAngles = reset ? VideoCameraAngles.ZERO : call.cameraAngles.add(pitchDelta, yawDelta, rollDelta);
+        PacketDistributor.sendToPlayer(player, new S2CVideoCameraAnglesPacket(call.callId, call.cameraRevision, call.cameraAngles));
+        return call.cameraAngles;
     }
 
     /** 该女仆当前是否已在通话中（普通文本/图片/系统注入的 busy gate）。 */
@@ -790,6 +833,9 @@ public final class VoiceCallService {
         private VoiceCallState.Phase phase = VoiceCallState.Phase.LISTENING;
         private int turn;
         private int part;
+        private int cameraRevision;
+        private boolean videoCameraEnabled;
+        private VideoCameraAngles cameraAngles = VideoCameraAngles.ZERO;
         private boolean muted;
         private long lastHeartbeatTick;
         private long deadlineTick;

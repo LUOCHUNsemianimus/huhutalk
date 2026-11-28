@@ -87,6 +87,7 @@ public final class QwenTtsClient {
     public static final String VOICE = VoiceIds.DEFAULT_VOICE;
     public static final String FORMAT = "mp3";
     public static final int SAMPLE_RATE = 24000;
+    private static final double DEFAULT_SPEECH_RATE = 1.1;
     public static final String MIME_TYPE = "audio/mpeg";
 
     public static final String VOICE_ENROLLMENT_MODEL = "voice-enrollment";
@@ -299,7 +300,7 @@ public final class QwenTtsClient {
                 validatedInstruction = VoiceExpression.limitCosyInstruction(
                         VoiceExpression.normalizeSynthesisInstruction(instruction));
             } else {
-                validatedText = validateText(text);
+                validatedText = validateText(VoiceExpression.stripDisabledTags(text));
                 // 最终 HTTP 指令允许默认+当轮组合超过单字段 500，上限 1100。
                 validatedInstruction = VoiceExpression.normalizeSynthesisInstruction(instruction);
             }
@@ -328,7 +329,7 @@ public final class QwenTtsClient {
         try {
             validatedPrefix = validatePrefix(prefix);
             validatedPrompt = validateVoicePrompt(voicePrompt);
-            validatedPreview = validatePreviewText(previewText);
+            validatedPreview = validatePreviewText(VoiceExpression.stripDisabledTags(previewText));
         } catch (VoiceException exception) {
             return CompletableFuture.failedFuture(sanitize(exception));
         }
@@ -437,6 +438,7 @@ public final class QwenTtsClient {
         input.addProperty("voice", voiceId);
         input.addProperty("format", FORMAT);
         input.addProperty("sample_rate", SAMPLE_RATE);
+        input.addProperty("rate", DEFAULT_SPEECH_RATE);
         if (!instruction.isEmpty()) {
             // 实际协议字段是 input.instruction，不是 parameters.instruction。
             input.addProperty("instruction", instruction);

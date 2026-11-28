@@ -28,9 +28,9 @@ final class AgentReachInteract {
     /** 单个动作最多尝试的交互站位；首站失败后允许改走备选。 */
     static final int MAX_STAND_ATTEMPTS = 3;
     /** 单个动作最多启动的导航段数；中继、备选站位和合法重算共享此上限。 */
-    static final int MAX_SEGMENTS = 8;
+    static final int MAX_SEGMENTS = 24;
     /** 整个动作的存活上限（游戏刻）；到期稳定结束，不无限规划。 */
-    static final long TIMEOUT_TICKS = 20L * 40L;
+    static final long TIMEOUT_TICKS = 20L * 120L;
     /** 交互站位在目标周围的有界搜索半径。 */
     static final int STAND_RADIUS = 2;
 
@@ -128,7 +128,13 @@ final class AgentReachInteract {
         }
     }
 
+    private final String boundBlockId;
     private final ToolRequest toolRequest;
+    private final Integer targetNumber;
+    private final String targetKind;
+    private final String targetPurpose;
+    /** 编号解析时提示坐标是否匹配：no_hint / hint_matched / hint_corrected。 */
+    private final String targetSelection;
     private final String actionId;
     private final String goalId;
     private final UUID maidUuid;
@@ -141,6 +147,11 @@ final class AgentReachInteract {
     private final UUID entityId;
     private final long startGameTime;
     private final List<BlockPos> attemptedStands = new ArrayList<>();
+    private final List<BlockPos> attemptedRelays = new ArrayList<>();
+    private double bestRelayDistance = Double.POSITIVE_INFINITY;
+    private boolean relayAllowance = true;
+    private boolean relayExhausted;
+    private boolean relaySegment;
     private AgentNavigation segment;
     private Status status = Status.RUNNING;
     private String reason = "running";
@@ -177,7 +188,36 @@ final class AgentReachInteract {
     AgentReachInteract(String actionId, String goalId, UUID maidUuid, ResourceKey<Level> dimension,
                        Interaction interaction, BlockPos target, String recipe, String item, String fuel,
                        UUID entityId, ToolRequest toolRequest, long startGameTime) {
+        this(actionId, goalId, maidUuid, dimension, interaction, target, recipe, item, fuel, entityId, toolRequest, null, startGameTime);
+    }
+
+    AgentReachInteract(String actionId, String goalId, UUID maidUuid, ResourceKey<Level> dimension,
+                       Interaction interaction, BlockPos target, String recipe, String item, String fuel,
+                       UUID entityId, ToolRequest toolRequest, String boundBlockId, long startGameTime) {
+        this(actionId, goalId, maidUuid, dimension, interaction, target, recipe, item, fuel, entityId,
+                toolRequest, boundBlockId, null, null, null, startGameTime);
+    }
+
+    AgentReachInteract(String actionId, String goalId, UUID maidUuid, ResourceKey<Level> dimension,
+                       Interaction interaction, BlockPos target, String recipe, String item, String fuel,
+                       UUID entityId, ToolRequest toolRequest, String boundBlockId,
+                       Integer targetNumber, String targetKind, String targetPurpose,
+                       long startGameTime) {
+        this(actionId, goalId, maidUuid, dimension, interaction, target, recipe, item, fuel, entityId,
+                toolRequest, boundBlockId, targetNumber, targetKind, targetPurpose, startGameTime, null);
+    }
+
+    AgentReachInteract(String actionId, String goalId, UUID maidUuid, ResourceKey<Level> dimension,
+                       Interaction interaction, BlockPos target, String recipe, String item, String fuel,
+                       UUID entityId, ToolRequest toolRequest, String boundBlockId,
+                       Integer targetNumber, String targetKind, String targetPurpose,
+                       long startGameTime, String targetSelection) {
+        this.boundBlockId = boundBlockId;
         this.toolRequest = toolRequest;
+        this.targetNumber = targetNumber;
+        this.targetKind = targetKind;
+        this.targetPurpose = targetPurpose;
+        this.targetSelection = targetSelection;
         this.actionId = actionId;
         this.goalId = goalId;
         this.maidUuid = maidUuid;
@@ -192,6 +232,14 @@ final class AgentReachInteract {
     }
 
     ToolRequest toolRequest() { return toolRequest; }
+
+    String boundBlockId() { return boundBlockId; }
+
+    Integer targetNumber() { return targetNumber; }
+
+    String targetKind() { return targetKind; }
+
+    String targetPurpose() { return targetPurpose; }
 
     String item() {
         return item;
@@ -263,6 +311,50 @@ final class AgentReachInteract {
 
     void attachSegment(AgentNavigation navigation) {
         this.segment = navigation;
+    }
+
+    private double horizontalDistance(BlockPos position) {
+        double dx = (double) position.getX() - target.getX();
+        double dz = (double) position.getZ() - target.getZ();
+        return dx * dx + dz * dz;
+    }
+
+    boolean relayAvailable() { return !relayExhausted; }
+
+    boolean permitsRelay(BlockPos position) {
+        return !relayExhausted && !triedRelay(position)
+                && (relayAllowance || horizontalDistance(position) < bestRelayDistance);
+    }
+
+    boolean relayProgressRejects(BlockPos position) {
+        return !relayAllowance && !triedRelay(position)
+                && (relayExhausted || horizontalDistance(position) >= bestRelayDistance);
+    }
+
+    boolean triedRelay(BlockPos position) { return attemptedRelays.contains(position); }
+
+    void relayAttempt(BlockPos position) { attemptedRelays.add(position.immutable()); }
+
+    void bindRelaySegment(boolean relay, BlockPos actualStart) {
+        relaySegment = relay;
+        if (relay && actualStart != null) {
+            bestRelayDistance = Math.min(bestRelayDistance, horizontalDistance(actualStart));
+        } else if (relay && bestRelayDistance == Double.POSITIVE_INFINITY) {
+            relayExhausted = true;
+        }
+    }
+
+    void observeRelayArrival(AgentNavigation.Status result, BlockPos actualFeet) {
+        if (relaySegment && result == AgentNavigation.Status.ARRIVED && actualFeet != null) {
+            if (horizontalDistance(actualFeet) < bestRelayDistance) {
+                bestRelayDistance = horizontalDistance(actualFeet);
+                relayAllowance = true;
+            } else {
+                if (!relayAllowance) relayExhausted = true;
+                relayAllowance = false;
+            }
+        }
+        relaySegment = false;
     }
 
     AgentNavigation detachSegment() {
@@ -407,8 +499,28 @@ final class AgentReachInteract {
         if (entityId != null) {
             json.append(",\"entity_uuid\":\"").append(entityId).append('"');
         }
+        appendTargetIdentity(json);
         json.append('}');
         return json.toString();
+    }
+
+    /** 回执附带最终对象来源、编号与用途；旧坐标请求仍标明 request_coordinates。 */
+    private void appendTargetIdentity(StringBuilder json) {
+        json.append(",\"position_source\":\"")
+                .append(targetNumber == null ? "request_coordinates" : "numbered_lookup").append('"');
+        if (targetNumber == null) {
+            return;
+        }
+        json.append(",\"target_number\":").append(targetNumber);
+        if (targetKind != null) {
+            json.append(",\"target_kind\":\"").append(AgentGoalJson.escape(targetKind)).append('"');
+        }
+        if (targetPurpose != null) {
+            json.append(",\"target_purpose\":\"").append(AgentGoalJson.escape(targetPurpose)).append('"');
+        }
+        if (targetSelection != null) {
+            json.append(",\"target_selection\":\"").append(AgentGoalJson.escape(targetSelection)).append('"');
+        }
     }
 
     /** 观察中的动作句柄；running 带剩余刻数，终态保留稳定结束原因。 */
@@ -426,6 +538,7 @@ final class AgentReachInteract {
                 .append(",\"z\":").append(target.getZ())
                 .append("},\"dimension\":\"")
                 .append(AgentGoalJson.escape(dimension.location().toString())).append('"');
+        appendTargetIdentity(json);
         if (interaction.needsRecipe()) {
             json.append(",\"recipe\":\"").append(AgentGoalJson.escape(recipe)).append('"');
         }
@@ -457,63 +570,37 @@ final class AgentReachInteract {
                                AgentOreObservation.ResourceScan visible,
                                AgentResourceMemory.State memory,
                                BlockPos rememberedTable) {
-        if (interaction == null || target == null) {
-            return false;
-        }
-        BlockPos exact = target.immutable();
-        if (interaction == Interaction.SMELT) {
-            return visible != null && visible.resources().stream().anyMatch(sample ->
-                    sample != null && exact.equals(sample.position()) && "station".equals(sample.kind())
-                            && "minecraft:furnace".equals(sample.id()))
-                    || memory != null && memory.matching("station").stream().anyMatch(resource ->
-                    exact.equals(resource.position()) && "minecraft:furnace".equals(resource.id()));
-        }
-        AgentResourceAction.Kind gatherKind = interaction.gatherKind();
-        if (gatherKind != null) {
-            String kind = gatherKind.id();
-            return visible != null && visible.resources().stream().anyMatch(sample ->
-                    sample != null && exact.equals(sample.position()) && kind.equals(sample.kind()))
-                    || memory != null && memory.matching(kind).stream().anyMatch(resource ->
-                    exact.equals(resource.position()));
-        }
-        if (interaction == Interaction.CRAFT) {
-            if (rememberedTable != null && rememberedTable.equals(exact)) {
-                return true;
-            }
-            if (visible != null) {
-                for (AgentOreObservation.ResourceSample sample : visible.resources()) {
-                    if (sample != null && exact.equals(sample.position())
-                            && "station".equals(sample.kind())
-                            && "minecraft:crafting_table".equals(sample.id())) {
-                        return true;
-                    }
-                }
-            }
-            if (memory != null) {
-                for (AgentResourceMemory.Resource resource : memory.matching("station")) {
-                    if (exact.equals(resource.position())
-                            && "minecraft:crafting_table".equals(resource.id())) {
-                        return true;
-                    }
-                }
-            }
-            return false;
-        }
+        return knownTargetId(interaction, target, visible, memory, rememberedTable) != null;
+    }
+
+    /** The same evidence that authorizes the request supplies its immutable block identity. */
+    static String knownTargetId(Interaction interaction, BlockPos target,
+                                AgentOreObservation.ResourceScan visible,
+                                AgentResourceMemory.State memory, BlockPos rememberedTable) {
+        if (interaction == null || target == null) return null;
+        String kind = interaction.gatherKind() != null ? interaction.gatherKind().id()
+                : interaction == Interaction.CRAFT || interaction == Interaction.SMELT ? "station" : "iron";
+        String requiredId = interaction == Interaction.CRAFT ? "minecraft:crafting_table"
+                : interaction == Interaction.SMELT ? "minecraft:furnace" : null;
         if (visible != null) {
-            for (AgentOreObservation.Sample sample : visible.ores()) {
-                if (sample != null && exact.equals(sample.position())) {
-                    return true;
+            if ("iron".equals(kind)) {
+                for (var sample : visible.ores()) {
+                    if (sample != null && target.equals(sample.position())) return sample.id();
+                }
+            } else {
+                for (var sample : visible.resources()) {
+                    if (sample != null && target.equals(sample.position()) && kind.equals(sample.kind())
+                            && (requiredId == null || requiredId.equals(sample.id()))) return sample.id();
                 }
             }
         }
         if (memory != null) {
-            for (AgentResourceMemory.Resource resource : memory.matching("iron")) {
-                if (exact.equals(resource.position())) {
-                    return true;
-                }
+            for (var resource : memory.matching(kind)) {
+                if (target.equals(resource.position()) && (requiredId == null || requiredId.equals(resource.id())))
+                    return resource.id();
             }
         }
-        return false;
+        return interaction == Interaction.CRAFT && target.equals(rememberedTable) ? requiredId : null;
     }
 
     /** 终态回执附上真实生产动作 JSON；结果仍由现有合成/采集入口生成。 */
@@ -578,6 +665,29 @@ final class AgentReachInteract {
                 .comparingInt((BlockPos stand) -> stand.getY() == target.getY() ? 0 : 1)
                 .thenComparing((left, right) -> comparePositions(left, right)));
         return List.copyOf(candidates);
+    }
+
+    static AgentResourceMemory.ReachGeometry logReachGeometry(ServerLevel level, BlockPos target,
+                                                                BlockPos feet, double eyeHeight) {
+        boolean targetLoaded = level.isInWorldBounds(target) && AgentNavigation.isChunkLoaded(level, target);
+        List<BlockPos> stands = targetLoaded ? standCandidates(level, target, true, eyeHeight) : List.of();
+        List<Boolean> local = new ArrayList<>();
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                for (int dy = -1; dy <= 1; dy++) {
+                    BlockPos pos = feet.offset(dx, dy, dz);
+                    boolean loaded = level.isInWorldBounds(pos) && AgentNavigation.isChunkLoaded(level, pos);
+                    local.add(loaded && AgentScoutObservation.isUsableStand(level, pos));
+                    if (!loaded) {
+                        local.add(false);
+                    } else {
+                        var state = level.getBlockState(pos);
+                        local.add(state.getFluidState().isEmpty() && state.getCollisionShape(level, pos).isEmpty());
+                    }
+                }
+            }
+        }
+        return new AgentResourceMemory.ReachGeometry(stands, local, targetLoaded);
     }
 
     private static int comparePositions(BlockPos left, BlockPos right) {

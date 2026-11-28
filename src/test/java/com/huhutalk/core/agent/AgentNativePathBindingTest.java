@@ -4,6 +4,22 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class AgentNativePathBindingTest {
+    @Test public void legacyCleanupRespectsHeldRouteAndGoalGeneration() {
+        var held = AgentCaveRoute.Phase.RETURN_UNVERIFIED;
+        assertFalse(AgentNativePathBinding.allowLegacyCaveClear(true, held));
+        assertFalse(AgentNativePathBinding.allowWalkTargetFallback(true, held));
+        assertFalse(AgentNativePathBinding.allowLegacyCaveClear(false, held));
+        assertFalse(AgentNativePathBinding.allowLegacyCaveClear(false, AgentCaveRoute.Phase.values()[0]));
+        assertFalse(AgentNativePathBinding.allowLegacyCaveClear(true, null));
+        assertTrue(AgentNativePathBinding.allowWalkTargetFallback(true, null));
+        for (var phase : AgentCaveRoute.Phase.values()) {
+            if (phase != held) {
+                assertTrue(AgentNativePathBinding.allowLegacyCaveClear(true, phase));
+                assertTrue(AgentNativePathBinding.allowWalkTargetFallback(true, phase));
+            }
+        }
+        assertTrue(AgentNativePathBinding.allowWalkTargetFallback(false, held));
+    }
     @Test public void identityAndEmptyResultRequireEvidence() {
         Object maid = new Object(), level = new Object(), nav = new Object(), path = new Object();
         var evidence = new NativePathObservation.Evidence<>(path, null, 10, 2,

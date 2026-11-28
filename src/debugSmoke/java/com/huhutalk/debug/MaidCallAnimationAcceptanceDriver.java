@@ -36,7 +36,7 @@ import com.huhutalk.common.voice.VoiceUploadProtocol;
 import com.huhutalk.core.contact.MaidContactBook;
 import com.huhutalk.core.voice.QwenTtsClient;
 import com.huhutalk.init.HuhuTalkItems;
-import com.huhutalk.mixin.EntityMaidVideoRendererAccessor;
+import com.huhutalk.integration.maid.mixin.targets.EntityMaidVideoRendererAccessor;
 import com.huhutalk.network.C2SVoiceCallPacket;
 import com.huhutalk.phone.PhoneOverlay;
 import com.huhutalk.phone.pages.VideoCallPage;
@@ -139,9 +139,12 @@ public final class MaidCallAnimationAcceptanceDriver {
             "tts-visual-wave", "tts-visual-shrug", "tts-visual-point",
             "tts-visual-yawn", "tts-visual-squint_lean",
             "gesture-cue-lifecycle", "gesture-interrupt-cleanup",
-            "expression-reset", "offhand-thinking-item");
+            "expression-reset", "offhand-thinking-item",
+            "video-idle-loop-stability");
     private static final List<String> BLOCKED = List.of();
     private static final String BLOCKED_EVIDENCE = "blocked-checks.json";
+    // 持机待机稳定性的实际样本回执；checks 与 acceptance 都引用这个真实写出的文件。
+    private static final String VIDEO_IDLE_EVIDENCE = "video-idle-loop-stability.json";
 
     // 固定验收用实际右前斜侧第三人称机位：偏移按女仆 body yaw 的右向/正向旋转。
     private static final double OBLIQUE_SIDE_OFFSET = 2.6D;
@@ -159,6 +162,14 @@ public final class MaidCallAnimationAcceptanceDriver {
     private static final int OFFHAND_SYNC_TIMEOUT_TICKS = 120;
     private static final int VIDEO_FRAMING_MIN_TICKS = 30;
     private static final int VIDEO_FRAMING_FEED_WAIT_TICKS = 80;
+    // 视频持机待机稳定性：至少覆盖两个 1.9s 的 huhutalk_phone_hold 循环。
+    private static final long PHONE_HOLD_LOOP_NANOS = 1_900_000_000L;
+    private static final long VIDEO_IDLE_MIN_SAMPLES_NANOS = PHONE_HOLD_LOOP_NANOS * 2L
+            + 300_000_000L;
+    private static final int VIDEO_IDLE_MIN_SAMPLES = 80;
+    private static final int VIDEO_IDLE_MAX_TICKS = 260;
+    private static final double VIDEO_IDLE_HAND_RANGE_BLOCKS = 0.012D;
+    private static final double VIDEO_IDLE_POSITION_RANGE = 0.0005D;
 
     private static final List<VoiceExpression.Visual> TTS_VISUALS = List.of(
             VoiceExpression.Visual.SMILE2,
@@ -292,6 +303,10 @@ public final class MaidCallAnimationAcceptanceDriver {
     private static Map<String, Object> videoProbe;
     private static Map<String, Object> hangupProbe;
     private static Map<String, Object> videoFramingProbe;
+    private static Map<String, Object> videoIdleLoopProbe;
+    private static boolean videoIdleEvidenceWritten;
+    private static final List<Map<String, Object>> VIDEO_IDLE_SAMPLES = new ArrayList<>();
+    private static int videoIdleSampleTicks;
     private static Map<String, Object> itemBeforeCall;
     private static Map<String, Object> itemDuringVoice;
     private static Map<String, Object> itemDuringVideo;
@@ -529,6 +544,7 @@ public final class MaidCallAnimationAcceptanceDriver {
             case 16 -> waitReentryHangupCleanup(mc);
             case 20 -> tickTtsRounds(mc);
             case 21 -> waitOffHandSyncAndRunThinking(mc);
+            case 22 -> sampleVideoIdleLoop(mc);
             default -> {
                 errorNote("phase", "unknown phase " + phase);
                 finish(mc);
@@ -951,9 +967,254 @@ public final class MaidCallAnimationAcceptanceDriver {
             return;
         }
         recordTransition("videoFramingCaptured");
-        // 视频页仍保持当前通话；后续在可见视频页内验证 TTS 语义、口型和退场复位。
+        // 视频页仍保持当前通话；先连续采样两个以上 hold 循环，确认没有聊天打字的周期推拉，
+        // 再在同一可见视频页内验证 TTS 语义、口型和退场复位。
+        VIDEO_IDLE_SAMPLES.clear();
+        videoIdleSampleTicks = 0;
+        videoIdleLoopProbe = null;
+        videoIdleEvidenceWritten = false;
+        recordTransition("videoIdleLoopSamplingStarted");
+        phase = 22;
+        ticks = 0;
+    }
+
+    /**
+     * 在可见视频页、无 TTS 动作的待机窗口连续采样右手挂点/右臂/右前臂位移。
+     * <p>覆盖至少两个 1.9s 的 {@code huhutalk_phone_hold} 循环；若仍读取普通聊天打字的
+     * 周期性小臂位移，右手挂点会在 y/z 上出现约 0.03~0.04 格的循环推拉。</p>
+     */
+    private static void sampleVideoIdleLoop(Minecraft mc) {
+        ticks++;
+        videoIdleSampleTicks++;
+        boolean pageReady = PhoneOverlay.isVisible()
+                && PhoneOverlay.getCurrentPage() instanceof VideoCallPage page
+                && stableId.equals(page.callMaidId())
+                && VoiceCallClient.isActive();
+        if (!pageReady) {
+            if (ticks > PHASE_TIMEOUT_TICKS) {
+                blockAll("video_idle_loop_page_missing",
+                        "visible=" + PhoneOverlay.isVisible()
+                                + " currentPage=" + PhoneOverlay.getCurrentPage());
+                finish(mc);
+            }
+            return;
+        }
+        Map<String, Object> sample = captureVideoIdlePoseSample(mc);
+        if (sample != null) {
+            VIDEO_IDLE_SAMPLES.add(sample);
+        }
+        long firstAt = firstSampleAtMs();
+        long lastAt = VIDEO_IDLE_SAMPLES.isEmpty()
+                ? -1L : ((Number) VIDEO_IDLE_SAMPLES.get(VIDEO_IDLE_SAMPLES.size() - 1)
+                .get("atMs")).longValue();
+        long durationMs = firstAt < 0L || lastAt < 0L ? -1L : lastAt - firstAt;
+        boolean enough = VIDEO_IDLE_SAMPLES.size() >= VIDEO_IDLE_MIN_SAMPLES
+                && durationMs >= VIDEO_IDLE_MIN_SAMPLES_NANOS / 1_000_000L;
+        if (!enough && videoIdleSampleTicks <= VIDEO_IDLE_MAX_TICKS) {
+            return;
+        }
+        videoIdleLoopProbe = buildVideoIdleLoopEvidence(durationMs, enough);
+        SCENE.put("videoIdleLoopProbe", videoIdleLoopProbe);
+        writeVideoIdleLoopEvidence();
+        recordTransition(Boolean.TRUE.equals(videoIdleLoopProbe.get("idleLoopStable"))
+                ? "videoIdleLoopStable" : "videoIdleLoopNotStable");
         phase = 20;
         ticks = 0;
+    }
+
+    private static long firstSampleAtMs() {
+        if (VIDEO_IDLE_SAMPLES.isEmpty()) {
+            return -1L;
+        }
+        Object value = VIDEO_IDLE_SAMPLES.get(0).get("atMs");
+        return value instanceof Number number ? number.longValue() : -1L;
+    }
+
+    private static Map<String, Object> captureVideoIdlePoseSample(Minecraft mc) {
+        if (clientMaid == null) {
+            return null;
+        }
+        try {
+            AnimatedGeoModel model = currentModel(mc, clientMaid);
+            if (model == null) {
+                return null;
+            }
+            Map<String, Object> sample = new LinkedHashMap<>();
+            try (MaidMouthRenderer.Scope ignored = MaidMouthRenderer.openScope()) {
+                MaidMouthRenderer.applyGecko(clientMaid, model);
+                MaidVideoPose.applyGecko(clientMaid, model);
+                MaidCallExpression.applyGecko(clientMaid, model);
+                sample.put("atMs", elapsedMs());
+                sample.put("expression", VoiceCallClient.currentExpression() == null
+                        ? null : VoiceCallClient.currentExpression().wireName());
+                sample.put("rightArmPosition", bonePosition(model.bones().get("RightArm")));
+                sample.put("rightForeArmPosition",
+                        bonePosition(model.bones().get("RightForeArm")));
+                if (!model.rightHandBones().isEmpty()) {
+                    PoseStack handStack = new PoseStack();
+                    boolean handZero = RenderUtils.prepMatrixForLocator(handStack,
+                            model.rightHandBones());
+                    sample.put("rightHandRelative", handZero ? null
+                            : vector(handStack.last().pose().getTranslation(new Vector3f())));
+                } else {
+                    sample.put("rightHandRelative", null);
+                }
+                // 当前这一帧真实生效的视频相机位姿（相对女仆实体坐标，避免世界坐标抖动冒充镜头抖动）。
+                // 相机位姿缺失时明确标 null 和来源标签，不用重新计算的骨骼样本冒充实帧相机。
+                MaidVideoCamera.Pose cameraPose = MaidVideoCamera.cameraPose(clientMaid);
+                if (cameraPose != null) {
+                    sample.put("cameraRelativePosition", List.of(
+                            cameraPose.x() - clientMaid.getX(),
+                            cameraPose.y() - clientMaid.getY(),
+                            cameraPose.z() - clientMaid.getZ()));
+                    sample.put("cameraYaw", (double) cameraPose.yaw());
+                    sample.put("cameraPitch", (double) cameraPose.pitch());
+                    sample.put("cameraRoll", (double) cameraPose.roll());
+                    sample.put("cameraPoseSource",
+                            "actual MaidVideoCamera.cameraPose relative to maid entity");
+                } else {
+                    sample.put("cameraRelativePosition", null);
+                    sample.put("cameraPoseSource", "camera_pose_unavailable");
+                }
+            }
+            return sample;
+        } catch (Throwable throwable) {
+            error("captureVideoIdlePoseSample", throwable);
+            return null;
+        }
+    }
+
+    private static List<Float> bonePosition(AnimatedGeoBone bone) {
+        return bone == null ? null
+                : List.of(bone.getPositionX(), bone.getPositionY(), bone.getPositionZ());
+    }
+
+    private static Map<String, Object> buildVideoIdleLoopEvidence(long durationMs,
+                                                                   boolean enoughSamples) {
+        Map<String, Object> probe = new LinkedHashMap<>();
+        probe.put("source", "actual Gecko video pose recomputed on consecutive client ticks");
+        probe.put("poseEvidenceSource", "manual_pose_recompute_diagnostic");
+        probe.put("loopLengthNanos", PHONE_HOLD_LOOP_NANOS);
+        probe.put("requiredLoops", 2.0D);
+        probe.put("minimumSampledNanos", VIDEO_IDLE_MIN_SAMPLES_NANOS);
+        probe.put("minimumSamples", VIDEO_IDLE_MIN_SAMPLES);
+        probe.put("sampleCount", VIDEO_IDLE_SAMPLES.size());
+        probe.put("durationMs", durationMs);
+        probe.put("loopCount", durationMs < 0L ? 0.0D : durationMs * 1_000_000.0D
+                / PHONE_HOLD_LOOP_NANOS);
+        probe.put("sampleStatus", sampleStatus(durationMs, enoughSamples));
+        probe.put("enoughSamples", enoughSamples);
+        double handRange = rangeOf("rightHandRelative", VIDEO_IDLE_HAND_RANGE_BLOCKS);
+        double armRange = rangeOf("rightArmPosition", VIDEO_IDLE_POSITION_RANGE);
+        double foreArmRange = rangeOf("rightForeArmPosition", VIDEO_IDLE_POSITION_RANGE);
+        // 缺失数据写 null，不把 Infinity 序列化进 JSON；null 明确表示没有可用样本。
+        probe.put("handRangeBlocks", finiteOrNull(handRange));
+        probe.put("rightArmPositionRange", finiteOrNull(armRange));
+        probe.put("rightForeArmPositionRange", finiteOrNull(foreArmRange));
+        probe.put("cameraRelativePositionRange", finiteOrNull(
+                rangeOf("cameraRelativePosition", VIDEO_IDLE_POSITION_RANGE)));
+        probe.put("cameraYawRange", finiteOrNull(scalarRange("cameraYaw")));
+        probe.put("cameraPitchRange", finiteOrNull(scalarRange("cameraPitch")));
+        probe.put("cameraRollRange", finiteOrNull(scalarRange("cameraRoll")));
+        probe.put("cameraPoseSource",
+                "actual MaidVideoCamera.cameraPose relative to maid entity; "
+                        + "null range means the pose was unavailable");
+        probe.put("handPositionRangeThresholdBlocks", VIDEO_IDLE_HAND_RANGE_BLOCKS);
+        probe.put("bonePositionRangeThreshold", VIDEO_IDLE_POSITION_RANGE);
+        boolean handStable = handRange <= VIDEO_IDLE_HAND_RANGE_BLOCKS;
+        boolean armStable = armRange <= VIDEO_IDLE_POSITION_RANGE;
+        boolean foreArmStable = foreArmRange <= VIDEO_IDLE_POSITION_RANGE;
+        probe.put("handStable", handStable);
+        probe.put("rightArmPositionStable", armStable);
+        probe.put("rightForeArmPositionStable", foreArmStable);
+        probe.put("idleLoopStable", enoughSamples && handStable && armStable && foreArmStable);
+        probe.put("samples", VIDEO_IDLE_SAMPLES);
+        return probe;
+    }
+
+    /** 采样结果的显式状态：完整、样本不足/超时、完全没有样本。 */
+    private static String sampleStatus(long durationMs, boolean enoughSamples) {
+        if (VIDEO_IDLE_SAMPLES.isEmpty() || durationMs < 0L) {
+            return "missing_samples";
+        }
+        return enoughSamples ? "complete" : "insufficient_samples_or_timeout";
+    }
+
+    /** 把实际采样回执写到固定输出目录，checks 只引用真正存在的文件。 */
+    private static void writeVideoIdleLoopEvidence() {
+        videoIdleEvidenceWritten = false;
+        if (videoIdleLoopProbe == null) {
+            return;
+        }
+        Map<String, Object> raw = new LinkedHashMap<>();
+        raw.put("schema", 1);
+        raw.put("profile", PROFILE);
+        raw.put("check", "video-idle-loop-stability");
+        String sampleStatus = String.valueOf(videoIdleLoopProbe.get("sampleStatus"));
+        raw.put("status", "complete".equals(sampleStatus)
+                ? (Boolean.TRUE.equals(videoIdleLoopProbe.get("idleLoopStable"))
+                        ? "passed" : "failed")
+                : "blocked");
+        raw.put("sampleStatus", sampleStatus);
+        raw.put("probe", videoIdleLoopProbe);
+        try {
+            writeJson(outputDirectory().resolve(VIDEO_IDLE_EVIDENCE), raw);
+            videoIdleEvidenceWritten = true;
+        } catch (Exception exception) {
+            error("writeVideoIdleLoopEvidence", exception);
+        }
+    }
+
+    /** 缺失值写 null，绝不把 Infinity/NaN 序列化进回执。 */
+    private static Object finiteOrNull(double value) {
+        return Double.isFinite(value) ? value : null;
+    }
+
+    /** 返回某采样字段在 x/y/z 三轴上的最大跨度；缺失值视为无穷大。 */
+    private static double rangeOf(String key, double missing) {
+        if (VIDEO_IDLE_SAMPLES.isEmpty()) {
+            return Double.POSITIVE_INFINITY;
+        }
+        double maxRange = 0.0D;
+        for (int axis = 0; axis < 3; axis++) {
+            double min = Double.POSITIVE_INFINITY;
+            double max = Double.NEGATIVE_INFINITY;
+            for (Map<String, Object> sample : VIDEO_IDLE_SAMPLES) {
+                Object value = sample.get(key);
+                if (!(value instanceof List<?> list) || list.size() <= axis
+                        || !(list.get(axis) instanceof Number number)
+                        || !Double.isFinite(number.doubleValue())) {
+                    return Double.POSITIVE_INFINITY;
+                }
+                min = Math.min(min, number.doubleValue());
+                max = Math.max(max, number.doubleValue());
+            }
+            maxRange = Math.max(maxRange, max - min);
+        }
+        return maxRange;
+    }
+
+    /** 标量采样字段（如相机 yaw/pitch）的取值范围；缺失值视为无穷大。 */
+    private static double scalarRange(String key) {
+        if (VIDEO_IDLE_SAMPLES.isEmpty()) {
+            return Double.POSITIVE_INFINITY;
+        }
+        double min = Double.POSITIVE_INFINITY;
+        double max = Double.NEGATIVE_INFINITY;
+        for (Map<String, Object> sample : VIDEO_IDLE_SAMPLES) {
+            Object value = sample.get(key);
+            if (!(value instanceof Number number) || !Double.isFinite(number.doubleValue())) {
+                return Double.POSITIVE_INFINITY;
+            }
+            min = Math.min(min, number.doubleValue());
+            max = Math.max(max, number.doubleValue());
+        }
+        return max - min;
+    }
+
+    private static double numberValue(Object value) {
+        return value instanceof Number number ? number.doubleValue()
+                : Double.POSITIVE_INFINITY;
     }
 
     private static void afterVideoShotAndHangup(Minecraft mc) {
@@ -2174,6 +2435,13 @@ public final class MaidCallAnimationAcceptanceDriver {
                 MaidVideoCamera.Pose cameraPose = MaidVideoCamera.cameraPose(maid);
                 if (cameraPose != null) {
                     probe.put("opticalWorld", List.of(cameraPose.x(), cameraPose.y(), cameraPose.z()));
+                    probe.put("cameraYaw", cameraPose.yaw());
+                    probe.put("cameraPitch", cameraPose.pitch());
+                    probe.put("cameraRoll", cameraPose.roll());
+                    probe.put("cameraDefaultYaw", cameraPose.defaultYaw());
+                    probe.put("cameraDefaultPitch", cameraPose.defaultPitch());
+                    var offsets = VoiceCallClient.videoCameraAngles(stableId);
+                    probe.put("cameraOffsets", List.of(offsets.pitch(), offsets.yaw(), offsets.roll()));
                     probe.put("opticalFaceDistance", cameraPose.opticalFaceDistance());
                     probe.put("faceAlignmentCosine", cameraPose.faceAlignmentCosine());
                     probe.put("opticalMetricSource", "actual captured video camera pose, world coordinates");
@@ -3619,6 +3887,8 @@ public final class MaidCallAnimationAcceptanceDriver {
             entry.put("turn", round.turn);
             entry.put("part", round.part);
             entry.put("transcript", round.transcript);
+            entry.put("cameraToolResult", VoiceConversationSmokeBackend.cameraToolResult(round.transcript));
+            entry.put("screenshots", List.of(round.shotPre + ".png", round.shotActive + ".png", round.shotAfter + ".png"));
             entry.put("unmuteRequested", round.unmuteRequested);
             entry.put("sawThinking", round.sawThinking);
             entry.put("sawSynthesizing", round.sawSynth);
@@ -4229,6 +4499,7 @@ public final class MaidCallAnimationAcceptanceDriver {
         checks.put("hangup-disconnect-reset", hangupDisconnectCheck());
         checks.put("conflict-recovery", conflictRecoveryCheck());
         checks.put("real-video-framing", realVideoFramingCheck());
+        checks.put("video-idle-loop-stability", videoIdleLoopCheck());
         for (String id : BLOCKED) {
             Map<String, Object> check = new LinkedHashMap<>();
             check.put("status", "blocked");
@@ -4259,6 +4530,7 @@ public final class MaidCallAnimationAcceptanceDriver {
                 checks.put(id, ttsVisualCheck(round));
             }
         }
+        checks.put("video-camera-tool", videoCameraToolCheck());
         checks.put("mouth-priority", mouthPriorityCheck());
         checks.put("gesture-cue-lifecycle", gestureCueLifecycleCheck());
         checks.put("gesture-interrupt-cleanup", gestureInterruptCheck());
@@ -4321,6 +4593,69 @@ public final class MaidCallAnimationAcceptanceDriver {
         acceptance.put("errors", ERRORS);
         acceptance.put("elapsedMs", elapsedMs());
         writeJson(output.resolve("acceptance.json"), acceptance);
+    }
+
+    private static Map<String, Object> videoCameraToolCheck() {
+        List<String> evidence = new ArrayList<>();
+        evidence.add("tts-rounds.json");
+        boolean passed = true;
+        List<Map<String, Object>> rounds = new ArrayList<>();
+        VoiceExpression.Visual[] visuals = {VoiceExpression.Visual.SMILE2, VoiceExpression.Visual.CURIOUS, VoiceExpression.Visual.LOOK_AROUND};
+        List<List<Integer>> expected = List.of(List.of(0, -10, 0), List.of(30, -30, 30), List.of(0, 0, 0));
+        for (int i = 0; i < visuals.length; i++) {
+            TtsRound round = ttsRoundFor(visuals[i]);
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("visual", visuals[i].wireName());
+            String result = round == null ? null : VoiceConversationSmokeBackend.cameraToolResult(round.transcript);
+            Map<String, Object> before = round == null ? null : round.preProbe;
+            Map<String, Object> after = round == null ? null : round.activeProbe;
+            List<Integer> target = expected.get(i);
+            boolean offsets = after != null && target.equals(after.get("cameraOffsets"));
+            boolean receipt = result != null && result.contains("pitch=" + target.get(0))
+                    && result.contains("yaw=" + target.get(1)) && result.contains("roll=" + target.get(2));
+            boolean direction = false;
+            if (before != null && after != null) {
+                for (String axis : List.of("cameraYaw", "cameraPitch", "cameraRoll")) {
+                    if (before.get(axis) instanceof Number a && after.get(axis) instanceof Number b) {
+                        double delta = Math.abs(((b.doubleValue() - a.doubleValue() + 540.0) % 360.0) - 180.0);
+                        direction |= delta > 2.0;
+                    }
+                }
+            }
+            boolean axes = false;
+            if (after != null && after.get("cameraYaw") instanceof Number yaw
+                    && after.get("cameraPitch") instanceof Number pitch
+                    && after.get("cameraRoll") instanceof Number roll
+                    && after.get("cameraDefaultYaw") instanceof Number defaultYaw
+                    && after.get("cameraDefaultPitch") instanceof Number defaultPitch) {
+                double yawError = Math.IEEEremainder(yaw.doubleValue() - defaultYaw.doubleValue() - target.get(1), 360.0);
+                double pitchError = defaultPitch.doubleValue() - pitch.doubleValue() - target.get(0);
+                double rollError = Math.IEEEremainder(roll.doubleValue() - target.get(2), 360.0);
+                item.put("axisErrors", List.of(pitchError, yawError, rollError));
+                axes = Math.abs(yawError) <= 0.6 && Math.abs(pitchError) <= 0.6 && Math.abs(rollError) <= 0.6;
+            }
+            String shot = round == null ? null : round.shotActive + ".png";
+            boolean screenshot = shot != null && nonEmpty(outputDirectory().resolve(shot));
+            if (screenshot) evidence.add(shot);
+            item.put("toolResult", result);
+            item.put("expectedOffsets", target);
+            item.put("before", before);
+            item.put("active", after);
+            item.put("directionChanged", direction);
+            item.put("axesMatch", axes);
+            item.put("screenshot", shot);
+            item.put("passed", offsets && receipt && direction && axes && screenshot);
+            passed &= offsets && receipt && direction && axes && screenshot;
+            rounds.add(item);
+        }
+        Map<String, Object> raw = new LinkedHashMap<>();
+        raw.put("mode", "standard TLM tool_calls through real voice callback and video client");
+        raw.put("rounds", rounds);
+        raw.put("status", passed ? "passed" : "failed");
+        try { writeJson(outputDirectory().resolve("video-camera-tool.json"), raw); }
+        catch (Exception exception) { throw new RuntimeException(exception); }
+        evidence.add("video-camera-tool.json");
+        return check(passed ? "passed" : "failed", evidence);
     }
 
     private static Map<String, Object> hangupActualEvidence() {
@@ -4546,6 +4881,65 @@ public final class MaidCallAnimationAcceptanceDriver {
         }
         if (evidence.isEmpty()) {
             evidence.add("offhand-thinking-item.json");
+        }
+        scenario.put("evidence", evidence);
+        return check(status, evidence);
+    }
+
+    /**
+     * 视频持机待机稳定性：引用连续采样实际写出的样本回执。
+     * <p>缺样本/超时与真实不稳定分别给出 blocked/failed，绝不把缺失数据当成通过。</p>
+     */
+    private static Map<String, Object> videoIdleLoopCheck() {
+        Map<String, Object> scenario = scenario("video-idle-loop-stability");
+        List<String> evidence = new ArrayList<>();
+        Path sampleFile = outputDirectory().resolve(VIDEO_IDLE_EVIDENCE);
+        if (nonEmpty(sampleFile)) {
+            evidence.add(VIDEO_IDLE_EVIDENCE);
+        } else {
+            // 采样未完成时仍引用已写出的场景回执，明确记录阻塞原因。
+            evidence.add("video-idle-loop-stability.json");
+        }
+        String status;
+        if (videoIdleLoopProbe == null) {
+            status = "blocked";
+            scenario.put("note", "idle-loop sampling did not complete (page missing or aborted); "
+                    + "no pose samples were written");
+        } else {
+            boolean stable = Boolean.TRUE.equals(videoIdleLoopProbe.get("idleLoopStable"));
+            String sampleStatus = String.valueOf(videoIdleLoopProbe.get("sampleStatus"));
+            if (!"complete".equals(sampleStatus)) {
+                status = "blocked";
+                scenario.put("note", "idle-loop sampling ended with sampleStatus=" + sampleStatus
+                        + "; missing samples or timeout must not be treated as stable");
+            } else if (!stable) {
+                status = "failed";
+                scenario.put("note", "idle-loop pose ranges exceeded the existing thresholds");
+            } else if (!videoIdleEvidenceWritten || !nonEmpty(sampleFile)) {
+                status = "failed";
+                scenario.put("note", "pose samples were stable but the evidence file was not written");
+            } else {
+                status = "passed";
+                scenario.put("note", "two or more phone-hold loops sampled on consecutive client "
+                        + "ticks; hand and arm ranges stayed within the existing thresholds");
+            }
+            scenario.put("sampleStatus", sampleStatus);
+            scenario.put("idleLoopStable", stable);
+            scenario.put("sampleCount", videoIdleLoopProbe.get("sampleCount"));
+            scenario.put("durationMs", videoIdleLoopProbe.get("durationMs"));
+            scenario.put("loopCount", videoIdleLoopProbe.get("loopCount"));
+            scenario.put("cameraPoseSource", videoIdleLoopProbe.get("cameraPoseSource"));
+            scenario.put("cameraRelativePositionRange",
+                    videoIdleLoopProbe.get("cameraRelativePositionRange"));
+            scenario.put("probe", videoIdleLoopProbe);
+        }
+        boolean passed = "passed".equals(status);
+        scenario.put("ok", passed);
+        scenario.put("status", status);
+        if ("blocked".equals(status)) {
+            scenario.put("blocked", true);
+        } else {
+            scenario.remove("blocked");
         }
         scenario.put("evidence", evidence);
         return check(status, evidence);

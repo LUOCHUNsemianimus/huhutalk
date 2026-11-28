@@ -78,6 +78,8 @@ public final class AgentToolUseGameTest {
 
     private static final class Trial {
         final GameTestHelper h; final int mode; final BlockPos origin, target;
+        net.minecraft.world.phys.Vec3 previousParentStartPos;
+        int stableParentStartTicks;
         Trial(GameTestHelper h, int mode) {
             this.h = h; this.mode = mode; origin = new BlockPos(830_008 + mode * 128, 230, 830_008);
             target = mode == 4 ? origin.east(2) : origin.east(mode == 3 ? 6 : 2).below();
@@ -107,18 +109,18 @@ public final class AgentToolUseGameTest {
             var phone = new Phone(maid.getAiChatManager(), owner, MaidStableIdHelper.getOrCreateStableId(maid), mode == 5);
             phone.enableAgentGoal(mode == 4 ? "给原木去皮" : mode == 5 ? "铺一条土径" : "耕地");
             if (mode == 8) {
-                h.runAfterDelay(8, () -> scopeAndMemory(phone, maid, owner));
+                h.runAfterDelay(8, () -> awaitMaidRegistered(maid, () -> scopeAndMemory(phone, maid, owner), 0));
                 return;
             }
             if (mode >= 6) {
                 for (int y = 4; y <= 20; y++) level.setBlockAndUpdate(target.above(y), Blocks.AIR.defaultBlockState());
                 level.setBlockAndUpdate(target.offset(0, 0, 3), Blocks.WATER.defaultBlockState());
-                h.runAfterDelay(8, () -> startTrample(phone, maid));
+                h.runAfterDelay(8, () -> awaitMaidRegistered(maid, () -> startTrample(phone, maid), 0));
                 return;
             }
             if (mode >= 4) {
                 var inventory = owner.getInventory().items.stream().map(ItemStack::copy).toList();
-                h.runAfterDelay(8, () -> startEntry(phone, maid, owner, hand, inventory));
+                h.runAfterDelay(8, () -> awaitMaidRegistered(maid, () -> startEntry(phone, maid, owner, hand, inventory), 0));
                 return;
             }
             var begun = JsonParser.parseString(AgentGoalService.begin(phone)).getAsJsonObject();
@@ -128,15 +130,7 @@ public final class AgentToolUseGameTest {
             var inventory = owner.getInventory().items.stream().map(ItemStack::copy).toList();
             if (mode == 3) {
                 h.assertTrue(AgentToolUse.hit(level, maid, target, null) == null, "Target initially in reach");
-                h.runAfterDelay(8, () -> {
-                h.assertTrue(AgentGoalService.backgroundContext(level.getServer(), maid.getUUID(), goal.id()).isPresent(), "Background context unavailable after entity registration");
-                var accepted = AgentGoalService.reachToolForGoal(level.getServer(), maid.getUUID(), goal.id(),
-                        target.getX(), target.getY(), target.getZ(),
-                        new AgentReachInteract.ToolRequest(InteractionHand.MAIN_HAND, net.minecraft.core.Direction.UP, "minecraft:iron_hoe"));
-                h.assertTrue(accepted.ok(), "Parent rejected " + accepted.reason());
-                String action = JsonParser.parseString(accepted.json()).getAsJsonObject().get("action_id").getAsString();
-                awaitParent(phone, maid, tool, goal.id(), action, 300);
-                });
+                h.runAfterDelay(8, () -> awaitParentReady(phone, maid, owner, tool, goal.id(), 0));
                 return;
             }
             h.assertTrue(AgentToolUse.hit(level, maid, target, null) != null, "Target not reachable");
@@ -157,6 +151,54 @@ public final class AgentToolUseGameTest {
             h.assertTrue(maid.getMainHandItem() == tool && tool.getDamageValue() == (mode == 0 ? 1 : 0), "Wrong tool effect");
             for (int i = 0; i < inventory.size(); i++) h.assertTrue(ItemStack.matches(inventory.get(i), owner.getInventory().items.get(i)), "Owner inventory changed");
             h.succeed();
+        }
+        void awaitMaidRegistered(EntityMaid maid, Runnable start, int waited) {
+            if (h.getLevel().getEntity(maid.getUUID()) == maid) {
+                start.run();
+                return;
+            }
+            h.assertTrue(waited < 40, "Maid not registered after startup wait: " + maid.getUUID());
+            h.runAfterDelay(1, () -> awaitMaidRegistered(maid, start, waited + 1));
+        }
+        void awaitParentReady(Phone phone, EntityMaid maid, ServerPlayer owner, ItemStack tool, String goalId, int waited) {
+            var level = h.getLevel();
+            var server = level.getServer();
+            var live = level.getEntity(maid.getUUID());
+            boolean context = live == maid && AgentGoalService.backgroundContext(server, maid.getUUID(), goalId).isPresent();
+            var position = maid.position();
+            var feet = maid.blockPosition();
+            var support = level.getBlockState(feet.below());
+            boolean usable = AgentScoutObservation.isUsableStand(level, feet);
+            boolean stationary = previousParentStartPos != null && position.distanceToSqr(previousParentStartPos) < 0.000001;
+            boolean ready = context && feet.equals(origin) && maid.onGround() && !maid.isInWater()
+                    && !maid.isNoAi() && usable && AgentToolUse.hit(level, maid, target, null) == null;
+            stableParentStartTicks = ready && stationary ? stableParentStartTicks + 1 : 0;
+            if (stableParentStartTicks < 2) {
+                var current = AgentGoalService.goalFor(server, maid.getUUID());
+                var activeOwner = server.getPlayerList().getPlayer(owner.getUUID());
+                String invalid = current == null ? "no_goal" : AgentGoalService.invalidReasonForTick(
+                        current, maid, server, server.overworld().getGameTime());
+                h.assertTrue(waited < 40, "Parent start not ready: ticks=" + waited + " dimension=" + level.dimension().location()
+                        + " origin=" + origin + " target=" + target + " feet=" + feet + " pos=" + position
+                        + " onGround=" + maid.onGround() + " inWater=" + maid.isInWater() + " normalAi=" + !maid.isNoAi()
+                        + " velocity=" + maid.getDeltaMovement() + " support=" + support + " usable=" + usable
+                        + " chunkLoaded=" + level.hasChunkAt(feet) + " stationary=" + stationary
+                        + " stableTicks=" + stableParentStartTicks + " context=" + context + " expectedGoal=" + goalId
+                        + " currentGoal=" + (current == null ? null : current.id())
+                        + " status=" + (current == null ? null : current.status()) + " invalid=" + invalid
+                        + " activeOwner=" + activeOwner + " live=" + live + " expectedMaid=" + maid
+                        + " ownerOp=" + server.getPlayerList().isOp(owner.getGameProfile())
+                        + " ownerMayInteract=" + level.mayInteract(owner, target));
+                previousParentStartPos = position;
+                h.runAfterDelay(1, () -> awaitParentReady(phone, maid, owner, tool, goalId, waited + 1));
+                return;
+            }
+            var accepted = AgentGoalService.reachToolForGoal(server, maid.getUUID(), goalId,
+                    target.getX(), target.getY(), target.getZ(),
+                    new AgentReachInteract.ToolRequest(InteractionHand.MAIN_HAND, Direction.UP, "minecraft:iron_hoe"));
+            h.assertTrue(accepted.ok(), "Parent rejected " + accepted.reason());
+            String action = JsonParser.parseString(accepted.json()).getAsJsonObject().get("action_id").getAsString();
+            awaitParent(phone, maid, tool, goalId, action, 300);
         }
         void scopeAndMemory(Phone phone, EntityMaid maid, ServerPlayer owner) {
             var level = h.getLevel();

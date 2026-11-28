@@ -99,6 +99,24 @@ public abstract class PhonePage implements IPhonePage {
         return true;
     }
 
+    /**
+     * 页面级布局密度：默认 1.0，不改变任何现有页面。
+     * <p>
+     * 少数页面（目前只有悬浮视频页）需要在 GUI 缩放大于 2 时沿用更小 GUI 缩放的
+     * <b>固定像素密度</b>，而不改全局 GUI、{@link PhoneText} 或其他页面。返回小于 1 的值时，
+     * 本骨架的顶栏高度/行高/文字倍率/返回键命中宽度会一起按同一比例缩小。
+     * <p>
+     * <b>子类必须让绘制与命中共用这个比例</b>：不要在 render 里缩、在 mouseClicked 里按原值算。
+     */
+    protected float layoutDensity() {
+        return 1.0f;
+    }
+
+    /** 固定像素量经过页面密度换算；至少 1，避免极密布局把控件压成 0。 */
+    protected final int layoutPx(int pixels) {
+        return Math.max(1, Math.round(PhoneText.px(pixels) * layoutDensity()));
+    }
+
     /** 点返回键做什么；默认弹回上一页。 */
     protected void onBack() {
         PhoneOverlay.popPage();
@@ -235,17 +253,23 @@ public abstract class PhonePage implements IPhonePage {
         if (!showTopBar()) {
             return 0;
         }
-        return topBarLineHeight() + PhoneText.px(TOP_BAR_PAD_PX);
+        return topBarLineHeight() + layoutPx(TOP_BAR_PAD_PX);
     }
 
     /**
-     * 顶栏里一行字的高度（随全局字体倍率缩放）。
+     * 顶栏里一行字的高度（随全局字体倍率和页面布局密度缩放）。
      * <p>
      * {@code render} 与子类的顶栏绘制都该用它算垂直居中，<b>不要直接用 {@code font.lineHeight}</b>
      * ——那是 1 倍字号的行高，字体倍率调大后标题会偏下（顶栏变高但文字按 9px 居中）。
      */
     protected final int topBarLineHeight() {
-        return Math.max(1, PhoneText.height(font(), PhoneText.scale(1.0f)));
+        return Math.max(1,
+                Math.round(PhoneText.height(font(), PhoneText.scale(1.0f)) * layoutDensity()));
+    }
+
+    /** 顶栏文字绘制倍率：与 {@link #topBarLineHeight()}、返回键命中宽度共用同一密度。 */
+    protected final float topBarTextScale() {
+        return PhoneText.scale(1.0f) * layoutDensity();
     }
 
     /** 内容区在手机内容区坐标系里的上边界（= 顶栏高度）。 */
@@ -343,10 +367,12 @@ public abstract class PhonePage implements IPhonePage {
         // 若还按 1 倍行高居中，标题会明显偏下
         int lineH = topBarLineHeight();
         int textY = baseY + (barH - lineH) / 2;
-        float s = PhoneText.scale(1.0f);
-        // 顶栏左右各留的固定边距；返回文案与标题之间的最小间隙
-        int pad = 4;
-        int gap = 4;
+        float s = topBarTextScale();
+        // 顶栏左右各留的固定 4px 边距；返回文案与标题之间的最小间隙。
+        // 这里只跟页面布局密度缩放，不乘手机全局字体倍率：其他页面 layoutDensity 为 1，
+        // 仍保持原来的 4 物理像素；只有需要固定像素密度的页面（悬浮视频页）才会缩小。
+        int pad = Math.max(1, Math.round(4 * layoutDensity()));
+        int gap = Math.max(1, Math.round(4 * layoutDensity()));
         // 标题可占用区间（手机内容区坐标，含边界）。默认整条顶栏；
         // 只有 showBackButton() 为 true 才为返回文案让出左界。
         float titleLeft = pad;
@@ -380,7 +406,7 @@ public abstract class PhonePage implements IPhonePage {
                 return true;
             }
             if (showBackButton() && action == GLFW.GLFW_PRESS
-                    && relX >= 0 && relX <= BACK_HIT_WIDTH) {
+                    && relX >= 0 && relX <= Math.max(1, Math.round(BACK_HIT_WIDTH * layoutDensity()))) {
                 onBack();
                 return true;
             }

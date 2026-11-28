@@ -19,9 +19,11 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 
 /**
  * 真实 MP3 → PCM → JavaSound Clip 的后台适配器。
@@ -37,6 +39,8 @@ final class ClipVoiceBackend {
     private static final long MAX_PCM_MILLIS = 120_000L;
     private static final int READ_BUFFER_BYTES = 8192;
     private static final AtomicInteger THREAD_SEQUENCE = new AtomicInteger();
+    // Includes opening and closing devices; a stuck device permanently occupies its slot.
+    private static final Semaphore DEVICE_SLOTS = new Semaphore(4);
 
     private static final ExecutorService DECODER = new ThreadPoolExecutor(
             2, 2, 0L, TimeUnit.MILLISECONDS,
@@ -67,19 +71,29 @@ final class ClipVoiceBackend {
             // 尚未开始就已取消：不打开流、不占解码时间。
             return;
         }
-        Clip handle = null;
+        if (!DEVICE_SLOTS.tryAcquire()) {
+            output.completeExceptionally(new RejectedExecutionException("voice device limit reached"));
+            return;
+        }
+        Clip clip = null;
+        boolean transferred = false;
         try {
             DecodedClip decoded = decodeToClip(mp3, gain, output);
-            handle = decoded.clip();
-            if (!output.complete(new ClipHandle(handle, decoded.envelope(), gain))) {
-                // 取消/晚到：future 已丢弃，必须在这里立即释放真实 Clip。
-                closeQuietly(handle);
+            clip = decoded.clip();
+            ClipHandle handle = new ClipHandle(clip, decoded.envelope(), gain);
+            transferred = true;
+            if (!output.complete(handle)) {
+                handle.close();
             }
         } catch (Throwable failure) {
-            if (handle != null) {
-                closeQuietly(handle);
+            if (clip != null && !transferred) {
+                closeQuietly(clip);
             }
             output.completeExceptionally(failure);
+        } finally {
+            if (!transferred) {
+                DEVICE_SLOTS.release();
+            }
         }
     }
 
@@ -263,66 +277,161 @@ final class ClipVoiceBackend {
     private record DecodedClip(Clip clip, PcmEnvelope envelope) {
     }
 
-    private static final class ClipHandle implements VoicePlaybackSession.AudioHandle {
+    static final class ClipHandle implements VoicePlaybackSession.AudioHandle {
         private final Clip clip;
         private final PcmEnvelope envelope;
-        private volatile float gainLinear;
+        private final Object commands = new Object();
+        private volatile Sample sample = new Sample(0L, 0L, VoicePlaybackSession.SILENCE_DBFS, 0L);
+        private volatile RuntimeException failure;
+        private volatile boolean desiredPlaying;
+        private boolean closed;
+        private float requestedGain;
+        private long revision;
+        private volatile Sample readSample = sample;
+        private final Supplier<Float> gainSupplier;
+        private final Runnable release;
 
         private ClipHandle(Clip clip, PcmEnvelope envelope, float gain) {
+            this(clip, envelope, gain, ClipVoiceBackend::currentGain, DEVICE_SLOTS::release);
+        }
+
+        ClipHandle(Clip clip, PcmEnvelope envelope, float gain, Supplier<Float> gainSupplier, Runnable release) {
             this.clip = clip;
             this.envelope = envelope;
-            this.gainLinear = clampGain(gain);
+            this.requestedGain = clampGain(gain);
+            this.gainSupplier = gainSupplier;
+            this.release = release;
+            Thread worker = new Thread(this::run, "huhutalk-voice-device-" + THREAD_SEQUENCE.incrementAndGet());
+            worker.setDaemon(true);
+            worker.start();
         }
 
         @Override
         public void start() {
-            if (!clip.isRunning()) {
-                // 每次真正开始播放前按当前 MASTER * VOICE 刷新一次音量，玩家在暂停/
-                // 加载期间调整音量后继续播放也能立即生效。
-                float gain = currentGain();
-                gainLinear = clampGain(gain);
-                applyGain(clip, gain);
-                clip.start();
+            float gain = clampGain(gainSupplier.get());
+            synchronized (commands) {
+                if (!closed) {
+                    requestedGain = gain;
+                    desiredPlaying = true;
+                    revision++;
+                    commands.notifyAll();
+                }
             }
         }
 
         @Override
         public void pause() {
-            // Clip.stop 保留当前帧位置，start 从该位置继续（真暂停）。
-            clip.stop();
+            synchronized (commands) {
+                desiredPlaying = false;
+                revision++;
+                clearLevel();
+                commands.notifyAll();
+            }
         }
 
         @Override
         public long positionMillis() {
-            return Math.max(0L, clip.getMicrosecondPosition() / 1000L);
+            RuntimeException error = failure;
+            if (error != null) throw error;
+            readSample = sample;
+            return readSample.position();
         }
 
         @Override
         public long durationMillis() {
-            return Math.max(0L, clip.getMicrosecondLength() / 1000L);
+            return readSample.duration();
         }
 
         @Override
         public float levelDbfs() {
-            float gain = gainLinear;
-            if (!(gain > 0.0001F)) {
-                return VoicePlaybackSession.SILENCE_DBFS;
-            }
-            float dbfs = envelope.dbfsAtMillis(positionMillis());
-            if (dbfs <= VoicePlaybackSession.SILENCE_DBFS) {
-                return VoicePlaybackSession.SILENCE_DBFS;
-            }
-            float corrected = dbfs + (float) (20.0d * Math.log10(gain));
-            if (!Float.isFinite(corrected)) {
-                return VoicePlaybackSession.SILENCE_DBFS;
-            }
-            return Math.max(VoicePlaybackSession.SILENCE_DBFS,
-                    Math.min(0.0F, corrected));
+            Sample current = readSample;
+            // Never animate from an old device sample when the audio worker is stalled.
+            return !desiredPlaying || System.nanoTime() - current.sampledAt() > TimeUnit.MILLISECONDS.toNanos(250)
+                    ? VoicePlaybackSession.SILENCE_DBFS : current.level();
         }
 
         @Override
         public void close() {
-            clip.close();
+            synchronized (commands) {
+                closed = true;
+                desiredPlaying = false;
+                revision++;
+                clearLevel();
+                commands.notifyAll();
+            }
         }
+
+        private void clearLevel() {
+            Sample current = sample;
+            sample = new Sample(current.position(), current.duration(), VoicePlaybackSession.SILENCE_DBFS, 0L);
+            readSample = sample;
+        }
+
+        private void run() {
+            boolean playing = false;
+            long appliedRevision = -1L;
+            float gain = requestedGain;
+            try {
+                while (true) {
+                    boolean nextPlaying;
+                    long nextRevision;
+                    synchronized (commands) {
+                        if (closed) break;
+                        nextPlaying = desiredPlaying;
+                        nextRevision = revision;
+                        gain = requestedGain;
+                    }
+                    if (nextRevision != appliedRevision) {
+                        if (nextPlaying) {
+                            applyGain(clip, gain);
+                            synchronized (commands) {
+                                if (closed || revision != nextRevision) continue;
+                                // Commit the start before releasing the lock; device calls never hold it.
+                            }
+                            if (!playing) clip.start();
+                        } else if (playing) {
+                            clip.stop();
+                        }
+                        playing = nextPlaying;
+                        appliedRevision = nextRevision;
+                    }
+                    long position = Math.max(0L, clip.getMicrosecondPosition() / 1000L);
+                    long duration = Math.max(0L, clip.getMicrosecondLength() / 1000L);
+                    float level = VoicePlaybackSession.SILENCE_DBFS;
+                    if (playing && gain > 0.0001F) {
+                        float dbfs = envelope.dbfsAtMillis(position);
+                        if (dbfs > VoicePlaybackSession.SILENCE_DBFS) {
+                            float corrected = dbfs + (float) (20.0d * Math.log10(gain));
+                            if (Float.isFinite(corrected)) {
+                                level = Math.max(VoicePlaybackSession.SILENCE_DBFS, Math.min(0.0F, corrected));
+                            }
+                        }
+                    }
+                    synchronized (commands) {
+                        if (!closed && revision == appliedRevision) {
+                            sample = new Sample(position, duration, level, System.nanoTime());
+                        }
+                        if (!closed && revision == appliedRevision) commands.wait(25L);
+                    }
+                }
+            } catch (InterruptedException exception) {
+                Thread.currentThread().interrupt();
+                synchronized (commands) {
+                    if (!closed) failure = new IllegalStateException("voice device worker interrupted", exception);
+                }
+            } catch (RuntimeException exception) {
+                synchronized (commands) {
+                    if (!closed) failure = exception;
+                }
+            } finally {
+                try {
+                    closeQuietly(clip);
+                } finally {
+                    release.run();
+                }
+            }
+        }
+
+        private record Sample(long position, long duration, float level, long sampledAt) { }
     }
 }

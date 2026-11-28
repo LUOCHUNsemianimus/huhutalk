@@ -104,15 +104,15 @@ final class AgentWorkWalk {
                 walk = new Entry(goal.id(), follow);
                 walks.put(maid.getUUID(), walk);
             }
-            walk.lastTarget = target;
+            WalkTarget workTarget = new WalkTarget(target, (float) AgentGoalService.NAVIGATION_SPEED, exactStand ? 0 : 1);
+            walk.lastTarget = workTarget;
             Brain<EntityMaid> brain = maid.getBrain();
-            brain.setMemory(MemoryModuleType.WALK_TARGET,
-                    new WalkTarget(target, (float) AgentGoalService.NAVIGATION_SPEED, exactStand ? 0 : 1));
+            brain.setMemory(MemoryModuleType.WALK_TARGET, workTarget);
         }
     }
 
     /**
-     * 释放本目标的工作行走目标：仅当当前记忆仍是本动作写入的目标或已为空时，才恢复
+     * 释放本目标的工作行走目标：仅当当前记忆仍是本动作写入的目标或为空，且没有活动路径时，才恢复
      * 自己保存的“跟随当前主人”目标；若已有危险/其他行为写入别的目标，原样保留。
      */
     static void release(MinecraftServer server, UUID maidId, EntityMaid maid) {
@@ -167,9 +167,15 @@ final class AgentWorkWalk {
         }
         Brain<EntityMaid> brain = maid.getBrain();
         boolean stillOurs = brain.getMemory(MemoryModuleType.WALK_TARGET)
-                .map(current -> AgentNavigation.sameTarget(current, walk.lastTarget))
+                .map(current -> current == walk.lastTarget)
                 .orElse(true);
         if (!stillOurs) {
+            return;
+        }
+        if (AgentAutonomousWork.hasActivePath(maid)) {
+            if (brain.getMemory(MemoryModuleType.WALK_TARGET).isPresent()) {
+                brain.eraseMemory(MemoryModuleType.WALK_TARGET);
+            }
             return;
         }
         WalkTarget follow = walk.followTarget;
@@ -215,7 +221,7 @@ final class AgentWorkWalk {
     private static final class Entry {
         private final String goalId;
         private final WalkTarget followTarget;
-        private BlockPos lastTarget;
+        private WalkTarget lastTarget;
 
         private Entry(String goalId, WalkTarget followTarget) {
             this.goalId = goalId == null ? "" : goalId;

@@ -84,12 +84,6 @@ final class AgentScoutRoutes {
         return surface.water() && surface.failure() == null;
     }
 
-    boolean dryRoute(BlockPos target) {
-        if (!drySurface) return true;
-        Path path = query(target);
-        return AgentScoutObservation.endsAt(path, target) && safeSurfacePath(level, path);
-    }
-
     BlockPos relay(BlockPos target, AgentResourceMemory.State memory) {
         Path path = query(target);
         if (path == null || reachable(target)) return null;

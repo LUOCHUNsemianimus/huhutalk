@@ -1,5 +1,7 @@
 package com.huhutalk.client.render;
 
+import com.huhutalk.common.voice.MaidSelfieFraming;
+import com.huhutalk.integration.maid.MaidModPresence;
 import com.huhutalk.client.render.SelfieRenderAccess.GameRendererAccess;
 import com.huhutalk.client.render.SelfieRenderAccess.LevelRendererAccess;
 import com.huhutalk.client.render.SelfieRenderAccess.MinecraftAccess;
@@ -394,17 +396,30 @@ public final class SelfieCameraTarget {
     }
 
     /**
-     * 立即用指定实体作为取景主体拍一张 PNG（未镜像、正常方向）；失败返回 {@code null}。
+     * 立即用指定女仆作为取景主体拍一张 PNG（未镜像、正常方向）；失败返回 {@code null}。
      * <p>
      * 这是女仆自拍的唯一入口。调用方已在 {@code RenderFrame.Pre} 同步完成请求登记，
-     * 因此这里直接复用 {@link #ensureTarget}/{@link #renderSelfie}/{@link #capturePng}
-     * 出图，<b>不再经过玩家 {@link #pendingCapture}</b>，也不更新玩家预览的
-     * {@code failed/hasRendered/lastRenderAt}。玩家前摄必须未活跃（由调用方先拒绝），
-     * 且不打开前摄取景、不改玩家 FOV/F5/实体旋转、不调用 {@code Minecraft.setCameraEntity}。
+     * 因此这里直接复用 {@link #ensureTarget}/{@link #capturePng} 出图，<b>不再经过玩家
+     * {@link #pendingCapture}</b>，也不更新玩家预览的 {@code failed/hasRendered/lastRenderAt}。
+     * 玩家前摄必须未活跃（由调用方先拒绝），且不打开前摄取景、不改玩家 FOV/F5/实体旋转、
+     * 不调用 {@code Minecraft.setCameraEntity}。
+     * <p>
+     * 画面不再是女仆正前方的外部第三人称机位，而是与视频通话女仆主画面完全相同的手机前摄：
+     * 由 {@link VideoCallView#renderMaidSnapshot} 走同一 {@code MaidVideoCamera.probe} 与
+     * {@link #renderVideoFrame}，读不到有效手部前摄位姿时返回 {@code null}，绝不退回外部机位。
      * 渲染或截图失败只返回 {@code null}，不污染下一帧玩家自拍状态。
      */
     public static byte[] captureSubjectNow(Entity subject, DeltaTracker deltaTracker) {
-        if (subject == null || rendering || active) {
+        return captureSubjectNow(subject, deltaTracker, MaidSelfieFraming.PORTRAIT, 0);
+    }
+
+    /**
+     * 带取景预设与相对滚转的女仆自拍入口。取景只在本次快照作用域内生效，
+     * 普通 {@code portrait} 与旧二参入口完全等价；不会写通话相机状态。
+     */
+    public static byte[] captureSubjectNow(Entity subject, DeltaTracker deltaTracker,
+                                           MaidSelfieFraming framing, int roll) {
+        if (!MaidModPresence.isLoaded() || !VideoCallView.isMaidSnapshotSubject(subject) || framing == null || rendering || active) {
             return null;
         }
         Minecraft mc = Minecraft.getInstance();
@@ -434,7 +449,9 @@ public final class SelfieCameraTarget {
             return null;
         }
         try {
-            renderSelfie(mc, deltaTracker, subject);
+            if (!VideoCallView.renderMaidSnapshotSubject(subject, deltaTracker, fbo, framing, roll)) {
+                return null;
+            }
             return capturePng();
         } catch (Error error) {
             throw error; // 不吞致命 Error；renderSelfie 的 finally 仍会恢复状态
@@ -458,7 +475,8 @@ public final class SelfieCameraTarget {
                                     String metricsSegment, boolean playerPreview, String feedName) {
         Minecraft mc = Minecraft.getInstance();
         configureShaderCrop(mc);
-        final boolean metrics = VideoCallMetrics.isEnabled();
+        // 女仆自拍快照传 feedName=null：不是视频 Feed，完全跳过 video 诊断窗口与逐路记账。
+        final boolean metrics = VideoCallMetrics.isEnabled() && feedName != null;
         // 只在诊断开启时读取本帧真实分支；关闭时不构造标签、不留额外状态。
         final boolean cropped;
         final String renderPath;
@@ -578,9 +596,11 @@ public final class SelfieCameraTarget {
     public static void onComputeFov(ViewportEvent.ComputeFov event) {
         if (rendering) {
             // 手部相机有效时用女仆视频日常广角；挂点不可用则回退到原来的安全镜头/FOV。
-            boolean maidVideo = VideoCallView.isMaidCamera(passSubject)
+            boolean maidVideo = MaidModPresence.isLoaded() && VideoCallView.isMaidCamera(passSubject)
                     && MaidVideoCamera.cameraPose(passSubject) != null;
-            event.setFOV(maidVideo ? MAID_VIDEO_FOV : SELFIE_FOV);
+            // 普通视频/普通自拍沿用日常广角；只有本次背景自拍快照使用校准的真实前摄 FOV。
+            float snapshotFov = maidVideo ? VideoCallView.snapshotFov() : 0.0F;
+            event.setFOV(snapshotFov > 0.0F ? snapshotFov : (maidVideo ? MAID_VIDEO_FOV : SELFIE_FOV));
         }
     }
 
@@ -603,7 +623,8 @@ public final class SelfieCameraTarget {
     public static void onVideoCameraAngles(ViewportEvent.ComputeCameraAngles event) {
         // 手部相机有效时 Camera.setup TAIL 已写入真实取景 yaw/pitch，此处不能再改回身体朝向；
         // 仅在探针不可用、走旧安全镜头时才做身体朝向修正。
-        if (passSubject instanceof LivingEntity subject && VideoCallView.isMaidCamera(subject)
+        if (passSubject instanceof LivingEntity subject && MaidModPresence.isLoaded()
+                && VideoCallView.isMaidCamera(subject)
                 && MaidVideoCamera.cameraPose(subject) == null) {
             event.setYaw(Mth.rotLerp((float) event.getPartialTick(), subject.yBodyRotO, subject.yBodyRot));
             event.setPitch(0.0F);
@@ -713,7 +734,7 @@ public final class SelfieCameraTarget {
         // 仅活跃女仆视频且手部位姿有效时使用手部镜头近裁剪面；玩家自拍、普通拍照和
         // 探针回退都保持 0.05F，不改变原有安全镜头的裁剪行为。
         float nearPlane = 0.05F;
-        if (VideoCallView.isMaidCamera(passSubject)) {
+        if (MaidModPresence.isLoaded() && VideoCallView.isMaidCamera(passSubject)) {
             MaidVideoCamera.Pose cameraPose = MaidVideoCamera.cameraPose(passSubject);
             if (cameraPose != null) {
                 nearPlane = cameraPose.nearPlane();

@@ -18,6 +18,17 @@ import static org.junit.Assert.assertTrue;
 public class AgentProspectActionTest {
 
     @Test
+    public void shaftRankingPrefersSupportedNearWallTurnOverMovingAway() {
+        BlockPos front = new BlockPos(0, 10, 0);
+        BlockPos shaft = new BlockPos(1, 11, 1);
+        var away = new AgentProspectAction.Candidate(front.north(), front.north().below(), Direction.NORTH);
+        var around = new AgentProspectAction.Candidate(front.east(), front.east(), Direction.EAST);
+        var downNear = new AgentProspectAction.Candidate(front.south(), front.south().below(), Direction.SOUTH);
+        assertEquals(List.of(downNear, around, away), AgentProspectAction.rankShaftCandidates(
+                List.of(away, around, downNear), front, shaft, Direction.NORTH));
+    }
+
+    @Test
     public void sharedCandidateSelectionAndYieldLifecycle() {
         var missing = new AgentProspectAction.UnitResult(null, AgentProspectAction.Rejection.UNLOADED);
         var sight = new AgentProspectAction.UnitResult(null, AgentProspectAction.Rejection.REACH_OR_SIGHT);
@@ -32,6 +43,38 @@ public class AgentProspectActionTest {
         assertNull(AgentGoalService.updateYieldedStair(remembered, key, true, false, true));
         assertNull(AgentGoalService.updateYieldedStair(remembered,
                 new AgentGoalService.YieldedStair("g", "dimension", BlockPos.ZERO.east()), false, false, false));
+        assertNull(AgentGoalService.updateYieldedStair(remembered,
+                new AgentGoalService.YieldedStair("other", "dimension", BlockPos.ZERO), false, false, false));
+        assertNull(AgentGoalService.updateYieldedStair(remembered,
+                new AgentGoalService.YieldedStair("g", "other", BlockPos.ZERO), false, false, false));
+    }
+
+    @Test
+    public void yieldedStairProjectsOnlyConfirmedReachablePredecessors() {
+        BlockPos entrance = new BlockPos(10, 70, 10);
+        BlockPos first = entrance.east().below();
+        BlockPos previous = first.east();
+        BlockPos front = previous.east();
+        var stair = new AgentProspectStair.State("g", entrance, Direction.EAST,
+                List.of(first, previous, front), 4, "", false, true, List.of(), List.of(), false);
+        var blocked = AgentProspectAction.retreatOffer(stair, null, front, "stair_blocked", p -> true);
+        assertEquals(previous, AgentProspectAction.yieldedOffer(blocked, stair, null, front, true, p -> true).returnStand());
+        var forward = AgentProspectAction.returnOffer(stair, null, previous);
+        assertEquals(front, forward.returnStand());
+        var retreat = AgentProspectAction.yieldedOffer(forward, stair, null, previous, true, p -> true);
+        assertEquals(first, retreat.returnStand());
+        assertEquals(stair.used(), retreat.used());
+        assertEquals(stair.remaining(), retreat.remaining());
+        assertNull(AgentProspectAction.yieldedOffer(forward, stair, null, previous, true, p -> false).returnStand());
+        assertNull(AgentProspectAction.yieldedOffer(forward, stair, null, previous, false, p -> true).returnStand());
+        assertNull(AgentProspectAction.yieldedOffer(AgentProspectAction.returnOffer(stair, null, entrance),
+                stair, null, entrance, true, p -> true).returnStand());
+        BlockPos outside = entrance.north();
+        assertNull(AgentProspectAction.yieldedOffer(AgentProspectAction.returnOffer(stair, null, outside),
+                stair, null, outside, true, p -> true).returnStand());
+        var pending = new AgentProspectStair.State("g", entrance, Direction.EAST,
+                List.of(first, previous, front), 4, "", false, true, List.of(), List.of(), true);
+        assertNull(AgentProspectAction.yieldedOffer(blocked, pending, null, front, true, p -> true).returnStand());
     }
 
     @Test
@@ -86,7 +129,7 @@ public class AgentProspectActionTest {
         state = state.consume(2);
         assertEquals(2, state.used());
         assertEquals(AgentProspectAction.MAX_TOTAL_BLOCKS - 2, state.remaining());
-        state = state.consume(100);
+        state = state.consume(208);
         assertEquals(AgentProspectAction.MAX_TOTAL_BLOCKS, state.used());
         assertEquals(0, state.remaining());
         state = state.consume(1);
@@ -177,8 +220,8 @@ public class AgentProspectActionTest {
 
         assertTrue(json.contains("\"status\":\"available\""));
         assertTrue(json.contains("\"used\":1"));
-        assertTrue(json.contains("\"max\":64"));
-        assertTrue(json.contains("\"remaining\":63"));
+        assertTrue(json.contains("\"max\":208"));
+        assertTrue(json.contains("\"remaining\":207"));
         assertTrue(json.contains("\"max_blocks_per_action\":2"));
         assertTrue(json.contains("\"x\":5,\"y\":63,\"z\":5"));
         assertTrue(json.contains("\"stand\":{\"x\":5,\"y\":63,\"z\":5}"));
@@ -201,7 +244,7 @@ public class AgentProspectActionTest {
         assertTrue(result.json().contains("\"ok\":false"));
         assertTrue(result.json().contains("\"reason\":\"guard:target_not_visible\""));
         assertTrue(result.json().contains("\"used\":2"));
-        assertTrue(result.json().contains("\"remaining\":62"));
+        assertTrue(result.json().contains("\"remaining\":206"));
         assertEquals(state, result.state());
     }
 
@@ -224,5 +267,41 @@ public class AgentProspectActionTest {
         assertTrue(failed.toJson().contains("\"step_path\":[{"));
         assertFalse(memory.isFailed(entrance.south(4), origin));
         assertEquals(entrance, AgentProspectAction.returnOffer(stair, memory, origin.east(3)).returnStand());
+    }
+
+    @Test
+    public void failedIntermediateReturnDoesNotSkipTheBadStand() {
+        BlockPos entrance = new BlockPos(0, 80, 0);
+        BlockPos first = entrance.east().below();
+        BlockPos second = entrance.east(2).below(2);
+        var stair = AgentProspectStair.State.fresh("goal-a").start(entrance, Direction.EAST, first, 1)
+                .advance(second, 1).advance(entrance.east(3).below(3), 1);
+        var memory = AgentResourceMemory.State.empty("goal-a", "overworld")
+                .withFailure(second, first, "path_unreachable", 10L);
+        var offer = AgentProspectAction.returnOffer(stair, memory, first);
+        assertNull(offer.returnStand());
+        assertEquals("return_stand_recently_failed", offer.reason());
+        assertEquals(stair, offer.stair());
+    }
+
+    @Test
+    public void exhaustedRetreatFollowsRecordedRouteWithoutSkippingFailures() {
+        BlockPos entrance = new BlockPos(0, 80, 0);
+        BlockPos first = entrance.east().below();
+        BlockPos second = first.east().below();
+        BlockPos third = second.east().below();
+        var stair = AgentProspectStair.State.fresh("goal-a")
+                .start(entrance, Direction.EAST, first, 1)
+                .advance(second, 1).advance(third, 1).consume(205);
+        var memory = AgentResourceMemory.State.empty("goal-a", "overworld");
+        assertEquals(0, stair.remaining());
+        assertEquals(second, AgentProspectAction.retreatOffer(stair, memory, third, "prospect_budget_exhausted", p -> true).returnStand());
+        assertEquals(first, AgentProspectAction.retreatOffer(stair, memory, second, "prospect_budget_exhausted", p -> true).returnStand());
+        assertEquals(entrance, AgentProspectAction.retreatOffer(stair, memory, first, "prospect_budget_exhausted", p -> true).returnStand());
+        assertNull(AgentProspectAction.retreatOffer(stair, memory, entrance, "prospect_budget_exhausted", p -> true).returnStand());
+        assertNull(AgentProspectAction.retreatOffer(stair, memory, third.north(), "prospect_budget_exhausted", p -> true).returnStand());
+        assertNull(AgentProspectAction.retreatOffer(stair, memory, third, "prospect_budget_exhausted", p -> false).returnStand());
+        memory = memory.withFailure(second, third, "path_unreachable", 10L);
+        assertNull(AgentProspectAction.retreatOffer(stair, memory, third, "prospect_budget_exhausted", p -> true).returnStand());
     }
 }

@@ -398,6 +398,21 @@ public final class VoiceCallSmokeBackend {
         }
     }
 
+    public record CameraInfo(String callId, int revision, boolean enabled) {
+    }
+
+    /** Called on the server thread for the selected player's active call. */
+    public static CameraInfo cameraInfo(MinecraftServer server, UUID playerId) {
+        try {
+            Object call = findCall(server, playerId);
+            return call == null ? null : new CameraInfo(String.valueOf(field(call, "callId")),
+                    intField(call, "cameraRevision"), Boolean.TRUE.equals(field(call, "videoCameraEnabled")));
+        } catch (Exception exception) {
+            error("cameraInfo", exception);
+            return null;
+        }
+    }
+
     public static int serverCallCount(MinecraftServer server) {
         try {
             Object state = state(server);

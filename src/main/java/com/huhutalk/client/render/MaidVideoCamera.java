@@ -8,7 +8,11 @@ import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
 import com.github.tartaricacid.touhoulittlemaid.geckolib3.geo.GeoReplacedEntityRenderer;
 import com.github.tartaricacid.touhoulittlemaid.geckolib3.geo.animated.AnimatedGeoModel;
 import com.github.tartaricacid.touhoulittlemaid.geckolib3.util.RenderUtils;
-import com.huhutalk.mixin.EntityMaidVideoRendererAccessor;
+import com.huhutalk.integration.maid.mixin.targets.EntityMaidVideoRendererAccessor;
+import com.huhutalk.common.StableIdProvider;
+import com.huhutalk.common.voice.VideoCameraAngles;
+import com.huhutalk.client.voice.VoiceCallClient;
+import org.joml.Quaternionf;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.logging.LogUtils;
 import net.minecraft.client.DeltaTracker;
@@ -184,10 +188,32 @@ public final class MaidVideoCamera {
                 faceFront.y * FACE_FRONT_OFFSET, faceFront.z * FACE_FRONT_OFFSET);
         Vec3 camera;
         Vector3f phoneDirection = null;
+        Vector3f phoneUp = null;
+        boolean adjusted = false;
+        float defaultYaw = Float.NaN;
+        float defaultPitch = Float.NaN;
         if (wineFox) {
             PoseStack phoneStack = new PoseStack();
             phoneStack.last().pose().set(handMatrix);
             MaidVideoPhoneRig.apply(phoneStack, headMatrix);
+            Vector3f defaultForward = phoneStack.last().pose().transformDirection(new Vector3f(0, 0, 1)).normalize();
+            defaultYaw = (float) Math.toDegrees(Math.atan2(-defaultForward.x, defaultForward.z));
+            defaultPitch = (float) -Math.toDegrees(Math.atan2(defaultForward.y,
+                    Math.hypot(defaultForward.x, defaultForward.z)));
+            // 普通女仆自拍快照与通话无关：快照用本次取景预设，实时视频才读活跃通话偏移；
+            // 两者都复用同一个物理手机 rig，绝不把自拍角度写回通话相机。
+            VideoCameraAngles angles;
+            if (VideoCallView.isMaidSnapshot(maid)) {
+                angles = VideoCallView.snapshotAngles();
+            } else {
+                String stableId = maid instanceof StableIdProvider provider ? provider.getStableId() : null;
+                angles = VoiceCallClient.videoCameraAngles(stableId);
+            }
+            adjusted = !angles.equals(VideoCameraAngles.ZERO);
+            if (adjusted) {
+                MaidVideoPhoneRig.applyOffsets(phoneStack, angles);
+            }
+            phoneUp = phoneStack.last().pose().transformDirection(new Vector3f(0, 1, 0)).normalize();
             Vector3f optical = phoneStack.last().pose().transformPosition(new Vector3f(0.0F, 0.095F, 0.019F));
             camera = new Vec3(probeOriginX + optical.x, probeOriginY + optical.y, probeOriginZ + optical.z);
             phoneDirection = phoneStack.last().pose().transformDirection(new Vector3f(0, 0, 1)).normalize();
@@ -214,6 +240,31 @@ public final class MaidVideoCamera {
         if (!Float.isFinite(yaw) || !Float.isFinite(pitch)) {
             return;
         }
+        if (!wineFox) {
+            defaultYaw = yaw;
+            defaultPitch = pitch;
+        }
+        float roll = 0.0F;
+        if (adjusted) {
+            Quaternionf cameraRotation = new Quaternionf().rotationYXZ(
+                    (float) Math.PI - (float) Math.toRadians(yaw), -(float) Math.toRadians(pitch), 0.0F);
+            Vector3f left = cameraRotation.transform(new Vector3f(-1, 0, 0));
+            Vector3f up = cameraRotation.transform(new Vector3f(0, 1, 0));
+            roll = (float) Math.toDegrees(Math.atan2(-phoneUp.dot(left), phoneUp.dot(up)));
+            if (!Float.isFinite(roll)) return;
+        }
+        // 非酒狐的物理前摄沿用旧光心/有效性检测，只在快照上叠加与酒狐 rig 等义的 yaw/pitch/roll。
+        if (!wineFox) {
+            VideoCameraAngles snapshotAngles = VideoCallView.snapshotAngles();
+            if (!snapshotAngles.equals(VideoCameraAngles.ZERO)) {
+                yaw += snapshotAngles.yaw();
+                pitch -= snapshotAngles.pitch();
+                roll += snapshotAngles.roll();
+                if (!Float.isFinite(yaw) || !Float.isFinite(pitch) || !Float.isFinite(roll)) {
+                    return;
+                }
+            }
+        }
         // 酒狐使用物理前摄的近面；其他模型保留原有距离自适应近面。
         float nearPlane = wineFox
                 ? 0.03F
@@ -226,7 +277,7 @@ public final class MaidVideoCamera {
         }
         boundSubject = maid;
         boundLevel = maid.level();
-        pose = new Pose(camera.x, camera.y, camera.z, yaw, pitch, nearPlane,
+        pose = new Pose(camera.x, camera.y, camera.z, yaw, pitch, roll, defaultYaw, defaultPitch, nearPlane,
                 camera.distanceTo(metricFace), camera.subtract(metricFace).normalize().dot(
                         new Vec3(faceFront.x, faceFront.y, faceFront.z)));
         LOGGER.debug("[HuhuTalk/Video] hand=({}, {}, {}) head=({}, {}, {}) camera=({}, {}, {}) yaw={} pitch={}",
@@ -286,6 +337,6 @@ public final class MaidVideoCamera {
     }
 
     /** 世界坐标下的最终相机位置与朝向（yaw/pitch 为 Minecraft 角度）及手部镜头近裁剪面。 */
-    public record Pose(double x, double y, double z, float yaw, float pitch, float nearPlane,
+    public record Pose(double x, double y, double z, float yaw, float pitch, float roll, float defaultYaw, float defaultPitch, float nearPlane,
                        double opticalFaceDistance, double faceAlignmentCosine) {}
 }

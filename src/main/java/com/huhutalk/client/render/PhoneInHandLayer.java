@@ -117,7 +117,8 @@ public class PhoneInHandLayer<T extends Mob, R extends IGeoEntityRenderer<T>> ex
         // 因此手机的出现/消失天然与 raise/hold/lower 同步，不需要额外同步协议。
         String stableId = (maid instanceof StableIdProvider provider) ? provider.getStableId() : null;
         boolean callPose = isCallPose(maid);
-        if (VideoCallView.isMaidCamera(maid) || !(callPose || PhoneChatSourceCache.isActive(stableId))) {
+        if (VideoCallView.isMaidCamera(maid)
+                || !(callPose || PhoneChatSourceCache.isActive(stableId))) {
             diag("skip: chat window/call inactive, stableId=" + stableId);
             return;
         }
@@ -148,9 +149,11 @@ public class PhoneInHandLayer<T extends Mob, R extends IGeoEntityRenderer<T>> ex
             return;
         }
 
+        // 大正视频通话使用手机挂点校准，并按通话角度做镜头微调。
         boolean wineFoxVideo = MaidVideoPhoneRig.isWineFox(maid) && isCallVideoPose(maid);
+        boolean wineFoxRail = wineFoxVideo;
         PoseStack headStack = null;
-        if (wineFoxVideo) {
+        if (wineFoxRail) {
             headStack = new PoseStack();
             headStack.last().pose().set(poseStack.last().pose());
             RenderUtils.prepMatrixForLocator(headStack, geoModel.headBones());
@@ -158,14 +161,17 @@ public class PhoneInHandLayer<T extends Mob, R extends IGeoEntityRenderer<T>> ex
         poseStack.pushPose();
         boolean scaleIsZero = RenderUtils.prepMatrixForLocator(poseStack, geoModel.rightHandBones());
         if (!scaleIsZero) {
-            if (wineFoxVideo) {
+            if (wineFoxRail) {
                 MaidVideoPhoneRig.apply(poseStack, headStack.last().pose());
+                if (wineFoxVideo) {
+                    MaidVideoPhoneRig.applyOffsets(poseStack, VoiceCallClient.videoCameraAngles(stableId));
+                }
             } else {
                 poseStack.translate(0, BASE_TRANSLATE_Y, BASE_TRANSLATE_Z);
                 poseStack.mulPose(Axis.XP.rotationDegrees(BASE_ROTATE_X));
                 poseStack.scale(SCALE, SCALE, SCALE);
             }
-            this.itemInHandRenderer.renderItem(maid, phone, wineFoxVideo ? ItemDisplayContext.NONE : ItemDisplayContext.THIRD_PERSON_RIGHT_HAND,
+            this.itemInHandRenderer.renderItem(maid, phone, wineFoxRail ? ItemDisplayContext.NONE : ItemDisplayContext.THIRD_PERSON_RIGHT_HAND,
                     false, poseStack, bufferSource, packedLight);
             diag("RENDERED " + phone.getItem() + " bones=" + geoModel.rightHandBones().size() + " SCALE=" + SCALE);
         } else {
@@ -194,7 +200,8 @@ public class PhoneInHandLayer<T extends Mob, R extends IGeoEntityRenderer<T>> ex
             return false;
         }
         if (VideoCallView.isMaidCamera(maid)) {
-            // 离屏主体/探针不经过本层的世界绘制，保持原有的手持物抑制语义。
+            // 离屏主体/探针（含普通女仆自拍快照）不经过本层的世界绘制，
+            // 保持原有的手持物抑制语义：镜头就在手机上，不能把手机背壳画进画面。
             return hasPhone(maid);
         }
         String stableId = (maid instanceof StableIdProvider provider) ? provider.getStableId() : null;
@@ -205,6 +212,7 @@ public class PhoneInHandLayer<T extends Mob, R extends IGeoEntityRenderer<T>> ex
         if (!hasPhone(maid) || !hasDrawableAttachment(geoModel)) {
             return false;
         }
+        // 通话复用视频持机右臂；缺右臂骨骼时保守退回原行为。
         return !callPose || hasCallArmBones(geoModel);
     }
 

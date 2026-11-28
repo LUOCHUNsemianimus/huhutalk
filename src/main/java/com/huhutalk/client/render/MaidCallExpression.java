@@ -103,6 +103,11 @@ public final class MaidCallExpression {
     private static final float WAVE_FOREARM_X = (float) Math.toRadians(72.0F);
     private static final float WAVE_SWING = (float) Math.toRadians(22.0F);
     private static final long WAVE_SWING_PERIOD_NANOS = 280_000_000L;
+    /**
+     * 普通女仆自拍快照的定格时刻：取既有 Wink 时间轴内笑嘴平台期（300–700ms）的中点。
+     * 单帧不读取通话 token / cue，也不推进实时手势状态。
+     */
+    private static final long SELFIE_WINK_ELAPSED_NANOS = 500_000_000L;
 
     /** 摊手：左手向外抬起、掌心向上，头略侧。 */
     private static final long SHRUG_NANOS = 1_200_000_000L;
@@ -178,6 +183,12 @@ public final class MaidCallExpression {
         if (model == null || MaidVideoCamera.isProbeSubject(maid)) {
             return;
         }
+        // 普通女仆自拍快照：只对该快照主体定格既有 Wink（一眼闭合 + 笑嘴），
+        // 不读取通话 token/cue，也不推进实时手势时间轴。
+        if (VideoCallView.isMaidSnapshot(maid)) {
+            applyWink(maid, model, model.bones(), SELFIE_WINK_ELAPSED_NANOS);
+            return;
+        }
         String callMaidId = VoiceCallClient.maidId();
         if (!VoiceCallClient.isActive() || callMaidId == null) {
             resetGestureState();
@@ -232,6 +243,10 @@ public final class MaidCallExpression {
     }
 
     private static GestureFrame frameFor(EntityMaid maid) {
+        // 自拍快照用固定 Wink 定格，不叠加实时通话动作，避免改变手部前摄位姿。
+        if (VideoCallView.isMaidSnapshot(maid)) {
+            return null;
+        }
         return maid instanceof StableIdProvider provider && frameMaidId != null
                 && frameMaidId.equals(provider.getStableId()) ? frameGesture : null;
     }

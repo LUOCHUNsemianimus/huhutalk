@@ -21,6 +21,16 @@ public final class MaidVideoPose {
     // forward-extended arm back toward the face.
     private static final float GECKO_ARM_FORWARD = 1.72F;
     private static final float GECKO_ARM_INWARD = 0.15F;
+    /**
+     * {@code huhutalk_phone_hold} 的静止位置基准（动画 0.0 秒关键帧）。
+     * <p>
+     * 该循环的 RightForeArm position 会周期性在 y=±0.5、z=-0.15/-0.75 之间推拉，
+     * 那是「打字」占用的小臂位移；RightArm position 则是恒定的 z=-0.6。视频持机姿势
+     * 必须把这两根骨骼的位移钉回循环起始基准，否则真实世界和离屏探针都会带到这段
+     * 无意的循环推拉。<b>只改视频分支</b>，普通聊天/语音动画继续读取原曲线。
+     */
+    private static final float GECKO_VIDEO_ARM_POSITION_Z = -0.6F;
+    private static final float GECKO_VIDEO_FOREARM_POSITION_Z = -0.3F;
     // Voice call: reuse the existing huhutalk_phone_hold arm channels to bring the
     // phone up to the ear. The animation loader negates keyframe X/Y for Gecko bones
     // but keeps Z, so the code-space values below are the JSON values with X/Y flipped.
@@ -57,7 +67,7 @@ public final class MaidVideoPose {
 
     public static void applyGecko(EntityMaid maid, AnimatedGeoModel model) {
         if (VideoCallView.isMaidCamera(maid)) {
-            // 离屏主体/探针沿用此前的完整相机姿势，保留头部清除与手臂构图。
+            // 实时视频、离屏主体/探针与普通女仆自拍快照沿用同一套完整相机姿势。
             applyGeckoVideo(maid, model);
             return;
         }
@@ -130,10 +140,17 @@ public final class MaidVideoPose {
         }
     }
 
+    /**
+     * 视频/自拍快照共用的持机骨骼写入。
+     */
     private static void applyGeckoVideoArm(EntityMaid maid, AnimatedGeoModel model) {
         var bones = model.bones();
-        float approach = MaidCallExpression.handApproach(maid);
+        // 视频持机：右臂/前臂位移取 hold 循环的静止基准，隔离普通聊天打字的周期性小臂推拉。
+        // 旋转仍由下面的视频手势绝对写入；普通聊天/语音分支不经过这里。
+        setPosition(bones.get("RightArm"), 0.0F, 0.0F, GECKO_VIDEO_ARM_POSITION_Z);
+        setPosition(bones.get("RightForeArm"), 0.0F, 0.0F, GECKO_VIDEO_FOREARM_POSITION_Z);
         if (MaidVideoPhoneRig.isWineFox(maid)) {
+            float approach = MaidCallExpression.handApproach(maid);
             boolean squint = MaidCallExpression.isSquintLean(maid);
             float shrug = MaidCallExpression.shrugAmount(maid);
             float x = 86 + ((squint ? 54 : 52) - 86) * approach;
@@ -147,6 +164,7 @@ public final class MaidVideoPose {
             rotate(bones.get("RightHand"), -rad(bend), 0.0F, 0.0F);
             return;
         }
+        float approach = MaidCallExpression.handApproach(maid);
         boolean squintLean = MaidCallExpression.isSquintLean(maid);
         float forearmBend = squintLean ? 0.88F : 1.10F;
         rotate(bones.get("RightArm"), GECKO_ARM_FORWARD + (squintLean ? -0.12F : -0.33F) * approach,
@@ -192,6 +210,20 @@ public final class MaidVideoPose {
         float oldZ = bone.getRotationZ();
         if (MaidMouthRenderer.restoreAfterRender(() -> bone.setRotation(oldX, oldY, oldZ))) {
             bone.setRotation(x, y, z);
+        }
+    }
+
+    /** 与 {@link #rotate} 相同的作用域恢复，但写入骨骼本地位移。 */
+    private static void setPosition(AnimatedGeoBone bone, float x, float y, float z) {
+        if (bone == null) {
+            return;
+        }
+        float oldX = bone.getPositionX();
+        float oldY = bone.getPositionY();
+        float oldZ = bone.getPositionZ();
+        if (MaidMouthRenderer.restoreAfterRender(
+                () -> bone.setPosition(oldX, oldY, oldZ))) {
+            bone.setPosition(x, y, z);
         }
     }
 }

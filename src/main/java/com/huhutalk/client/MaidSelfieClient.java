@@ -4,7 +4,9 @@ import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
 import com.huhutalk.api.phone.ui.PhoneText;
 import com.huhutalk.client.render.SelfieCameraTarget;
 import com.huhutalk.common.StableIdProvider;
+import com.huhutalk.common.voice.MaidSelfieFraming;
 import com.huhutalk.init.HuhuTalkSounds;
+import com.huhutalk.network.S2CMaidFramedSelfiePacket;
 import com.huhutalk.network.S2CMaidSelfiePacket;
 import com.huhutalk.phone.IPhonePage;
 import com.huhutalk.phone.PhoneOverlay;
@@ -42,14 +44,39 @@ public final class MaidSelfieClient {
         if (packet == null) {
             return;
         }
-        Minecraft mc = Minecraft.getInstance();
-        if (mc.level == null || mc.player == null) {
-            notifyFailure(packet.stableId(), "gui.huhutalk.chat.selfie.entity_missing");
+        register(packet.stableId(), packet.entityId(), packet.entityUuid(),
+                MaidSelfieFraming.PORTRAIT, 0);
+    }
+
+    /**
+     * 带取景/滚转的服务端请求。未知取景标识明确失败，不静默替换为普通构图；
+     * 滚转在客户端入口再次限制到 {@code +/-10}。其余校验与旧请求完全共用。
+     */
+    public static void onRequest(S2CMaidFramedSelfiePacket packet) {
+        if (packet == null) {
             return;
         }
-        Entity entity = mc.level.getEntity(packet.entityId());
-        if (!isExpected(entity, packet)) {
-            notifyFailure(packet.stableId(), "gui.huhutalk.chat.selfie.entity_missing");
+        MaidSelfieFraming framing = MaidSelfieFraming.fromId(packet.framing());
+        if (framing == null) {
+            notifyFailure(packet.stableId(), "gui.huhutalk.chat.selfie.failed");
+            LOGGER.info("[HuhuTalk/Selfie] 收到未知取景标识，拒绝请求 stableId={} framing={}",
+                    packet.stableId(), packet.framing());
+            return;
+        }
+        register(packet.stableId(), packet.entityId(), packet.entityUuid(),
+                framing, MaidSelfieFraming.clampRoll(packet.roll()));
+    }
+
+    private static void register(String stableId, int entityId, UUID entityUuid,
+                                 MaidSelfieFraming framing, int roll) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.level == null || mc.player == null) {
+            notifyFailure(stableId, "gui.huhutalk.chat.selfie.entity_missing");
+            return;
+        }
+        Entity entity = mc.level.getEntity(entityId);
+        if (!isExpected(entity, stableId, entityUuid)) {
+            notifyFailure(stableId, "gui.huhutalk.chat.selfie.entity_missing");
             return;
         }
         // 只登记一项请求：旧请求必须先兑现（明确失败），绝不静默丢弃后假装新请求成功。
@@ -60,10 +87,10 @@ public final class MaidSelfieClient {
                     ? "gui.huhutalk.chat.selfie.timeout"
                     : "gui.huhutalk.chat.selfie.camera_busy");
         }
-        pending = new Request(packet.stableId(), packet.entityId(), packet.entityUuid(),
-                mc.level, System.currentTimeMillis() + REQUEST_TTL_MS);
-        LOGGER.info("[HuhuTalk/Selfie] 收到女仆自拍请求 stableId={} entityId={}",
-                packet.stableId(), packet.entityId());
+        pending = new Request(stableId, entityId, entityUuid,
+                mc.level, System.currentTimeMillis() + REQUEST_TTL_MS, framing, roll);
+        LOGGER.info("[HuhuTalk/Selfie] 收到女仆自拍请求 stableId={} entityId={} framing={} roll={}",
+                stableId, entityId, framing.id(), roll);
     }
 
     /** 渲染帧最早时机：若存在请求，验证后执行一次离屏拍摄。 */
@@ -90,7 +117,7 @@ public final class MaidSelfieClient {
             return;
         }
         Entity entity = request.level.getEntity(request.entityId);
-        if (!isExpected(entity, request)) {
+        if (!isExpected(entity, request.stableId, request.entityUuid)) {
             pending = null;
             notifyFailure(request.stableId, "gui.huhutalk.chat.selfie.entity_missing");
             return;
@@ -107,7 +134,8 @@ public final class MaidSelfieClient {
         pending = null;
         // RenderFrame.Pre 已在渲染线程上；这里立即拍一次，不经渲染层的 pending，
         // 因而不消费玩家快门请求、不更新玩家预览状态。
-        byte[] png = SelfieCameraTarget.captureSubjectNow(entity, deltaTracker);
+        byte[] png = SelfieCameraTarget.captureSubjectNow(entity, deltaTracker,
+                request.framing, request.roll);
         onCaptured(request, png);
     }
 
@@ -144,22 +172,13 @@ public final class MaidSelfieClient {
         pending = null;
     }
 
-    private static boolean isExpected(Entity entity, S2CMaidSelfiePacket packet) {
+    private static boolean isExpected(Entity entity, String stableId, UUID entityUuid) {
         return entity instanceof EntityMaid maid
                 && maid.isAlive()
                 && !maid.isRemoved()
-                && maid.getUUID().equals(packet.entityUuid())
+                && maid.getUUID().equals(entityUuid)
                 && maid instanceof StableIdProvider provider
-                && packet.stableId().equals(provider.getStableId());
-    }
-
-    private static boolean isExpected(Entity entity, Request request) {
-        return entity instanceof EntityMaid maid
-                && maid.isAlive()
-                && !maid.isRemoved()
-                && maid.getUUID().equals(request.entityUuid)
-                && maid instanceof StableIdProvider provider
-                && request.stableId.equals(provider.getStableId());
+                && stableId.equals(provider.getStableId());
     }
 
     private static void notifyFailure(String stableId, String translationKey) {
@@ -186,14 +205,19 @@ public final class MaidSelfieClient {
         private final UUID entityUuid;
         private final ClientLevel level;
         private final long expiresAt;
+        private final MaidSelfieFraming framing;
+        private final int roll;
 
         private Request(String stableId, int entityId, UUID entityUuid,
-                        ClientLevel level, long expiresAt) {
+                        ClientLevel level, long expiresAt,
+                        MaidSelfieFraming framing, int roll) {
             this.stableId = stableId;
             this.entityId = entityId;
             this.entityUuid = entityUuid;
             this.level = level;
             this.expiresAt = expiresAt;
+            this.framing = framing;
+            this.roll = roll;
         }
     }
 }

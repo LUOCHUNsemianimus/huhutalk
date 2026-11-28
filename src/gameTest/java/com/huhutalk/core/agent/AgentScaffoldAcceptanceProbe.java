@@ -139,7 +139,7 @@ public final class AgentScaffoldAcceptanceProbe {
                 maid.getAvailableBackpackInv().insertItem(0, new ItemStack(material, initialCount), false);
             }
             h.assertTrue(level.addFreshEntity(maid) && !maid.isNoAi(), "Normal AI maid failed to spawn");
-            if (scenario == Case.WRONG_COORDINATE) h.runAfterDelay(2, () -> awaitGroundedStart(0));
+            if (scenario == Case.WRONG_COORDINATE || scenario == Case.NEW_OBSTRUCTION) h.runAfterDelay(2, () -> awaitGroundedStart(0));
             else h.runAfterDelay(2, this::start);
         }
 

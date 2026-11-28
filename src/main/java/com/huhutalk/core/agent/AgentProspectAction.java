@@ -94,6 +94,8 @@ final class AgentProspectAction {
     }
 
     static String clearanceRecoveryRejection(ServerLevel level, EntityMaid maid, AgentGoal goal, BlockPos target) {
+        if (level != null && AgentNavigationRecovery.routeSupportProtected(goal, level.dimension(), target))
+            return "route_support_protected";
         AgentProspectGuard.Decision guard = AgentProspectGuard.checkClearance(level, maid, goal, target, target.below(2));
         if (!guard.allowed()) return "guard:" + guard.reason();
         BlockState original = loadedState(level, target);
@@ -180,8 +182,8 @@ final class AgentProspectAction {
                         .append(",\"z\":").append(candidate.stand().getZ())
                         .append("}}");
             }
-            json.append("],\"sample_semantics\":\"one fixed entrance and one horizontal direction per ")
-                    .append("first-iron goal; each offered unit opens at most two visible natural ")
+            json.append("],\"sample_semantics\":\"one connected staircase per first-iron goal; ")
+                    .append("a blocked direction can turn from the last confirmed stand; each offered unit opens at most two visible natural ")
                     .append("whitelist blocks (front head block first, then the foot step); the model ")
                     .append("must pick one offered candidate; after a real break the maid must actually ")
                     .append("walk to next_stand before another unit is offered; hidden or occluded ")
@@ -213,7 +215,7 @@ final class AgentProspectAction {
                        AgentGoalProgress.Report report,
                        AgentFirstIngotPrerequisites.Result prerequisites,
                        AgentOreObservation.ResourceScan scan, AgentProspectStair.State stair) {
-        return offer(level, maid, goal, report, prerequisites, scan, stair, null);
+        return offer(level, maid, goal, report, prerequisites, scan, stair, null, null);
     }
 
     static Offer offer(ServerLevel level, EntityMaid maid, AgentGoal goal,
@@ -221,6 +223,14 @@ final class AgentProspectAction {
                        AgentFirstIngotPrerequisites.Result prerequisites,
                        AgentOreObservation.ResourceScan scan, AgentProspectStair.State stair,
                        List<BlockPos> caveStands) {
+        return offer(level, maid, goal, report, prerequisites, scan, stair, caveStands, null);
+    }
+
+    static Offer offer(ServerLevel level, EntityMaid maid, AgentGoal goal,
+                       AgentGoalProgress.Report report,
+                       AgentFirstIngotPrerequisites.Result prerequisites,
+                       AgentOreObservation.ResourceScan scan, AgentProspectStair.State stair,
+                       List<BlockPos> caveStands, BlockPos shaft) {
         int max = MAX_TOTAL_BLOCKS;
         AgentProspectStair.State state = stair == null || goal == null
                 || !goal.id().equals(stair.goalId())
@@ -234,10 +244,18 @@ final class AgentProspectAction {
         if (goal.status().terminal()) {
             return unavailable("goal_not_active", state);
         }
+        BlockPos maidPos = maid.blockPosition();
+        AgentResourceMemory.State memory = AgentGoalService.resourceMemoryFor(maid, goal);
+        if (state.started() && state.stopped()
+                && (!state.mayTryOtherDirection() || !maidPos.equals(state.frontStand()))) {
+            return retreatOffer(level, state, memory, maidPos, "stair_stopped:" + state.stoppedReason());
+        }
         AgentProspectGuard.Decision surface = AgentProspectGuard.surfaceCheck(
                 goal.origin(), level.dimension(), maid.blockPosition());
-        if (!surface.allowed()) return unavailable(surface.reason(), state);
-        boolean qualified = AgentDecisionLoop.prospectQualified(level.getServer(), maid.getUUID(),
+        boolean canRelocate = state.surfaceSearchFinished() && !state.started()
+                && "order_surface_protected".equals(surface.reason());
+        if (!surface.allowed() && !canRelocate) return unavailable(surface.reason(), state);
+        boolean qualified = state.surfaceSearchFinished() || AgentDecisionLoop.prospectQualified(level.getServer(), maid.getUUID(),
                 goal.id(), level.dimension().location().toString());
         if (!qualified) return unavailable("scout_observation_required", state);
         boolean ironPhase = prerequisites.hasIronPickaxe();
@@ -250,47 +268,76 @@ final class AgentProspectAction {
                 prerequisites.contractVerified(), report.complete(), prerequisites.remaining(),
                 prerequisites.hasStoneCapablePickaxe(), ironPhase, prerequisites.hasRawIron(),
                 prerequisites.woodChain().needsWood(), stoneMaterials, reachable != null,
-                remaining, exposedIron);
+                state.started() ? Math.max(1, remaining) : remaining, exposedIron);
         if (reason != null) {
             return unavailable(reason, state);
         }
         List<BlockPos> caves = caveStands == null
                 ? AgentCaveObservation.scan(level, maid.blockPosition(), maid.getEyePosition(), state) : caveStands;
-        AgentResourceMemory.State memory = AgentGoalService.resourceMemoryFor(maid, goal);
         boolean naturalEntrance = caves.stream().anyMatch(pos -> AgentCaveObservation.isNaturalCandidate(pos, state)
                 && !memory.isFailed(pos, maid.blockPosition()));
-        if (naturalEntrance && (!state.started() || !state.atNextStand(maid.blockPosition()))) {
+        if (naturalEntrance && (!state.started() || !maidPos.equals(state.frontStand()))) {
             return unavailable("natural_entrance_available", state);
-        }
-        if (state.started() && state.stopped()) {
-            return unavailable("stair_stopped:" + state.stoppedReason(), state);
         }
         if (!state.started() && (state.used() > 0 || state.stopped())) {
             // 旧版/损坏记录已经花掉破坏额度但没有可靠入口：不得当作全新阶梯在其他地方
             // 重新开坑，保守停止并保留已用块数。
             return unavailable("prospect_history_unknown", state);
         }
+        if (!surface.allowed()) return unavailable(surface.reason(), state);
 
-        BlockPos maidPos = maid.blockPosition();
+        if (state.started() && (state.remainingSlots() == 0 || remaining == 0)) {
+            if (naturalEntrance) return unavailable("natural_entrance_available", state);
+            return retreatOffer(level, state, memory, maidPos,
+                    remaining == 0 ? "prospect_budget_exhausted" : "stair_landing_limit");
+        }
+
         if (!state.started()) {
             List<Candidate> candidates = startCandidates(level, maid, goal, maidPos, state);
+            if (shaft != null) candidates = rankShaftCandidates(candidates, maidPos, shaft, state.direction());
             if (candidates.isEmpty()) {
                 return unavailable("no_safe_opening", state);
             }
             return new Offer(true, "", candidates, used, max, remaining, null, state);
         }
 
-        BlockPos front = state.nextStand();
-        if (front == null || !state.atNextStand(maidPos)) {
+        BlockPos front = state.frontStand();
+        if (front == null || !front.equals(maidPos)) {
             return returnOffer(state, memory, maidPos);
         }
-        Candidate next = nextCandidate(level, maid, goal, front, state);
+        Candidate next = shaft == null ? nextCandidate(level, maid, goal, front, state)
+                : nextShaftCandidate(level, maid, goal, front, state, shaft);
         if (next == null) {
-            return unavailable("stair_blocked", state);
+            return retreatOffer(level, state, memory, maidPos, "stair_blocked");
         }
         if (naturalEntrance) return new Offer(false, "natural_entrance_available", List.of(next),
                 used, max, remaining, null, state);
         return new Offer(true, "", List.of(next), used, max, remaining, null, state);
+    }
+
+    private static Offer retreatOffer(ServerLevel level, AgentProspectStair.State state,
+                                      AgentResourceMemory.State memory, BlockPos feet, String reason) {
+        return retreatOffer(state, memory, feet, reason, pos -> AgentScoutObservation.isUsableStand(level, pos));
+    }
+
+    static Offer retreatOffer(AgentProspectStair.State state, AgentResourceMemory.State memory,
+                              BlockPos feet, String reason, java.util.function.Predicate<BlockPos> usable) {
+        BlockPos previous = state.previousStand(feet);
+        if (previous != null && usable.test(previous) && (memory == null || !memory.isFailed(previous, feet))) {
+            return new Offer(false, reason, List.of(), state.used(), MAX_TOTAL_BLOCKS, state.remaining(),
+                    previous, state);
+        }
+        return unavailable(feet.equals(state.entrance()) ? "stair_blocked_at_entrance" : reason, state);
+    }
+
+    static Offer yieldedOffer(Offer offer, AgentProspectStair.State stair, AgentResourceMemory.State memory,
+                              BlockPos feet, boolean grounded, java.util.function.Predicate<BlockPos> usable) {
+        if (stair == null || feet == null || !("return_to_stair".equals(offer.reason())
+                || "return_stand_recently_failed".equals(offer.reason())
+                || "stair_blocked".equals(offer.reason()))) return offer;
+        boolean confirmed = !stair.pendingLanding() || !feet.equals(stair.nextStand());
+        return retreatOffer(stair, memory, feet, "stair_yielded",
+                pos -> grounded && confirmed && usable.test(pos));
     }
 
     static Offer returnOffer(AgentProspectStair.State state, AgentResourceMemory.State memory,
@@ -361,14 +408,23 @@ final class AgentProspectAction {
      * 第一段阶梯候选：只从女仆当前站位的四个紧邻水平方向生成。每个候选先验证头部与脚部
      * 几何，再把“第一块要挖的格”交给模型；模型选择后入口和方向才固定。
      */
+    static boolean canStartAtShaft(ServerLevel level, EntityMaid maid, AgentGoal goal) {
+        BlockPos feet = maid.blockPosition();
+        var stair = goal.prospectStair();
+        return !stair.started() && !stair.stopped()
+                && AgentProspectGuard.surfaceCheck(goal.origin(), level.dimension(), feet).allowed()
+                && !startCandidates(level, maid, goal, feet, stair).isEmpty();
+    }
+
     private static List<Candidate> startCandidates(ServerLevel level, EntityMaid maid, AgentGoal goal,
                                                    BlockPos front,
                                                    AgentProspectStair.State state) {
         List<Candidate> accepted = new ArrayList<>(MAX_CANDIDATES);
+        BlockPos shaft = AgentCaveObservation.adjacentShaft(level, front, maid.getEyePosition(), state);
         int checks = 0;
         for (int drop : new int[]{-1, 0}) {
             for (Direction direction : Direction.Plane.HORIZONTAL) {
-                if (checks >= MAX_CANDIDATE_CHECKS || accepted.size() >= MAX_CANDIDATES) {
+                if (checks >= MAX_CANDIDATE_CHECKS || shaft == null && accepted.size() >= MAX_CANDIDATES) {
                     return List.copyOf(accepted);
                 }
                 checks++;
@@ -380,10 +436,39 @@ final class AgentProspectAction {
         }
         accepted.sort(Comparator
                 .comparingInt((Candidate candidate) -> candidate.stand().getY())
+                .thenComparingDouble(candidate -> shaft == null ? 0.0 : candidate.stand().distSqr(shaft))
                 .thenComparingDouble(candidate -> maid.getEyePosition().distanceToSqr(
                         Vec3.atCenterOf(candidate.target())))
                 .thenComparing(candidate -> candidate.target().asLong()));
         return List.copyOf(accepted.subList(0, Math.min(accepted.size(), MAX_CANDIDATES)));
+    }
+
+    private static Candidate nextShaftCandidate(ServerLevel level, EntityMaid maid, AgentGoal goal,
+                                                BlockPos front, AgentProspectStair.State state, BlockPos shaft) {
+        List<Candidate> candidates = new ArrayList<>();
+        for (int drop : new int[]{-1, 0}) for (Direction direction : Direction.Plane.HORIZONTAL) {
+            Candidate candidate = unitCandidate(level, maid, goal, front, direction, drop, state);
+            if (candidate != null) candidates.add(candidate);
+        }
+        List<Candidate> ranked = rankShaftCandidates(candidates, front, shaft, state.direction());
+        return ranked.isEmpty() ? null : ranked.getFirst();
+    }
+
+    static List<Candidate> rankShaftCandidates(List<Candidate> candidates, BlockPos front,
+                                                        BlockPos shaft, Direction heading) {
+        var ranked = new ArrayList<>(candidates);
+        int currentDistance = Math.abs(front.getX() - shaft.getX()) + Math.abs(front.getZ() - shaft.getZ());
+        ranked.sort(Comparator.comparingInt((Candidate c) ->
+                        Math.abs(c.stand().getX() - shaft.getX()) + Math.abs(c.stand().getZ() - shaft.getZ())
+                                > currentDistance ? 1 : 0)
+                .thenComparingInt(c -> c.stand().getY())
+                .thenComparingInt(c -> Math.abs(c.stand().getX() - shaft.getX())
+                        + Math.abs(c.stand().getZ() - shaft.getZ()))
+                .thenComparingInt(c -> -(c.direction().getStepX() * Integer.signum(shaft.getX() - front.getX())
+                        + c.direction().getStepZ() * Integer.signum(shaft.getZ() - front.getZ())))
+                .thenComparingInt(c -> c.direction() == heading ? 0 : 1)
+                .thenComparingLong(c -> c.target().asLong()));
+        return List.copyOf(ranked);
     }
 
     enum Rejection { NONE, GEOMETRY, UNLOADED, MATERIAL, SUPPORT, BUDGET, REACH_OR_SIGHT, GUARD }
@@ -393,12 +478,21 @@ final class AgentProspectAction {
         return downward.candidate() != null ? downward : horizontal;
     }
 
-    /** 已固定方向的唯一继续候选：优先向下开一级，不能再保持水平。 */
+    /** Try a connected turn only when neither straight continuation is usable. */
     private static Candidate nextCandidate(ServerLevel level, EntityMaid maid, AgentGoal goal, BlockPos front,
                                            AgentProspectStair.State state) {
-        UnitResult downward = evaluateUnit(level, maid, goal, front, state.direction(), -1, state);
-        return downward.candidate() != null ? downward.candidate()
-                : firstAllowed(downward, evaluateUnit(level, maid, goal, front, state.direction(), 0, state)).candidate();
+        UnitResult down = evaluateUnit(level, maid, goal, front, state.direction(), -1, state);
+        if (down.candidate() != null) return down.candidate();
+        UnitResult flat = evaluateUnit(level, maid, goal, front, state.direction(), 0, state);
+        if (flat.candidate() != null) return flat.candidate();
+        for (Direction direction : Direction.Plane.HORIZONTAL) {
+            if (direction == state.direction()) continue;
+            UnitResult otherDown = evaluateUnit(level, maid, goal, front, direction, -1, state);
+            if (otherDown.candidate() != null) return otherDown.candidate();
+            UnitResult otherFlat = evaluateUnit(level, maid, goal, front, direction, 0, state);
+            if (otherFlat.candidate() != null) return otherFlat.candidate();
+        }
+        return null;
     }
 
     /**
@@ -420,6 +514,12 @@ final class AgentProspectAction {
         BlockPos horizontal = front.relative(direction);
         BlockPos stand = drop == -1 ? horizontal.below() : horizontal;
         BlockPos head = stand.above();
+        if (stand.equals(state.entrance()) || state.steps().contains(stand)
+                || state.steps().contains(head) || head.equals(state.entrance())
+                || state.abandonedStands().contains(stand) || state.abandonedStands().contains(head)
+                || AgentNavigationRecovery.routeSupportProtected(goal, level.dimension(), stand)
+                || AgentNavigationRecovery.routeSupportProtected(goal, level.dimension(), head))
+            return new UnitResult(null, Rejection.GEOMETRY);
         if (!AgentProspectStair.isNextStep(front, stand, direction)
                 || !level.isInWorldBounds(stand) || !level.getWorldBorder().isWithinBounds(stand)
                 || !level.isInWorldBounds(head) || !level.getWorldBorder().isWithinBounds(head)) {
@@ -449,7 +549,8 @@ final class AgentProspectAction {
                 || !AgentOreObservation.isVisibleTarget(level, eye, first)) {
             return new UnitResult(null, Rejection.REACH_OR_SIGHT);
         }
-        if (!AgentProspectGuard.check(level, maid, goal, first).allowed()) {
+        AgentProspectGuard.Decision guard = AgentProspectGuard.check(level, maid, goal, first);
+        if (!guard.allowed()) {
             return new UnitResult(null, Rejection.GUARD);
         }
         return new UnitResult(new Candidate(first.immutable(), stand.immutable(), direction), Rejection.NONE);
@@ -461,10 +562,7 @@ final class AgentProspectAction {
      * 下一站位和预算。
      */
     static Result execute(ServerLevel level, EntityMaid maid, AgentGoal goal, BlockPos requested,
-                          AgentGoalProgress.Report report,
-                          AgentFirstIngotPrerequisites.Result prerequisites,
-                          AgentOreObservation.ResourceScan scan,
-                          AgentProspectStair.State stair) {
+                          Offer offer, AgentProspectStair.State stair) {
         if (goal == null) {
             return new Result(false, "no_active_goal",
                     "{\"ok\":false,\"action\":\"prospect\",\"reason\":\"no_active_goal\"}", 0,
@@ -473,10 +571,12 @@ final class AgentProspectAction {
         if (stair == null || !goal.id().equals(stair.goalId())) {
             return Result.fail("prospect_stair_mismatch", goal.id(), stair);
         }
+        if (stair.remainingSlots() == 0) {
+            return Result.fail("stair_landing_limit", goal.id(), stair);
+        }
         if (requested == null) {
             return Result.fail("invalid_response", goal.id(), stair);
         }
-        Offer offer = offer(level, maid, goal, report, prerequisites, scan, stair);
         if (!offer.available()) {
             return Result.fail(offer.reason(), goal.id(), stair);
         }
@@ -490,10 +590,7 @@ final class AgentProspectAction {
         if (selected == null) {
             return Result.fail("prospect_target_not_offered", goal.id(), stair);
         }
-        if (stair.started() && stair.direction() != selected.direction()) {
-            return Result.fail("stair_direction_mismatch", goal.id(), stair);
-        }
-        BlockPos front = stair.started() ? stair.nextStand() : maid.blockPosition();
+        BlockPos front = stair.started() ? stair.frontStand() : maid.blockPosition();
         if (front == null || !front.equals(maid.blockPosition())) {
             return Result.fail("return_to_stair", goal.id(), stair);
         }
@@ -622,7 +719,7 @@ final class AgentProspectAction {
         }
         if (standOpened) {
             working = working.started()
-                    ? working.advance(stand, 0)
+                    ? working.advance(stand, selected.direction(), 0)
                     : working.start(front, selected.direction(), stand, 0);
         }
         if (stopReason.isEmpty()) {
@@ -695,6 +792,27 @@ final class AgentProspectAction {
             return dx > 0 ? Direction.EAST : Direction.WEST;
         }
         return dz > 0 ? Direction.SOUTH : Direction.NORTH;
+    }
+
+    static String prepareBatchTool(ServerLevel level, EntityMaid maid, AgentGoal goal, Candidate candidate) {
+        BlockState first = loadedState(level, candidate.target());
+        BlockState foot = loadedState(level, candidate.stand());
+        if (first == null || foot == null) return "target_chunk_unloaded";
+        int blocks = candidate.target().equals(candidate.stand()) ? 1 : 2;
+        ItemStack main = maid.getMainHandItem();
+        if (batchToolReady(main, first, foot, blocks)) return null;
+        int slot = AgentPickaxeReserve.findStair(AgentCraftAction.backpack(maid), blocks, first, foot);
+        if (slot >= 0) {
+            var equipped = AgentResourceAction.equipSlot(maid, goal, slot);
+            if (!equipped.ok()) return equipped.reason();
+            return batchToolReady(maid.getMainHandItem(), first, foot, blocks) ? null : "prospect_tool_changed";
+        }
+        if (!main.is(ItemTags.PICKAXES)) return "requires_main_hand_pickaxe";
+        return prospectToolAllowed(main, first) && prospectToolAllowed(main, foot) ? "tool_durability_low" : "wrong_tool";
+    }
+
+    private static boolean batchToolReady(ItemStack tool, BlockState first, BlockState foot, int blocks) {
+        return AgentPickaxeReserve.stairReady(tool, blocks, first, foot);
     }
 
     private static boolean prospectToolAllowed(ItemStack tool, BlockState state) {
@@ -782,9 +900,9 @@ final class AgentProspectAction {
         return "{\"x\":" + pos.getX() + ",\"y\":" + pos.getY() + ",\"z\":" + pos.getZ() + "}";
     }
 
-    private static final String SEMANTICS = "one fixed walkable staircase per first-iron goal: at "
+    private static final String SEMANTICS = "one connected walkable staircase per first-iron goal: at "
             + "most " + MAX_BLOCKS_PER_ACTION + " real natural whitelist blocks per unit (front "
-            + "head clearance first, then the foot step), one horizontal direction, at most one "
+            + "head clearance first, then the foot step), one horizontal direction per unit, at most one "
             + "block drop per step, no vertical shaft and no underfoot/ceiling dig; every block is "
             + "rechecked by the server guard and uses real destroy, drops, pickup, and main-hand "
             + "durability; the maid must actually walk to next_stand before the next unit; total "

@@ -209,6 +209,7 @@ public final class AgentGoalSavedData extends SavedData {
         tag.putInt("remaining", state.remainingSearchTicks());
         tag.putInt("area_remaining", state.remainingAreaTicks());
         tag.putString("return_reason", state.returnReason());
+        tag.putLong("search_origin", state.searchOrigin().asLong());
         ListTag route = new ListTag();
         for (BlockPos pos : state.route()) {
             CompoundTag entry = new CompoundTag();
@@ -257,7 +258,8 @@ public final class AgentGoalSavedData extends SavedData {
         try {
             return new AgentCaveRoute(AgentCaveRoute.Phase.valueOf(tag.getString("phase")),
                     tag.getInt("remaining"), route.get(0), route,
-                    tag.getInt("area_remaining"), tag.getString("return_reason"), landings);
+                    tag.getInt("area_remaining"), tag.getString("return_reason"), landings,
+                    tag.contains("search_origin", Tag.TAG_LONG) ? BlockPos.of(tag.getLong("search_origin")) : route.getFirst());
         } catch (IllegalArgumentException ex) {
             return null;
         }

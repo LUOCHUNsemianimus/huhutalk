@@ -22,6 +22,53 @@ import static org.junit.Assert.assertTrue;
  */
 public class AgentDecisionLoopTest {
 
+    @Test
+    public void blockedLogRepeatsWithRelayStillConsumeThePlanningBudget() {
+        var run = run(MAID_A, "goal-a", 0);
+        String offered = "{\"action_options\":{\"options\":[{\"action\":\"navigate\",\"x\":1,\"y\":64,\"z\":0,\"scout_purpose\":true,\"wood_step\":\"observe_blocked_log\"}]}}";
+        for (int i = 0; i < 3; i++) {
+            long now = i * 21L;
+            long token = run.beginPlan(now);
+            run.captureScoutOptions(token, offered);
+            run.onDecision(token, AgentDecisionLoop.GoalRun.Decision.reachInteract("gather_log", 4 + i, 64, 0, null),
+                    now, (id, decision) -> new AgentDecisionLoop.GoalRun.ExecResult(false, "known_log_approach_blocked"), false);
+            assertTrue(run.statusReason().startsWith("retry:"));
+        }
+        assertEquals(3, run.status().planningRequests());
+        var repeated = run(MAID_A, "goal-b", 0);
+        for (int i = 0; i < repeated.status().maxPlanningRequests(); i++) {
+            long now = i * 21L;
+            long token = repeated.beginPlan(now);
+            repeated.captureScoutOptions(token, offered);
+            repeated.onDecision(token, AgentDecisionLoop.GoalRun.Decision.reachInteract("gather_log", 4, 64, 0, null),
+                    now, (id, decision) -> new AgentDecisionLoop.GoalRun.ExecResult(false, "known_log_approach_blocked"), false);
+        }
+        assertEquals("budget_exhausted", repeated.statusReason());
+    }
+
+    @Test
+    public void blockedLogExactStandRequiresCurrentGoalRequestAndOfferedCoordinate() {
+        String offered = "{\"action_options\":{\"options\":["
+                + "{\"action\":\"navigate\",\"x\":1,\"y\":64,\"z\":2,\"scout_purpose\":true,\"wood_step\":\"observe_blocked_log\"},"
+                + "{\"action\":\"navigate\",\"x\":3,\"y\":64,\"z\":2,\"scout_purpose\":true}]}}";
+        var run = run(MAID_A, "goal-a", 0);
+        long old = run.beginPlan(0);
+        run.captureScoutOptions(old, offered);
+        var relay = AgentDecisionLoop.GoalRun.Decision.navigate(1, 64, 2);
+        assertTrue(run.isBlockedLogRelay(old, "goal-a", relay));
+        assertFalse(run.isBlockedLogRelay(old, "other-goal", relay));
+        assertFalse(run.isBlockedLogRelay(old, "goal-a", AgentDecisionLoop.GoalRun.Decision.navigate(3, 64, 2)));
+        assertFalse(run.isBlockedLogRelay(old, "goal-a", AgentDecisionLoop.GoalRun.Decision.navigate(1, 64, 3)));
+        assertFalse(run.isBlockedLogRelay(old, "goal-a", AgentDecisionLoop.GoalRun.Decision.reachInteract("gather_log", 1, 64, 2, null)));
+        run.onModelFailure(old, "failed", 0);
+        long current = run.beginPlan(20);
+        run.captureScoutOptions(old, offered);
+        assertFalse(run.isBlockedLogRelay(old, "goal-a", relay));
+        assertFalse(run.isBlockedLogRelay(current, "goal-a", relay));
+        run.captureScoutOptions(current, SCOUT_OBSERVATION);
+        assertFalse(run.isBlockedLogRelay(current, "goal-a", relay));
+    }
+
     private static final String SCOUT_OBSERVATION = "{\"action_options\":{\"options\":["
             + "{\"action\":\"navigate\",\"x\":1,\"y\":64,\"z\":2,\"scout_purpose\":true}]}}";
 
@@ -210,6 +257,38 @@ public class AgentDecisionLoopTest {
             (goalId, decision) -> new AgentDecisionLoop.GoalRun.ExecResult(true, "");
 
     @Test
+    public void acceptedKnownTargetRejectsOldDecisionUntilTerminalOrCancellation() {
+        var run = run(MAID_A, "goal-a", 0);
+        long request = run.beginPlan(0);
+        var decision = AgentDecisionLoop.GoalRun.Decision.reachInteract(
+                "gather_log", 40, 64, 0, null, null, null);
+        AtomicBoolean repeated = new AtomicBoolean(false);
+        run.onDecision(request, decision, 0, ACCEPT, false);
+        run.onDecision(request, decision, 1, (id, value) -> {
+            repeated.set(true);
+            return new AgentDecisionLoop.GoalRun.ExecResult(true, "");
+        }, false);
+        assertFalse(repeated.get());
+        assertFalse(run.canRequestPlan(1, true));
+        run.onResourceOutcome(new AgentGoalService.ResourceOutcome("goal-a", "selected-action",
+                "completed", "gathered", new BlockPos(40, 64, 0)), 2);
+        assertTrue(run.canRequestPlan(2, false));
+        long next = run.beginPlan(2);
+        run.onDecision(request, decision, 3, (id, value) -> {
+            repeated.set(true);
+            return new AgentDecisionLoop.GoalRun.ExecResult(true, "");
+        }, false);
+        assertFalse(repeated.get());
+        run.cancel("goal_replaced");
+        run.onDecision(next, decision, 4, (id, value) -> {
+            repeated.set(true);
+            return new AgentDecisionLoop.GoalRun.ExecResult(true, "");
+        }, false);
+        assertFalse(repeated.get());
+        assertFalse(run.canRequestPlan(4, false));
+    }
+
+    @Test
     public void oldGatherUsesOnlyOneBoundOptionFromTheCurrentRequest() {
         var stone = AgentDecisionLoop.GoalRun.Decision.gather(AgentResourceAction.Kind.STONE);
         var log = AgentDecisionLoop.GoalRun.Decision.gather(AgentResourceAction.Kind.LOG);
@@ -302,6 +381,77 @@ public class AgentDecisionLoopTest {
                 return new AgentDecisionLoop.GoalRun.ExecResult(true, "accepted");
             }, false);
             assertTrue(called.get());
+        }
+    }
+
+    @Test
+    public void surfaceSuggestionUsesNestedTargetWithoutAnotherPreflight() {
+        var observation = com.google.gson.JsonParser.parseString("""
+                {"prospect_candidates":{"status":"available","candidates":[{"target":{"x":-3,"y":64,"z":7}}]},
+                 "action_options":{"options":[]}}
+                """).getAsJsonObject();
+        var suggestion = AgentGoalService.surfaceSearchSuggestion(observation, () -> {
+            throw new AssertionError("Available prospect should not trigger another scan");
+        });
+        var action = suggestion.getAsJsonObject("action");
+        assertEquals("prospect", action.get("action").getAsString());
+        assertEquals(-3, action.get("x").getAsInt());
+        assertEquals(64, action.get("y").getAsInt());
+        assertEquals(7, action.get("z").getAsInt());
+    }
+
+    @Test
+    public void emptySurfaceOptionsUseOnlyFreshValidatedSuggestion() {
+        var observation = com.google.gson.JsonParser.parseString("""
+                {"prospect_candidates":{"status":"unavailable","reason":"return_stand_recently_failed"},
+                 "action_options":{"options":[]}}
+                """).getAsJsonObject();
+        var suggestion = AgentGoalService.surfaceSearchSuggestion(observation, () ->
+                new AgentGoalService.SurfaceSearchRedirect(true,
+                        AgentDecisionLoop.GoalRun.Decision.navigate(4, 65, -8)));
+        var action = suggestion.getAsJsonObject("action");
+        assertEquals("navigate", action.get("action").getAsString());
+        assertEquals(4, action.get("x").getAsInt());
+        assertEquals(65, action.get("y").getAsInt());
+        assertEquals(-8, action.get("z").getAsInt());
+        var unavailable = AgentGoalService.surfaceSearchSuggestion(observation, () ->
+                new AgentGoalService.SurfaceSearchRedirect(true, null));
+        assertEquals("unavailable", unavailable.get("status").getAsString());
+        assertFalse(unavailable.has("action"));
+        var exposed = AgentGoalService.surfaceSearchSuggestion(observation, () ->
+                new AgentGoalService.SurfaceSearchRedirect(false, null));
+        assertEquals("unavailable", exposed.get("status").getAsString());
+        assertFalse(exposed.has("action"));
+    }
+
+    @Test
+    public void heldReturnRequiresCurrentAuthorizedWait() {
+        var old = run(MAID_A, "goal-a", 0);
+        long oldId = old.beginPlan(0);
+        old.captureReturnAuthorization(oldId, false);
+        assertTrue(old.rejectReturnDecision(oldId, AgentDecisionLoop.GoalRun.Decision.wait("hold"), 1));
+
+        var held = run(MAID_A, "goal-a", 0);
+        long id = held.beginPlan(0);
+        held.captureReturnAuthorization(id, true);
+        assertTrue(held.rejectReturnDecision(id - 1, AgentDecisionLoop.GoalRun.Decision.wait("hold"), 1));
+        assertFalse(held.rejectReturnDecision(id, AgentDecisionLoop.GoalRun.Decision.wait("hold"), 1));
+        held.onDecision(id, AgentDecisionLoop.GoalRun.Decision.wait("hold"), 1,
+                (goal, action) -> { throw new AssertionError("WAIT executed an action"); }, false);
+        assertTrue(held.statusReason().startsWith("waiting:"));
+
+        var navigate = run(MAID_A, "goal-a", 0);
+        long navigateId = navigate.beginPlan(0);
+        navigate.captureReturnAuthorization(navigateId, true);
+        assertFalse(navigate.rejectReturnDecision(navigateId, AgentDecisionLoop.GoalRun.Decision.navigate(1, 64, 2), 1));
+
+        for (var decision : java.util.List.of(AgentDecisionLoop.GoalRun.Decision.blocked("stop"),
+                AgentDecisionLoop.GoalRun.Decision.wait("unspecified"))) {
+            var rejected = run(MAID_A, "goal-a", 0);
+            long token = rejected.beginPlan(0);
+            rejected.captureReturnAuthorization(token, true);
+            assertTrue(rejected.rejectReturnDecision(token, decision, 1));
+            assertTrue(rejected.isStale(token));
         }
     }
 
@@ -999,5 +1149,175 @@ public class AgentDecisionLoopTest {
                 AgentDecisionLoop.GoalRun.Decision.blocked("no_path"), 0L, ACCEPT, false);
         assertEquals(AgentDecisionLoop.GoalRun.Phase.BLOCKED, blocked.phase());
         assertFalse("阻塞后必须立即恢复普通跟随", blocked.continuable());
+    }
+    @Test public void confirmedObjectFailureCanBeAbandonedOnNextRequestWithoutEndingGoal() {
+        var run = run(MAID_A, "object-failure", 0);
+        var target = AgentDecisionLoop.GoalRun.Decision.reachInteract("gather_log", 70, 64, 4, null);
+        var position = new BlockPos(70, 64, 4);
+        long first = run.beginPlan(0);
+        assertTrue(run.beginReview(first, target, "minecraft:oak_log", 0));
+        long confirm = run.beginPlan(1);
+        assertFalse(run.handlePendingReview(confirm, target, 1));
+        run.onDecision(confirm, target, 1, (id, decision) -> {
+            run.rememberAcceptedIntent(null, decision, "reach-1");
+            return new AgentDecisionLoop.GoalRun.ExecResult(true, "accepted", "reach-1");
+        }, false);
+        run.onResourceOutcome(new AgentGoalService.ResourceOutcome("object-failure", "reach-1",
+                "blocked", "segment_limit", position), 2);
+        long now = 2 + AgentDecisionLoop.RETRY_DELAY_TICKS;
+        assertTrue(run.canRequestPlan(now, false));
+        long next = run.beginPlan(now);
+        int used = run.planningBudget().used();
+        assertFalse(run.handlePendingReview(confirm, AgentDecisionLoop.GoalRun.Decision.blocked("abandon_long_approach"), now));
+        assertTrue(run.handlePendingReview(next, AgentDecisionLoop.GoalRun.Decision.blocked("abandon_long_approach"), now));
+        assertTrue(run.continuable());
+        assertEquals(used, run.planningBudget().used());
+        long again = run.beginPlan(now + 1);
+        assertFalse(run.beginReview(again, target, "minecraft:oak_log", now + 1));
+        var abandon = AgentDecisionLoop.GoalRun.Decision.blocked("abandon_long_approach");
+        assertTrue(run.handlePendingReview(again, abandon, now + 1));
+        assertTrue(run.continuable());
+    }
+
+    @Test public void unrelatedReceiptAndOrdinaryBlockedDoNotAbandonConfirmedObject() {
+        var target = AgentDecisionLoop.GoalRun.Decision.reachInteract("gather_stone", 70, 64, 4, null);
+        var position = new BlockPos(70, 64, 4);
+        var run = run(MAID_A, "receipt-owner", 0);
+        long first = run.beginPlan(0);
+        assertTrue(run.beginReview(first, target, "minecraft:stone", 0));
+        long confirm = run.beginPlan(1);
+        assertFalse(run.handlePendingReview(confirm, target, 1));
+        run.onDecision(confirm, target, 1, (id, decision) -> {
+            run.rememberAcceptedIntent("collect stone", decision, "current");
+            return new AgentDecisionLoop.GoalRun.ExecResult(true, "accepted", "current");
+        }, false);
+        run.onResourceOutcome(new AgentGoalService.ResourceOutcome("receipt-owner", "old",
+                "blocked", "segment_limit", position), 2);
+        long next = run.beginPlan(2 + AgentDecisionLoop.RETRY_DELAY_TICKS);
+        var abandon = AgentDecisionLoop.GoalRun.Decision.blocked("abandon_long_approach");
+        assertTrue(run.handlePendingReview(next, abandon, 30));
+        assertTrue(run.continuable());
+
+        var ordinary = run(MAID_A, "ordinary-blocked", 0);
+        long request = ordinary.beginPlan(0);
+        var blocked = AgentDecisionLoop.GoalRun.Decision.blocked("no_path");
+        assertFalse(ordinary.handlePendingReview(request, blocked, 0));
+        ordinary.onDecision(request, blocked, 0, ACCEPT, false);
+        assertFalse(ordinary.continuable());
+    }
+
+    @Test public void replacedFailedObjectCannotBeAbandonedAsTheOldObject() {
+        var run = run(MAID_A, "replaced-object", 0);
+        var target = AgentDecisionLoop.GoalRun.Decision.reachInteract("gather_log", 70, 64, 4, null);
+        long first = run.beginPlan(0);
+        assertTrue(run.beginReview(first, target, "minecraft:oak_log", 0));
+        long confirm = run.beginPlan(1);
+        assertFalse(run.handlePendingReview(confirm, target, 1));
+        run.onDecision(confirm, target, 1, (id, decision) -> {
+            run.rememberAcceptedIntent("collect", decision, "reach-current");
+            return new AgentDecisionLoop.GoalRun.ExecResult(true, "accepted", "reach-current");
+        }, false);
+        run.onResourceOutcome(new AgentGoalService.ResourceOutcome("replaced-object", "reach-current",
+                "blocked", "segment_limit", new BlockPos(70, 64, 4)), 2);
+        long next = run.beginPlan(2 + AgentDecisionLoop.RETRY_DELAY_TICKS);
+        run.invalidateFailedTargetIf(true);
+        var abandon = AgentDecisionLoop.GoalRun.Decision.blocked("abandon_long_approach");
+        assertTrue(run.handlePendingReview(next, abandon, 22));
+        long retry = run.beginPlan(22 + AgentDecisionLoop.RETRY_DELAY_TICKS);
+        assertTrue(run.beginReview(retry, target, "minecraft:birch_log", 22 + AgentDecisionLoop.RETRY_DELAY_TICKS));
+    }
+
+    @Test public void executedApproachReceiptBindsOrdinaryLogAndKnownStoneToNextRequest() {
+        for (String interaction : new String[]{"gather_log", "gather_stone"}) {
+            var run = run(MAID_A, "ordinary-" + interaction, 0);
+            var target = AgentDecisionLoop.GoalRun.Decision.reachInteract(interaction, -52, 60, 23, null);
+            long request = run.beginPlan(0);
+            run.onDecision(request, target, 0, (id, decision) -> {
+                run.rememberAcceptedIntent("collect", decision, "reach-current");
+                return new AgentDecisionLoop.GoalRun.ExecResult(true, "accepted", "reach-current");
+            }, false);
+            run.onResourceOutcome(new AgentGoalService.ResourceOutcome("ordinary-" + interaction,
+                    "reach-current", "blocked", "no_interaction_stand", new BlockPos(-52, 60, 23),
+                    interaction.equals("gather_log") ? "minecraft:oak_log" : "minecraft:stone"), 1);
+            long now = 1 + AgentDecisionLoop.RETRY_DELAY_TICKS;
+            long next = run.beginPlan(now);
+            assertTrue(run.handlePendingReview(next,
+                    AgentDecisionLoop.GoalRun.Decision.blocked("abandon_long_approach"), now));
+            assertTrue(run.canRequestPlan(now, false));
+            long choice = run.beginPlan(now);
+            AtomicBoolean executed = new AtomicBoolean();
+            run.onDecision(choice, AgentDecisionLoop.GoalRun.Decision.wait("choose next"), now,
+                    (id, decision) -> { executed.set(true); return new AgentDecisionLoop.GoalRun.ExecResult(true, ""); }, false);
+            assertTrue(run.continuable());
+            assertEquals(3, run.planningBudget().used());
+        }
+    }
+
+    @Test public void longReviewConfirmationBindsFullActionAndObject() {
+        var original = AgentDecisionLoop.GoalRun.Decision.reachInteract("craft", 70, 64, 4, "minecraft:stone_pickaxe");
+        assertTrue(AgentDecisionLoop.GoalRun.confirmsReview(original,
+                AgentDecisionLoop.GoalRun.Decision.reachInteract("craft", 70, 64, 4, "minecraft:stone_pickaxe")));
+        assertFalse(AgentDecisionLoop.GoalRun.confirmsReview(original,
+                AgentDecisionLoop.GoalRun.Decision.reachInteract("craft", 71, 64, 4, "minecraft:stone_pickaxe")));
+        assertFalse(AgentDecisionLoop.GoalRun.confirmsReview(original, AgentDecisionLoop.GoalRun.Decision.wait("later")));
+        assertFalse(AgentDecisionLoop.GoalRun.confirmsReview(original, AgentDecisionLoop.GoalRun.Decision.blocked("abandon_long_approach")));
+    }
+    @Test public void pendingReviewConfirmsAbandonsAndRejectsChangedOrAmbiguous() {
+        var target = AgentDecisionLoop.GoalRun.Decision.reachInteract("gather_log", 100, 64, 0, null);
+        var other = AgentDecisionLoop.GoalRun.Decision.reachInteract("gather_log", 101, 64, 0, null);
+        var confirmed = run(MAID_A, "review-confirm", 0);
+        long first = confirmed.beginPlan(0);
+        assertTrue(confirmed.beginReview(first, target, "minecraft:oak_log", 0));
+        long second = confirmed.beginPlan(1);
+        assertFalse(confirmed.handlePendingReview(first, target, 1));
+        assertFalse(confirmed.handlePendingReview(second, target, 1));
+        AtomicBoolean called = new AtomicBoolean();
+        confirmed.onDecision(second, target, 1, (id, d) -> {
+            called.set(true); assertEquals(target, d);
+            return new AgentDecisionLoop.GoalRun.ExecResult(true, "", "receipt");
+        }, false);
+        assertTrue(called.get());
+        var abandoned = run(MAID_A, "review-abandon", 0);
+        first = abandoned.beginPlan(0);
+        assertTrue(abandoned.beginReview(first, target, "minecraft:oak_log", 0));
+        second = abandoned.beginPlan(1);
+        assertTrue(abandoned.handlePendingReview(second, AgentDecisionLoop.GoalRun.Decision.blocked("abandon_long_approach"), 1));
+        assertTrue(abandoned.continuable());
+        assertTrue(abandoned.canRequestPlan(1, false));
+        long next = abandoned.beginPlan(2);
+        assertFalse(abandoned.beginReview(next, target, "minecraft:oak_log", 2));
+        assertTrue(abandoned.beginReview(next, other, "minecraft:oak_log", 2));
+        var changed = run(MAID_A, "review-changed", 0);
+        first = changed.beginPlan(0);
+        assertTrue(changed.beginReview(first, target, "minecraft:oak_log", 0));
+        second = changed.beginPlan(1);
+        changed.invalidatePendingReviewIf(true);
+        assertTrue(changed.handlePendingReview(second, target, 1));
+        called.set(false);
+        changed.onDecision(second, target, 1, (id, d) -> { called.set(true); return null; }, false);
+        assertFalse(called.get());
+        long restored = changed.beginPlan(2);
+        assertTrue(changed.beginReview(restored, target, "minecraft:oak_log", 2));
+        long restoredReply = changed.beginPlan(3);
+        assertFalse(changed.handlePendingReview(restoredReply, target, 3));
+        changed.onDeferred(restoredReply, 3);
+        long afterConfirmation = changed.beginPlan(4);
+        assertFalse(changed.beginReview(afterConfirmation, target, "minecraft:oak_log", 4));
+        var invalidAbandon = run(MAID_A, "review-invalid-abandon", 0);
+        first = invalidAbandon.beginPlan(0);
+        assertTrue(invalidAbandon.beginReview(first, target, "minecraft:oak_log", 0));
+        second = invalidAbandon.beginPlan(1);
+        invalidAbandon.invalidatePendingReviewIf(true);
+        assertTrue(invalidAbandon.handlePendingReview(second,
+                AgentDecisionLoop.GoalRun.Decision.blocked("abandon_long_approach"), 1));
+        long retry = invalidAbandon.beginPlan(2);
+        assertTrue(invalidAbandon.beginReview(retry, target, "minecraft:oak_log", 2));
+        var ambiguous = run(MAID_A, "review-ambiguous", 0);
+        first = ambiguous.beginPlan(0);
+        assertTrue(ambiguous.beginReview(first, target, "minecraft:oak_log", 0));
+        second = ambiguous.beginPlan(1);
+        assertTrue(ambiguous.handlePendingReview(second, other, 1));
+        ambiguous.onDecision(second, other, 1, (id, d) -> { called.set(true); return null; }, false);
+        assertFalse(called.get());
     }
 }

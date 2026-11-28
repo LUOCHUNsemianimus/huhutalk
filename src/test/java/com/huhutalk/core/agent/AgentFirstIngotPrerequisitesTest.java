@@ -28,6 +28,9 @@ public class AgentFirstIngotPrerequisitesTest {
         assertFalse(AgentFirstIngotPrerequisites.shouldStartCave(true, false, false, false, false, true, true));
         assertFalse(AgentFirstIngotPrerequisites.shouldStartCave(true, false, false, false, false, false, false));
         assertFalse(AgentFirstIngotPrerequisites.shouldStartCave(false, false, false, false, false, false, true));
+        assertFalse(AgentFirstIngotPrerequisites.caveControlsPlanning(true, AgentCaveRoute.Phase.RETURN_UNVERIFIED));
+        assertTrue(AgentFirstIngotPrerequisites.caveControlsPlanning(true, AgentCaveRoute.Phase.EXPLORING));
+        assertTrue(AgentFirstIngotPrerequisites.caveControlsPlanning(true, AgentCaveRoute.Phase.RETURNING));
         assertFalse(AgentFirstIngotPrerequisites.caveControlsPlanning(true, AgentCaveRoute.Phase.REPLANNING));
         assertFalse(AgentFirstIngotPrerequisites.caveControlsPlanning(true, null));
         assertTrue(AgentFirstIngotPrerequisites.needsLanding(true, false, false));
@@ -277,6 +280,21 @@ public class AgentFirstIngotPrerequisitesTest {
     }
 
     @Test
+    public void knownFurnaceAvoidsReplacementUntilConfirmedGone() {
+        var inventory = new AgentFirstIngotPrerequisites.Inventory(
+                Map.of("minecraft:raw_iron", 1, "minecraft:coal", 1), Map.of(), 36, 36, false);
+        var recipes = List.of(furnaceRecipe(inventory));
+        var known = AgentFirstIngotPrerequisites.deriveSteps(inventory, true, false, NO_FURNACE,
+                true, true, true, true, recipes, AgentFirstIngotPrerequisites.TableMemory.NONE, false, true);
+        assertTrue(known.stream().noneMatch(step -> AgentFirstIngotPrerequisites.FURNACE_RECIPE.equals(step.recipe())
+                || "place".equals(step.action()) && "minecraft:furnace".equals(step.item())
+                || "smelt".equals(step.action())));
+        var gone = AgentFirstIngotPrerequisites.deriveSteps(inventory, true, false, NO_FURNACE,
+                true, true, true, true, recipes, AgentFirstIngotPrerequisites.TableMemory.NONE, false, false);
+        assertTrue(gone.stream().anyMatch(step -> AgentFirstIngotPrerequisites.FURNACE_RECIPE.equals(step.recipe())));
+    }
+
+    @Test
     public void furnaceMaterialsAreReportedBeforeTheMaidHasAStonePickaxeOrIron() {
         var inventory = new AgentFirstIngotPrerequisites.Inventory(
                 Map.of("minecraft:cobblestone", 1), Map.of(), 36, 36, false);
@@ -473,4 +491,24 @@ public class AgentFirstIngotPrerequisitesTest {
 
         assertTrue(result.toJson(true).contains("\"count_unknown\":true"));
     }
+    @Test
+    public void knownUnusableFurnaceSuppressesReplacementWithoutClaimingVisibility() {
+        var inventory = new AgentFirstIngotPrerequisites.Inventory(Map.of("minecraft:cobblestone", 1), Map.of(), 36, 36, false);
+        var steps = AgentFirstIngotPrerequisites.deriveSteps(inventory, true, false, NO_FURNACE,
+                true, true, true, true, List.of(furnaceRecipe(inventory)));
+        var result = new AgentFirstIngotPrerequisites.Result(true, "", "goal", "iron", true, 1,
+                inventory, new AgentFirstIngotPrerequisites.Station(0, 1, false),
+                new AgentFirstIngotPrerequisites.Station(0, 0, false), NO_FURNACE,
+                true, false, true, true, true, true, steps, List.of(), false);
+        var memory = AgentResourceMemory.State.empty("goal", "overworld").observeResources(List.of(
+                new AgentResourceMemory.Resource("station", "minecraft:furnace",
+                        new net.minecraft.core.BlockPos(50, 64, 0), net.minecraft.core.BlockPos.ZERO, 1)), 1);
+        var updated = AgentFirstIngotPrerequisites.withMemory(result, memory);
+        assertTrue(updated.furnace().known());
+        assertEquals(0, updated.furnace().observedPlaced());
+        assertFalse(updated.furnaceUsable());
+        assertTrue(updated.steps().stream().noneMatch(step -> "minecraft:furnace".equals(step.item())));
+        assertTrue(updated.toJson(true).contains("\"known_furnace\":true"));
+    }
+
 }

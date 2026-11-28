@@ -20,7 +20,8 @@ final class AgentNavigationRecovery {
         BlockPos stand = target.above();
         AgentProspectStair.State stair = goal.prospectStair();
         if (stair != null && goal.id().equals(stair.goalId())
-                && (stand.equals(stair.entrance()) || stair.steps().contains(stand))) {
+                && (stand.equals(stair.entrance()) || stair.steps().contains(stand)
+                || stair.abandonedStands().contains(stand))) {
             return true;
         }
         return goal.caveRoute() != null && goal.caveRoute().route().contains(stand);

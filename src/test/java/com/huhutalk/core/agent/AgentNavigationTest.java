@@ -71,6 +71,21 @@ public class AgentNavigationTest {
     }
 
     @Test
+    public void recoveredSurfaceInheritsNativeBudgetAndCooldown() {
+        BlockPos target = new BlockPos(8, 64, 0);
+        AgentNavigation action = new AgentNavigation("action", "goal", UUID.randomUUID(),
+                Level.OVERWORLD, target, 10L, false);
+        action.nativeRecoveryAttempt(40, new BlockPos(2, 64, 0), true);
+        action.useRecoveredSurfaceSwim();
+        assertEquals(AgentSurfaceSwim.Retry.COOLDOWN, action.surfaceRetryState(41));
+        assertEquals(AgentSurfaceSwim.Retry.READY, action.surfaceRetryState(60));
+        action.surfaceAttempt(60, new BlockPos(3, 64, 0));
+        assertEquals(AgentSurfaceSwim.Retry.EXHAUSTED, action.nativeRetryState(80));
+        assertEquals(target, action.target());
+        assertEquals(10L, action.startGameTime());
+    }
+
+    @Test
     public void intermediateLandingDoesNotReplaceActionTargetOrBudget() {
         BlockPos target = new BlockPos(8, 64, 0), landing = new BlockPos(7, 64, 3);
         AgentNavigation action = new AgentNavigation("action", "goal", UUID.randomUUID(),
@@ -165,6 +180,25 @@ public class AgentNavigationTest {
     }
 
     @Test
+    public void recordedAdjacentReturnAndRetreatRequireExactFeet() {
+        BlockPos entrance = new BlockPos(0, 80, 0);
+        BlockPos first = entrance.east().below();
+        BlockPos second = entrance.east(2).below(2);
+        BlockPos third = entrance.east(3).below(3);
+        BlockPos fourth = entrance.east(4).below(4);
+        var stair = AgentProspectStair.State.fresh("goal-1").start(entrance, Direction.EAST, first, 1)
+                .advance(second, 1).advance(third, 1).advance(fourth, 1);
+        assertTrue(AgentNavigation.requiresExactStand(true, "goal-1", stair, first, second));
+        assertTrue(AgentNavigation.requiresExactStand(true, "goal-1", stair, third, second));
+        assertFalse(AgentNavigation.requiresExactStand(true, "goal-1", stair, entrance, second));
+        assertFalse(AgentNavigation.requiresExactStand(true, "other", stair, first, second));
+        assertFalse(AgentNavigation.requiresExactStand(false, "goal-1", stair, first, second));
+        assertFalse(AgentNavigation.requiresExactStand(true, "goal-1", stair, entrance.north(), second));
+        assertFalse(AgentNavigation.arrived(true, first, true, second, 1, 0));
+        assertTrue(AgentNavigation.arrived(true, second, true, second, 0, 0));
+    }
+
+    @Test
     public void emptyNativeTargetHasBoundedLandingWindowOnlyForValidExactStand() {
         BlockPos target = new BlockPos(34, 69, 67);
         AgentNavigation action = new AgentNavigation("action", "goal", UUID.randomUUID(),
@@ -198,7 +232,7 @@ public class AgentNavigationTest {
             "com/github/tartaricacid/touhoulittlemaid/entity/ai/brain/task/MaidFollowOwnerTask";
     private static final String ENTITY_MAID =
             "com/github/tartaricacid/touhoulittlemaid/entity/passive/EntityMaid";
-    private static final String MIXIN = "com/huhutalk/mixin/MaidFollowOwnerTaskMixin";
+    private static final String MIXIN = "com/huhutalk/integration/maid/mixin/targets/MaidFollowOwnerTaskMixin";
     private static final String START_DESC =
             "(Lnet/minecraft/server/level/ServerLevel;"
                     + "Lcom/github/tartaricacid/touhoulittlemaid/entity/passive/EntityMaid;J)V";
@@ -352,7 +386,7 @@ public class AgentNavigationTest {
                 atTarget[0].contains("EntityMaid;getRestrictRadius()F"));
 
         String config;
-        try (var in = AgentNavigationTest.class.getResourceAsStream("/huhutalk.mixins.json")) {
+        try (var in = AgentNavigationTest.class.getResourceAsStream("/huhutalk.maid-targets.mixins.json")) {
             assertNotNull("Mixin 配置必须随模组打包", in);
             config = new String(in.readAllBytes(), StandardCharsets.UTF_8);
         }

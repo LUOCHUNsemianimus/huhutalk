@@ -1,6 +1,8 @@
 package com.huhutalk.debug;
 
 import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
+import com.github.tartaricacid.touhoulittlemaid.inventory.container.backpack.BaubleContainer.BaubleSlot;
+import com.huhutalk.init.MaidPhoneTier;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
@@ -12,12 +14,16 @@ import com.huhutalk.client.settings.HuhuTalkClientSettings;
 import com.huhutalk.client.voice.VoiceCallClient;
 import com.huhutalk.common.MaidStableIdHelper;
 import com.huhutalk.common.PhoneHelper;
+import com.huhutalk.common.voice.VideoCameraAngles;
 import com.huhutalk.common.voice.VoiceCallProtocol;
 import com.huhutalk.common.voice.VoiceCallState;
 import com.huhutalk.common.voice.VoiceDeviceSlots;
+import com.huhutalk.core.chat.ImmersiveBubbleController;
 import com.huhutalk.core.contact.MaidContactBook;
 import com.huhutalk.core.contact.MaidContactEntry;
 import com.huhutalk.init.HuhuTalkItems;
+import com.huhutalk.network.C2SVideoCameraModePacket;
+import com.huhutalk.network.S2CVideoCameraAnglesPacket;
 import com.huhutalk.network.C2SVoiceCallPacket;
 import com.huhutalk.network.S2CMaidListPacket;
 import com.huhutalk.network.S2CVoiceCallPacket;
@@ -39,10 +45,14 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.item.ItemStack;
 import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.SubscribeEvent;
+import net.neoforged.bus.api.EventPriority;
 import net.neoforged.fml.common.EventBusSubscriber;
 import net.neoforged.neoforge.client.event.ClientTickEvent;
 import net.neoforged.neoforge.client.event.RenderFrameEvent;
 import net.neoforged.neoforge.event.tick.ServerTickEvent;
+import net.neoforged.neoforge.network.PacketDistributor;
+import net.neoforged.neoforge.event.entity.player.PlayerEvent;
+import net.neoforged.neoforge.event.server.ServerStoppingEvent;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelDuplexHandler;
 import io.netty.channel.ChannelHandlerContext;
@@ -60,6 +70,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 
 /**
  * 聊天附件栏通话/联系人验收驱动（固定入口 profile=chat-call-ui）。
@@ -85,7 +96,7 @@ public final class ChatCallUiAcceptanceDriver {
     private static final String RESTART_CHECK = "contact-names-restart";
     private static final long PROCESS_PID = ProcessHandle.current().pid();
     private static final String[] REQUIRED = {
-            "attachment-audio", "attachment-video", "single-request", "narrow-layout",
+            "bauble-sync", "attachment-audio", "attachment-video", "camera-payloads", "single-request", "narrow-layout",
             "back-cancel", "failure-retry", "repeat-click", "contact-names", "dialing-cancel",
             PhoneDropdownAcceptance.SETTINGS_CHECK, PhoneDropdownAcceptance.NARROW_CHECK,
             PhoneDropdownAcceptance.GROUPS_CHECK, PhoneDropdownAcceptance.SOS_CHECK
@@ -96,6 +107,15 @@ public final class ChatCallUiAcceptanceDriver {
     private static final List<DialObservation> DIAL_OBSERVATIONS = new ArrayList<>();
     private static final List<InboundObservation> INBOUND_OBSERVATIONS = new ArrayList<>();
     private static final List<HangupObservation> HANGUP_OBSERVATIONS = new ArrayList<>();
+    private static final List<C2SVideoCameraModePacket> CAMERA_MODES = new ArrayList<>();
+    private static final List<S2CVideoCameraAnglesPacket> CAMERA_ANGLES = new ArrayList<>();
+    private static final VideoCameraAngles PROBE_ANGLES = new VideoCameraAngles(12, -17, 5);
+    private static volatile UUID cameraPlayerId;
+    private static volatile VoiceCallSmokeBackend.CameraInfo cameraServerInfo;
+    private static volatile boolean cameraSendDone;
+    private static volatile String cameraSendError;
+    private static C2SVideoCameraModePacket cameraEnabledPacket;
+    private static boolean cameraApplied;
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
 
     private static final String NAME_A = "验收小雨";
@@ -127,6 +147,24 @@ public final class ChatCallUiAcceptanceDriver {
     private static boolean cleanupsDone;
 
     // 集成服务器与客户端同进程；以下状态只由服务端线程写、客户端线程读。
+    private static EntityMaid bubbleMaid;
+    private static final Map<String, Object> BUBBLE_RESULTS = new LinkedHashMap<>();
+    private static final Map<String, Object> BUBBLE_EXPIRY = new LinkedHashMap<>();
+    private static final Map<String, Object> BUBBLE_LOGOUT = new LinkedHashMap<>();
+    private static final Map<String, Object> BUBBLE_STOP = new LinkedHashMap<>();
+    private static long bubbleStartTick = -1;
+    private static volatile boolean bubbleExpiryComplete;
+
+    private static volatile EntityMaid baubleProbeMaid;
+    private static volatile int baubleProbeId = -1;
+    private static volatile int baubleActionDone;
+    private static volatile String baubleActionError;
+    private static volatile String baubleServerEvidence;
+    private static int baubleStage;
+    private static int baubleWait;
+    private static boolean baubleActionPending;
+    private static final List<String> BAUBLE_OBSERVATIONS = new ArrayList<>();
+
     private static volatile boolean serverSetupStarted;
     private static volatile boolean serverSetupDone;
     private static volatile String serverSetupError;
@@ -238,6 +276,10 @@ public final class ChatCallUiAcceptanceDriver {
         public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise)
                 throws Exception {
             try {
+                if (msg instanceof ServerboundCustomPayloadPacket cameraPacket
+                        && cameraPacket.payload() instanceof C2SVideoCameraModePacket payload) {
+                    synchronized (DIAL_LOCK) { CAMERA_MODES.add(payload); }
+                }
                 if (msg instanceof ServerboundCustomPayloadPacket packet
                         && packet.payload() instanceof C2SVoiceCallPacket payload) {
                     VoiceCallProtocol.Request request =
@@ -267,6 +309,10 @@ public final class ChatCallUiAcceptanceDriver {
         @Override
         public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
             try {
+                if (msg instanceof ClientboundCustomPayloadPacket cameraPacket
+                        && cameraPacket.payload() instanceof S2CVideoCameraAnglesPacket payload) {
+                    synchronized (DIAL_LOCK) { CAMERA_ANGLES.add(payload); }
+                }
                 if (msg instanceof ClientboundCustomPayloadPacket packet
                         && packet.payload() instanceof S2CVoiceCallPacket payload) {
                     VoiceCallProtocol.Response response =
@@ -413,7 +459,21 @@ public final class ChatCallUiAcceptanceDriver {
             restartServerReady = true;
             return;
         }
+        if (BUBBLE_RESULTS.isEmpty()) {
+            BUBBLE_RESULTS.put("phase", PHASE_INITIAL);
+            BUBBLE_RESULTS.put("expiry", BUBBLE_EXPIRY);
+            BUBBLE_RESULTS.put("logout", BUBBLE_LOGOUT);
+            BUBBLE_RESULTS.put("stopping", BUBBLE_STOP);
+            for (Map<String, Object> result : List.of(BUBBLE_EXPIRY, BUBBLE_LOGOUT, BUBBLE_STOP)) {
+                result.put("status", "missing");
+            }
+            bubbleWrite();
+        }
         VoiceCallSmokeBackend.onServerTick(current);
+        UUID probePlayer = cameraPlayerId;
+        if (probePlayer != null) {
+            cameraServerInfo = VoiceCallSmokeBackend.cameraInfo(current, probePlayer);
+        }
         if (serverSetupStarted) {
             return;
         }
@@ -429,6 +489,110 @@ public final class ChatCallUiAcceptanceDriver {
         } finally {
             serverSetupDone = true;
         }
+    }
+
+    private static void bubbleWrite() {
+        try {
+            writeJson(outputDirectory().resolve("maid-bubble-results.json"), BUBBLE_RESULTS);
+        } catch (Exception exception) {
+            throw new IllegalStateException("Cannot write bubble evidence", exception);
+        }
+    }
+
+    private static void bubbleStart(MinecraftServer current, EntityMaid maid) {
+        bubbleMaid = maid;
+        BUBBLE_RESULTS.put("maidUuid", maid.getUUID().toString());
+        maid.getConfigManager().setChatBubbleShow(true);
+        BUBBLE_EXPIRY.put("before", maid.getConfigManager().isChatBubbleShow());
+        bubbleStartTick = current.getTickCount();
+        BUBBLE_EXPIRY.put("suppressTick", bubbleStartTick);
+        BUBBLE_EXPIRY.put("expectedRecoveryTick", bubbleStartTick + 500);
+        ImmersiveBubbleController.suppress(maid);
+        BUBBLE_EXPIRY.put("afterSuppress", maid.getConfigManager().isChatBubbleShow());
+        bubbleWrite();
+    }
+
+    @SubscribeEvent(priority = EventPriority.LOWEST)
+    public static void observeBubbleTick(ServerTickEvent.Post event) {
+        if (!enabled() || RESTART || bubbleMaid == null || bubbleExpiryComplete) return;
+        try {
+            long now = event.getServer().getTickCount();
+            boolean value = bubbleMaid.getConfigManager().isChatBubbleShow();
+            if (now == bubbleStartTick + 499) {
+                BUBBLE_EXPIRY.put("beforeExpiryTick", now);
+                BUBBLE_EXPIRY.put("beforeExpiryValue", value);
+            }
+            if (now >= bubbleStartTick + 500) {
+                BUBBLE_EXPIRY.put("observedRecoveryTick", now);
+                BUBBLE_EXPIRY.put("recoveredValue", value);
+                boolean passed = Boolean.TRUE.equals(BUBBLE_EXPIRY.get("before"))
+                        && Boolean.FALSE.equals(BUBBLE_EXPIRY.get("afterSuppress"))
+                        && Boolean.FALSE.equals(BUBBLE_EXPIRY.get("beforeExpiryValue"))
+                        && now == bubbleStartTick + 500 && value;
+                BUBBLE_EXPIRY.put("status", passed ? "passed" : "failed");
+                // Fresh suppression remains active until the actual logout event.
+                BUBBLE_LOGOUT.put("suppressTick", now);
+                BUBBLE_LOGOUT.put("beforeSuppress", value);
+                ImmersiveBubbleController.suppress(bubbleMaid);
+                BUBBLE_LOGOUT.put("afterSuppress", bubbleMaid.getConfigManager().isChatBubbleShow());
+                bubbleExpiryComplete = true;
+                bubbleWrite();
+            }
+        } catch (Throwable throwable) {
+            BUBBLE_EXPIRY.put("status", "failed");
+            BUBBLE_EXPIRY.put("error", throwable.toString());
+            bubbleExpiryComplete = true;
+            bubbleWrite();
+        }
+    }
+
+    @SubscribeEvent(priority = EventPriority.HIGHEST)
+    public static void beforeBubbleLogout(PlayerEvent.PlayerLoggedOutEvent event) {
+        if (!enabled() || RESTART || bubbleMaid == null) return;
+        BUBBLE_LOGOUT.put("eventTick", event.getEntity().getServer().getTickCount());
+        BUBBLE_LOGOUT.put("playerUuid", event.getEntity().getUUID().toString());
+        BUBBLE_LOGOUT.put("eventBefore", bubbleMaid.getConfigManager().isChatBubbleShow());
+        bubbleWrite();
+    }
+
+    @SubscribeEvent(priority = EventPriority.LOWEST)
+    public static void afterBubbleLogout(PlayerEvent.PlayerLoggedOutEvent event) {
+        if (!enabled() || RESTART || bubbleMaid == null) return;
+        long now = event.getEntity().getServer().getTickCount();
+        boolean after = bubbleMaid.getConfigManager().isChatBubbleShow();
+        BUBBLE_LOGOUT.put("eventAfterTick", now);
+        BUBBLE_LOGOUT.put("eventAfter", after);
+        Object start = BUBBLE_LOGOUT.get("suppressTick");
+        boolean passed = start instanceof Number number && now < number.longValue() + 500
+                && Boolean.TRUE.equals(BUBBLE_LOGOUT.get("beforeSuppress"))
+                && Boolean.FALSE.equals(BUBBLE_LOGOUT.get("afterSuppress"))
+                && Boolean.FALSE.equals(BUBBLE_LOGOUT.get("eventBefore")) && after;
+        BUBBLE_LOGOUT.put("status", passed ? "passed" : "failed");
+        bubbleWrite();
+    }
+
+    @SubscribeEvent(priority = EventPriority.HIGHEST)
+    public static void beforeBubbleStop(ServerStoppingEvent event) {
+        if (!enabled() || RESTART || bubbleMaid == null) return;
+        long now = event.getServer().getTickCount();
+        BUBBLE_STOP.put("eventTick", now);
+        BUBBLE_STOP.put("beforeSuppress", bubbleMaid.getConfigManager().isChatBubbleShow());
+        ImmersiveBubbleController.suppress(bubbleMaid);
+        BUBBLE_STOP.put("suppressTick", now);
+        BUBBLE_STOP.put("eventBefore", bubbleMaid.getConfigManager().isChatBubbleShow());
+        bubbleWrite();
+    }
+
+    @SubscribeEvent(priority = EventPriority.LOWEST)
+    public static void afterBubbleStop(ServerStoppingEvent event) {
+        if (!enabled() || RESTART || bubbleMaid == null) return;
+        boolean after = bubbleMaid.getConfigManager().isChatBubbleShow();
+        BUBBLE_STOP.put("eventAfterTick", event.getServer().getTickCount());
+        BUBBLE_STOP.put("eventAfter", after);
+        boolean passed = Boolean.TRUE.equals(BUBBLE_STOP.get("beforeSuppress"))
+                && Boolean.FALSE.equals(BUBBLE_STOP.get("eventBefore")) && after;
+        BUBBLE_STOP.put("status", passed ? "passed" : "failed");
+        bubbleWrite();
     }
 
     @SubscribeEvent
@@ -559,6 +723,7 @@ public final class ChatCallUiAcceptanceDriver {
                 }
             }
             case 47 -> finalizeScenarios(mc);
+            case 48 -> waitCameraApplied(mc);
             default -> {
                 put("attachment-audio", "phaseError", "unknown phase " + phase);
                 finish(mc);
@@ -794,6 +959,9 @@ public final class ChatCallUiAcceptanceDriver {
                     "voiceCallSmoke fake credential check is false");
             return;
         }
+        if (!tickBaubleProbe(mc)) {
+            return;
+        }
         if (!PhoneOverlay.isVisible()) {
             PhoneOverlay.toggle();
         }
@@ -810,6 +978,104 @@ public final class ChatCallUiAcceptanceDriver {
         PhoneOverlay.pushPage(chatA);
         phase = 2;
         ticks = 0;
+    }
+
+    /** Server mutations use TLM's slot callbacks; the client only observes its tracked entity. */
+    private static boolean tickBaubleProbe(Minecraft mc) {
+        if (baubleStage == 5) {
+            return true;
+        }
+        if (++baubleWait > 200 || baubleActionError != null) {
+            put("bauble-sync", "observations", BAUBLE_OBSERVATIONS);
+            put("bauble-sync", "server", baubleServerEvidence);
+            mark("bauble-sync", false, baubleActionError != null ? baubleActionError
+                    : "timeout at stage " + baubleStage);
+            baubleStage = 5;
+            return true;
+        }
+        if (!(mc.level.getEntity(baubleProbeId) instanceof EntityMaid maid)) {
+            return false;
+        }
+        var handler = maid.getMaidBauble();
+        boolean watch = handler.getStackInSlot(0).is(HuhuTalkItems.PHONE_WATCH.get());
+        boolean smart = handler.getStackInSlot(1).is(HuhuTalkItems.PHONE_SMART.get());
+        boolean expected = switch (baubleStage) {
+            case 0 -> handler.getStackInSlot(0).isEmpty() && handler.getStackInSlot(1).isEmpty();
+            case 1 -> watch && handler.getStackInSlot(1).isEmpty();
+            case 2 -> watch && smart;
+            case 3 -> handler.getStackInSlot(0).isEmpty() && smart;
+            case 4 -> handler.getStackInSlot(0).isEmpty() && handler.getStackInSlot(1).isEmpty();
+            default -> false;
+        };
+        if (baubleStage > 0 && baubleActionDone < baubleStage) {
+            return false;
+        }
+        if (!expected) {
+            return false;
+        }
+        BAUBLE_OBSERVATIONS.add("stage=" + baubleStage + ", entity=" + maid.getId()
+                + ", watch=" + watch + ", smart=" + smart);
+        if (baubleStage == 4) {
+            put("bauble-sync", "observations", BAUBLE_OBSERVATIONS);
+            put("bauble-sync", "server", baubleServerEvidence);
+            mark("bauble-sync", true, "both slot changes observed on the tracked client maid");
+            baubleStage = 5;
+            return true;
+        }
+        if (!baubleActionPending) {
+            int action = baubleStage + 1;
+            baubleActionPending = true;
+            server.execute(() -> runBaubleAction(action));
+            baubleStage = action;
+            baubleWait = 0;
+            baubleActionPending = false;
+        }
+        return false;
+    }
+
+    private static void runBaubleAction(int action) {
+        try {
+            EntityMaid maid = baubleProbeMaid;
+            var handler = maid.getMaidBauble();
+            BaubleSlot watchSlot = new BaubleSlot(maid, 0, 0, 0);
+            BaubleSlot smartSlot = new BaubleSlot(maid, 1, 0, 0);
+            if (action == 1 || action == 2) {
+                BaubleSlot slot = action == 1 ? watchSlot : smartSlot;
+                ItemStack stack = new ItemStack(action == 1
+                        ? HuhuTalkItems.PHONE_WATCH.get() : HuhuTalkItems.PHONE_SMART.get());
+                if (!slot.getItem().isEmpty() || !slot.mayPlace(stack)) {
+                    throw new IllegalStateException("invalid or occupied probe slot " + action);
+                }
+                slot.setByPlayer(stack);
+                if (!slot.getItem().is(stack.getItem())) {
+                    throw new IllegalStateException("equip failed " + action);
+                }
+                if (action == 2) {
+                    var watchAdapter = handler.getBaubleInSlot(0);
+                    var smartAdapter = handler.getBaubleInSlot(1);
+                    int watchIndex = handler.getBaubleSlot(watchAdapter);
+                    int smartIndex = handler.getBaubleSlot(smartAdapter);
+                    MaidPhoneTier tier = PhoneHelper.getPhoneTier(maid);
+                    baubleServerEvidence = "distinct=" + (watchAdapter != smartAdapter)
+                            + ", watchSlot=" + watchIndex + ", smartSlot=" + smartIndex
+                            + ", tier=" + tier;
+                    if (watchAdapter == null || smartAdapter == null || watchAdapter == smartAdapter
+                            || watchIndex != 0 || smartIndex != 1 || tier != MaidPhoneTier.SMART) {
+                        throw new IllegalStateException(baubleServerEvidence);
+                    }
+                }
+            } else {
+                BaubleSlot slot = action == 3 ? watchSlot : smartSlot;
+                ItemStack removed = slot.remove(1);
+                if (removed.isEmpty() || !slot.getItem().isEmpty()) {
+                    throw new IllegalStateException("takeoff failed " + action);
+                }
+                slot.onTake(server.getPlayerList().getPlayers().get(0), removed);
+            }
+            baubleActionDone = action;
+        } catch (Throwable throwable) {
+            baubleActionError = throwable.toString();
+        }
     }
 
     private static void waitChatOpen(Minecraft mc) {
@@ -1264,9 +1530,7 @@ public final class ChatCallUiAcceptanceDriver {
         videoAccepted = true;
         videoCallId = info.callId();
         observedDialAcceptances++;
-        mark("attachment-video", true,
-                "video attachment click dialed once through the same tool grid; server LISTENING "
-                        + "callId=" + videoCallId);
+        put("attachment-video", "videoDialAccepted", true);
         put("attachment-video", "callId", videoCallId);
         put("attachment-video", "serverCallCount",
                 VoiceCallSmokeBackend.serverCallCount(server));
@@ -1274,6 +1538,65 @@ public final class ChatCallUiAcceptanceDriver {
         put("attachment-video", "serverMaidStableId", info.maidStableId());
         put("attachment-video", "narrow", true);
         recordState("attachment-video", "videoAccepted");
+        cameraPlayerId = mc.player.getUUID();
+        ticks = 0;
+        phase = 48;
+    }
+
+    private static C2SVideoCameraModePacket observedMode(boolean enabled) {
+        synchronized (DIAL_LOCK) {
+            for (C2SVideoCameraModePacket packet : CAMERA_MODES) {
+                if (packet.enabled() == enabled && packet.callId().toString().equals(videoCallId)
+                        && (enabled || (cameraEnabledPacket != null
+                        && packet.revision() > cameraEnabledPacket.revision()))) return packet;
+            }
+        }
+        return null;
+    }
+
+    private static boolean cameraMatches(VoiceCallSmokeBackend.CameraInfo info,
+                                         C2SVideoCameraModePacket packet) {
+        return info != null && packet != null && info.callId().equals(packet.callId().toString())
+                && info.revision() == packet.revision() && info.enabled() == packet.enabled();
+    }
+
+    private static void waitCameraApplied(Minecraft mc) {
+        ticks++;
+        C2SVideoCameraModePacket enabled = observedMode(true);
+        VoiceCallSmokeBackend.CameraInfo snapshot = cameraServerInfo;
+        if (cameraEnabledPacket == null && cameraMatches(snapshot, enabled)) {
+            cameraEnabledPacket = enabled;
+            put("camera-payloads", "enabledPacket", enabled);
+            put("camera-payloads", "enabledServerState", snapshot);
+            UUID playerId = cameraPlayerId;
+            VoiceCallSmokeBackend.requestServer(current -> {
+                VoiceCallSmokeBackend.CameraInfo state = VoiceCallSmokeBackend.cameraInfo(current, playerId);
+                ServerPlayer player = current.getPlayerList().getPlayer(playerId);
+                if (player != null && cameraMatches(state, enabled)) {
+                    PacketDistributor.sendToPlayer(player, new S2CVideoCameraAnglesPacket(
+                            enabled.callId(), enabled.revision(), PROBE_ANGLES));
+                } else {
+                    cameraSendError = "player or matching enabled session missing at send";
+                }
+                cameraSendDone = true;
+            });
+        }
+        boolean inbound;
+        synchronized (DIAL_LOCK) {
+            inbound = cameraEnabledPacket != null && CAMERA_ANGLES.stream().anyMatch(packet ->
+                    packet.callId().equals(cameraEnabledPacket.callId())
+                    && packet.revision() == cameraEnabledPacket.revision()
+                    && packet.angles().equals(PROBE_ANGLES));
+        }
+        cameraApplied = inbound && PROBE_ANGLES.equals(VoiceCallClient.videoCameraAngles(stableA));
+        if ((!cameraSendDone || !cameraApplied) && ticks < 200) return;
+        put("camera-payloads", "observedEnabledPacket", enabled);
+        put("camera-payloads", "serverStateWhileEnabling", snapshot);
+        put("camera-payloads", "sendDone", cameraSendDone);
+        put("camera-payloads", "sendError", cameraSendError);
+        put("camera-payloads", "inboundMatched", inbound);
+        put("camera-payloads", "clientAnglesAfterInbound", VoiceCallClient.videoCameraAngles(stableA));
+        put("camera-payloads", "anglesApplied", cameraApplied);
         requestShot("08-video-narrow", "attachment-video");
         phase = 21;
     }
@@ -1294,6 +1617,32 @@ public final class ChatCallUiAcceptanceDriver {
         }
         boolean onChat = PhoneOverlay.getCurrentPage() == chatA;
         boolean active = VoiceCallClient.isActive();
+        C2SVideoCameraModePacket disabled = observedMode(false);
+        VoiceCallSmokeBackend.CameraInfo snapshot = cameraServerInfo;
+        boolean cleared = VideoCameraAngles.ZERO.equals(VoiceCallClient.videoCameraAngles(stableA));
+        boolean disabledMatches = cameraMatches(snapshot, disabled);
+        if ((!disabledMatches || !cleared) && ticks < 200) return;
+        synchronized (DIAL_LOCK) {
+            put("camera-payloads", "outboundPackets", new ArrayList<>(CAMERA_MODES));
+            put("camera-payloads", "inboundPackets", new ArrayList<>(CAMERA_ANGLES));
+        }
+        put("camera-payloads", "disabledPacket", disabled);
+        put("camera-payloads", "disabledServerState", snapshot);
+        put("camera-payloads", "clientAnglesAfterBack", VoiceCallClient.videoCameraAngles(stableA));
+        put("camera-payloads", "callActiveAfterBack", active);
+        String cameraFailure = "observerInstalled=" + dialObserverInstalled
+                + ", observerError=" + dialObserverState()
+                + ", enabledMatched=" + (cameraEnabledPacket != null)
+                + ", sendDone=" + cameraSendDone + ", sendError=" + cameraSendError
+                + ", anglesApplied=" + cameraApplied + ", disabledMatched=" + disabledMatches
+                + ", anglesCleared=" + cleared + ", onChat=" + onChat + ", callActive=" + active;
+        boolean cameraOk = dialObserverInstalled && dialObserverState() == null
+                && cameraEnabledPacket != null && cameraSendDone && cameraSendError == null
+                && cameraApplied && disabledMatches && cleared && onChat && active;
+        mark("camera-payloads", cameraOk, cameraOk
+                ? "camera mode and angle payloads observed with matching session and revision"
+                : "camera probe failed: " + cameraFailure);
+        cameraPlayerId = null;
         boolean layoutOk = Boolean.TRUE.equals(
                 scenario("narrow-layout").get("narrowLayoutOk"));
         boolean narrower = Boolean.TRUE.equals(
@@ -2401,7 +2750,8 @@ public final class ChatCallUiAcceptanceDriver {
                         + " truncates the long name before the favorability heart; chat title "
                         + "and HUD agree on the display name; reopening the custom contact still shows "
                         + reopenedName);
-        // 只保留已完成的最终判定；截图和状态转换已逐项落盘。
+        // 到期探针与 UI 并行，退出前等待真实服务端事件。
+        if (!bubbleExpiryComplete) return;
         finish(mc);
     }
 
@@ -2672,6 +3022,23 @@ public final class ChatCallUiAcceptanceDriver {
         String dimension = level.dimension().location().toString();
         String owner = player.getUUID().toString();
 
+        EntityMaid probe = new EntityMaid(level);
+        probe.setPos(player.getX() + 1.0D, player.getY(), player.getZ() + 1.0D);
+        probe.setTame(true, true);
+        probe.setOwnerUUID(player.getUUID());
+        probe.setNoAi(true);
+        level.addFreshEntity(probe);
+        baubleProbeMaid = probe;
+        baubleProbeId = probe.getId();
+
+        EntityMaid bubbleProbe = new EntityMaid(level);
+        bubbleProbe.setPos(player.getX() + 1.0D, player.getY(), player.getZ() - 1.0D);
+        bubbleProbe.setNoAi(true);
+        if (!level.addFreshEntity(bubbleProbe)) {
+            throw new IllegalStateException("bubble probe could not be loaded");
+        }
+        bubbleStart(current, bubbleProbe);
+
         EntityMaid maid = new EntityMaid(level);
         maid.setPos(player.getX() + 2.0D, player.getY(), player.getZ() + 1.0D);
         maid.setTame(true, true);
@@ -2927,6 +3294,7 @@ public final class ChatCallUiAcceptanceDriver {
     private static void writeAcceptance() throws Exception {
         Path output = outputDirectory();
         Files.createDirectories(output);
+        finalizeVideoProbe();
 
         for (String id : REQUIRED) {
             Map<String, Object> scenario = SCENARIOS.get(id);
@@ -2998,6 +3366,34 @@ public final class ChatCallUiAcceptanceDriver {
         acceptance.put("retryAccepted", retryAccepted);
         acceptance.put("elapsedMs", elapsedMs());
         writeJson(output.resolve("acceptance.json"), acceptance);
+    }
+
+    private static void finalizeVideoProbe() {
+        Map<String, Object> camera = scenario("camera-payloads");
+        Map<String, Object> video = scenario("attachment-video");
+        addEvidence("attachment-video", "camera-payloads.json");
+        String observerError = dialObserverState();
+        put("camera-payloads", "observerEverInstalled", dialObserverEverInstalled);
+        put("camera-payloads", "observerErrorAtFinish", observerError);
+        if (Boolean.TRUE.equals(camera.get("ok"))
+                && (!dialObserverEverInstalled || observerError != null)) {
+            mark("camera-payloads", false, "camera observer failed: " + observerError);
+        }
+        if (!camera.containsKey("note")) {
+            mark("camera-payloads", false, "camera probe did not complete");
+        }
+        boolean cameraOk = Boolean.TRUE.equals(camera.get("ok"));
+        put("attachment-video", "cameraProbePassed", cameraOk);
+        if (videoAccepted && cameraOk) {
+            mark("attachment-video", true,
+                    "video attachment dial accepted and camera payload probe passed; callId="
+                            + videoCallId);
+        } else {
+            String videoReason = video.containsKey("note") ? String.valueOf(video.get("note"))
+                    : (videoAccepted ? "video dial accepted" : "video dial not accepted");
+            mark("attachment-video", false, videoReason + "; camera: " + camera.get("note"));
+            video.remove("blocked");
+        }
     }
 
     /**

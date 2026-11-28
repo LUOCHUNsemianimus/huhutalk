@@ -1,7 +1,5 @@
 package com.huhutalk.init;
 
-import com.github.tartaricacid.touhoulittlemaid.api.bauble.IMaidBauble;
-import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
@@ -14,13 +12,12 @@ import java.util.List;
 /**
  * 女仆手机（配饰本体）。
  * <p>
- * 本身实现 {@link IMaidBauble}，因此可被放入女仆的配饰栏（BaubleItemHandler.isItemValid 要求
- * BaubleManager 已绑定该物品）。它是"可达性"的唯一判据：女仆必须持有一部手机才可能被远程联系。
+ * 女仆配饰绑定由 TLM 扩展提供。
  * <p>
  * 具体强制加载行为不在物品本体里做，而是由票据管理器（见后续 ticket 模块）根据
  * {@link MaidPhoneTier} 决策：SMART 恒载，WATCH 仅在 WiFi 覆盖内生效。
  */
-public class ItemMaidPhone extends Item implements IMaidBauble {
+public class ItemMaidPhone extends Item {
 
     private final MaidPhoneTier tier;
 
@@ -36,27 +33,6 @@ public class ItemMaidPhone extends Item implements IMaidBauble {
     /** 是否拥有强制加载票据（Pro 版恒真，青春版恒假，交给票据管理器判断） */
     public boolean hasForceLoadTicket() {
         return tier == MaidPhoneTier.SMART;
-    }
-
-    /**
-     * 把手机同步到追踪该女仆的客户端。
-     * <p>
-     * <b>这是「手机挂手上」渲染能工作的前提。</b> {@link IMaidBauble#syncClient} 默认返回
-     * {@code false}，而女仆的配饰栏（{@code BaubleItemHandler}）只在服务端权威，客户端那份是空的；
-     * 不覆写此方法的话：
-     * <ul>
-     *   <li>服务端 {@code PhoneHelper.hasPhone} 为真（能开聊天窗口、发消息），</li>
-     *   <li>但客户端 {@code PhoneHelper.getPhoneTier} 恒为 null，</li>
-     *   <li>于是 {@code PhoneInHandLayer} 每次都早退：
-     *       {@code skip: maid has no phone tier (PhoneHelper.getPhoneTier)}。</li>
-     * </ul>
-     * 覆写后 TLM 会走 {@code SyncBaublePackage}：
-     * 玩家开始追踪女仆时全量同步（{@code MaidTrackEvent}），
-     * 戴上/取下时增量同步（{@code BaubleContainer.BaubleSlot}）。
-     */
-    @Override
-    public boolean syncClient(EntityMaid maid, ItemStack baubleItem) {
-        return true;
     }
 
     /**
@@ -92,8 +68,4 @@ public class ItemMaidPhone extends Item implements IMaidBauble {
         }
     }
 
-    @Override
-    public void onTick(EntityMaid maid, ItemStack baubleItem) {
-        // 手机本体无逐 tick 行为；强制加载由票据管理器统一调度。
-    }
 }

@@ -7,6 +7,7 @@ import com.huhutalk.client.render.VideoCallView;
 import com.huhutalk.client.settings.HuhuTalkClientSettings;
 import com.huhutalk.client.voice.VoiceCallClient;
 import com.huhutalk.phone.PhoneOverlay;
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
 import org.lwjgl.glfw.GLFW;
 
@@ -41,6 +42,34 @@ public final class VideoCallPage extends PhonePage {
         return usesRealisticVideoLayout();
     }
 
+    /**
+     * 悬浮视频页在 GUI 缩放大于 2 时，用 GUI 2 的固定像素密度绘制/命中。
+     * <p>
+     * 手机整体尺寸本身按屏幕高度比例计算，GUI 2 与 4 的物理机身相同；但顶栏、按钮和边距
+     * 是固定 GUI 像素，GUI 4 下会相对机身翻倍，主画面被挤窄。这里只对本页、且只在悬浮窗
+     * （模型屏是离屏像素布局，必须保持原尺寸）按 {@code 2 / 当前GUI缩放} 缩小页面固定量。
+     * 布局、绘制、点击都读这一个比例，GUI 1/2 恒为 1，其他页面仍走 {@link PhonePage} 默认值。
+     */
+    @Override
+    protected float layoutDensity() {
+        if (!PhoneOverlay.isFloatingScreen()) {
+            return 1.0f;
+        }
+        // 用 double 保留真实 GUI 比例，避免整数截断后 2 / 4 之类的比例失真。
+        double guiScale = Math.max(1.0D, Minecraft.getInstance().getWindow().getGuiScale());
+        return guiScale > 2.0D ? (float) (2.0D / guiScale) : 1.0f;
+    }
+
+    /** 页面固定像素量：按布局密度换算，绘制与命中共用。 */
+    private int px(int pixels) {
+        return layoutPx(pixels);
+    }
+
+    /** 页面文字倍率：与固定像素量共用同一布局密度。 */
+    private float textScale(float relative) {
+        return PhoneText.scale(relative) * layoutDensity();
+    }
+
     @Override
     protected String title() {
         return PhoneText.tr("gui.huhutalk.call.video.title", displayNameFor());
@@ -68,7 +97,7 @@ public final class VideoCallPage extends PhonePage {
 
     @Override
     protected void renderContent(GuiGraphics graphics, int x, int y, int width, int height, float partialTick) {
-        int margin = PhoneText.px(8);
+        int margin = px(8);
         int viewW = Math.max(1, width - 2 * margin);
         int viewH = Math.max(1, height - controlsHeight() - margin);
         int left = x + margin;
@@ -102,7 +131,7 @@ public final class VideoCallPage extends PhonePage {
         if (connected) {
             String timer = VoiceCallPage.formatElapsed(VoiceCallClient.elapsedMillis());
             centerText(graphics, timer + "  " + state, x, y + height - controlsHeight() + margin,
-                    width, PhoneText.px(14), 0.85F);
+                    width, px(14), 0.85F);
         }
 
         boolean ownCall = ownsActiveCall();
@@ -112,7 +141,7 @@ public final class VideoCallPage extends PhonePage {
             for (int column = 0; column < columns; column++) {
                 int buttonX = x + margin + column * buttonWidth;
                 int buttonY = y + buttonTop(height);
-                int filledWidth = Math.max(1, buttonWidth - PhoneText.px(4));
+                int filledWidth = Math.max(1, buttonWidth - px(4));
                 PhoneShapes.fillRoundedRect(graphics, buttonX, buttonY, filledWidth, buttonHeight(),
                         buttonHeight() / 2, ownCall && column == 0 ? 0xFFD94F59 : 0xFF545561);
                 centerText(graphics, controlText(ownCall, column), buttonX, buttonY,
@@ -130,12 +159,12 @@ public final class VideoCallPage extends PhonePage {
         if (VoiceCallClient.isActive() && !ownCall) {
             return false;
         }
-        int margin = PhoneText.px(8);
+        int margin = px(8);
         int columns = ownCall ? 3 : 1;
         int columnWidth = Math.max(1, (width() - 2 * margin) / columns);
         for (int column = 0; column < columns; column++) {
             if (!hit(margin + column * columnWidth, buttonTop(contentViewHeight()),
-                    Math.max(1, columnWidth - PhoneText.px(4)), buttonHeight(), x, y)) {
+                    Math.max(1, columnWidth - px(4)), buttonHeight(), x, y)) {
                 continue;
             }
             if (!ownCall) {
@@ -169,12 +198,12 @@ public final class VideoCallPage extends PhonePage {
     }
 
     private void centerText(GuiGraphics graphics, String text, int x, int y, int w, int h, float size) {
-        float scale = PhoneText.scale(size);
+        float scale = textScale(size);
         String fit = PhoneText.truncate(font(), text, Math.max(1, w - 4), scale);
         PhoneText.drawCenteredIn(graphics, font(), fit, x, y, w, h, 0xFFFFFFFF, scale);
     }
 
-    private static int buttonHeight() { return PhoneText.px(28); }
-    private static int controlsHeight() { return PhoneText.px(62); }
-    private static int buttonTop(int height) { return height - buttonHeight() - PhoneText.px(8); }
+    private int buttonHeight() { return px(28); }
+    private int controlsHeight() { return px(62); }
+    private int buttonTop(int height) { return height - buttonHeight() - px(8); }
 }

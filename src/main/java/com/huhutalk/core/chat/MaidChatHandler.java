@@ -258,7 +258,10 @@ public class MaidChatHandler {
             List<LLMMessage> messages = buildMessages(manager, message);
             prependSourceContext(messages, player, maid);
             ChatRequestContext.appendSystemBeforeLastUser(messages,
-                    VoiceCallChatCallback.callSystemPrompt(), maid.level().getGameTime());
+                    VoiceCallChatCallback.callSystemPrompt()
+                            + (VoiceCallService.hasVideoCamera(token, player)
+                            ? "\n当前视频镜头可调整；仅在主人请求调整镜头时使用 huhutalk_adjust_video_camera。"
+                            : ""), maid.level().getGameTime());
             if (maid instanceof StableIdProvider provider) {
                 List<String> pending = PendingSystemMessageBus.drain(stableId);
                 if (!pending.isEmpty()) {

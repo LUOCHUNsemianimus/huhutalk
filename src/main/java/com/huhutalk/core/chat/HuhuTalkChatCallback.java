@@ -8,6 +8,7 @@ import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
 import com.huhutalk.common.SystemText;
 import com.huhutalk.common.PhoneHelper;
 import com.huhutalk.common.StableIdProvider;
+import com.huhutalk.common.voice.MaidSelfieFraming;
 import com.huhutalk.common.voice.VoiceProtocol;
 import com.huhutalk.core.archive.ArchiveException;
 import com.huhutalk.core.archive.ArchiveService;
@@ -16,12 +17,14 @@ import com.huhutalk.core.voice.VoiceMessageService;
 import com.huhutalk.core.voice.VoiceSendIntent;
 import com.huhutalk.network.S2CMaidChatErrorPacket;
 import com.huhutalk.network.S2CMaidChatInfoPacket;
+import com.huhutalk.network.S2CMaidFramedSelfiePacket;
 import com.huhutalk.network.S2CMaidSelfiePacket;
 import com.huhutalk.network.S2CPhoneVoiceMessagePacket;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.neoforged.neoforge.network.PacketDistributor;
+import net.neoforged.neoforge.network.registration.NetworkRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -77,6 +80,9 @@ public class HuhuTalkChatCallback extends LLMCallback {
     private boolean maidSelfieAttached;
     private boolean maidSelfieConsumed;
     private boolean maidSelfieCancelled;
+    /** 本轮已挂上的取景与滚转增量；仅在 {@link #attachMaidSelfieIntent} 内一次性写入。 */
+    private MaidSelfieFraming maidSelfieFraming = MaidSelfieFraming.PORTRAIT;
+    private int maidSelfieRoll;
     /**
      * Agent 目标的普通手机文本能力标记。只有 {@link MaidChatHandler} 的真实普通在线手机
      * 文本入口会调用 {@link #enableAgentGoal(String)} 并附上本轮玩家原话；语音、图片、
@@ -321,12 +327,22 @@ public class HuhuTalkChatCallback extends LLMCallback {
      * 同轮重复调用返回 {@link SelfieIntentResult#DUPLICATE}，保证只执行一次。
      */
     public synchronized SelfieIntentResult attachMaidSelfieIntent() {
+        return attachMaidSelfieIntent(MaidSelfieFraming.PORTRAIT, 0);
+    }
+
+    /**
+     * 带取景/滚转的挂意图重载。服务端入口再次限制模式与 roll 范围；
+     * 未知模式由工具层拒绝，不会走到这里被静默替换。
+     */
+    public synchronized SelfieIntentResult attachMaidSelfieIntent(MaidSelfieFraming framing, int roll) {
         if (!maidSelfieEnabled || isVoiceCall() || maidSelfieCancelled || maidSelfieConsumed) {
             return SelfieIntentResult.REJECTED;
         }
         if (maidSelfieAttached) {
             return SelfieIntentResult.DUPLICATE;
         }
+        this.maidSelfieFraming = framing == null ? MaidSelfieFraming.PORTRAIT : framing;
+        this.maidSelfieRoll = MaidSelfieFraming.clampRoll(roll);
         maidSelfieAttached = true;
         return SelfieIntentResult.ATTACHED;
     }
@@ -520,7 +536,9 @@ public class HuhuTalkChatCallback extends LLMCallback {
         if (consumeMaidSelfieIntent() && sender != null && sender.server != null) {
             MinecraftServer server = sender.server;
             EntityMaid maid = getMaid();
-            server.submit(() -> requestMaidSelfie(server, sender, maid));
+            MaidSelfieFraming framing = maidSelfieFraming;
+            int roll = maidSelfieRoll;
+            server.submit(() -> requestMaidSelfie(server, sender, maid, framing, roll));
         }
     }
 
@@ -563,7 +581,8 @@ public class HuhuTalkChatCallback extends LLMCallback {
      * 仍佩戴手机、stableId 匹配并与主人同维度，然后向该主人发一次有界拍摄请求。
      * 任一项失败都不进入聊天失败路径，只用既有手机提示通路告知。
      */
-    private void requestMaidSelfie(MinecraftServer server, ServerPlayer owner, EntityMaid maid) {
+    private void requestMaidSelfie(MinecraftServer server, ServerPlayer owner, EntityMaid maid,
+                                   MaidSelfieFraming framing, int roll) {
         if (!server.isSameThread()) {
             return;
         }
@@ -587,6 +606,24 @@ public class HuhuTalkChatCallback extends LLMCallback {
             LOGGER.info("[HuhuTalk/Selfie] 女仆自拍资格核对失败，未发送请求 stableId={}", stableId);
             return;
         }
+        MaidSelfieFraming preset = framing == null ? MaidSelfieFraming.PORTRAIT : framing;
+        int safeRoll = MaidSelfieFraming.clampRoll(roll);
+        if (!preset.isPortrait() || safeRoll != 0) {
+            // 新通道只在此类请求时使用；没有通道时明确失败，绝不悄悄退回普通构图。
+            if (!NetworkRegistry.hasChannel(owner.connection,
+                    S2CMaidFramedSelfiePacket.TYPE.id())) {
+                PacketDistributor.sendToPlayer(owner, new S2CMaidChatInfoPacket(stableId,
+                        SystemText.of("message.huhutalk.chat.selfie_unavailable"), false));
+                LOGGER.info("[HuhuTalk/Selfie] 客户端不支持取景自拍，未发送请求 stableId={}", stableId);
+                return;
+            }
+            PacketDistributor.sendToPlayer(owner, new S2CMaidFramedSelfiePacket(
+                    stableId, maid.getId(), maid.getUUID(), preset.id(), safeRoll));
+            LOGGER.info("[HuhuTalk/Selfie] 已发送取景自拍请求 stableId={} entityId={} framing={} roll={}",
+                    stableId, maid.getId(), preset.id(), safeRoll);
+            return;
+        }
+        // 旧无参调用继续走旧 packet，旧 wire 不变。
         PacketDistributor.sendToPlayer(owner,
                 new S2CMaidSelfiePacket(stableId, maid.getId(), maid.getUUID()));
         LOGGER.info("[HuhuTalk/Selfie] 已向主人发送女仆自拍请求 stableId={} entityId={}",

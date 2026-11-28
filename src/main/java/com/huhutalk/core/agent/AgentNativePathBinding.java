@@ -45,6 +45,14 @@ record AgentNativePathBinding(EntityMaid maid, ServerLevel level, PathNavigation
                 && expectedWrites == currentWrites;
     }
 
+    static boolean allowLegacyCaveClear(boolean currentGoal, AgentCaveRoute.Phase phase) {
+        return currentGoal && phase != null && phase != AgentCaveRoute.Phase.RETURN_UNVERIFIED;
+    }
+
+    static boolean allowWalkTargetFallback(boolean currentGoal, AgentCaveRoute.Phase phase) {
+        return !currentGoal || phase != AgentCaveRoute.Phase.RETURN_UNVERIFIED;
+    }
+
     static boolean matches(Object boundMaid, Object maid, Object boundLevel, Object level,
                            Object boundNavigation, Object navigation, Object boundPath, Object actionPath,
                            Object currentPath, long writes, NativePathObservation.Evidence<?> evidence,

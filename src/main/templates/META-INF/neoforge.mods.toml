@@ -48,6 +48,18 @@ description='''
 [[mixins]]
 config="${mod_id}.mixins.json"
 
+[[mixins]]
+config="${mod_id}.maid-targets.mixins.json"
+requiredMods = ["touhou_little_maid"]
+
+[[mixins]]
+config="${mod_id}.maid-gecko.mixins.json"
+requiredMods = ["touhou_little_maid"]
+
+[[mixins]]
+config="${mod_id}.maid-mouth.mixins.json"
+requiredMods = ["touhou_little_maid"]
+
 # 核心依赖：NeoForge
 [[dependencies.${mod_id}]] #optional
     modId="neoforge"

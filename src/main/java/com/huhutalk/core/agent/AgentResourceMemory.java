@@ -45,6 +45,23 @@ final class AgentResourceMemory {
 
     record Drop(BlockPos from, BlockPos to, long tick) { }
 
+    record ReachGeometry(List<BlockPos> stands, List<Boolean> local, boolean targetLoaded) {
+        ReachGeometry(List<BlockPos> stands, List<Boolean> local) {
+            this(stands, local, true);
+        }
+        ReachGeometry {
+            stands = stands.stream().map(BlockPos::immutable).toList();
+            local = List.copyOf(local);
+        }
+    }
+
+    record LogReachFailure(BlockPos target, String id, BlockPos feet, ReachGeometry geometry, boolean relay) {
+        LogReachFailure {
+            target = target.immutable();
+            feet = feet.immutable();
+        }
+    }
+
     /** A terminal reach failure applies only to the exact table in the same goal and dimension. */
     record UnreachableTable(String goalId, String dimension, BlockPos position) {
         boolean matches(String goal, String world, BlockPos table) {
@@ -55,13 +72,24 @@ final class AgentResourceMemory {
         static boolean shouldRecord(boolean firstIngot, boolean craft, boolean blocked,
                                     String reason, BlockPos target, BlockPos remembered) {
             return firstIngot && craft && blocked && target != null && target.equals(remembered)
-                    && ("all_stands_failed".equals(reason) || "no_interaction_stand".equals(reason));
+                    && ("all_stands_failed".equals(reason) || "no_interaction_stand".equals(reason)
+                    || "relay_no_progress".equals(reason));
         }
     }
 
     /** 不可变快照；{@code goalId}/{@code dimension} 不匹配时视为空记忆。 */
     record State(String goalId, String dimension, List<Resource> resources,
-                 List<BlockPos> visits, List<Failure> failures, List<Drop> drops) {
+                 List<BlockPos> visits, List<Failure> failures, List<Drop> drops,
+                 List<LogReachFailure> logReachFailures, List<BlockPos> consumedStone) {
+        State(String goalId, String dimension, List<Resource> resources,
+              List<BlockPos> visits, List<Failure> failures, List<Drop> drops,
+              List<LogReachFailure> logReachFailures) {
+            this(goalId, dimension, resources, visits, failures, drops, logReachFailures, List.of());
+        }
+        State(String goalId, String dimension, List<Resource> resources,
+              List<BlockPos> visits, List<Failure> failures, List<Drop> drops) {
+            this(goalId, dimension, resources, visits, failures, drops, List.of());
+        }
         State(String goalId, String dimension, List<Resource> resources,
               List<BlockPos> visits, List<Failure> failures) {
             this(goalId, dimension, resources, visits, failures, List.of());
@@ -71,6 +99,8 @@ final class AgentResourceMemory {
             visits = visits == null ? List.of() : List.copyOf(visits);
             failures = failures == null ? List.of() : List.copyOf(failures);
             drops = drops == null ? List.of() : List.copyOf(drops);
+            logReachFailures = logReachFailures == null ? List.of() : List.copyOf(logReachFailures);
+            consumedStone = consumedStone == null ? List.of() : consumedStone.stream().map(BlockPos::immutable).toList();
         }
 
         static State empty(String goalId, String dimension) {
@@ -87,26 +117,81 @@ final class AgentResourceMemory {
         }
 
         /**
-         * 合并当前视线确认的资源。同一坐标更新为最新 id/站位；总量按最近确认时间有界裁剪。
+         * 合并当前视线确认的资源。同一坐标更新为最新 id/站位；总量按类别多样性和最近确认时间有界裁剪。
          */
+        State withResources(List<Resource> projected) {
+            return new State(goalId, dimension, projected, visits, failures, drops, logReachFailures, consumedStone);
+        }
+
+        State withConsumedStone(BlockPos position) {
+            if (position == null) return this;
+            List<BlockPos> consumed = new ArrayList<>(consumedStone);
+            consumed.remove(position);
+            consumed.add(position.immutable());
+            while (consumed.size() > MAX_RESOURCES) consumed.remove(0);
+            List<Resource> kept = resources.stream().filter(r -> !"stone".equals(r.kind())
+                    || !position.equals(r.position())).toList();
+            return new State(goalId, dimension, kept, visits, failures, drops, logReachFailures, consumed);
+        }
+
+        boolean stoneConsumed(BlockPos position) {
+            return consumedStone.contains(position);
+        }
+
+        State withLogReachFailure(BlockPos target, String id, BlockPos feet, ReachGeometry geometry) {
+            return withLogReachFailure(target, id, feet, geometry, false);
+        }
+
+        State withLogReachFailure(BlockPos target, String id, BlockPos feet, ReachGeometry geometry, boolean relay) {
+            if (target == null || id == null || feet == null || geometry == null) return this;
+            List<LogReachFailure> merged = new ArrayList<>(logReachFailures);
+            merged.removeIf(f -> f.target().equals(target) && f.feet().equals(feet));
+            merged.add(new LogReachFailure(target, id, feet, geometry, relay));
+            while (merged.size() > MAX_FAILURES) merged.remove(0);
+            return new State(goalId, dimension, resources, visits, failures, drops, merged, consumedStone);
+        }
+
+        boolean hasLogReachFailure(BlockPos target, String id, BlockPos feet) {
+            return logReachFailures.stream().anyMatch(f -> f.target().equals(target)
+                    && f.id().equals(id) && f.feet().equals(feet));
+        }
+
+        boolean logReachFailed(BlockPos target, String id, BlockPos feet, ReachGeometry geometry) {
+            return logReachFailures.stream().anyMatch(f -> f.target().equals(target)
+                    && f.id().equals(id) && f.feet().equals(feet)
+                    && (geometry.targetLoaded() || f.relay()) && f.geometry().equals(geometry));
+        }
+
         State observeResources(List<Resource> seen, long tick) {
             if (seen == null || seen.isEmpty()) {
                 return this;
             }
             List<Resource> merged = new ArrayList<>(resources);
+            List<LogReachFailure> retainedFailures = new ArrayList<>(logReachFailures);
+            List<BlockPos> retainedConsumed = new ArrayList<>(consumedStone);
             for (Resource resource : seen) {
                 if (resource == null || resource.position() == null || resource.stand() == null
                         || resource.kind() == null || resource.id() == null) {
                     continue;
                 }
+                if ("stone".equals(resource.kind())) retainedConsumed.remove(resource.position());
+                Resource previous = merged.stream().filter(existing -> existing.position().equals(resource.position())
+                        && existing.id().equals(resource.id())).findFirst().orElse(null);
                 merged.removeIf(existing -> existing.position().equals(resource.position()));
+                retainedFailures.removeIf(f -> f.target().equals(resource.position())
+                        && !f.id().equals(resource.id()));
+                BlockPos observedStand = previous != null && "log".equals(resource.kind())
+                        && hasLogReachFailure(resource.position(), resource.id(), resource.stand())
+                        ? previous.stand() : resource.stand();
                 merged.add(new Resource(resource.kind(), resource.id(),
-                        resource.position().immutable(), resource.stand().immutable(), tick));
+                        resource.position().immutable(), observedStand.immutable(), tick));
             }
-            while (merged.size() > MAX_RESOURCES) {
-                merged.remove(0);
+            if (merged.size() > MAX_RESOURCES) {
+                List<Resource> retained = new State(goalId, dimension, merged, visits, failures, drops, logReachFailures)
+                        .selectResources(MAX_RESOURCES, null);
+                merged.removeIf(resource -> !retained.contains(resource));
             }
-            return new State(goalId, dimension, merged, visits, failures, drops);
+            return new State(goalId, dimension, merged, visits, failures, drops, retainedFailures, retainedConsumed);
         }
 
         /**
@@ -114,10 +199,17 @@ final class AgentResourceMemory {
          * A blocked view or an unusable historical stand leaves the last observation intact.
          */
         State prune(ServerLevel level, Vec3 eye) {
-            if (level == null || eye == null || resources.isEmpty()) {
+            if (level == null || eye == null || (resources.isEmpty() && logReachFailures.isEmpty())) {
                 return this;
             }
             List<Resource> kept = new ArrayList<>(resources.size());
+            List<LogReachFailure> retainedFailures = new ArrayList<>(logReachFailures);
+            retainedFailures.removeIf(f -> {
+                LevelChunk chunk = loadedChunk(level, f.target());
+                return chunk != null && AgentOreObservation.isVisibleResource(level, eye, f.target())
+                        && !sameIdentity(f.id(), BuiltInRegistries.BLOCK.getKey(
+                        chunk.getBlockState(f.target()).getBlock()).toString());
+            });
             for (Resource resource : resources) {
                 BlockPos position = resource.position();
                 LevelChunk chunk = loadedChunk(level, position);
@@ -129,12 +221,18 @@ final class AgentResourceMemory {
                         ? AgentOreObservation.isVisibleTarget(level, eye, position)
                         : AgentOreObservation.isVisibleResource(level, eye, position);
                 if (visible && !matches(resource, position, chunk)) {
+                    retainedFailures.removeIf(f -> f.target().equals(position));
                     continue;
                 }
                 kept.add(resource);
             }
-            return kept.size() == resources.size()
-                    ? this : new State(goalId, dimension, kept, visits, failures, drops);
+            return kept.size() == resources.size() && retainedFailures.size() == logReachFailures.size()
+                    ? this : new State(goalId, dimension, kept, visits, failures, drops, retainedFailures, consumedStone);
+        }
+
+        State withoutPosition(BlockPos position) {
+            List<Resource> kept = resources.stream().filter(entry -> !entry.position().equals(position)).toList();
+            return kept.size() == resources.size() ? this : new State(goalId, dimension, kept, visits, failures, drops, logReachFailures, consumedStone);
         }
 
         State withoutResource(BlockPos position, String kind) {
@@ -142,7 +240,7 @@ final class AgentResourceMemory {
                     .filter(entry -> !entry.position().equals(position) || !entry.kind().equals(kind))
                     .toList();
             return kept.size() == resources.size()
-                    ? this : new State(goalId, dimension, kept, visits, failures, drops);
+                    ? this : new State(goalId, dimension, kept, visits, failures, drops, logReachFailures, consumedStone);
         }
 
         /** 记录实际落脚格，只清除该格的旧失败。 */
@@ -163,7 +261,7 @@ final class AgentResourceMemory {
                     kept.add(failure);
                 }
             }
-            return new State(goalId, dimension, resources, merged, kept, drops);
+            return new State(goalId, dimension, resources, merged, kept, drops, logReachFailures, consumedStone);
         }
 
         /** 记录一次真实导航失败；同一目标/出发点去重并保持有界。 */
@@ -188,7 +286,7 @@ final class AgentResourceMemory {
             while (merged.size() > MAX_FAILURES) {
                 merged.remove(0);
             }
-            return new State(goalId, dimension, resources, visits, merged, drops);
+            return new State(goalId, dimension, resources, visits, merged, drops, logReachFailures, consumedStone);
         }
 
         State withDrop(BlockPos from, BlockPos to, long tick) {
@@ -197,7 +295,7 @@ final class AgentResourceMemory {
             merged.removeIf(drop -> drop.from().equals(from) && drop.to().equals(to));
             merged.add(new Drop(from.immutable(), to.immutable(), tick));
             while (merged.size() > MAX_DROPS) merged.remove(0);
-            return new State(goalId, dimension, resources, visits, failures, merged);
+            return new State(goalId, dimension, resources, visits, failures, merged, logReachFailures, consumedStone);
         }
 
         /**
@@ -235,6 +333,33 @@ final class AgentResourceMemory {
                 }
             }
             return false;
+        }
+
+        /** Select confirmed memories within a caller's existing budget. */
+        List<Resource> selectResources(int limit, String targetKind) {
+            List<Resource> selected = new ArrayList<>();
+            List<String> categories = new ArrayList<>();
+            // One workstation and the current resource target get first opportunity.
+            for (int pass = 0; pass < 4 && selected.size() < limit; pass++) {
+                for (int i = resources.size() - 1; i >= 0 && selected.size() < limit; i--) {
+                    Resource resource = resources.get(i);
+                    String category = "station".equals(resource.kind())
+                            ? "station:" + resource.id() : resource.kind();
+                    if (selected.contains(resource)) continue;
+                    boolean include = switch (pass) {
+                        case 0 -> "station".equals(resource.kind()) && categories.stream().noneMatch(c -> c.startsWith("station:"));
+                        case 1 -> targetKind != null && targetKind.equals(resource.kind());
+                        case 2 -> !categories.contains(category);
+                        default -> true;
+                    };
+                    if (include) {
+                        selected.add(resource);
+                        categories.add(category);
+                        if (pass == 1) break;
+                    }
+                }
+            }
+            return List.copyOf(selected);
         }
 
         /** 当前阶段匹配的资源线索，按最近确认顺序返回。 */
@@ -276,15 +401,16 @@ final class AgentResourceMemory {
         return level.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
     }
 
+    static boolean sameIdentity(Resource resource, String observedId) {
+        return resource != null && sameIdentity(resource.id(), observedId);
+    }
+
+    static boolean sameIdentity(String boundId, String observedId) {
+        return boundId != null && boundId.equals(observedId);
+    }
+
     private static boolean matches(Resource resource, BlockPos position, LevelChunk chunk) {
         BlockState state = chunk.getBlockState(position);
-        return switch (resource.kind()) {
-            case "iron" -> state.is(BlockTags.IRON_ORES);
-            case "log" -> state.is(BlockTags.LOGS);
-            case "stone" -> AgentOreObservation.isVanillaStone(state);
-            case "station" -> state.is(Blocks.CRAFTING_TABLE) || state.is(Blocks.FURNACE);
-            case "tool_block" -> BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString().equals(resource.id());
-            default -> false;
-        };
+        return sameIdentity(resource, BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString());
     }
 }

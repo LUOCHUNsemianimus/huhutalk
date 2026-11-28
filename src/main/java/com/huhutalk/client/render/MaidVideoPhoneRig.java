@@ -2,6 +2,7 @@ package com.huhutalk.client.render;
 
 import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
 import com.mojang.blaze3d.vertex.PoseStack;
+import com.huhutalk.common.voice.VideoCameraAngles;
 import org.joml.Matrix4f;
 import org.joml.Quaternionf;
 import org.joml.Vector3f;
@@ -11,6 +12,21 @@ final class MaidVideoPhoneRig {
     private MaidVideoPhoneRig() {}
     static boolean isWineFox(EntityMaid maid) {
         return "geckolib:winefox".equals(maid.getModelId());
+    }
+    static void applyOffsets(PoseStack stack, VideoCameraAngles angles) {
+        if (angles.equals(VideoCameraAngles.ZERO)) return;
+        Matrix4f phone = stack.last().pose();
+        Vector3f forward = phone.transformDirection(new Vector3f(0, 0, 1)).normalize();
+        double baseYaw = Math.atan2(-forward.x, forward.z);
+        double basePitch = -Math.atan2(forward.y, Math.hypot(forward.x, forward.z));
+        Quaternionf desired = new Quaternionf().rotationYXZ(
+                (float) (-baseYaw - Math.toRadians(angles.yaw())),
+                (float) (basePitch - Math.toRadians(angles.pitch())),
+                (float) Math.toRadians(angles.roll()));
+        Quaternionf relative = phone.getUnnormalizedRotation(new Quaternionf()).invert().mul(desired);
+        stack.translate(0.0F, 0.095F, 0.019F);
+        stack.mulPose(relative);
+        stack.translate(0.0F, -0.095F, -0.019F);
     }
     static void apply(PoseStack stack, Matrix4f head) {
         Matrix4f hand = new Matrix4f(stack.last().pose());

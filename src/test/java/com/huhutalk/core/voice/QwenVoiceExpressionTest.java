@@ -157,13 +157,14 @@ public class QwenVoiceExpressionTest {
     }
 
     @Test
-    public void instructionIsSentInInputAndTagTextIsPreservedVerbatim() throws Exception {
-        String text = "主人，[whispers]晚安。[未知物品]还在桌上。";
+    public void flashSendsRateAndInstructionAndStripsDisabledTags() throws Exception {
+        String text = "[asmr]主人，[whispers]晚安。[empathetic][未知物品]还在桌上。";
         client().synthesize(text, "voice-1", "用中文轻声安慰主人，语速稍慢")
                 .get(5, TimeUnit.SECONDS);
 
         JsonObject input = lastInput();
-        assertEquals(text, input.get("text").getAsString());
+        assertEquals("主人，晚安。[empathetic][未知物品]还在桌上。", input.get("text").getAsString());
+        assertEquals(1.1, input.get("rate").getAsDouble(), 0.0);
         assertEquals("用中文轻声安慰主人，语速稍慢",
                 input.get("instruction").getAsString());
         assertEquals("voice-1", input.get("voice").getAsString());
@@ -206,15 +207,16 @@ public class QwenVoiceExpressionTest {
     }
 
     @Test
-    public void plusVoiceUsesPlusModelAndKeepsQwenTextAndInstruction() throws Exception {
-        String text = "主人，[whispers]晚安。[未知物品]还在桌上。";
+    public void plusVoiceSendsRateAndKeepsSupportedTagsAndInstruction() throws Exception {
+        String text = "[ Whisper ]主人，[ASMR]晚安。[giggles][未知物品]还在桌上。";
         client().synthesize(text, PLUS_ID, "用中文轻声安慰主人，语速稍慢")
                 .get(5, TimeUnit.SECONDS);
 
         JsonObject body = lastBody();
         assertEquals(VoiceIds.PLUS_MODEL, body.get("model").getAsString());
         JsonObject input = body.getAsJsonObject("input");
-        assertEquals(text, input.get("text").getAsString());
+        assertEquals("主人，晚安。[giggles][未知物品]还在桌上。", input.get("text").getAsString());
+        assertEquals(1.1, input.get("rate").getAsDouble(), 0.0);
         assertEquals(PLUS_ID, input.get("voice").getAsString());
         assertEquals("用中文轻声安慰主人，语速稍慢",
                 input.get("instruction").getAsString());
@@ -231,6 +233,7 @@ public class QwenVoiceExpressionTest {
         JsonObject input = body.getAsJsonObject("input");
         assertEquals("主人，晚安。[未知物品]还在桌上。", input.get("text").getAsString());
         assertEquals(COSY_ID, input.get("voice").getAsString());
+        assertEquals(1.1, input.get("rate").getAsDouble(), 0.0);
         assertEquals("用中文轻声安慰主人，语速稍慢",
                 input.get("instruction").getAsString());
     }

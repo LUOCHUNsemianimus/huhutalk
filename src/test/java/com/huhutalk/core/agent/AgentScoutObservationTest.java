@@ -280,4 +280,31 @@ public class AgentScoutObservationTest {
         assertTrue("紧凑字段保持稳定有界",
                 compact.length() < 2048);
     }
+    @Test
+    public void normalAndCompactMemoryShareConfirmedCoordinates() {
+        var furnace = new AgentResourceMemory.Resource("station", "minecraft:furnace",
+                new BlockPos(70, 64, 70), new BlockPos(69, 64, 70), 1);
+        var memory = AgentResourceMemory.State.empty("goal", "overworld").observeResources(List.of(furnace), 1);
+        for (int i = 0; i < 12; i++) memory = memory.observeResources(List.of(
+                new AgentResourceMemory.Resource("stone", "minecraft:stone", new BlockPos(i, 64, 0),
+                        new BlockPos(i, 64, 1), i)), i + 2);
+        var scout = new AgentScoutObservation.Scan(0, 0, AgentScoutObservation.ResourceTarget.STONE,
+                List.of(), List.of());
+        var scan = new AgentOreObservation.ResourceScan(0, 0, 0, false, false, false, List.of(), List.of());
+        var place = new AgentCraftAction.PlaceScan(List.of(), 0, false);
+        String compact = "{" + AgentGoalObservation.compactCoordinates(scout, scan, place,
+                AgentFirstIngotPrerequisites.TableMemory.NONE, null, memory) + "}";
+        StringBuilder normal = new StringBuilder("{");
+        AgentGoalObservation.appendResourceMemory(normal, memory, "stone");
+        var normalJson = com.google.gson.JsonParser.parseString("{" + normal.substring(2) + "}").getAsJsonObject();
+        var compactJson = com.google.gson.JsonParser.parseString(compact).getAsJsonObject();
+        var normalFurnace = normalJson.getAsJsonObject("resource_memory").getAsJsonArray("resources").get(0);
+        var compactFurnace = compactJson.getAsJsonObject("resource_memory").getAsJsonArray("resources").get(0);
+        assertEquals(normalFurnace, compactFurnace);
+        var entry = compactFurnace.getAsJsonObject();
+        assertEquals("minecraft:furnace", entry.get("id").getAsString());
+        assertEquals(70, entry.getAsJsonObject("position").get("x").getAsInt());
+        assertEquals(69, entry.getAsJsonObject("stand").get("x").getAsInt());
+        assertEquals(2, compactJson.getAsJsonObject("resource_memory").getAsJsonArray("resources").size());
+    }
 }

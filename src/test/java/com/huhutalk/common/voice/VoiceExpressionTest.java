@@ -18,7 +18,9 @@ public class VoiceExpressionTest {
 
     @Test
     public void officialTagsAreExactAndComplete() {
-        assertEquals(23, VoiceExpression.CONTROL_TAGS.size());
+        assertEquals(21, VoiceExpression.CONTROL_TAGS.size());
+        assertFalse(VoiceExpression.TOOL_TAG_GUIDE.contains("[whispers]"));
+        assertFalse(VoiceExpression.TOOL_TAG_GUIDE.contains("[asmr]"));
         assertEquals(7, VoiceExpression.NONVERBAL_TAGS.size());
 
         assertTrue(VoiceExpression.CONTROL_TAGS.contains("[deep and loud shouting]"));

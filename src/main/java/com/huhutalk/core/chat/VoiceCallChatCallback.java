@@ -24,6 +24,8 @@ import org.slf4j.LoggerFactory;
 
 import java.net.http.HttpRequest;
 import java.util.List;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -51,6 +53,7 @@ public class VoiceCallChatCallback extends HuhuTalkChatCallback {
             - 不要输出舞台说明、括号旁白或大段书面排版。
             """.trim() + "\n" + VoiceExpression.TOOL_TAG_GUIDE;
 
+    private final Map<String, String> cameraToolResults = new HashMap<>();
     private final VoiceCallService.CallToken token;
     private final String replyArchiveMessageId;
     private final AtomicBoolean finished = new AtomicBoolean(false);
@@ -65,6 +68,23 @@ public class VoiceCallChatCallback extends HuhuTalkChatCallback {
         super(chatManager, messages, sender, stableId, true, archiveTurn, true);
         this.token = token;
         this.replyArchiveMessageId = UUID.randomUUID().toString();
+    }
+
+    public synchronized String adjustVideoCamera(String toolCallId, int pitch, int yaw, int roll, boolean reset) {
+        MinecraftServer server = currentServer();
+        if (server != null && !server.isSameThread()) throw new IllegalStateException("Camera tool must run on the server thread");
+        if (cameraToolResults.containsKey(toolCallId)) return cameraToolResults.get(toolCallId);
+        String response;
+        if (server == null) {
+            response = "Video camera is unavailable; nothing was adjusted.";
+        } else {
+            var angles = VoiceCallService.adjustVideoCamera(token, getSender(), pitch, yaw, roll, reset);
+            response = angles == null ? "Video camera is unavailable; nothing was adjusted."
+                    : "Actual offsets from default in degrees (after limits): pitch=" + angles.pitch()
+                    + ", yaw=" + angles.yaw() + ", roll=" + angles.roll() + ".";
+        }
+        cameraToolResults.put(toolCallId, response);
+        return response;
     }
 
     /** 通话本轮专用的 SYSTEM 说明。 */

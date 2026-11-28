@@ -2,10 +2,9 @@ package com.huhutalk.event;
 
 import com.huhutalk.client.render.PhoneScreenTarget;
 import com.huhutalk.client.render.ProPhoneHandRenderer;
-import com.huhutalk.client.render.VideoCallView;
 import com.huhutalk.client.render.SelfieCameraTarget;
-import com.huhutalk.client.render.VideoCallMetrics;
-import com.huhutalk.client.MaidSelfieClient;
+import com.huhutalk.integration.maid.client.MaidSelfieClientHooks;
+import com.huhutalk.integration.maid.client.MaidVideoFrameHooks;
 import com.huhutalk.client.settings.HuhuTalkClientSettings;
 import com.huhutalk.client.vision.VisionSiteCache;
 import com.huhutalk.client.voice.VoiceCallHud;
@@ -224,7 +223,7 @@ public class ClientModEvents {
             return;
         }
         // 视频基线：在离屏重入守卫之后，每个真实主渲染帧最多一次；默认关闭时立即返回。
-        VideoCallMetrics.onMainFrame(Minecraft.getInstance());
+        MaidVideoFrameHooks.onMainFrame(Minecraft.getInstance());
         // 上一帧若没等到 AFTER_LEVEL（切页/不持机/F3/第三人称/无 world pass），
         // 这里先作废暂存的离屏屏幕，避免旧帧四边形被补画到本帧。
         PhoneScreenTarget.beginFrame();
@@ -250,8 +249,8 @@ public class ClientModEvents {
 
         // 女仆自拍：独立的一次性请求，不要求打开前摄或举着手机；玩家前摄活跃时由客户端明确失败。
         // 只在请求登记后的某帧执行一次离屏拍摄，空闲无额外渲染。
-        MaidSelfieClient.onRenderFramePre(event.getPartialTick());
-        VideoCallView.update(event.getPartialTick());
+        MaidSelfieClientHooks.onRenderFramePre(event.getPartialTick());
+        MaidVideoFrameHooks.updateView(event.getPartialTick());
 
         if (ProPhoneHandRenderer.isActive()) {
             PhoneScreenTarget.update(event.getPartialTick().getGameTimeDeltaTicks());

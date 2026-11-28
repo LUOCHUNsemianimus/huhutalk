@@ -122,7 +122,18 @@ final class AgentResourceAction {
             return Outcome.fail("target_not_gatherable", goal.id());
         }
 
+        if (kind != Kind.LOG && !original.is(BlockTags.MINEABLE_WITH_PICKAXE))
+            return Outcome.fail("wrong_tool", goal.id());
         ItemStack tool = maid.getMainHandItem();
+        if (kind != Kind.LOG && !AgentPickaxeReserve.ready(tool, 1, original)) {
+            int slot = AgentPickaxeReserve.find(maid.getAvailableBackpackInv(), 1, original);
+            if (slot < 0) return Outcome.fail(AgentPickaxeReserve.hasSuitable(tool, maid.getAvailableBackpackInv(), original)
+                    ? "tool_durability_low" : kind == Kind.IRON_ORE
+                    ? "requires_stone_or_better_pickaxe" : "requires_pickaxe", goal.id());
+            Outcome equipped = equipSlot(maid, goal, slot);
+            if (!equipped.ok()) return equipped;
+            tool = maid.getMainHandItem();
+        }
         if (!toolAllowed(kind, tool, original)) {
             return Outcome.fail("wrong_tool", goal.id());
         }
@@ -393,9 +404,29 @@ final class AgentResourceAction {
             return Outcome.fail("backpack_unavailable", goal.id());
         }
         int sourceSlot = findItemSlot(handler, wanted);
+        if (sourceSlot >= 0 && handler.getStackInSlot(sourceSlot).is(ItemTags.PICKAXES)) {
+            int best = -1;
+            int bestRemaining = -1;
+            for (int slot = 0; slot < handler.getSlots(); slot++) {
+                ItemStack candidate = handler.extractItem(slot, 1, true);
+                if (!candidate.isEmpty() && wanted.equals(BuiltInRegistries.ITEM.getKey(candidate.getItem()))
+                        && AgentPickaxeReserve.remaining(candidate) > bestRemaining) {
+                    best = slot;
+                    bestRemaining = AgentPickaxeReserve.remaining(candidate);
+                }
+            }
+            sourceSlot = best;
+        }
         if (sourceSlot < 0) {
             return Outcome.fail("item_not_in_backpack", goal.id());
         }
+        return equipSlot(maid, goal, sourceSlot);
+    }
+
+    static Outcome equipSlot(EntityMaid maid, AgentGoal goal, int sourceSlot) {
+        var handler = maid.getAvailableBackpackInv();
+        if (handler == null) return Outcome.fail("backpack_unavailable", goal.id());
+        if (sourceSlot < 0 || sourceSlot >= handler.getSlots()) return Outcome.fail("item_not_in_backpack", goal.id());
         ItemStack simulated = handler.extractItem(sourceSlot, 1, true);
         if (simulated.isEmpty()) {
             return Outcome.fail("item_not_in_backpack", goal.id());

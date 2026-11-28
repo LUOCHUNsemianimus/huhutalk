@@ -228,11 +228,19 @@ final class AgentScoutObservation {
             approachStands.add(approach.stand());
         }
         List<BlockPos> candidates = selectExplorationCandidates(footholds, approachStands,
-                MAX_CANDIDATES);
+                BEARING_VECTORS.length);
         if (candidates.isEmpty() && approaches.isEmpty()) {
             candidates = localCandidates(origin, recentArrivals, exploredPlaces,
                     (from, to) -> localStep(level, from, to, eye));
         }
+        List<BlockPos> visits = exploredPlaces != null && !exploredPlaces.isEmpty() ? exploredPlaces : recentArrivals;
+        if (visits != null && !visits.isEmpty()) {
+            AgentSearchProgress progress = new AgentSearchProgress(visits.getFirst(), 16);
+            for (BlockPos visited : visits) progress.observe(visited);
+            progress.observe(origin);
+            candidates = progress.rank(candidates, pos -> true);
+        }
+        candidates = candidates.subList(0, Math.min(MAX_CANDIDATES, candidates.size()));
         List<BlockPos> caves = target == ResourceTarget.STONE || target == ResourceTarget.IRON
                 ? AgentCaveObservation.scan(level, origin, eye, stair) : List.of();
         return new Scan(sampled, unloaded, target, approaches, candidates, footholds, caves);
@@ -263,15 +271,29 @@ final class AgentScoutObservation {
             stands = new ArrayList<>(selectExplorationCandidates(usable, excluded, usable.size()));
         }
         stands.removeIf(pos -> memory != null && memory.isFailed(pos, maid));
-        long start = horizontalDistanceSquared(maid, home.position());
-        stands.sort(Comparator
-                .comparing((BlockPos pos) -> !AgentProspectGuard.surfaceCheck(home, dimension, pos).allowed())
-                .thenComparing(pos -> horizontalDistanceSquared(pos, home.position()) < start + 4L));
+        stands = preferAwayFromOrder(stands, maid, home, dimension);
         return new Scan(scan.columnsSampled(), scan.unloadedColumns(), scan.target(), scan.approaches(),
                 stands.subList(0, Math.min(stands.size(), MAX_CANDIDATES)), scan.footholds(), scan.caveStands());
     }
 
-    private static long horizontalDistanceSquared(BlockPos left, BlockPos right) {
+    static List<BlockPos> preferAwayFromOrder(List<BlockPos> candidates, BlockPos maid, AgentGoal.Origin home,
+                                             net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> dimension) {
+        if (home == null || home.position() == null || !dimension.equals(home.dimension())) return candidates;
+        List<BlockPos> stands = new ArrayList<>(candidates);
+        long start = horizontalDistanceSquared(maid, home.position());
+        stands.sort(Comparator
+                .comparing((BlockPos pos) -> !AgentProspectGuard.surfaceCheck(home, dimension, pos).allowed())
+                .thenComparing(pos -> horizontalDistanceSquared(pos, home.position()) < start + 4L));
+        return stands;
+    }
+
+    static List<BlockPos> explorationStands(Scan scan) {
+        var stands = new java.util.LinkedHashSet<>(scan.candidates());
+        for (Foothold foothold : scan.footholds()) stands.add(foothold.position());
+        return List.copyOf(stands);
+    }
+
+    static long horizontalDistanceSquared(BlockPos left, BlockPos right) {
         long dx = (long) left.getX() - right.getX();
         long dz = (long) left.getZ() - right.getZ();
         return dx * dx + dz * dz;
@@ -486,7 +508,7 @@ final class AgentScoutObservation {
         return null;
     }
 
-    private static boolean matchesTarget(BlockState state, ResourceTarget target) {
+    static boolean matchesTarget(BlockState state, ResourceTarget target) {
         return switch (target) {
             case LOG -> state.is(BlockTags.LOGS);
             case STONE -> AgentOreObservation.isVanillaStone(state);

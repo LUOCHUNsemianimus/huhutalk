@@ -19,6 +19,37 @@ import static org.junit.Assert.assertTrue;
  */
 public class AgentFirstIngotOptionsTest {
     @Test
+    public void blockedLogWithoutDifferentCandidateDoesNotInventRelay() {
+        BlockPos feet = new BlockPos(0, 64, 0);
+        var memory = AgentResourceMemory.State.empty("goal", "overworld");
+        var resource = new AgentResourceMemory.Resource("log", "minecraft:oak_log", feet.east(4), feet, 1);
+        assertEquals(null, AgentFirstIngotOptions.blockedLogRelay(feet, null, memory, List.of(resource), null));
+        var original = new AgentFirstIngotOptions.Result(true, "no_executable_action", List.of(), false);
+        assertEquals(original, AgentFirstIngotOptions.withBlockedLogRelay(original, null));
+    }
+    @Test
+    public void reusesOnlyCloserPreflightNavigationForBlockedLog() {
+        BlockPos feet = new BlockPos(0, 64, 0), target = feet.east(4).above();
+        var memory = AgentResourceMemory.State.empty("goal", "overworld");
+        var log = new AgentResourceMemory.Resource("log", "minecraft:oak_log", target, feet, 1);
+        var navigate = new AgentFirstIngotOptions.Option("navigate", "{\"action\":\"navigate\",\"x\":1,\"y\":64,\"z\":2}");
+        var direct = new AgentFirstIngotOptions.Option("gather", "{\"action\":\"gather\"}");
+        var preflight = new AgentFirstIngotOptions.Result(true, "", List.of(direct, navigate), false);
+        var relay = AgentFirstIngotOptions.preflightBlockedLogRelay(feet, memory, List.of(log), preflight);
+        assertNotNull(relay);
+        assertTrue(relay.json().contains("observe_blocked_log"));
+        assertTrue(relay.json().contains("4,65,0"));
+        var merged = AgentFirstIngotOptions.withBlockedLogRelay(preflight, relay);
+        assertEquals(List.of(direct, relay), merged.options());
+        assertEquals(null, AgentFirstIngotOptions.preflightBlockedLogRelay(feet, memory, List.of(log),
+                new AgentFirstIngotOptions.Result(true, "", List.of(), false)));
+        var away = new AgentFirstIngotOptions.Option("navigate", "{\"action\":\"navigate\",\"x\":-1,\"y\":64,\"z\":0}");
+        var same = new AgentFirstIngotOptions.Option("navigate", "{\"action\":\"navigate\",\"x\":0,\"y\":64,\"z\":0}");
+        assertEquals(null, AgentFirstIngotOptions.preflightBlockedLogRelay(feet, memory, List.of(log),
+                new AgentFirstIngotOptions.Result(true, "", List.of(away, same), false)));
+    }
+
+    @Test
     public void productionInputsExcludeProtectedResourcePositionsAcrossStands() {
         BlockPos entrance = new BlockPos(48, 68, 57);
         BlockPos frontier = new BlockPos(53, 66, 57);
@@ -707,4 +738,22 @@ public class AgentFirstIngotOptionsTest {
         assertEquals(Integer.valueOf(first.getY()), decision.y());
         assertEquals(Integer.valueOf(first.getZ()), decision.z());
     }
+    @Test
+    public void nearbyKnownFurnaceIsOfferedUnlessRouteFailed() {
+        var inventory = new AgentFirstIngotPrerequisites.Inventory(Map.of("minecraft:raw_iron", 1), Map.of(), 36, 36, false);
+        var facts = prerequisites(inventory, false, false, true, true, true, true, List.of());
+        BlockPos origin = new BlockPos(0, 64, 0);
+        BlockPos furnace = new BlockPos(2, 64, 0);
+        var memory = AgentResourceMemory.State.empty("goal-options", "minecraft:overworld").observeResources(List.of(
+                new AgentResourceMemory.Resource("station", "minecraft:furnace", furnace, origin, 1)), 1);
+        var offered = AgentFirstIngotOptions.derive(facts, noProspect(), null, null,
+                List.of("minecraft:coal"), List.of(), null, null, null, null, origin, memory, null);
+        assertTrue(offered.options().stream().anyMatch(option -> "smelt".equals(parse(option).interaction())));
+        var failed = memory.withFailure(furnace, origin, "path_unreachable", 2);
+        var excluded = AgentFirstIngotOptions.derive(facts, noProspect(), null, null,
+                List.of("minecraft:coal"), List.of(), null, null, null, null, origin, failed, null);
+        assertFalse(excluded.options().stream().anyMatch(option -> "smelt".equals(parse(option).interaction())));
+        assertEquals(1, failed.matching("station").size());
+    }
+
 }

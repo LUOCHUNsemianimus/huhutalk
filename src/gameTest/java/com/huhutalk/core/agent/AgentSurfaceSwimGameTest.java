@@ -39,6 +39,14 @@ public final class AgentSurfaceSwimGameTest {
     @GameTest(template = "workflow_empty", timeoutTicks = 500)
     public static void naturalTlmHandoffToDryTarget(GameTestHelper h) { new Trial(h, "handoff").setup(); }
 
+    @GameTest(template = "workflow_empty", timeoutTicks = 400)
+    public static void dryBridgeRemovedReplansThroughWater(GameTestHelper h) { new Trial(h, "dryToWet").setup(); }
+    @GameTest(template = "workflow_empty", timeoutTicks = 400)
+    public static void wetExternalPathYieldsAndResumes(GameTestHelper h) { new Trial(h, "wetControl").setup(); }
+
+    @GameTest(template = "workflow_empty", timeoutTicks = 420)
+    public static void surfaceCaveSearchCrossesStillWater(GameTestHelper h) { new Trial(h, "caveSearch").setup(); }
+
     private static final class Trial {
         final GameTestHelper h;
         final String kind;
@@ -63,21 +71,29 @@ public final class AgentSurfaceSwimGameTest {
         long blockedEventTick;
         net.minecraft.world.phys.Vec3 previousStoneStartPos;
         int stableStoneStartTicks;
+        net.minecraft.world.level.pathfinder.Path controlOriginal, externalPath;
+        Object controlNav, recomputedPath;
+        long controlWrites, externalWrites, recomputeTick, externalTick;
+        boolean externalObserved, externalReleased, resumed, firstRecomputeObserved;
+        int lastAttempts;
+
 
         Trial(GameTestHelper h, String kind) {
             this.h = h; this.kind = kind;
-            int index = switch (kind) { case "ordinary" -> 0; case "stone" -> 1; case "current" -> 2; case "blocked" -> 3; case "handoff" -> 5; case "firstIron" -> 6; default -> 4; };
-            origin = new BlockPos(810_008 + index * 64, 170 + index * 20, 810_008);
+            int index = switch (kind) { case "ordinary" -> 0; case "stone" -> 1; case "current" -> 2; case "blocked" -> 3; case "handoff" -> 5; case "firstIron" -> 6; case "dryToWet" -> 7; case "wetControl" -> 8; case "caveSearch" -> 9; default -> 4; };
+            origin = new BlockPos(810_008 + index * 64,
+                    index >= 7 ? 170 : 170 + index * 20, 810_008);
             target = origin.east(kind.equals("handoff") ? 11 : 8); stone = isStone() ? origin.east(8) : origin.east(8).above();
             basinStart = isStone() ? 1 : 2;
             basinEnd = isStone() ? 3 : kind.equals("handoff") ? 9 : 6;
             eastWall = 12;
         }
         void setup() {
+            AgentGameTestCleanup cleanup = new AgentGameTestCleanup(h, () -> owner, () -> maid, () -> callback, () -> goal);
             var level = h.getLevel();
             int cx = origin.getX() >> 4, cz = origin.getZ() >> 4;
             for (int x = cx - 1; x <= cx + (kind.equals("handoff") ? 2 : 1); x++) for (int z = cz - 1; z <= cz + 1; z++) {
-                level.setChunkForced(x, z, true);
+                cleanup.forceChunk(x, z);
                 level.getChunk(x, z);
             }
             for (int x = -3; x <= eastWall; x++) for (int z = -4; z <= 4; z++) {
@@ -94,6 +110,8 @@ public final class AgentSurfaceSwimGameTest {
                 if (!isCurrent() || z == (kind.equals("current") ? -3 : 3))
                     level.setBlockAndUpdate(origin.offset(x, -1, z), Blocks.WATER.defaultBlockState());
             }
+            if (kind.equals("dryToWet")) for (int x = basinStart; x <= basinEnd; x++) for (int z = -3; z <= 3; z++)
+                level.setBlockAndUpdate(origin.offset(x, -1, z), Blocks.DIRT.defaultBlockState());
             if (isStone()) level.setBlockAndUpdate(stone, Blocks.STONE.defaultBlockState());
             h.runAfterDelay(isCurrent() ? 50 : 5, this::spawn);
         }
@@ -112,23 +130,77 @@ public final class AgentSurfaceSwimGameTest {
             maid.getMaidBauble().setStackInSlot(0, new ItemStack(HuhuTalkItems.PHONE_SMART.get()));
             maid.getAvailableBackpackInv().insertItem(0, new ItemStack(Items.WOODEN_PICKAXE), false);
             h.assertTrue(level.addFreshEntity(maid) && !maid.isNoAi(), "Real AI maid required");
+            if (kind.equals("caveSearch")) awaitCaveGround(40);
+            else begin();
+        }
+
+        void awaitCaveGround(int remaining) {
+            if (maid.onGround() && maid.blockPosition().equals(origin)) {
+                begin();
+                return;
+            }
+            h.assertTrue(remaining > 0, "Need confirmed dry footing before registering the cave route");
+            h.runAfterDelay(1, () -> awaitCaveGround(remaining - 1));
+        }
+
+        void begin() {
             callback = new HuhuTalkChatCallback(maid.getAiChatManager(), List.of(), owner,
                     MaidStableIdHelper.getOrCreateStableId(maid));
-            callback.enableAgentGoal(kind.equals("firstIron") ? "帮我收集1个铁锭" : "帮我收集2个圆石");
+            callback.enableAgentGoal(switch (kind) {
+                case "firstIron" -> "帮我收集1个铁锭";
+                case "caveSearch" -> "寻找矿洞并撤离";
+                default -> "帮我收集2个圆石";
+            });
             var result = JsonParser.parseString(AgentGoalService.begin(callback)).getAsJsonObject();
             h.assertTrue(result.get("ok").getAsBoolean(), "Goal failed " + result);
             goal = result.get("goal_id").getAsString();
-            if (isStone()) {
-                // Fixture preparation: observe from a real dry viewpoint, then begin the trial at origin.
-                maid.setPos(origin.getX() + 6.5, origin.getY(), origin.getZ() + .5);
-                h.assertTrue(AgentGoalService.captureForPlanning(level.getServer(), maid.getUUID(), goal).isPresent(),
-                        "Could not capture stone from observation station");
-                System.out.println("[SurfaceSwim] preparation eye=" + maid.getEyePosition()
-                        + " visible=" + AgentOreObservation.isVisibleResource(level, maid.getEyePosition(), stone));
-                maid.setPos(origin.getX() + .5, origin.getY(), origin.getZ() + .5);
-                h.runAfterDelay(5, () -> awaitStoneStart(0));
-            }
+            if (kind.equals("caveSearch")) {
+                try {
+                    var release = HuhuTalkChatCallback.class.getDeclaredMethod("clearPhoneChatActivity");
+                    release.setAccessible(true);
+                    release.invoke(callback);
+                } catch (ReflectiveOperationException e) {
+                    throw new IllegalStateException(e);
+                }
+                h.runAfterDelay(1, () -> observeCaveCrossing(300));
+            } else if (isStone()) prepareStoneObservation(0);
+            else if (kind.equals("dryToWet") || kind.equals("wetControl"))
+                h.runAfterDelay(kind.equals("dryToWet") ? 25 : 5, () -> awaitStoneStart(0));
             else h.runAfterDelay(5, this::start);
+        }
+        void observeCaveCrossing(int remaining) {
+            var current = AgentGoalService.goalFor(h.getLevel().getServer(), maid.getUUID());
+            BlockPos feet = maid.blockPosition();
+            water |= maid.isInWater();
+            var route = current.caveRoute();
+            if (water && route != null && route.phase() == AgentCaveRoute.Phase.SEARCHING
+                    && route.route().getLast().equals(feet) && feet.getX() > origin.getX() + basinEnd
+                    && maid.onGround() && !maid.isInWater()) {
+                System.out.println("[SurfaceSwim] caveSearch crossed from " + origin + " to " + feet);
+                h.succeed();
+                return;
+            }
+            h.assertTrue(!current.status().terminal() && remaining > 0,
+                    "Surface cave search did not swim and settle on the far bank: " + feet + " " + current.statusReason());
+            h.runAfterDelay(1, () -> observeCaveCrossing(remaining - 1));
+        }
+        void prepareStoneObservation(int waited) {
+            var level = h.getLevel();
+            var live = level.getEntity(maid.getUUID());
+            if (live != maid) {
+                h.assertTrue(waited < 40, "Maid absent from entity lookup after bounded wait: uuid="
+                        + maid.getUUID() + " live=" + live + " ticks=" + waited);
+                h.runAfterDelay(1, () -> prepareStoneObservation(waited + 1));
+                return;
+            }
+            // Fixture preparation: observe from a real dry viewpoint, then begin the trial at origin.
+            maid.setPos(origin.getX() + 6.5, origin.getY(), origin.getZ() + .5);
+            h.assertTrue(AgentGoalService.captureForPlanning(level.getServer(), maid.getUUID(), goal).isPresent(),
+                    "Could not capture stone from observation station");
+            System.out.println("[SurfaceSwim] preparation eye=" + maid.getEyePosition()
+                    + " visible=" + AgentOreObservation.isVisibleResource(level, maid.getEyePosition(), stone));
+            maid.setPos(origin.getX() + .5, origin.getY(), origin.getZ() + .5);
+            h.runAfterDelay(5, () -> awaitStoneStart(0));
         }
         void awaitStoneStart(int waited) {
             var level = h.getLevel();
@@ -165,7 +237,11 @@ public final class AgentSurfaceSwimGameTest {
                     && maid.blockPosition().equals(origin) && level.getBlockState(origin.below()).is(Blocks.DIRT),
                     "Expected normal AI on dry starting bank: " + maid.position());
             for (int x = basinStart; x <= basinEnd; x++) {
-                h.assertTrue(level.getFluidState(origin.offset(x, -1, 0)).is(net.minecraft.tags.FluidTags.WATER),
+                if (kind.equals("dryToWet")) for (int z = -3; z <= 3; z++)
+                    h.assertTrue(level.getBlockState(origin.offset(x, -1, z)).is(Blocks.DIRT),
+                            "Dry corridor must span basin at x=" + x + " z=" + z);
+                h.assertTrue(kind.equals("dryToWet") ? level.getBlockState(origin.offset(x, -1, 0)).is(Blocks.DIRT)
+                        : level.getFluidState(origin.offset(x, -1, 0)).is(net.minecraft.tags.FluidTags.WATER),
                         "Missing water in main corridor at x=" + x);
                 h.assertTrue(level.getBlockState(origin.offset(x, 0, -4)).is(Blocks.DIRT)
                         && level.getBlockState(origin.offset(x, 0, 4)).is(Blocks.DIRT), "Missing basin side wall");
@@ -233,6 +309,13 @@ public final class AgentSurfaceSwimGameTest {
                         target.getX(), target.getY(), target.getZ());
                 h.assertTrue(accepted.ok(), "Navigation entry rejected " + accepted.reason() + " feet=" + maid.position() + " target=" + target);
                 action = accepted.actionId();
+                if (kind.equals("dryToWet")) {
+                    controlNav = maid.getNavigation(); controlOriginal = maid.getNavigation().getPath();
+                    h.assertTrue(controlOriginal != null && controlOriginal.canReach(), "Dry bridge path missing");
+                    var inspected = AgentSurfaceSwim.inspect(level, controlOriginal, target);
+                    h.assertTrue(!inspected.water() && inspected.failure() == null, "Original path must be dry: " + inspected);
+                    System.out.println("[SwimControl] dry original=" + identity(controlOriginal) + " nav=" + identity(controlNav) + " inspection=" + inspected);
+                }
             }
             System.out.println("[SurfaceSwim] " + kind + " goal=" + goal + " action=" + action + " start=" + maid.position() + " target=" + target + " stone=" + stone);
             h.runAfterDelay(1, () -> sample(kind.equals("handoff") ? 400 : 300));
@@ -269,6 +352,98 @@ public final class AgentSurfaceSwimGameTest {
             var observation = JsonParser.parseString(AgentGoalService.observe(callback)).getAsJsonObject();
             var nav = maid.getNavigation();
             var path = nav.getPath();
+            if (kind.equals("dryToWet") || kind.equals("wetControl")) {
+                var access = nav instanceof NativePathObservationAccess a ? a : null;
+                h.assertTrue(access != null && !maid.isUnderWater() && !maid.getSwimManager().isGoingToBreath()
+                        && maid.getAirSupply() > 100, "Unsafe body or missing path observation at " + maid.position());
+                var receipt = observation.getAsJsonObject("action");
+                if (receipt != null && !receipt.has("surface_replans") && receipt.has("native_recovery") && receipt.get("native_recovery").isJsonObject()) {
+                    int attempts = receipt.getAsJsonObject("native_recovery").get("attempts").getAsInt();
+                    h.assertTrue(attempts >= lastAttempts && attempts <= 2, "Recovery attempts reset or exceeded: " + receipt);
+                    lastAttempts = attempts;
+                }
+                if (receipt != null && receipt.has("surface_replans")) {
+                    int attempts = receipt.get("surface_replans").getAsInt();
+                    h.assertTrue(attempts >= lastAttempts && attempts <= 2, "Surface attempts reset or exceeded: " + receipt);
+                    lastAttempts = attempts;
+                    if (kind.equals("dryToWet") && changed && recomputeTick != 0
+                            && AgentGoalService.hasRunningNavigation(level.getServer(), maid.getUUID(), goal)
+                            && receipt.has("action_id") && action.equals(receipt.get("action_id").getAsString())
+                            && receipt.has("goal_id") && goal.equals(receipt.get("goal_id").getAsString())
+                            && receipt.has("native_path_change") && receipt.get("native_path_change").isJsonObject()) {
+                        var firstChange = receipt.getAsJsonObject("native_path_change");
+                        if (firstChange.has("source") && "recompute".equals(firstChange.get("source").getAsString())
+                                && firstChange.has("tick") && firstChange.get("tick").getAsLong() == recomputeTick
+                                && attempts >= 1) firstRecomputeObserved = true;
+                    }
+                }
+                if (kind.equals("dryToWet") && !changed && maid.getX() > origin.getX() + .55) {
+                    h.assertTrue(maid.onGround() && !inWater && maid.blockPosition().getX() < origin.getX() + basinStart
+                            && nav == controlNav && path == controlOriginal && !nav.isDone(), "Dry original must have started on safe bank");
+                    controlWrites = access.huhutalk$pathWriteCount();
+                    int waterUpdates = 0, waterBlocks = 0;
+                    for (int x = basinStart; x <= basinEnd; x++) for (int z = -3; z <= 3; z++) {
+                        long beforeWrites = access.huhutalk$pathWriteCount();
+                        if (level.setBlockAndUpdate(origin.offset(x, -1, z), Blocks.WATER.defaultBlockState())) waterUpdates++;
+                        if (level.getFluidState(origin.offset(x, -1, z)).is(net.minecraft.tags.FluidTags.WATER)) waterBlocks++;
+                        var event = access.huhutalk$currentPathObservation();
+                        long afterWrites = access.huhutalk$pathWriteCount();
+                        if (afterWrites != beforeWrites)
+                            System.out.println("[SwimControl] terrain update x=" + x + " z=" + z
+                                    + " writes=" + beforeWrites + "->" + afterWrites + " event=" + event);
+                        if (recomputeTick == 0 && event != null && event.source() == NativePathObservation.Source.RECOMPUTE && event.oldPath() == controlOriginal) {
+                            recomputedPath = event.newPath(); recomputeTick = event.tick();
+                        }
+                    }
+                    changed = true;
+                    System.out.println("[SwimControl] bridge updates=" + waterUpdates + " waterBlocks=" + waterBlocks
+                            + " gameTime=" + level.getGameTime() + " nav=" + identity(nav)
+                            + " original=" + identity(controlOriginal) + " current=" + identity(nav.getPath())
+                            + " writes=" + controlWrites + "->" + access.huhutalk$pathWriteCount()
+                            + " event=" + access.huhutalk$currentPathObservation());
+                    h.assertTrue(waterUpdates == (basinEnd - basinStart + 1) * 7 && waterBlocks == (basinEnd - basinStart + 1) * 7,
+                            "Bridge replacement did not install water throughout the basin");
+                    if (recomputeTick == 0) {
+                        System.out.println("[SwimControl] test driver requests native recompute gameTime=" + level.getGameTime()
+                                + " nav=" + identity(nav) + " current=" + identity(nav.getPath()));
+                        nav.recomputePath();
+                        var event = access.huhutalk$currentPathObservation();
+                        if (event != null && event.source() == NativePathObservation.Source.RECOMPUTE && event.oldPath() == controlOriginal) {
+                            recomputedPath = event.newPath(); recomputeTick = event.tick();
+                        }
+                    }
+                    var currentEvent = access.huhutalk$currentPathObservation();
+                    System.out.println("[SwimControl] recompute gameTime=" + level.getGameTime() + " event=" + currentEvent
+                            + " nav=" + identity(nav) + " original=" + identity(controlOriginal)
+                            + " replacement=" + identity(recomputedPath) + " current=" + identity(nav.getPath())
+                            + " writes=" + controlWrites + "->" + access.huhutalk$pathWriteCount());
+                    h.assertTrue(recomputeTick != 0 && currentEvent != null
+                                    && currentEvent.source() == NativePathObservation.Source.RECOMPUTE
+                                    && currentEvent.oldPath() == controlOriginal && currentEvent.newPath() == recomputedPath
+                                    && nav == controlNav && nav.getPath() == recomputedPath && recomputedPath != controlOriginal
+                                    && AgentScoutObservation.isUsableStand(level, maid.blockPosition()),
+                            "Bridge removal did not produce current native recompute on safe bank");
+                }
+                if (kind.equals("wetControl") && inWater && externalPath == null) {
+                    controlNav = nav; controlOriginal = path; controlWrites = access.huhutalk$pathWriteCount();
+                    h.assertTrue(path != null && !nav.isDone(), "Wet original path missing");
+                    h.assertTrue(nav.moveTo(origin.getX() + 3.5, origin.getY(), origin.getZ() + 2.5, 1.0), "External path rejected");
+                    externalPath = nav.getPath(); externalWrites = access.huhutalk$pathWriteCount(); externalTick = level.getGameTime();
+                    h.assertTrue(externalPath != null && externalPath != controlOriginal && externalWrites > controlWrites,
+                            "External native path write missing");
+                    System.out.println("[SwimControl] external tick=" + externalTick + " original=" + identity(controlOriginal)
+                            + " external=" + identity(externalPath) + " writes=" + controlWrites + "->" + externalWrites);
+                } else if (kind.equals("wetControl") && externalPath != null && !externalReleased) {
+                    h.assertTrue(nav == controlNav && path == externalPath && access.huhutalk$pathWriteCount() == externalWrites
+                            && level.getGameTime() > externalTick, "External control was replaced or agent wrote during yield");
+                    externalObserved = true;
+                    System.out.println("[SwimControl] release tick=" + level.getGameTime() + " path=" + identity(path) + " writes=" + externalWrites);
+                    nav.stop(); externalReleased = true;
+                } else if (kind.equals("wetControl") && externalReleased && path != null && path != externalPath && !nav.isDone()) {
+                    resumed = true;
+                    System.out.println("[SwimControl] resumed tick=" + level.getGameTime() + " path=" + identity(path) + " writes=" + access.huhutalk$pathWriteCount());
+                }
+            }
             if (kind.equals("handoff")) {
                 var access = nav instanceof NativePathObservationAccess a ? a : null;
                 long writes = access == null ? -1 : access.huhutalk$pathWriteCount();
@@ -396,6 +571,18 @@ public final class AgentSurfaceSwimGameTest {
                     h.assertTrue(water && dryFar && maid.blockPosition().equals(target) && maid.onGround() && !inWater
                             && "arrived".equals(a.get("status").getAsString()) && "arrived".equals(a.get("reason").getAsString()),
                             "Expected exact dry arrival " + a + " feet=" + maid.position());
+                    if (kind.equals("dryToWet")) {
+                        var change = a.getAsJsonObject("native_path_change");
+                        var recovery = a.getAsJsonObject("native_recovery");
+                        h.assertTrue(changed && recomputeTick != 0 && firstRecomputeObserved && change != null && "recompute".equals(change.get("source").getAsString())
+                                && change.get("tick").getAsLong() >= recomputeTick && recovery != null
+                                && recovery.get("attempts").getAsInt() >= 1 && replans >= recovery.get("attempts").getAsInt()
+                                && replans <= 2 && "installed".equals(recovery.get("result").getAsString()), "Dry to wet recovery missing " + a);
+                    }
+                    if (kind.equals("wetControl")) h.assertTrue(externalObserved && externalReleased && resumed, "Wet control handoff incomplete " + a);
+                    if (kind.equals("dryToWet") || kind.equals("wetControl"))
+                        h.assertTrue(a.get("timeout_ticks").getAsInt() == 200 && a.get("elapsed_ticks").getAsInt() <= 200
+                                && AgentScoutObservation.isUsableStand(level, maid.blockPosition()), "Original deadline or safe arrival failed " + a);
                     if (kind.equals("handoff")) h.assertTrue(handoffObserved, "No bound natural TLM switch observed");
                     if (isCurrent()) h.assertTrue(flow && drift && replans >= 1 && replans <= 2
                             && a.get("surface_replan_from").isJsonObject() && samples.contains(pos(a.getAsJsonObject("surface_replan_from"))),

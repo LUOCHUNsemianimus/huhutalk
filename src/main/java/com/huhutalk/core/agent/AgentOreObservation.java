@@ -14,6 +14,7 @@ import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.function.Predicate;
 
 /**
  * 只读、有界的首铁资源发现扫描。只读取女仆附近已经加载的区块，不触发区块加载、
@@ -62,7 +63,12 @@ final class AgentOreObservation {
 
     record ResourceScan(int positionsInspected, int chunksRead, int unloadedPositions,
                         boolean scanTruncated, boolean ironTruncated, boolean resourcesTruncated,
-                        List<Sample> ores, List<ResourceSample> resources) {
+                        List<Sample> ores, List<ResourceSample> resources, List<BlockPos> visibleBeds) {
+
+        ResourceScan(int positionsInspected, int chunksRead, int unloadedPositions, boolean scanTruncated,
+                     boolean ironTruncated, boolean resourcesTruncated, List<Sample> ores, List<ResourceSample> resources) {
+            this(positionsInspected, chunksRead, unloadedPositions, scanTruncated, ironTruncated, resourcesTruncated, ores, resources, List.of());
+        }
 
         Scan ironScan() {
             return new Scan(positionsInspected, chunksRead, unloadedPositions, scanTruncated,
@@ -88,10 +94,15 @@ final class AgentOreObservation {
      * 候选方块仍必须满足与眼睛之间的保守空气通道。
      */
     static ResourceScan scanResources(ServerLevel level, BlockPos origin, Vec3 eye) {
+        return scanResources(level, origin, eye, pos -> true);
+    }
+
+    static ResourceScan scanResources(ServerLevel level, BlockPos origin, Vec3 eye, Predicate<BlockPos> direction) {
         // 先把本体积内所有可见候选收齐，再按与眼睛的距离为每类保留最近样本。这样
         // 扫描顺序不会让先遇到的远处样本占满配额、把更近的可用样本挤掉。
         List<Sample> allOres = new ArrayList<>();
         List<ResourceSample> allResources = new ArrayList<>();
+        List<BlockPos> visibleBeds = new ArrayList<>();
         Set<Long> chunks = new HashSet<>();
         int positions = 0;
         int unloaded = 0;
@@ -122,7 +133,12 @@ final class AgentOreObservation {
                     positions++;
                     chunks.add(chunk.getPos().toLong());
                     BlockState state = chunk.getBlockState(pos);
+                    if (!direction.test(pos)) continue;
 
+                    if (state.getBlock() instanceof net.minecraft.world.level.block.BedBlock
+                            && isVisibleResource(level, eye, pos)) {
+                        visibleBeds.add(pos.immutable());
+                    }
                     if (state.is(BlockTags.IRON_ORES)) {
                         if (!isVisibleResource(level, eye, pos)) {
                             continue;
@@ -163,7 +179,7 @@ final class AgentOreObservation {
         resourcesTruncated |= appendNearest(resources, allResources, "station", MAX_STATIONS, eye);
 
         return new ResourceScan(positions, chunks.size(), unloaded, scanTruncated, ironTruncated,
-                resourcesTruncated, ores, List.copyOf(resources));
+                resourcesTruncated, ores, List.copyOf(resources), List.copyOf(visibleBeds));
     }
 
     private static Comparator<Sample> nearestSample(Vec3 eye) {
@@ -220,11 +236,27 @@ final class AgentOreObservation {
         return visibility(level, eye, target, Vec3.atCenterOf(target)) == Visibility.VISIBLE;
     }
 
+    static boolean isVisibleDistantResource(ServerLevel level, Vec3 eye, BlockPos target) {
+        int steps = BlockPos.containing(eye).distManhattan(target);
+        Vec3 center = Vec3.atCenterOf(target);
+        if (visibility(level, eye, target, center, steps, true) == Visibility.VISIBLE) return true;
+        for (net.minecraft.core.Direction face : net.minecraft.core.Direction.values()) {
+            Vec3 point = center.add(face.getStepX() * .35D, face.getStepY() * .35D, face.getStepZ() * .35D);
+            if (visibility(level, eye, target, point, steps, true) == Visibility.VISIBLE) return true;
+        }
+        return false;
+    }
+
     /**
      * 从眼睛到目标方块中心的保守空气通道。只读取区块自身保存的状态，不调用可能访问
      * 相邻位置的碰撞/形状方法。目标格与起始格不要求为空气，中间格必须全部为空气。
      */
     private static Visibility visibility(ServerLevel level, Vec3 eye, BlockPos target, Vec3 point) {
+        return visibility(level, eye, target, point, MAX_LOS_STEPS, false);
+    }
+
+    private static Visibility visibility(ServerLevel level, Vec3 eye, BlockPos target, Vec3 point,
+                                         int maxSteps, boolean contextualSight) {
         int x = floor(eye.x);
         int y = floor(eye.y);
         int z = floor(eye.z);
@@ -251,7 +283,7 @@ final class AgentOreObservation {
         double tMaxZ = stepZ == 0 ? Double.POSITIVE_INFINITY
                 : (stepZ > 0 ? (z + 1 - eye.z) / dz : (z - eye.z) / dz);
 
-        for (int step = 0; step < MAX_LOS_STEPS; step++) {
+        for (int step = 0; step < maxSteps; step++) {
             double t = Math.min(tMaxX, Math.min(tMaxY, tMaxZ));
             if (t == Double.POSITIVE_INFINITY || t > 1.0D) {
                 return Visibility.UNKNOWN;
@@ -276,7 +308,8 @@ final class AgentOreObservation {
             if (chunk == null) {
                 return Visibility.UNKNOWN;
             }
-            if (!chunk.getBlockState(new BlockPos(x, y, z)).isAir()) {
+            BlockState state = chunk.getBlockState(new BlockPos(x, y, z));
+            if (contextualSight ? state.canOcclude() : !state.isAir()) {
                 return Visibility.OCCLUDED;
             }
         }

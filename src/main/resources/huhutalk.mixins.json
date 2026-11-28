@@ -5,30 +5,17 @@
   "compatibilityLevel": "JAVA_17",
   "refmap": "huhutalk.refmap.json",
   "mixins": [
-    "EntityMaidMixin",
-    "ChatBubbleManagerMixin",
-    "MaidFollowOwnerTaskMixin",
-    "MaidNavigationManagerMixin",
     "PathNavigationMixin"
   ],
   "client": [
     "MouseHandlerMixin",
-    "GeckoMaidEntityMixin",
-    "GeckoModelLoaderMixin",
-    "GeckoLayerMaidHeldMixin",
     "MinecraftSelfieAccessor",
     "GameRendererSelfieMixin",
     "LevelRendererSelfieAccessor",
     "CameraSelfieMixin",
     "HumanoidModelSelfieMixin",
     "ItemInHandLayerSelfieMixin",
-    "ItemInHandRendererAccessor",
-    "MicrophoneManagerMixin",
-    "MaidMouthBedrockRendererMixin",
-    "MaidMouthBedrockModelMixin",
-    "MaidVideoHeldItemMixin",
-    "MaidMouthGeckoRendererMixin",
-    "EntityMaidVideoRendererAccessor"
+    "ItemInHandRendererAccessor"
   ],
   "injectors": {
     "defaultRequire": 1

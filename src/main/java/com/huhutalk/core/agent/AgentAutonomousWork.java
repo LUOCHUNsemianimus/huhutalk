@@ -6,6 +6,7 @@ import com.github.tartaricacid.touhoulittlemaid.entity.task.TaskManager;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.entity.ai.memory.MemoryModuleType;
 
 /** Persistent data is only a restoration token, never authority to start a goal. */
 public final class AgentAutonomousWork {
@@ -16,7 +17,10 @@ public final class AgentAutonomousWork {
         reconcile(maid);
         CompoundTag data = new CompoundTag();
         data.putString("goal", goal.id());
-        data.putString("previous", maid.getTask().getUid().toString());
+        CompoundTag persistent = maid.getPersistentData();
+        String previous = maid.getTask() == TaskAutonomousWork.INSTANCE && persistent.contains(KEY)
+                ? persistent.getCompound(KEY).getString("previous") : maid.getTask().getUid().toString();
+        data.putString("previous", previous);
         maid.getPersistentData().put(KEY, data);
         maid.setTask(TaskAutonomousWork.INSTANCE);
     }
@@ -24,6 +28,11 @@ public final class AgentAutonomousWork {
     public static void onMaidTick(MaidTickEvent event) {
         EntityMaid maid = event.getMaid();
         if (maid.level() instanceof ServerLevel) reconcile(maid);
+    }
+
+    static boolean hasActivePath(EntityMaid maid) {
+        return maid.getBrain().getMemory(MemoryModuleType.PATH).filter(path -> !path.isDone()).isPresent()
+                || maid.getNavigation().getPath() != null && !maid.getNavigation().isDone();
     }
 
     static void reconcile(EntityMaid maid) {
@@ -41,6 +50,9 @@ public final class AgentAutonomousWork {
         AgentGoal goal = AgentGoalService.goalFor(level.getServer(), maid.getUUID());
         if (goal != null && token.getString("goal").equals(goal.id()) && !goal.status().terminal()
                 && AgentGoalService.invalidReasonForTick(goal, maid, level.getServer(), level.getServer().overworld().getGameTime()) == null) return;
+        if (hasActivePath(maid)
+                || maid.getBrain().getMemory(MemoryModuleType.WALK_TARGET).isPresent()
+                && !AgentNavigation.isFollowingOwner(maid)) return;
         String previous = token.getString("previous");
         persistent.remove(KEY);
         ResourceLocation uid = ResourceLocation.tryParse(previous);

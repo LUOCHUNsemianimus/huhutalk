@@ -42,7 +42,8 @@ final class AgentFirstIngotPrerequisites {
     }
 
     static boolean caveControlsPlanning(boolean firstIron, AgentCaveRoute.Phase phase) {
-        return firstIron && phase != null && phase != AgentCaveRoute.Phase.REPLANNING;
+        return firstIron && phase != null && phase != AgentCaveRoute.Phase.REPLANNING
+                && phase != AgentCaveRoute.Phase.RETURN_UNVERIFIED;
     }
 
     static boolean needsLanding(boolean firstIron, boolean onGround, boolean inWater) {
@@ -93,7 +94,10 @@ final class AgentFirstIngotPrerequisites {
     }
 
     /** 工作站三态：背包物品、已观测放置方块、未知；未知不能当作零。 */
-    record Station(int inBackpack, int observedPlaced, boolean unknown) {
+    record Station(int inBackpack, int observedPlaced, boolean unknown, boolean known) {
+        Station(int inBackpack, int observedPlaced, boolean unknown) {
+            this(inBackpack, observedPlaced, unknown, false);
+        }
         String state() {
             if (inBackpack > 0) {
                 return "in_backpack";
@@ -326,6 +330,7 @@ final class AgentFirstIngotPrerequisites {
             appendTableMemory(json, tableMemory);
             json.append(",\"furnace\":");
             appendStation(json, furnace);
+            json.append(",\"known_furnace\":").append(furnace.known());
             json.append("},\"furnace_states\":{\"state\":\"").append(furnaceProbe.state())
                     .append("\",\"visible\":").append(furnaceProbe.visible())
                     .append(",\"visible_out_of_reach\":").append(furnaceProbe.outOfReach())
@@ -339,7 +344,7 @@ final class AgentFirstIngotPrerequisites {
                     .append(tableUsable || craftingTable.inBackpack() > 0 || craftingTable.observedPlaced() > 0 ? 1 : 0)
                     .append(",\"stone_or_better_pickaxe\":").append(hasIronPickaxe ? 1 : 0)
                     .append(",\"furnace\":")
-                    .append(furnaceUsable || furnace.inBackpack() > 0 || furnace.observedPlaced() > 0 ? 1 : 0)
+                    .append(furnaceUsable || furnace.inBackpack() > 0 || furnace.observedPlaced() > 0 || furnace.known() ? 1 : 0)
                     .append(",\"raw_iron\":").append(hasRawIron ? 1 : 0)
                     .append(",\"fuel_present\":").append(hasFuel)
                     .append(",\"target_each\":1}");
@@ -677,11 +682,28 @@ final class AgentFirstIngotPrerequisites {
         woodChain = withReachableLog(woodChain, reachableLog);
         List<Step> steps = deriveSteps(inventory, tableUsable, furnaceUsable, probe,
                 hasStoneCapablePickaxe, hasIronPickaxe, hasFuel, hasRawIron, recipes,
-                tableMemory, reachableLog);
+                tableMemory, reachableLog, false);
         return new Result(true, "", goal.id(), goal.requestText(), contract.isVerified(),
                 Math.max(0, remaining), inventory, table, furnace, probe, tableUsable,
                 furnaceUsable, hasStoneCapablePickaxe, hasIronPickaxe, hasFuel, hasRawIron,
                 steps, unknown, slotsTruncated || scanPartial, woodChain, tableMemory);
+    }
+
+    /** Apply the observation boundary's verified memory without collecting world data again. */
+    static Result withMemory(Result result, AgentResourceMemory.State memory) {
+        boolean known = memory != null && memory.matching("station").stream()
+                .anyMatch(resource -> "minecraft:furnace".equals(resource.id()));
+        Station furnace = result.furnace();
+        Station updated = new Station(furnace.inBackpack(), furnace.observedPlaced(), furnace.unknown(), known);
+        List<Step> steps = known ? result.steps().stream().filter(step ->
+                !("minecraft:furnace".equals(step.item())
+                        && ("craft".equals(step.action()) || "place".equals(step.action())))).toList()
+                : result.steps();
+        return new Result(result.applicable(), result.reason(), result.goalId(), result.requestText(),
+                result.contractVerified(), result.remaining(), result.inventory(), result.craftingTable(),
+                updated, result.furnaceProbe(), result.tableUsable(), result.furnaceUsable(),
+                result.hasStoneCapablePickaxe(), result.hasIronPickaxe(), result.hasFuel(), result.hasRawIron(),
+                steps, result.unknown(), result.truncated(), result.woodChain(), result.tableMemory());
     }
 
     /**
@@ -805,6 +827,15 @@ final class AgentFirstIngotPrerequisites {
                                   boolean hasStoneCapablePickaxe, boolean hasIronPickaxe,
                                   boolean hasFuel, boolean hasRawIron, List<Recipe> recipes,
                                   TableMemory tableMemory, boolean reachableLog) {
+        return deriveSteps(inventory, tableUsable, furnaceUsable, furnaceProbe, hasStoneCapablePickaxe,
+                hasIronPickaxe, hasFuel, hasRawIron, recipes, tableMemory, reachableLog, false);
+    }
+
+    static List<Step> deriveSteps(Inventory inventory, boolean tableUsable,
+                                  boolean furnaceUsable, FurnaceProbe furnaceProbe,
+                                  boolean hasStoneCapablePickaxe, boolean hasIronPickaxe,
+                                  boolean hasFuel, boolean hasRawIron, List<Recipe> recipes,
+                                  TableMemory tableMemory, boolean reachableLog, boolean knownFurnace) {
         Map<String, Recipe> byId = new LinkedHashMap<>();
         if (recipes != null) {
             for (Recipe recipe : recipes) {
@@ -884,9 +915,9 @@ final class AgentFirstIngotPrerequisites {
             }
         }
 
-        boolean furnaceObserved = probe.visible() > 0;
+        boolean furnaceObserved = probe.visible() > 0 || knownFurnace;
         if (!furnaceUsable) {
-            if (furnaceItems > 0) {
+            if (!furnaceObserved && furnaceItems > 0) {
                 steps.add(new Step("place", null, "minecraft:furnace", 1,
                         false, false, true, false, List.of(),
                         "a real furnace item is in the backpack; place it before smelting"));

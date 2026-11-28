@@ -22,6 +22,7 @@ sourceSets.main.resources {
 // 只用于编译/运行验收驱动；不进入 sourceSets.main.output，因此正式 jar 不含它。
 // 普通 client/server 与正式 jar 完全不引用该源集。
 def debugSmokeEnabled = providers.gradleProperty("debugSmoke").map { it.isBlank() || it.toBoolean() }.getOrElse(false)
+def noMaidSmokeEnabled = providers.gradleProperty("noMaidSmoke").map { it.isBlank() || it.toBoolean() }.getOrElse(false)
 def phoneMemorySmokeEnabled = providers.gradleProperty("phoneMemorySmoke").map { it.isBlank() || it.toBoolean() }.getOrElse(false)
 def voiceBubbleSmokeEnabled = providers.gradleProperty("voiceBubbleSmoke").map { it.isBlank() || it.toBoolean() }.getOrElse(false)
 def voiceConversationSmokeEnabled = providers.gradleProperty("voiceConversationSmoke").map { it.isBlank() || it.toBoolean() }.getOrElse(false)
@@ -29,6 +30,10 @@ def voiceSettingsSmokeEnabled = providers.gradleProperty("voiceSettingsSmoke").m
 def voiceExpressionSmokeEnabled = providers.gradleProperty("voiceExpressionSmoke").map { it.isBlank() || it.toBoolean() }.getOrElse(false)
 def debugSmokeRuntime = rootProject.file('../.workflow/projects/huhutalk/runtime')
 sourceSets {
+    noMaidSmoke {
+        compileClasspath += sourceSets.main.output
+        runtimeClasspath += sourceSets.main.output
+    }
     gameTest {
         compileClasspath += sourceSets.main.output + sourceSets.main.compileClasspath
         runtimeClasspath += sourceSets.main.output + sourceSets.main.runtimeClasspath + sourceSets.main.compileClasspath
@@ -106,6 +111,7 @@ neoForge {
     // 驱动源集要使用与 main 相同的 NeoForge/Minecraft 依赖才能编译。
     addModdingDependenciesTo(sourceSets.debugSmoke)
     addModdingDependenciesTo(sourceSets.gameTest)
+    addModdingDependenciesTo(sourceSets.noMaidSmoke)
 
     parchment {
         mappingsVersion = project.parchment_mappings_version
@@ -113,6 +119,17 @@ neoForge {
     }
 
     runs {
+        // Host supplies an isolated game directory, output directory and world/server connection.
+        if (noMaidSmokeEnabled) {
+            noMaidSmoke {
+                client()
+                gameDirectory = file(providers.gradleProperty('noMaidSmokeGameDir').getOrElse(
+                        debugSmokeRuntime.toPath().resolve('no-maid-client').toString()))
+                systemProperty 'huhutalk.noMaidSmoke', 'true'
+                systemProperty 'huhutalk.noMaidSmokeOutput', providers.gradleProperty('noMaidSmokeOutput').getOrElse(
+                        debugSmokeRuntime.toPath().resolve('no-maid-results').toString())
+            }
+        }
         client {
             client()
             systemProperty 'neoforge.enabledGameTestNamespaces', project.mod_id
@@ -266,6 +283,9 @@ neoForge {
     mods {
         "${mod_id}" {
             sourceSet(sourceSets.main)
+            if (noMaidSmokeEnabled) {
+                sourceSet(sourceSets.noMaidSmoke)
+            }
             if (gradle.startParameter.taskNames.any { it.tokenize(':').last() == 'runGameTestServer' }) {
                 sourceSet(sourceSets.gameTest)
             }
@@ -333,6 +353,7 @@ tasks.named('test') {
 // 固定 build 必须编译 debugSmoke 驱动，避免驱动腐化后到运行期才发现。
 tasks.named('check') {
     dependsOn tasks.named('debugSmokeClasses')
+    dependsOn tasks.named('noMaidSmokeClasses')
 }
 
 idea {

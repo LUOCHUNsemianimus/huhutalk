@@ -3,11 +3,14 @@ package com.huhutalk;
 import com.github.tartaricacid.touhoulittlemaid.ai.agent.context.GameContextRegister;
 import com.github.tartaricacid.touhoulittlemaid.ai.agent.tool.ToolRegister;
 import com.github.tartaricacid.touhoulittlemaid.api.ILittleMaid;
+import com.github.tartaricacid.touhoulittlemaid.api.bauble.IMaidBauble;
+import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
+import net.minecraft.world.item.ItemStack;
 import com.github.tartaricacid.touhoulittlemaid.api.LittleMaidExtension;
 import com.github.tartaricacid.touhoulittlemaid.client.renderer.entity.GeckoEntityMaidRenderer;
 import com.github.tartaricacid.touhoulittlemaid.entity.task.TaskManager;
 import com.github.tartaricacid.touhoulittlemaid.item.bauble.BaubleManager;
-import com.huhutalk.client.render.PhoneInHandLayer;
+import com.huhutalk.integration.maid.client.MaidGeckoLayerRegistration;
 import com.huhutalk.core.agent.AgentGoalBeginTool;
 import com.huhutalk.core.agent.AgentGatherStoneTool;
 import com.huhutalk.core.agent.AgentGatherLogTool;
@@ -18,6 +21,7 @@ import com.huhutalk.core.agent.AgentGoalCancelTool;
 import com.huhutalk.core.agent.AgentGoalObserveTool;
 import com.huhutalk.core.agent.AgentMineTool;
 import com.huhutalk.core.agent.AgentReachInteractTool;
+import com.huhutalk.core.agent.AgentProspectStairsTool;
 import com.huhutalk.core.agent.AgentNavigateTool;
 import com.huhutalk.core.agent.AgentReturnToOwnerTool;
 import com.huhutalk.core.archive.GetPhoneMessageTool;
@@ -26,6 +30,7 @@ import com.huhutalk.core.chat.MaidPhoneContexts;
 import com.huhutalk.core.chat.SendEmoteTool;
 import com.huhutalk.core.chat.TakeMaidSelfieTool;
 import com.huhutalk.core.voice.SendVoiceTool;
+import com.huhutalk.core.voice.AdjustVideoCameraTool;
 import com.huhutalk.core.move.MoveToTool;
 import com.huhutalk.core.move.TaskMoveTo;
 import com.huhutalk.core.supply.TaskRemoteSupply;
@@ -48,9 +53,20 @@ public class HuhuTalkTLMExtension implements ILittleMaid {
 
     @Override
     public void bindMaidBauble(BaubleManager manager) {
-        // 手机物品本体即 IMaidBauble 实现，直接绑定
-        manager.bind(HuhuTalkItems.PHONE_WATCH.get(), HuhuTalkItems.PHONE_WATCH.get());
-        manager.bind(HuhuTalkItems.PHONE_SMART.get(), HuhuTalkItems.PHONE_SMART.get());
+        manager.bind(HuhuTalkItems.PHONE_WATCH.get(), new PhoneBauble());
+        manager.bind(HuhuTalkItems.PHONE_SMART.get(), new PhoneBauble());
+    }
+
+    private static final class PhoneBauble implements IMaidBauble {
+        @Override
+        public boolean syncClient(EntityMaid maid, ItemStack stack) {
+            return true;
+        }
+
+        @Override
+        public void onTick(EntityMaid maid, ItemStack stack) {
+            // 手机无逐 tick 行为；票据管理器负责加载。
+        }
     }
 
     @Override
@@ -74,6 +90,7 @@ public class HuhuTalkTLMExtension implements ILittleMaid {
         com.huhutalk.core.news.WorldNewsTool.create().ifPresent(register::register);
         // 手机语音：女仆可自主选择发一条独立语音，主人点击气泡才播放（后台排队，不自动 TTS）
         register.register(new SendVoiceTool());
+        register.register(new AdjustVideoCameraTool());
         // 手机自拍：普通在线手机聊天里请求为女仆拍一张真实模型 + 身后世界的独立图片消息
         register.register(new TakeMaidSelfieTool());
         // Agent 目标：仅在真实普通在线手机文本回合内建立/观察/取消一个服务端目标；
@@ -88,6 +105,7 @@ public class HuhuTalkTLMExtension implements ILittleMaid {
         // 并用真实掉落实体与库存净增共同返回拾取证据。
         register.register(new AgentMineTool());
         register.register(new AgentReachInteractTool());
+        register.register(new AgentProspectStairsTool());
         register.register(new AgentGatherStoneTool());
         register.register(new AgentGatherLogTool());
     }
@@ -117,6 +135,6 @@ public class HuhuTalkTLMExtension implements ILittleMaid {
     @OnlyIn(Dist.CLIENT)
     public void addAdditionGeckoMaidLayer(GeckoEntityMaidRenderer<? extends Mob> renderer,
                                           EntityRendererProvider.Context context) {
-        renderer.addGeoLayerRenderer(new PhoneInHandLayer<>(renderer, context.getItemInHandRenderer()));
+        MaidGeckoLayerRegistration.register(renderer, context);
     }
 }

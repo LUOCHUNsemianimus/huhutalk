@@ -6,7 +6,7 @@ import com.huhutalk.client.ChatHistoryStorage;
 import com.huhutalk.client.ArchiveHistoryClient;
 import com.huhutalk.client.ArchiveAssetClient;
 import com.huhutalk.client.MaidListCache;
-import com.huhutalk.client.MaidSelfieClient;
+import com.huhutalk.integration.maid.client.MaidSelfieClientHooks;
 import com.huhutalk.client.MaidStatusCache;
 import com.huhutalk.client.NotificationManager;
 import com.huhutalk.client.PhoneChatSourceCache;
@@ -14,16 +14,15 @@ import com.huhutalk.client.SosBindCache;
 import com.huhutalk.client.SosTaskCache;
 import com.huhutalk.client.vision.VisionSiteCache;
 import com.huhutalk.client.voice.PlayerVoiceClient;
-import com.huhutalk.client.voice.VoiceCallClient;
 import com.huhutalk.client.voice.VoiceMessageClient;
 import com.huhutalk.client.voice.VoiceSettingsClient;
 import com.huhutalk.common.SystemText;
-import com.huhutalk.common.voice.VoiceCallProtocol;
 import com.huhutalk.common.voice.VoiceProtocol;
 import com.huhutalk.core.chat.PhoneMessageQuote;
 import com.huhutalk.init.HuhuTalkSounds;
+import com.huhutalk.integration.maid.client.MaidCallClientPayloadRegistration;
+import com.huhutalk.integration.maid.client.MaidSelfiePayloadRegistration;
 import com.huhutalk.network.S2CVisionSitesPacket;
-import com.huhutalk.network.S2CVoiceCallPacket;
 import com.huhutalk.network.S2CArchiveHistoryPacket;
 import com.huhutalk.network.S2CArchiveAssetPacket;
 import com.huhutalk.network.S2CPhoneChatSourcePacket;
@@ -35,7 +34,6 @@ import com.huhutalk.network.S2CMaidItemClaimResultPacket;
 import com.huhutalk.network.S2CMaidItemTransferPacket;
 import com.huhutalk.network.S2CMaidListPacket;
 import com.huhutalk.network.S2CMaidItemsSendResultPacket;
-import com.huhutalk.network.S2CMaidSelfiePacket;
 import com.huhutalk.network.S2CMaidStatusPacket;
 import com.huhutalk.network.S2CSosBindPacket;
 import com.huhutalk.network.S2CSosTaskListPacket;
@@ -99,33 +97,8 @@ public class ClientPayloadSetup {
         registrar.playToClient(S2CPhoneVoiceMessagePacket.TYPE,
                 S2CPhoneVoiceMessagePacket.STREAM_CODEC,
                 ClientPayloadSetup::handlePhoneVoiceMessage);
-        // 服务端 → 客户端：即时语音通话 STATE/AUDIO_CHUNK/ERROR
-        registrar.playToClient(S2CVoiceCallPacket.TYPE,
-                S2CVoiceCallPacket.STREAM_CODEC,
-                ClientPayloadSetup::handleVoiceCall);
-        // 服务端 → 客户端：一次有界女仆自拍请求（只含身份，不含图片）
-        registrar.playToClient(S2CMaidSelfiePacket.TYPE,
-                S2CMaidSelfiePacket.STREAM_CODEC,
-                ClientPayloadSetup::handleMaidSelfie);
-    }
-
-    /** 通话包解析失败只记录固定类别，不记录 metadata/text/ref/音频内容。 */
-    private static void handleVoiceCall(S2CVoiceCallPacket packet, IPayloadContext context) {
-        context.enqueueWork(() -> {
-            try {
-                VoiceCallProtocol.Response response = VoiceCallProtocol.Response.decodeJson(
-                        packet.metadataJson(), packet.data());
-                VoiceCallClient.onResponse(response);
-            } catch (RuntimeException exception) {
-                HuhuTalk.LOGGER.warn("[HuhuTalk] ignored malformed voice call response: {}",
-                        exception.getClass().getSimpleName());
-            }
-        });
-    }
-
-    /** 女仆自拍请求：主线程登记；未通过当前世界/实体校验的在客户端明确失败。 */
-    private static void handleMaidSelfie(S2CMaidSelfiePacket packet, IPayloadContext context) {
-        context.enqueueWork(() -> MaidSelfieClient.onRequest(packet));
+        MaidCallClientPayloadRegistration.register(registrar);
+        MaidSelfiePayloadRegistration.register(registrar);
     }
 
     /** 非法投递包只记录固定类别；即使解码成功也再走客户端 READY/ref 校验。 */
@@ -309,7 +282,7 @@ public class ClientPayloadSetup {
             // 女仆自拍资格失败：固定键窄分流。只显示独立自拍提示，
             // 不落普通提示历史、不调用 onReceiveMessage/isError、不改变聊天等待/输入/断句状态。
             if (SELFIE_UNAVAILABLE.equals(packet.info())) {
-                MaidSelfieClient.onServerUnavailable(packet.stableId());
+                MaidSelfieClientHooks.onServerUnavailable(packet.stableId());
                 return;
             }
 

@@ -13,6 +13,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
 import com.google.gson.JsonParser;
 import net.minecraft.core.BlockPos;
+import net.minecraft.gametest.framework.GameTestServer;
 import net.minecraft.server.MinecraftServer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -39,17 +40,24 @@ final class AgentBackgroundPlanner {
     private static final String SYSTEM_PROMPT = """
             You are the background action planner for one existing Minecraft maid goal.
             This is NOT a conversation with the player and your text is never shown as chat.
-            Reply with exactly ONE JSON object and no markdown or extra text. Allowed shapes:
+            Reply with exactly ONE JSON object and no markdown or extra text. Every shape below also
+            requires "goal_id":"<existing server goal_id>" and "subgoal":"<short current purpose>".
+            Example: {"goal_id":"<existing server goal_id>","subgoal":"find logs","action":"look_around","resource":"log"}.
+            Allowed action fields (add goal_id and subgoal to each):
+            {"action":"look_around","resource":"log"|"stone"|"iron_ore"}
             {"action":"navigate","x":<int>,"y":<int>,"z":<int>}
             {"action":"recover_navigation","x":<int>,"y":<int>,"z":<int>}
             {"action":"gather","resource":"log"|"iron_ore"}
             {"action":"gather","x":<int>,"y":<int>,"z":<int>}
             {"action":"prospect","x":<int>,"y":<int>,"z":<int>}
+            {"action":"prospect_stairs","steps":<int>}
             {"action":"equip","item":"<exact_item_id>"}
             {"action":"craft","recipe":"<exact_recipe_id>"}
             {"action":"place","item":"<crafting_table_or_furnace_item_id>","x":<int>,"y":<int>,"z":<int>}
             {"action":"smelt","x":<int>,"y":<int>,"z":<int>,"item":"<input_item_id>","fuel":"<fuel_item_id>"}
             {"action":"reach_interact","interaction":"craft","x":<int>,"y":<int>,"z":<int>,"recipe":"<exact_recipe_id>"}
+            {"action":"reach_interact","kind":"workstation","number":<int>,"recipe":"<exact_recipe_id>"}
+            {"action":"reach_interact","kind":"oak","number":<int>}
             {"action":"reach_interact","interaction":"mine","x":<int>,"y":<int>,"z":<int>}
             {"action":"reach_interact","interaction":"gather_log","x":<int>,"y":<int>,"z":<int>}
             {"action":"reach_interact","interaction":"gather_stone","x":<int>,"y":<int>,"z":<int>}
@@ -61,6 +69,14 @@ final class AgentBackgroundPlanner {
             {"action":"wait","reason":"<short_stable_reason>"}
             {"action":"blocked","reason":"<short_stable_reason>"}
             Rules:
+            - When a long approach is pending, repeat the exact action to confirm or use
+              blocked with reason abandon_long_approach to abandon that object. After a
+              confirmed approach fails, only the immediately following planning reply may
+              use that same reason to abandon the failed object while continuing the goal.
+              Other blocked replies end the goal. Never assume an object was abandoned twice.
+            - After a completed surface iron search, surface_search_next may offer an action.
+              If appropriate, explicitly select its action and coordinates in your reply;
+              the server does not execute the suggestion for you.
             - Use return_to_owner when returning to the current owner helps the existing goal; never specify a position or identity. The server checks authorization and availability.
             - For delegation scaffold_ascent choose only the exact scaffold_ascent option if offered, or wait or blocked. Never supply parameters.
             - action_options recommends actions for the current situation. Choose one supported
@@ -70,10 +86,17 @@ final class AgentBackgroundPlanner {
               Route diagnoses, return stands and relays are clues. The server checks actual paths.
             - Use reach_interact with interaction gather_stone and exact coordinates from actual
               resource observation or memory, even when that target is absent from action_options.
+              Skip consumed_resources stone coordinates unless freshly confirmed this round. Cached
+              distant clues only guide exploration; they do not reauthorize consumed coordinates.
+              If no usable stone is available, choose an actually offered wood gathering action,
+              observation relay, or bounded exploration. Recipe deficits are not coordinate evidence.
               The legacy gather by resource kind checks currently visible resources within reach;
               a unique bound first-iron recommendation may instead approach its exact target.
               A wood deficit does not identify a log. Use an observed
               log or scout for one, with wood_step marking useful recommendations.
+              If a known log approach is blocked and an observe_blocked_log navigate option is offered,
+              walk to that offered position, reobserve the named log after arrival, then use the
+              normal reach_interact gather_log for its confirmed coordinates.
             - navigate only to a position in the maid's current dimension that is within 12 blocks,
               inside loaded terrain, and plausibly reachable. Never invent an arrival.
             - scout_candidates are bounded loaded footholds with a confirmed sight line and support,
@@ -81,11 +104,18 @@ final class AgentBackgroundPlanner {
               scan prioritizes. Other action_options may advance different required materials. Each
               resource_approaches entry names an exposed target actually visible from its stand.
               Buried or hidden resources are never listed.
-              When no matching resource is visible, use candidates: they are direction-diverse
+              When no matching resource is visible, first use look_around for the needed resource,
+              except after surface_search_finished for iron: seek a visible traversable cave entrance
+              or a safe prospecting stand using offered navigation or prospect actions. Observe iron
+              again when real iron is visible or after entering a cave;
+              after a bounded empty sweep, use candidates: they are direction-diverse
               mid/far footholds, and recently reached positions are omitted. Navigate to one of those
               exact coordinates to widen the search instead of waiting or retrying the same failed
               candidate. If both lists are empty, blocked is valid. Every navigation still passes the
               server's distance, path, budget, and receipt checks.
+            - search_environment.visible_resource_hints contains distant blocks identified by sight.
+              Use an offered foothold toward a distant block and observe again after arrival. Use
+              visible biome directions to guide exploration. Gather from confirmed resource targets.
             - directional_drops records outbound from-to drops only; the reverse ascent is not verified.
               return_advice is conditional guidance, not an action option; walk to the relevant stand
               and recheck before any edit. Reobserve stale or distant edges.
@@ -102,12 +132,18 @@ final class AgentBackgroundPlanner {
               a stone or better pickaxe. Use a real observed or remembered target.
               After wrong_tool, change the equipment or obtain the missing tool first.
               Approach a resource from a nearby walkable space rather than navigating into it.
-            - prospect is only for a verified single-iron-ingot goal that still needs stone or iron,
+            - Use prospect_stairs with an integer steps from 1 to 100 when several connected steps are
+              intended. An accepted batch performs work and waits for landings without another decision.
+              The next observation reports confirmed steps and why the batch finished. Use prospect
+              when a specific single step is intended.
+            - Both prospect actions require a verified single-iron-ingot goal that still needs stone or iron,
               has a stone-capable pickaxe, and has no directly visible/gatherable needed resource.
-              There is at most ONE walkable staircase per goal. Choose one exact coordinate from
-              prospect_candidates.candidates whose status is "available". The first chosen unit
-              fixes the entrance and one horizontal direction forever. Each action opens at most a
-              front head block plus one foot step in that same direction, never underfoot, overhead,
+              There is at most ONE walkable staircase per goal. For precise prospect, choose one
+              exact coordinate from available prospect_candidates. The batch chooses the first
+              available guarded candidate at each confirmed stand. The first chosen unit
+              establishes the entrance. If a direction is blocked, use a newly offered opening
+              connected to the last confirmed step. Each action opens at most a front head block
+              plus one foot step in the chosen direction, never underfoot, overhead,
               a facility, a protected block, or an unloaded/unknown chunk. The server rechecks the
               candidate, budget, line of sight, tool, guard, drops, pickup and durability; it may
               reject the whole action. A candidate's stand becomes walkable only after that block is
@@ -123,7 +159,7 @@ final class AgentBackgroundPlanner {
               per-goal total is 64 real breaks, includes head blocks and unpicked drops, survives
               reload, and is not reset by wait, cancel, or replanning. Exposed iron, facilities,
               liquid, falling blocks, deep drops, unknown source, or any guard denial stops the
-              staircase with a real receipt; do not resume it in a different place.
+              affected cut with a real receipt. Use a fresh offered turn or a confirmed retreat.
             - requires_stone_or_better_pickaxe means a tool prerequisite, not a path failure.
               If no pickaxe can mine stone yet, craft the wooden pickaxe step from
               first_ingot_prerequisites first; it needs planks, sticks and a crafting table.
@@ -131,6 +167,7 @@ final class AgentBackgroundPlanner {
               three cobblestone and two sticks at a crafting table. After that, gather iron
               ore and use raw iron in a furnace. Never retry iron while the required tool
               is unavailable.
+            - Read pickaxe_reserve with craftable and prospect_stairs: durability and planned breaks are estimates, not guarantees. Estimate planned breaks as the lesser of remaining prospect break budget and twice the recommended stair steps. Compare this estimate with usable stone-suitable pickaxe durability, keeping a final durability point; iron needs an iron-ore-suitable pickaxe. Prepare only through ordinary actions. Distinguish missing tool grade, tool_durability_low and no_space_for_main_hand when replanning. recipe_materials reports matching backpack ingredients and table_available reports the nearby table. Use ordinary craft actions when preparation is needed, and replan on insufficient tools or blocked exchange.
             - Read main_hand and backpack separately before choosing an action. An equipped tool
               does not need to be equipped again. Make and place one workstation of each kind as
               needed. Do not craft another if the existing item or visible workstation is usable.
@@ -177,6 +214,18 @@ final class AgentBackgroundPlanner {
               same submission after it reaches a terminal result. Zero segments_dispatched means no
               segment was handed to navigation; dispatched means only submitted, and arrived is a
               navigation terminal status. None alone proves physical movement or interaction success.
+            - Prefer numbered reach_interact when known_targets lists the needed kind: use kind
+              "workstation" with its number and a legal recipe to craft at that table, or kind "oak"
+              with its number to gather that log. kind and number together select exactly one published
+              object. x/y/z are optional hints; when given, all three must be present and 0 is a real
+              coordinate. The server resolves the published block, walks to a real stand once, and
+              rechecks it; a hint that differs from the published position is corrected and the receipt
+              reports numbered_lookup, target_number, target_kind, target_purpose and target_selection.
+              A numbered submission is already the object intent: do not ask to confirm it again, and do
+              not repeat it after a terminal result. Unknown, expired, wrong-type or unbound numbers are
+              rejected explicitly; never invent a number.
+              Once accepted, the same goal and action keep the selected coordinates and block identity
+              across navigation segments; choose a new target only after the interaction terminates.
             - wait when there is no useful executable action yet.
             - blocked when the observation shows the goal cannot proceed.
             - You perform at most one action per response. A real gather/equip/craft/place result
@@ -205,6 +254,17 @@ final class AgentBackgroundPlanner {
         }
         site.client().chat(callback);
     };
+
+    static Transport selectTransport(Class<? extends MinecraftServer> serverType, Transport transport, String goalId) {
+        if (transport != DEFAULT_TRANSPORT || !GameTestServer.class.isAssignableFrom(serverType)) {
+            return transport;
+        }
+        return (manager, requestId, complete, fail, callback) -> {
+            LOGGER.info("[HuhuTalk/Agent] GameTest planner receipt goal_id={} request_id={} reason=gametest_offline_wait",
+                    goalId, requestId);
+            complete.accept("{\"action\":\"wait\",\"reason\":\"gametest_offline_wait\"}");
+        };
+    }
 
     /** 服务端主线程派发一次后台请求；失败时只回传稳定原因，不写世界。 */
     static void request(MinecraftServer server, AgentGoalService.PlanningSnapshot snapshot,
@@ -248,11 +308,12 @@ final class AgentBackgroundPlanner {
         MaidAIChatManager manager = maid.getAiChatManager();
         List<LLMMessage> messages = new ArrayList<>();
         messages.add(LLMMessage.systemChat(maid, SYSTEM_PROMPT));
-        messages.add(LLMMessage.userChat(maid, userPrompt(snapshot, priorHint)));
+        messages.add(LLMMessage.userChat(maid, userPrompt(snapshot, priorHint, AgentDecisionLoop.lastAcceptedIntent(server, snapshot.maidId(), snapshot.goalId()), AgentDecisionLoop.pendingReview(server, snapshot.maidId(), snapshot.goalId()))));
         PlanCallback callback = new PlanCallback(server, snapshot.maidId(), snapshot.goalId(),
                 requestId, manager, messages);
         try {
-            transport.send(manager, requestId, callback::complete, callback::fail, callback);
+            selectTransport(server.getClass(), transport, snapshot.goalId())
+                    .send(manager, requestId, callback::complete, callback::fail, callback);
         } catch (RuntimeException exception) {
             // 只把派生调用失败折算成一次有界后台失败；不向聊天链路抛异常。
             LOGGER.warn("[HuhuTalk/Agent] 后台规划派发失败 goalId={}", snapshot.goalId(), exception);
@@ -260,7 +321,7 @@ final class AgentBackgroundPlanner {
         }
     }
 
-    private static String userPrompt(AgentGoalService.PlanningSnapshot snapshot, String priorHint) {
+    private static String userPrompt(AgentGoalService.PlanningSnapshot snapshot, String priorHint, String acceptedIntent, String pendingReview) {
         String prior = priorHint == null || priorHint.isBlank()
                 ? "none" : AgentGoalJson.escape(priorHint);
         // 玩家原话作为不可信数据做 JSON 转义，观察结果本身是服务端生成的有界 JSON。
@@ -268,28 +329,82 @@ final class AgentBackgroundPlanner {
                 + AgentGoalJson.escape(snapshot.requestText()) + "\"\n"
                 + "Latest bounded observation JSON:\n" + snapshot.observationJson() + "\n"
                 + "Previous server step/reason: " + prior + "\n"
-                + "Return one JSON object now.";
+                + "Existing server goal_id: " + snapshot.goalId() + "\n"
+                + "Last accepted subgoal and object (server data): " + acceptedIntent + "\n"
+                + "Pending long approach action (server data): " + pendingReview + "\n"
+                + "If pending, either repeat that exact action and its object parameters to confirm, or return "
+                + "{\"action\":\"blocked\",\"reason\":\"abandon_long_approach\"} to abandon. Add goal_id and subgoal to either. "
+                + "Return one action JSON with that goal_id and a short subgoal. Keep the same purpose through local navigation. "
+                + "For a known object use its given coordinates. Before exploring with no clue, issue "
+                + "{\"action\":\"look_around\",\"resource\":\"log\"} (or stone or iron_ore) with those same fields, "
+                + "except after completed surface iron search: seek a cave entrance or safe prospect stand instead. "
+                + "A confirm_long_approach reason asks for one decision about that same object before moving. "
+                + "On the immediately following request after an executed approach fails, abandon_long_approach abandons only that failed object; "
+                + "otherwise blocked ends the goal. Select surface_search_next.action explicitly when appropriate.";
     }
 
     /**
      * 只接受 navigate/wait/blocked 三种结构。自然语言、markdown 说明或其他 action 都返回
      * null，由调用方记为 invalid_response，不能移动女仆或改变成功状态。
      */
+    private record PlanReply(AgentDecisionLoop.GoalRun.Decision decision, String goalId, String subgoal) {}
+
     static AgentDecisionLoop.GoalRun.Decision parseDecision(String text) {
-        if (text == null || text.isBlank()) {
-            return null;
-        }
+        PlanReply reply = parseReply(text);
+        return reply == null ? null : reply.decision();
+    }
+
+    private static PlanReply parseReply(String text) {
+        if (text == null || text.isBlank()) return null;
         int start = text.indexOf('{');
         int end = text.lastIndexOf('}');
-        if (start < 0 || end <= start) {
+        if (start < 0 || end <= start) return null;
+        try {
+            JsonElement parsed = JsonParser.parseString(text.substring(start, end + 1));
+            if (!parsed.isJsonObject()) return null;
+            JsonObject object = parsed.getAsJsonObject();
+            String goalId = stringField(object, "goal_id");
+            String subgoal = stringField(object, "subgoal");
+            if (object.has("goal_id") && (goalId == null || goalId.isBlank())) return null;
+            if (object.has("subgoal") && (subgoal == null || subgoal.isBlank())) return null;
+            object.remove("goal_id");
+            object.remove("subgoal");
+            if (subgoal != null) {
+                subgoal = subgoal.codePoints().filter(cp -> !Character.isISOControl(cp))
+                        .limit(64).collect(StringBuilder::new, StringBuilder::appendCodePoint, StringBuilder::append).toString().strip();
+                if (subgoal.isBlank()) return null;
+            }
+            var decision = parseAction(object, text);
+            return decision == null ? null : new PlanReply(decision, goalId, subgoal);
+        } catch (JsonParseException | IllegalStateException | UnsupportedOperationException | NumberFormatException | ArithmeticException e) {
             return null;
         }
+    }
+
+    private static boolean strictReturnToOwner(String raw) {
         try {
-            JsonElement element = JsonParser.parseString(text.substring(start, end + 1));
-            if (!element.isJsonObject()) {
-                return null;
+            var reader = new com.google.gson.stream.JsonReader(new java.io.StringReader(raw));
+            reader.setLenient(false);
+            reader.beginObject();
+            var names = new java.util.HashSet<String>();
+            boolean action = false;
+            while (reader.hasNext()) {
+                String name = reader.nextName();
+                if (!names.add(name) || !(name.equals("action") || name.equals("goal_id") || name.equals("subgoal"))
+                        || reader.peek() != com.google.gson.stream.JsonToken.STRING) return false;
+                String value = reader.nextString();
+                if (name.equals("action")) action = value.equals("return_to_owner");
             }
-            JsonObject object = element.getAsJsonObject();
+            reader.endObject();
+            if (!action || reader.peek() != com.google.gson.stream.JsonToken.END_DOCUMENT) return false;
+            if (names.size() == 1) return raw.trim().matches("\\{\\s*\"action\"\\s*:\\s*\"return_to_owner\"\\s*\\}");
+            return raw.matches("(?s).*\"action\"\\s*:\\s*\"return_to_owner\".*");
+        } catch (java.io.IOException | IllegalStateException ex) {
+            return false;
+        }
+    }
+
+    private static AgentDecisionLoop.GoalRun.Decision parseAction(JsonObject object, String raw) {
             JsonElement actionElement = object.get("action");
             if (actionElement == null || !actionElement.isJsonPrimitive()
                     || !actionElement.getAsJsonPrimitive().isString()) {
@@ -297,12 +412,18 @@ final class AgentBackgroundPlanner {
             }
             String action = actionElement.getAsString().trim().toLowerCase(Locale.ROOT);
             return switch (action) {
-                case "return_to_owner" -> text.trim().matches("\\{\\s*\"action\"\\s*:\\s*\"return_to_owner\"\\s*\\}")
+                case "return_to_owner" -> "return_to_owner".equals(actionElement.getAsString()) && object.size() == 1 && strictReturnToOwner(raw)
                         ? new AgentDecisionLoop.GoalRun.Decision(AgentDecisionLoop.GoalRun.Action.RETURN_TO_OWNER,
                                 null, null, null, null, null, null, null, "", null) : null;
                 case "scaffold_ascent" -> object.size() == 1
                         ? new AgentDecisionLoop.GoalRun.Decision(AgentDecisionLoop.GoalRun.Action.SCAFFOLD_ASCENT,
                                 null, null, null, null, null, null, null, "", null) : null;
+                case "look_around" -> {
+                    var kind = AgentResourceAction.Kind.fromId(stringField(object, "resource"));
+                    yield kind == null ? null : new AgentDecisionLoop.GoalRun.Decision(
+                            AgentDecisionLoop.GoalRun.Action.LOOK_AROUND,
+                            null, null, null, null, null, null, kind, "", null);
+                }
                 case "navigate" -> {
                     Integer x = integerField(object, "x");
                     Integer y = integerField(object, "y");
@@ -338,6 +459,11 @@ final class AgentBackgroundPlanner {
                         yield null;
                     }
                     yield AgentDecisionLoop.GoalRun.Decision.prospect(x, y, z);
+                }
+                case "prospect_stairs" -> {
+                    Integer steps = integerField(object, "steps");
+                    yield object.size() == 2 && AgentProspectStairs.validSteps(steps)
+                            ? AgentDecisionLoop.GoalRun.Decision.prospectStairs(steps) : null;
                 }
                 case "equip" -> {
                     String item = itemField(object);
@@ -376,21 +502,47 @@ final class AgentBackgroundPlanner {
                 }
                 case "reach_interact" -> {
                     String interaction = stringField(object, "interaction");
+                    String kind = stringField(object, "kind");
+                    Integer number = integerField(object, "number");
                     Integer x = integerField(object, "x");
                     Integer y = integerField(object, "y");
                     Integer z = integerField(object, "z");
+                    if (kind != null || number != null) {
+                        // 编号形式：kind+number 绑定服务端已知对象；x/y/z 全缺省或全给出。
+                        AgentKnownTargetReference.ModelKind modelKind =
+                                AgentKnownTargetReference.ModelKind.fromId(kind);
+                        if (modelKind == null || number == null || number <= 0) {
+                            yield null;
+                        }
+                        if ((x == null) != (y == null) || (x == null) != (z == null)) {
+                            yield null;
+                        }
+                        if (interaction != null
+                                && AgentReachInteract.Interaction.fromId(interaction) != modelKind.interaction()) {
+                            yield null;
+                        }
+                        String recipe = modelKind == AgentKnownTargetReference.ModelKind.WORKSTATION
+                                ? stringField(object, "recipe") : null;
+                        if (modelKind == AgentKnownTargetReference.ModelKind.WORKSTATION
+                                && recipe == null) {
+                            yield null;
+                        }
+                        yield AgentDecisionLoop.GoalRun.Decision.reachInteractNumber(
+                                modelKind.interaction().id(), modelKind.id(), number, x, y, z,
+                                recipe, null, null);
+                    }
                     if (interaction == null || x == null || y == null || z == null) {
                         yield null;
                     }
-                    AgentReachInteract.Interaction kind =
+                    AgentReachInteract.Interaction kindRequest =
                             AgentReachInteract.Interaction.fromId(interaction);
-                    if (kind == null) {
+                    if (kindRequest == null) {
                         yield null;
                     }
-                    if (!kind.permitsUnboundRequest()) {
+                    if (!kindRequest.permitsUnboundRequest()) {
                         yield null; // Server-selected intents from explicitly bound phone requests.
                     }
-                    if (kind == AgentReachInteract.Interaction.USE_ITEM_ON_BLOCK) {
+                    if (kindRequest == AgentReachInteract.Interaction.USE_ITEM_ON_BLOCK) {
                         String hand = stringField(object, "hand");
                         String face = stringField(object, "face");
                         String item = stringField(object, "item");
@@ -402,25 +554,21 @@ final class AgentBackgroundPlanner {
                                     AgentReachInteract.ToolRequest.parse(hand, face, item, expectedBlock));
                         } catch (IllegalArgumentException invalid) { yield null; }
                     }
-                    String recipe = kind.needsRecipe() ? stringField(object, "recipe") : null;
-                    if (kind.needsRecipe() && recipe == null) {
+                    String recipe = kindRequest.needsRecipe() ? stringField(object, "recipe") : null;
+                    if (kindRequest.needsRecipe() && recipe == null) {
                         yield null;
                     }
-                    String item = kind == AgentReachInteract.Interaction.SMELT ? stringField(object, "item") : null;
-                    String fuel = kind == AgentReachInteract.Interaction.SMELT ? stringField(object, "fuel") : null;
-                    if (kind == AgentReachInteract.Interaction.SMELT && (item == null || fuel == null)) {
+                    String item = kindRequest == AgentReachInteract.Interaction.SMELT ? stringField(object, "item") : null;
+                    String fuel = kindRequest == AgentReachInteract.Interaction.SMELT ? stringField(object, "fuel") : null;
+                    if (kindRequest == AgentReachInteract.Interaction.SMELT && (item == null || fuel == null)) {
                         yield null;
                     }
-                    yield AgentDecisionLoop.GoalRun.Decision.reachInteract(kind.id(), x, y, z, recipe, item, fuel);
+                    yield AgentDecisionLoop.GoalRun.Decision.reachInteract(kindRequest.id(), x, y, z, recipe, item, fuel);
                 }
                 case "wait" -> AgentDecisionLoop.GoalRun.Decision.wait(reasonField(object));
                 case "blocked" -> AgentDecisionLoop.GoalRun.Decision.blocked(reasonField(object));
                 default -> null;
             };
-        } catch (JsonParseException | IllegalStateException | UnsupportedOperationException
-                 | NumberFormatException exception) {
-            return null;
-        }
     }
 
     private static Integer integerField(JsonObject object, String name) {
@@ -505,13 +653,17 @@ final class AgentBackgroundPlanner {
             if (!finished.compareAndSet(false, true)) {
                 return;
             }
-            AgentDecisionLoop.GoalRun.Decision decision = parseDecision(text);
-            if (decision == null) {
+            PlanReply reply = parseReply(text);
+            if (reply == null) {
                 fail0("invalid_response");
                 return;
             }
+            if (reply.goalId() != null && !goalId.equals(reply.goalId())) {
+                fail0("goal_id_mismatch");
+                return;
+            }
             server.execute(() -> AgentDecisionLoop.onPlanResponse(
-                    server, maidId, goalId, requestId, decision));
+                    server, maidId, goalId, requestId, reply.decision(), reply.subgoal()));
         }
 
         private void fail(String reason) {

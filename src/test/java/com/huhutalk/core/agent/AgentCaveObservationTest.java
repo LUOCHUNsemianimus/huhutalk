@@ -9,6 +9,42 @@ import static org.junit.Assert.*;
 
 public class AgentCaveObservationTest {
     @Test
+    public void visibleDescentOffersTheRimBeforeAnUnconfirmedCave() {
+        BlockPos origin = new BlockPos(0, 64, 0);
+        BlockPos rim = origin.east(9);
+        BlockPos first = rim.east().below();
+        BlockPos second = first.east().below();
+        Set<BlockPos> stands = Set.of(origin, rim, first, second);
+        AgentCaveObservation.View view = new AgentCaveObservation.View() {
+            public boolean stand(BlockPos pos) { return stands.contains(pos); }
+            public boolean rockRoof(BlockPos pos) { return false; }
+        };
+        assertEquals(new AgentCaveObservation.Approach(rim, first, false),
+                AgentCaveObservation.descentApproach(origin, view, null, pos -> true));
+        assertEquals(new AgentCaveObservation.Approach(first, first, false),
+                AgentCaveObservation.descentApproach(rim, view, null, pos -> true));
+        assertNull(AgentCaveObservation.descentApproach(origin, view, null, pos -> !pos.equals(rim)));
+        assertTrue(AgentCaveObservation.scanPaths(origin, view, null).isEmpty());
+    }
+
+    @Test
+    public void verticalDropOffersDryRimAndNeverTheShaftAsAWalkDestination() {
+        BlockPos origin = new BlockPos(0, 64, 0);
+        BlockPos rim = origin.north(6);
+        BlockPos opening = rim.north();
+        AgentCaveObservation.View view = new AgentCaveObservation.View() {
+            public boolean stand(BlockPos pos) { return pos.equals(origin) || pos.equals(rim); }
+            public boolean rockRoof(BlockPos pos) { return false; }
+            public boolean shaft(BlockPos pos) { return pos.equals(opening); }
+        };
+        assertEquals(new AgentCaveObservation.Approach(rim, opening, true),
+                AgentCaveObservation.descentApproach(origin, view, null, pos -> true));
+        assertEquals(new AgentCaveObservation.Approach(rim, opening, true),
+                AgentCaveObservation.descentApproach(rim, view, null, pos -> true));
+        assertTrue(AgentCaveObservation.scanPaths(rim, view, null).isEmpty());
+    }
+
+    @Test
     public void admitsAVisibleRoofedTurnAfterTheLip() {
         BlockPos origin = new BlockPos(0, 64, 0);
         BlockPos lip = origin.east();

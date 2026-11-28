@@ -57,9 +57,10 @@ public final class AgentFluidEgressGameTest {
         }
         void setup() {
             var level = h.getLevel();
+            var cleanup = new AgentGameTestCleanup(h, () -> owner, () -> maid, () -> callback, () -> goal);
             int cx = origin.getX() >> 4, cz = origin.getZ() >> 4;
             for (int x = cx - 1; x <= cx + 1; x++) for (int z = cz - 1; z <= cz + 1; z++) {
-                level.setChunkForced(x, z, true); level.getChunk(x, z);
+                cleanup.forceChunk(x, z); level.getChunk(x, z);
             }
             for (int x = -3; x <= 14; x++) for (int z = -5; z <= 5; z++) {
                 level.setBlockAndUpdate(origin.offset(x, -3, z), Blocks.STONE.defaultBlockState());
@@ -303,22 +304,23 @@ public final class AgentFluidEgressGameTest {
         Trial(GameTestHelper h) { this.h = h; }
         void setup() {
             var level = h.getLevel();
+            var cleanup = new AgentGameTestCleanup(h, () -> owner, () -> maid, () -> callback, () -> goal);
             int cx = origin.getX() >> 4, cz = origin.getZ() >> 4;
             for (int x = cx - 1; x <= cx + 1; x++) for (int z = cz - 1; z <= cz + 1; z++) {
-                level.setChunkForced(x, z, true); level.getChunk(x, z);
+                cleanup.forceChunk(x, z); level.getChunk(x, z);
             }
             for (int x = -4; x <= 5; x++) for (int z = -4; z <= 4; z++) {
                 level.setBlockAndUpdate(origin.offset(x, -1, z), Blocks.DIRT.defaultBlockState());
                 level.setBlockAndUpdate(origin.offset(x, 0, z), Blocks.DIRT.defaultBlockState());
                 for (int y = 1; y <= 4; y++) level.setBlockAndUpdate(origin.offset(x, y, z), Blocks.AIR.defaultBlockState());
             }
-            level.setBlockAndUpdate(origin, Blocks.LAVA.defaultBlockState());
+            level.setBlockAndUpdate(origin, Blocks.AIR.defaultBlockState());
             h.runAfterDelay(5, this::spawn);
         }
         void spawn() {
             var level = h.getLevel();
             owner = ProbeOwner.register(level);
-            owner.setPos(origin.getX() - 1.5, origin.getY() + 1, origin.getZ() + 3.5); ownerPos = owner.position();
+            owner.setPos(origin.getX() - .5, origin.getY() + 1, origin.getZ() + 1.5); ownerPos = owner.position();
             maid = new EntityMaid(level);
             maid.setPos(origin.getX() + .5, origin.getY(), origin.getZ() + .5);
             maid.setTame(true, true); maid.setOwnerUUID(owner.getUUID());
@@ -326,12 +328,45 @@ public final class AgentFluidEgressGameTest {
             maid.addEffect(new MobEffectInstance(MobEffects.FIRE_RESISTANCE, 600));
             maid.getMaidBauble().setStackInSlot(0, new ItemStack(HuhuTalkItems.PHONE_SMART.get()));
             require(level.addFreshEntity(maid) && !maid.isNoAi(), "Normal AI required");
+            h.runAfterDelay(1, () -> awaitRegistered(40));
+        }
+        void awaitRegistered(int left) {
+            var level = h.getLevel();
+            if (level.getEntity(maid.getUUID()) != maid) {
+                require(left > 0 && maid.isAlive(), "Maid registration timeout");
+                h.runAfterDelay(1, () -> awaitRegistered(left - 1));
+                return;
+            }
+            require(owner.isAlive() && owner.getUUID().equals(maid.getOwnerUUID()), "Owner mismatch");
             callback = new HuhuTalkChatCallback(maid.getAiChatManager(), List.of(), owner, MaidStableIdHelper.getOrCreateStableId(maid));
             callback.enableAgentGoal("帮我收集2个圆石");
             var result = JsonParser.parseString(AgentGoalService.begin(callback)).getAsJsonObject();
             require(result.get("ok").getAsBoolean(), "Goal failed " + result);
             goal = result.get("goal_id").getAsString();
-            h.runAfterDelay(1, this::start);
+            h.runAfterDelay(1, () -> awaitControl(40));
+        }
+        void awaitControl(int left) {
+            var nav = maid.getNavigation();
+            var walk = maid.getBrain().getMemory(MemoryModuleType.WALK_TARGET);
+            var brainPath = maid.getBrain().getMemory(MemoryModuleType.PATH);
+            String context = "feet=" + maid.position() + " contact=" + AgentFluidEgress.touching(h.getLevel(), maid)
+                    + " nativeDone=" + nav.isDone() + " nativePath=" + nav.getPath()
+                    + " walk=" + walk + " brainPath=" + brainPath;
+            require(maid.blockPosition().equals(origin) && AgentFluidEgress.dry(h.getLevel(), maid),
+                    "Expected dry original stand " + context);
+            if (!maid.onGround() || maid.getDeltaMovement().horizontalDistanceSqr() > .0001
+                    || walk.isPresent() || brainPath.isPresent() || nav.getPath() != null && !nav.isDone()) {
+                require(left > 0, "External navigation did not release " + context);
+                h.runAfterDelay(1, () -> awaitControl(left - 1));
+                return;
+            }
+            System.out.println("[FluidEgress] idle control " + context);
+            h.getLevel().setBlockAndUpdate(origin, Blocks.LAVA.defaultBlockState());
+            require(AgentFluidEgress.touching(h.getLevel(), maid) != null
+                    && maid.getBrain().getMemory(MemoryModuleType.WALK_TARGET).isEmpty()
+                    && maid.getBrain().getMemory(MemoryModuleType.PATH).isEmpty()
+                    && (nav.getPath() == null || nav.isDone()), "Lava contact or idle control lost");
+            start();
         }
         void start() {
             var level = h.getLevel();
@@ -339,6 +374,14 @@ public final class AgentFluidEgressGameTest {
                     && AgentFluidEgress.touching(level, maid) != null && !AgentFluidEgress.dry(level, maid)
                     && AgentScoutObservation.isUsableStand(level, target),
                     "Expected actual lava contact and adjacent dry stand: " + maid.position());
+            var current = AgentGoalService.goalFor(level.getServer(), maid.getUUID());
+            var nativePath = maid.getNavigation().createPath(target, 0);
+            System.out.println("[FluidEgress] preflight registered=" + (level.getEntity(maid.getUUID()) == maid)
+                    + " owner=" + maid.getOwnerUUID() + " expectedOwner=" + owner.getUUID() + " goal=" + current
+                    + " contact=" + AgentFluidEgress.touching(level, maid) + " feet=" + maid.position()
+                    + " dryStand=" + AgentScoutObservation.isUsableStand(level, target)
+                    + " nativePath=" + nativePath + " canReach=" + (nativePath != null && nativePath.canReach()));
+            require(current != null && goal.equals(current.id()) && !current.status().terminal(), "Active goal required");
             var accepted = AgentGoalService.navigateForGoal(level.getServer(), maid.getUUID(), goal,
                     target.getX(), target.getY(), target.getZ());
             require(accepted.ok(), "Egress navigation rejected " + accepted.reason());

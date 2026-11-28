@@ -41,10 +41,14 @@ public class AgentReachInteractTest {
         var schema = new GsonBuilder().create().toJsonTree(
                 tool.parameters(ObjectParameter.create(), null)).getAsJsonObject();
         var required = schema.getAsJsonArray("required");
-        assertEquals(Set.of("goal_id", "interaction", "x", "y", "z"),
+        assertEquals("Goal ID is the only unconditional field; numbered targets may omit coordinates",
+                Set.of("goal_id"),
                 StreamSupport.stream(required.spliterator(), false)
                         .map(element -> element.getAsString()).collect(Collectors.toSet()));
         var properties = schema.getAsJsonObject("properties");
+        for (String name : List.of("interaction", "x", "y", "z", "kind", "number")) {
+            assertTrue(name + " must stay in the parameter set", properties.has(name));
+        }
         for (String name : List.of("recipe", "item", "fuel")) {
             assertEquals("string", properties.getAsJsonObject(name).get("type").getAsString());
         }
@@ -72,6 +76,26 @@ public class AgentReachInteractTest {
     }
 
     @Test
+    public void phoneCodecAcceptsNumberedTargetsWithoutCoordinates() {
+        var codec = new AgentReachInteractTool().codec();
+        var oak = codec.parse(JsonOps.INSTANCE, JsonParser.parseString(
+                "{\"goal_id\":\"g\",\"kind\":\"oak\",\"number\":1}")).getOrThrow();
+        assertEquals("oak", oak.kind());
+        assertEquals(1, oak.number().intValue());
+        assertEquals("", oak.interaction());
+        assertNull(oak.x());
+        assertNull(oak.y());
+        assertNull(oak.z());
+        var workstation = codec.parse(JsonOps.INSTANCE, JsonParser.parseString(
+                "{\"goal_id\":\"g\",\"kind\":\"workstation\",\"number\":1,"
+                        + "\"recipe\":\"minecraft:furnace\",\"x\":3,\"y\":64,\"z\":-3}")).getOrThrow();
+        assertEquals("workstation", workstation.kind());
+        assertEquals("minecraft:furnace", workstation.recipe());
+        assertEquals(3, workstation.x().intValue());
+        assertEquals("", workstation.interaction());
+    }
+
+    @Test
     public void furnaceReachRequiresBoundInputsAndTheExactKnownFurnace() {
         BlockPos furnace = new BlockPos(8, 64, 0);
         var memory = AgentResourceMemory.State.empty("goal", "minecraft:overworld")
@@ -92,6 +116,58 @@ public class AgentReachInteractTest {
     }
 
     private static final UUID MAID = UUID.fromString("00000000-0000-0000-0000-000000000001");
+
+    @Test
+    public void relayProgressUsesActualFeetAndFixedTarget() {
+        var action = craft(new BlockPos(40, 64, 0), "minecraft:stick");
+        BlockPos start = new BlockPos(0, 64, 0);
+        BlockPos first = new BlockPos(10, 64, 0);
+        action.relayAttempt(first);
+        action.bindRelaySegment(true, start);
+        action.observeRelayArrival(AgentNavigation.Status.ARRIVED, new BlockPos(0, 64, 1));
+        assertFalse(action.permitsRelay(first));
+        assertFalse(action.permitsRelay(new BlockPos(0, 64, 2)));
+        assertTrue(action.permitsRelay(new BlockPos(5, 64, 0)));
+        action.bindRelaySegment(true, new BlockPos(0, 64, 1));
+        action.observeRelayArrival(AgentNavigation.Status.ARRIVED, new BlockPos(5, 64, 0));
+        assertTrue(action.permitsRelay(new BlockPos(5, 64, 1)));
+        action.bindRelaySegment(true, new BlockPos(5, 64, 0));
+        action.observeRelayArrival(AgentNavigation.Status.ARRIVED, new BlockPos(5, 64, 1));
+        action.bindRelaySegment(true, new BlockPos(5, 64, 1));
+        action.observeRelayArrival(AgentNavigation.Status.ARRIVED, new BlockPos(5, 64, 1));
+        assertFalse(action.relayAvailable());
+        assertTrue(craft(new BlockPos(50, 64, 0), "minecraft:stick").relayAvailable());
+    }
+
+    @Test
+    public void emptyRelayScanDistinguishesExhaustionAndDirectFailure() {
+        var action = craft(new BlockPos(40, 64, 0), "minecraft:stick");
+        assertFalse(AgentGoalService.chooseBoundRelay(action, List.of()).progressRejected());
+        BlockPos feet = new BlockPos(0, 64, 0);
+        for (int i = 0; i < 3; i++) {
+            action.bindRelaySegment(true, feet);
+            action.observeRelayArrival(AgentNavigation.Status.ARRIVED, feet);
+        }
+        assertTrue(AgentGoalService.chooseBoundRelay(action, List.of()).progressRejected());
+        assertEquals("relay_no_progress", AgentGoalService.reachFailureReason(true, 0, true));
+        assertEquals("all_stands_failed", AgentGoalService.reachFailureReason(true, 1, false));
+        assertEquals("no_interaction_stand", AgentGoalService.reachFailureReason(false, 0, false));
+    }
+
+    @Test
+    public void relayRejectionRequiresObservedLackOfProgress() {
+        var action = craft(new BlockPos(40, 64, 0), "minecraft:stick");
+        BlockPos start = new BlockPos(0, 64, 0);
+        BlockPos candidate = new BlockPos(-1, 64, 0);
+        assertFalse(action.relayProgressRejects(candidate));
+        action.bindRelaySegment(true, start);
+        action.observeRelayArrival(AgentNavigation.Status.ARRIVED, null);
+        assertFalse(action.relayProgressRejects(candidate));
+        action.bindRelaySegment(true, start);
+        action.observeRelayArrival(AgentNavigation.Status.ARRIVED, start);
+        assertTrue(action.relayProgressRejects(candidate));
+        assertFalse(action.relayProgressRejects(new BlockPos(1, 64, 0)));
+    }
 
     private static AgentReachInteract craft(BlockPos table, String recipe) {
         return new AgentReachInteract("action-1", "goal-1", MAID, Level.OVERWORLD,
@@ -212,6 +288,30 @@ public class AgentReachInteractTest {
         assertTrue(AgentReachInteract.knownTarget(AgentReachInteract.Interaction.GATHER_LOG, log, null, memory, null));
         assertFalse(AgentReachInteract.knownTarget(AgentReachInteract.Interaction.GATHER_LOG, log.east(), visible, memory, null));
         assertFalse(AgentReachInteract.knownTarget(AgentReachInteract.Interaction.GATHER_LOG, log.north(), visible, memory, null));
+    }
+
+    @Test
+    public void acceptedEvidenceSurvivesRefreshAndEviction() {
+        BlockPos target = new BlockPos(4, 64, 4);
+        var unrelated = AgentResourceMemory.State.empty("goal-1", "minecraft:overworld")
+                .observeResources(List.of(new AgentResourceMemory.Resource("stone", "minecraft:stone",
+                        target, target.west(), 1)), 1);
+        var oak = scan(List.of(), List.of(new AgentOreObservation.ResourceSample("log", "minecraft:oak_log", target)));
+        String id = AgentReachInteract.knownTargetId(AgentReachInteract.Interaction.GATHER_LOG, target, oak, unrelated, null);
+        assertEquals("minecraft:oak_log", id);
+        var action = new AgentReachInteract("a", "goal-1", MAID, Level.OVERWORLD,
+                AgentReachInteract.Interaction.GATHER_LOG, target, "", null, null, null, null, id, 1);
+        var refreshed = unrelated.observeResources(List.of(new AgentResourceMemory.Resource("log", "minecraft:birch_log",
+                target, target.west(), 2)), 2);
+        assertEquals("minecraft:birch_log", AgentReachInteract.knownTargetId(
+                AgentReachInteract.Interaction.GATHER_LOG, target, null, refreshed, null));
+        for (int n = 0; n <= AgentResourceMemory.MAX_RESOURCES; n++) {
+            refreshed = refreshed.observeResources(List.of(new AgentResourceMemory.Resource("log", "minecraft:oak_log",
+                    target.east(n + 1), target.west(), n + 3)), n + 3);
+        }
+        assertNull(AgentReachInteract.knownTargetId(AgentReachInteract.Interaction.GATHER_LOG, target, null, refreshed, null));
+        assertTrue(AgentResourceMemory.sameIdentity(action.boundBlockId(), "minecraft:oak_log"));
+        assertFalse(AgentResourceMemory.sameIdentity(action.boundBlockId(), "minecraft:birch_log"));
     }
 
     @Test

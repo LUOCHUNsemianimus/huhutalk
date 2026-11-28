@@ -29,7 +29,7 @@ import java.util.Map;
  * <p>
  * 之所以不用 TLM 的 {@code DefaultGeckoAnimationEvent}（虽然它是官方扩展点）：
  * 实测该事件在本环境下未按预期触发，导致动画始终未并入。改为由
- * {@link com.huhutalk.mixin.GeckoModelLoaderMixin} 在
+ * {@link com.huhutalk.integration.maid.mixin.gecko.GeckoModelLoaderMixin} 在
  * {@code GeckoModelLoader.registerMaidAnimations} 入口确定性注入——
  * 该方法是 TLM 把"默认动画表"复制进每个 gecko 模型（含酒狐）的必经之路，
  * 因此在那里补进去的动画会对所有女仆 gecko 模型生效。

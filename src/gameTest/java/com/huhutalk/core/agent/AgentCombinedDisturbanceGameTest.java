@@ -27,9 +27,18 @@ public final class AgentCombinedDisturbanceGameTest {
     @GameTest(template = "workflow_empty", timeoutTicks = 400)
     public static void externalPathYieldsThenResumes(GameTestHelper h) { new Trial(h, true, 831_128).setup(); }
 
+    @GameTest(template = "workflow_empty", timeoutTicks = 400)
+    public static void externalPathSurvivesCancellation(GameTestHelper h) { new Trial(h, true, 831_256, true).setup(); }
+
+    @GameTest(template = "workflow_empty", timeoutTicks = 400)
+    public static void completedExternalPathResumes(GameTestHelper h) { new Trial(h, true, 831_384, false, true).setup(); }
+
+    @GameTest(template = "workflow_empty", timeoutTicks = 400)
+    public static void samePathWriteImmediatelyCancelled(GameTestHelper h) { new Trial(h, true, 831_512, false, false, true).setup(); }
+
     private static final class Trial {
         final GameTestHelper h;
-        final boolean external;
+        final boolean external, cancelExternal, naturalRelease, sameTickCancel;
         final BlockPos origin, target;
         EntityMaid maid;
         ServerPlayer owner;
@@ -39,18 +48,29 @@ public final class AgentCombinedDisturbanceGameTest {
         Path original, externalPath;
         long firstTick = -1, recoveryTick = -1, externalWrites;
         Vec3 beforeBlast, afterBlast, velocity;
-        int blasts, stable;
+        int blasts, stable, externalTicks;
         boolean obstacle, externalObserved, released, resumed;
 
         Trial(GameTestHelper h, boolean external, int x) {
-            this.h = h; this.external = external;
+            this(h, external, x, false);
+        }
+        Trial(GameTestHelper h, boolean external, int x, boolean cancelExternal) {
+            this(h, external, x, cancelExternal, false);
+        }
+        Trial(GameTestHelper h, boolean external, int x, boolean cancelExternal, boolean naturalRelease) {
+            this(h, external, x, cancelExternal, naturalRelease, false);
+        }
+        Trial(GameTestHelper h, boolean external, int x, boolean cancelExternal, boolean naturalRelease, boolean sameTickCancel) {
+            this.h = h; this.external = external; this.cancelExternal = cancelExternal; this.naturalRelease = naturalRelease;
+            this.sameTickCancel = sameTickCancel;
             origin = new BlockPos(x, 250, 831_000); target = origin.east(12);
         }
         void setup() {
+            AgentGameTestCleanup cleanup = new AgentGameTestCleanup(h, () -> owner, () -> maid, () -> callback, () -> goal);
             var level = h.getLevel();
             int cx = origin.getX() >> 4, cz = origin.getZ() >> 4;
             for (int x = cx - 1; x <= cx + 1; x++) for (int z = cz - 1; z <= cz + 1; z++) {
-                level.setChunkForced(x, z, true); level.getChunk(x, z);
+                cleanup.forceChunk(x, z); level.getChunk(x, z);
             }
             for (int x = -4; x <= 16; x++) for (int z = -7; z <= 7; z++) {
                 level.setBlockAndUpdate(origin.offset(x, -1, z), Blocks.DIRT.defaultBlockState());
@@ -143,6 +163,25 @@ public final class AgentCombinedDisturbanceGameTest {
                 } else if (!external && blasts == 1 && recoveryTick >= 0) {
                     h.assertTrue(level.getGameTime() - recoveryTick < 20 && level.getGameTime() > firstTick, "Second blast outside cooldown");
                     blast();
+                } else if (sameTickCancel && externalPath == null && maid.getX() > origin.getX() + 1.2) {
+                    h.assertTrue(nav.getPath() == original && !nav.isDone(), "Original path is not actively held");
+                    long before = access.huhutalk$pathWriteCount();
+                    long tick = level.getGameTime();
+                    Vec3 position = maid.position();
+                    h.assertTrue(nav.moveTo(original, 1.0), "Same-path external moveTo failed");
+                    externalPath = nav.getPath(); externalWrites = access.huhutalk$pathWriteCount();
+                    h.assertTrue(externalPath == original && externalWrites > before, "Same-path external write missing");
+                    System.out.println("[CombinedDisturbance] same-path target=" + target + " action=" + action
+                            + " tick=" + tick + " position=" + position + " path=" + System.identityHashCode(original)
+                            + " writes=" + before + "->" + externalWrites);
+                    var cancelled = JsonParser.parseString(AgentGoalService.cancel(callback, goal)).getAsJsonObject();
+                    h.assertTrue(cancelled.get("ok").getAsBoolean(), "Cancellation failed " + cancelled);
+                    assertSamePathAfterCancel(tick, 0);
+                    h.runAfterDelay(1, () -> {
+                        assertSamePathAfterCancel(tick, 1);
+                        h.runAfterDelay(1, () -> { assertSamePathAfterCancel(tick, 2); h.succeed(); });
+                    });
+                    return;
                 } else if (external && externalPath == null && maid.getX() > origin.getX() + 1.2) {
                     long before = access.huhutalk$pathWriteCount();
                     h.assertTrue(nav.moveTo(origin.getX() + 2.5, origin.getY(), origin.getZ() + 5.5, 1.0), "External moveTo failed");
@@ -153,8 +192,27 @@ public final class AgentCombinedDisturbanceGameTest {
                     h.assertTrue(nav.getPath() == externalPath && access.huhutalk$pathWriteCount() == externalWrites,
                             "Agent did not yield to external path " + observation);
                     externalObserved = true;
+                    externalTicks++;
+                    if (externalTicks < 5) {
+                        h.runAfterDelay(1, () -> sample(left - 1)); return;
+                    }
+                    if (cancelExternal) {
+                        var cancelled = JsonParser.parseString(AgentGoalService.cancel(callback, goal)).getAsJsonObject();
+                        h.assertTrue(cancelled.get("ok").getAsBoolean(), "Cancellation failed " + cancelled);
+                        h.runAfterDelay(2, () -> {
+                            h.assertTrue(nav.getPath() == externalPath && access.huhutalk$pathWriteCount() == externalWrites
+                                    && !AgentGoalService.hasRunningNavigation(level.getServer(), maid.getUUID(), goal),
+                                    "Cancelled action reclaimed external navigation");
+                            h.succeed();
+                        });
+                        return;
+                    }
+                    if (naturalRelease && !nav.isDone()) {
+                        h.runAfterDelay(1, () -> sample(left - 1)); return;
+                    }
                     System.out.println("[CombinedDisturbance] external observed tick=" + level.getGameTime() + " position=" + maid.position() + " receipt=" + a);
-                    nav.stop(); released = true;
+                    if (!naturalRelease) nav.stop();
+                    released = true;
                 } else if (external && released && nav.getPath() != null && nav.getPath() != externalPath && !nav.isDone()) {
                     resumed = true;
                     System.out.println("[CombinedDisturbance] resumed tick=" + level.getGameTime() + " path=" + System.identityHashCode(nav.getPath()) + " writes=" + access.huhutalk$pathWriteCount());
@@ -179,6 +237,22 @@ public final class AgentCombinedDisturbanceGameTest {
             }
             System.out.println("[CombinedDisturbance] final external=" + external + " position=" + maid.position() + " receipt=" + a);
             h.succeed();
+        }
+        void assertSamePathAfterCancel(long writeTick, int elapsed) {
+            var level = h.getLevel();
+            var nav = maid.getNavigation();
+            var access = (NativePathObservationAccess) nav;
+            var observation = observed();
+            var receipt = observation.getAsJsonObject("action");
+            System.out.println("[CombinedDisturbance] same-path cancellation tick=" + level.getGameTime()
+                    + " position=" + maid.position() + " path=" + System.identityHashCode(nav.getPath())
+                    + " writes=" + access.huhutalk$pathWriteCount() + " receipt=" + observation);
+            h.assertTrue(level.getGameTime() >= writeTick + elapsed && nav.getPath() == externalPath
+                    && access.huhutalk$pathWriteCount() == externalWrites
+                    && !AgentGoalService.hasRunningNavigation(level.getServer(), maid.getUUID(), goal)
+                    && receipt != null && action.equals(receipt.get("action_id").getAsString())
+                    && "cancelled".equals(receipt.get("status").getAsString()),
+                    "Cancellation changed external ownership or action receipt " + observation);
         }
         BlockPos pos(JsonObject p) { return new BlockPos(p.get("x").getAsInt(), p.get("y").getAsInt(), p.get("z").getAsInt()); }
     }

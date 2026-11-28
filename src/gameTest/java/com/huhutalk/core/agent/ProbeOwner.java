@@ -27,4 +27,14 @@ final class ProbeOwner {
             throw new IllegalStateException(error);
         }
     }
+    @SuppressWarnings("unchecked")
+    static void unregister(ServerPlayer owner) {
+        try {
+            var field = PlayerList.class.getDeclaredField("playersByUUID");
+            field.setAccessible(true);
+            ((Map<UUID, ServerPlayer>) field.get(owner.getServer().getPlayerList())).remove(owner.getUUID(), owner);
+        } catch (ReflectiveOperationException error) {
+            throw new IllegalStateException(error);
+        }
+    }
 }

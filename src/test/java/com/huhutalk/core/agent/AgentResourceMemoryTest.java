@@ -14,6 +14,98 @@ import static org.junit.Assert.assertTrue;
  * 失败点只在女仆仍站在原出发点附近时排除，真实到达后清除该点旧失败。
  */
 public class AgentResourceMemoryTest {
+    @Test
+    public void compactObservationIncludesConsumedStone() {
+        var stone = new BlockPos(2, 64, 3);
+        var memory = AgentResourceMemory.State.empty("goal", "world").withConsumedStone(stone);
+        var scout = new AgentScoutObservation.Scan(0, 0, AgentScoutObservation.ResourceTarget.STONE, List.of(), List.of());
+        var scan = new AgentOreObservation.ResourceScan(0, 0, 0, false, false, false, List.of(), List.of());
+        var place = new AgentCraftAction.PlaceScan(List.of(), 0, false);
+        var json = com.google.gson.JsonParser.parseString("{" + AgentGoalObservation.compactCoordinates(scout, scan, place,
+                AgentFirstIngotPrerequisites.TableMemory.NONE, null, memory) + "}").getAsJsonObject();
+        var entry = json.getAsJsonObject("resource_memory").getAsJsonArray("consumed_resources").get(0).getAsJsonObject();
+        assertEquals("stone", entry.get("kind").getAsString());
+        assertEquals(2, entry.getAsJsonObject("position").get("x").getAsInt());
+        assertEquals(64, entry.getAsJsonObject("position").get("y").getAsInt());
+        assertEquals(3, entry.getAsJsonObject("position").get("z").getAsInt());
+    }
+    @Test
+    public void consumedStoneIsExactBoundedAndSurvivesOtherUpdates() {
+        var origin = new BlockPos(0, 64, 0);
+        var stone = resource("stone", 2, 64, 0, 0, 64, 0);
+        var state = AgentResourceMemory.State.empty("goal", "world")
+                .observeResources(List.of(stone), 1).withConsumedStone(stone.position())
+                .withVisit(origin).withFailure(origin.east(), origin, "blocked", 2)
+                .withDrop(origin, origin.below(), 3).withResources(List.of());
+        assertTrue(state.stoneConsumed(stone.position()));
+        assertFalse(state.stoneConsumed(stone.position().east()));
+        assertTrue(state.resources().isEmpty());
+        assertFalse(state.ensure("other", "world").stoneConsumed(stone.position()));
+        assertFalse(state.ensure("goal", "other").stoneConsumed(stone.position()));
+        state = state.observeResources(List.of(resource("log", 2, 64, 0, 0, 64, 0)), 4);
+        assertTrue(state.stoneConsumed(stone.position()));
+        state = state.observeResources(List.of(stone), 5);
+        assertFalse(state.stoneConsumed(stone.position()));
+        for (int i = 0; i <= AgentResourceMemory.MAX_RESOURCES; i++)
+            state = state.withConsumedStone(origin.offset(i, 0, 0));
+        assertEquals(AgentResourceMemory.MAX_RESOURCES, state.consumedStone().size());
+        assertFalse(state.stoneConsumed(origin));
+        assertTrue(state.stoneConsumed(origin.east()));
+    }
+
+    @Test
+    public void relayGeometryRequiresMatchingIdentityOriginAndObservation() {
+        BlockPos target = new BlockPos(40, 64, 0);
+        BlockPos feet = new BlockPos(0, 64, 0);
+        var unloaded = new AgentResourceMemory.ReachGeometry(List.of(), List.of(true), false);
+        var loadedEmpty = new AgentResourceMemory.ReachGeometry(List.of(), List.of(true), true);
+        var changed = new AgentResourceMemory.ReachGeometry(List.of(), List.of(false), false);
+        var memory = AgentResourceMemory.State.empty("goal", "overworld")
+                .withLogReachFailure(target, "minecraft:oak_log", feet, unloaded, true);
+        assertTrue(memory.logReachFailed(target, "minecraft:oak_log", feet, unloaded));
+        assertFalse(memory.logReachFailed(target, "minecraft:oak_log", feet, loadedEmpty));
+        assertFalse(memory.logReachFailed(target, "minecraft:oak_log", feet, changed));
+        assertFalse(memory.logReachFailed(target, "minecraft:birch_log", feet, unloaded));
+        assertFalse(memory.logReachFailed(target.east(), "minecraft:oak_log", feet, unloaded));
+        assertFalse(memory.logReachFailed(target, "minecraft:oak_log", feet.east(), unloaded));
+        assertFalse(memory.ensure("other", "overworld").logReachFailed(target, "minecraft:oak_log", feet, unloaded));
+        var direct = AgentResourceMemory.State.empty("goal", "overworld")
+                .withLogReachFailure(target, "minecraft:oak_log", feet, unloaded);
+        assertFalse(direct.logReachFailed(target, "minecraft:oak_log", feet, unloaded));
+        assertTrue(AgentResourceMemory.UnreachableTable.shouldRecord(true, true, true,
+                "relay_no_progress", target, target));
+        assertFalse(AgentResourceMemory.UnreachableTable.shouldRecord(true, true, true,
+                "relay_no_progress", target, target.east()));
+    }
+
+    @Test
+    public void stoneApproachAdmissionUsesOriginTargetAndImmediateReach() {
+        BlockPos origin = new BlockPos(0, 64, 0);
+        BlockPos target = new BlockPos(20, 64, 0);
+        var memory = AgentResourceMemory.State.empty("goal", "overworld")
+                .withFailure(target, origin, AgentResourceMemory.STONE_APPROACH_EXHAUSTED, 1);
+        assertTrue(AgentGoalService.stoneApproachBlocked(memory, target, origin, false));
+        assertTrue(AgentGoalService.stoneApproachBlocked(memory, target, origin.east(), false));
+        assertFalse(AgentGoalService.stoneApproachBlocked(memory, target, origin.east(20), false));
+        assertFalse(AgentGoalService.stoneApproachBlocked(memory, target.east(), origin, false));
+        assertFalse(AgentGoalService.stoneApproachBlocked(memory, target, origin, true));
+        assertFalse(AgentGoalService.stoneApproachBlocked(memory.ensure("other", "overworld"), target, origin, false));
+    }
+
+    @Test
+    public void observedReplacementClearsOldLogFailureButSameIdentityDoesNot() {
+        var feet = new BlockPos(0, 64, 0);
+        var target = feet.east(4);
+        var geometry = new AgentResourceMemory.ReachGeometry(List.of(), List.of(true));
+        var oak = new AgentResourceMemory.Resource("log", "minecraft:oak_log", target, feet, 1);
+        var birch = new AgentResourceMemory.Resource("log", "minecraft:birch_log", target, feet, 2);
+        var state = AgentResourceMemory.State.empty("goal", "overworld").observeResources(List.of(oak), 1)
+                .withLogReachFailure(target, oak.id(), feet, geometry);
+        state = state.observeResources(List.of(oak), 2);
+        assertTrue(state.hasLogReachFailure(target, oak.id(), feet));
+        state = state.observeResources(List.of(birch), 3).observeResources(List.of(oak), 4);
+        assertFalse(state.hasLogReachFailure(target, oak.id(), feet));
+    }
 
     private static AgentResourceMemory.Resource resource(String kind, int x, int y, int z,
                                                          int standX, int standY, int standZ) {
@@ -147,4 +239,88 @@ public class AgentResourceMemoryTest {
         assertTrue(state.ensure("other", "overworld").drops().isEmpty());
         assertTrue(state.ensure("goal", "nether").drops().isEmpty());
     }
+    @Test
+    public void stationsSurviveOrdinaryRefreshAndFailuresDoNotForgetTargets() {
+        BlockPos furnace = new BlockPos(4, 64, 0);
+        BlockPos origin = BlockPos.ZERO;
+        var state = AgentResourceMemory.State.empty("goal", "overworld")
+                .observeResources(List.of(new AgentResourceMemory.Resource("station", "minecraft:furnace",
+                        furnace, origin, 1)), 1).withFailure(furnace, origin, "path_unreachable", 2);
+        for (int x = 10; x < 30; x++) {
+            state = state.observeResources(List.of(resource("stone", x, 64, 0, 0, 64, 0)), x);
+        }
+        assertEquals(AgentResourceMemory.MAX_RESOURCES, state.resources().size());
+        assertEquals(furnace, state.matching("station").getFirst().position());
+        assertTrue(state.isFailed(furnace, origin));
+        assertFalse(state.isFailed(furnace, new BlockPos(20, 64, 0)));
+    }
+
+    @Test
+    public void sameCategoryReplacementHasDifferentIdentity() {
+        var old = new AgentResourceMemory.Resource("log", "minecraft:oak_log", BlockPos.ZERO, BlockPos.ZERO, 1);
+        assertTrue(AgentResourceMemory.sameIdentity(old, "minecraft:oak_log"));
+        assertFalse(AgentResourceMemory.sameIdentity(old, "minecraft:birch_log"));
+    }
+
+    @org.junit.Test
+    public void boundedSelectionKeepsStationsAndCurrentResourceAcrossRecentStone() {
+        var state = AgentResourceMemory.State.empty("goal", "overworld");
+        var stand = new BlockPos(1, 64, 1);
+        var furnace = new AgentResourceMemory.Resource("station", "minecraft:furnace", new BlockPos(4, 64, 0), stand, 1);
+        var table = new AgentResourceMemory.Resource("station", "minecraft:crafting_table", new BlockPos(5, 64, 0), stand, 2);
+        var log = new AgentResourceMemory.Resource("log", "minecraft:oak_log", new BlockPos(6, 64, 0), stand, 3);
+        state = state.observeResources(List.of(furnace, table, log), 3);
+        for (int i = 0; i < 20; i++) {
+            state = state.observeResources(List.of(new AgentResourceMemory.Resource("stone", "minecraft:stone",
+                    new BlockPos(20 + i, 64, 0), stand, i)), i + 4);
+        }
+        assertTrue(state.resources().contains(furnace) || state.resources().stream().anyMatch(r -> r.position().equals(furnace.position())));
+        assertTrue(state.resources().stream().anyMatch(r -> r.position().equals(table.position())));
+        assertTrue(state.resources().stream().anyMatch(r -> r.position().equals(log.position())));
+        var compact = state.selectResources(2, "log");
+        assertTrue(compact.stream().anyMatch(r -> r.kind().equals("station")));
+        assertTrue(compact.stream().anyMatch(r -> r.position().equals(log.position())));
+        var normal = state.selectResources(4, "log");
+        assertTrue(normal.stream().anyMatch(r -> r.position().equals(furnace.position())));
+        assertTrue(normal.stream().anyMatch(r -> r.position().equals(table.position())));
+        assertTrue(normal.stream().anyMatch(r -> r.kind().equals("stone")));
+    }
+    @Test
+    public void logReachFailuresAreExactBoundedAndPreservedByProjection() {
+        BlockPos feet = new BlockPos(0, 64, 0);
+        var geometry = new AgentResourceMemory.ReachGeometry(List.of(feet.east()), List.of(true, false));
+        var changed = new AgentResourceMemory.ReachGeometry(List.of(feet.east()), List.of(false, false));
+        var state = AgentResourceMemory.State.empty("goal", "overworld")
+                .observeResources(List.of(resource("log", 1, 64, 0, 0, 64, 0),
+                        resource("log", 2, 64, 0, 0, 64, 0),
+                        resource("log", 3, 64, 0, 0, 64, 0)), 1)
+                .withVisit(feet).withFailure(feet.east(10), feet, "blocked", 2)
+                .withDrop(feet, feet.below(), 3);
+        for (int x = 1; x <= 3; x++) {
+            state = state.withLogReachFailure(new BlockPos(x, 64, 0), "minecraft:log", feet, geometry);
+        }
+        assertEquals(3, state.resources().size());
+        for (int x = 1; x <= 3; x++) {
+            assertTrue(state.logReachFailed(new BlockPos(x, 64, 0), "minecraft:log", feet, geometry));
+        }
+        BlockPos target = new BlockPos(1, 64, 0);
+        assertFalse(state.logReachFailed(target, "minecraft:log", feet.east(), geometry));
+        assertFalse(state.logReachFailed(target, "minecraft:birch_log", feet, geometry));
+        assertFalse(state.logReachFailed(target, "minecraft:log", feet, changed));
+        var projected = AgentFirstIngotOptions.filterProtectedResources(null, state, target::equals).memory();
+        assertEquals(2, projected.resources().size());
+        assertEquals(state.logReachFailures(), projected.logReachFailures());
+        assertEquals(state.visits(), projected.visits());
+        assertEquals(state.failures(), projected.failures());
+        assertEquals(state.drops(), projected.drops());
+        assertTrue(projected.ensure("other", "overworld").logReachFailures().isEmpty());
+        assertTrue(projected.ensure("goal", "nether").logReachFailures().isEmpty());
+        for (int x = 4; x <= AgentResourceMemory.MAX_FAILURES + 2; x++) {
+            state = state.withLogReachFailure(new BlockPos(x, 64, 0), "minecraft:log", feet, geometry);
+        }
+        assertEquals(AgentResourceMemory.MAX_FAILURES, state.logReachFailures().size());
+        assertFalse(state.hasLogReachFailure(target, "minecraft:log", feet));
+        assertEquals(3, state.resources().size());
+    }
+
 }

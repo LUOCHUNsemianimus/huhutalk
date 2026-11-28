@@ -16,7 +16,7 @@ public class AgentAreaSearchTest {
     @Test public void orderAndSafety() {
         AgentAreaSearch search = new AgentAreaSearch(A, 20);
         Set<BlockPos> allowed = Set.of(B, A.offset(-1, 0, 0), A.offset(1, 1, 0));
-        assertEquals(B, search.next(A, List.of(A), null, allowed::contains, p -> true).target());
+        assertEquals(A.offset(-1, 0, 0), search.next(A, List.of(A), null, allowed::contains, p -> true).target());
         assertEquals(A.offset(-1, 0, 0), search.next(A, List.of(A), null, allowed::contains, p -> !p.equals(B)).target());
         assertEquals(A.offset(1, 1, 0), search.next(A, List.of(A), null, allowed::contains, p -> p.getY() == 65).target());
     }

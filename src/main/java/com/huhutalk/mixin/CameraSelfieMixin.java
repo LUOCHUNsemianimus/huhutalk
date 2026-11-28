@@ -3,6 +3,7 @@ package com.huhutalk.mixin;
 import com.huhutalk.client.render.MaidVideoCamera;
 import com.huhutalk.client.render.SelfieCameraTarget;
 import com.huhutalk.client.render.VideoCallView;
+import com.huhutalk.integration.maid.MaidModPresence;
 import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import net.minecraft.client.Camera;
 import net.minecraft.world.entity.Entity;
@@ -60,7 +61,7 @@ public abstract class CameraSelfieMixin {
             at = @At(value = "INVOKE", target = "Lnet/minecraft/util/Mth;lerp(FFF)F"))
     private float huhutalk$selfieEyeHeight(float original) {
         Entity subject = SelfieCameraTarget.selfiePassSubject();
-        if (VideoCallView.isMaidCamera(subject)) {
+        if (MaidModPresence.isLoaded() && VideoCallView.isMaidCamera(subject)) {
             // 在脸和伸出的持机手之间取景，保留上半身。
             return subject.getEyeHeight() - subject.getBbHeight() * 0.19F;
         }
@@ -93,7 +94,7 @@ public abstract class CameraSelfieMixin {
             return;
         }
         Entity subject = SelfieCameraTarget.selfiePassSubject();
-        if (!VideoCallView.isMaidCamera(subject)) {
+        if (!MaidModPresence.isLoaded() || !VideoCallView.isMaidCamera(subject)) {
             return;
         }
         MaidVideoCamera.Pose pose = MaidVideoCamera.cameraPose(subject);
@@ -101,6 +102,6 @@ public abstract class CameraSelfieMixin {
             return;
         }
         this.setPosition(pose.x(), pose.y(), pose.z());
-        this.setRotation(pose.yaw(), pose.pitch(), 0.0F);
+        this.setRotation(pose.yaw(), pose.pitch(), pose.roll());
     }
 }
