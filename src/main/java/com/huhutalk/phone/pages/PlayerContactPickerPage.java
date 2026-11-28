@@ -40,7 +40,6 @@ public final class PlayerContactPickerPage extends PhonePage {
         }
         protected void onItemClick(int i, Entry entry) { }
     };
-    public PlayerContactPickerPage(PlayerContactsPage parent) { this(parent::refreshAfterChange); }
     public PlayerContactPickerPage(Runnable onAdded) { this.onAdded = onAdded; }
     protected String title() { return PhoneText.tr("gui.huhutalk.player_contacts.picker_title"); }
     protected int topBarBackground() { return BRAND_TOPBAR_BG; }
