@@ -6,6 +6,8 @@ import com.huhutalk.api.phone.ui.PhonePage;
 import com.huhutalk.api.phone.ui.PhoneShapes;
 import com.huhutalk.api.phone.ui.PhoneText;
 import com.huhutalk.client.ChatHistoryStorage;
+import com.huhutalk.client.chat.PlayerConversationClient;
+import java.util.ArrayList;
 import com.huhutalk.client.MaidAvatarManager;
 import com.huhutalk.client.MaidListCache;
 import com.huhutalk.client.NotificationManager;
@@ -89,12 +91,13 @@ public class MessageListPage extends PhonePage {
      * <p>
      * 每帧刷新（与旧实现"删除会话后条目自动消失"一致），点击前也刷新一次。
      */
-    private List<String> conversationIds = List.of();
+    private record Row(String maidId, PlayerConversationClient.Conversation player) {}
+    private List<Row> conversationIds = List.of();
     private Map<String, String> nameMap = Map.of();
 
-    private final PhoneList<String> list = new PhoneList<>() {
+    private final PhoneList<Row> list = new PhoneList<>() {
         @Override
-        protected List<String> items() {
+        protected List<Row> items() {
             return conversationIds;
         }
 
@@ -104,13 +107,20 @@ public class MessageListPage extends PhonePage {
         }
 
         @Override
-        protected void renderItem(GuiGraphics g, int index, String stableId,
+        protected void renderItem(GuiGraphics g, int index, Row row,
                                   int x, int y, int w, int h, boolean hovered) {
-            renderEntry(g, x, y, w, stableId);
+            if (row.player() != null) renderPlayer(g, x, y, w, row.player());
+            else renderEntry(g, x, y, w, row.maidId());
         }
 
         @Override
-        protected void onItemClick(int index, String stableId) {
+        protected void onItemClick(int index, Row row) {
+            if (row.player() != null) {
+                var player = row.player();
+                PhoneOverlay.pushPage(new PlayerChatPage(player.peer(), playerName(player)));
+                return;
+            }
+            String stableId = row.maidId();
             if (!MaidModPresence.isLoaded()) {
                 return;
             }
@@ -139,8 +149,8 @@ public class MessageListPage extends PhonePage {
     @Override
     public void onOpen() {
         refreshConversations();
-        for (String stableId : conversationIds) {
-            triggerCaptureIfNeeded(stableId);
+        for (Row row : conversationIds) {
+            if (row.maidId() != null) triggerCaptureIfNeeded(row.maidId());
         }
     }
 
@@ -148,7 +158,10 @@ public class MessageListPage extends PhonePage {
 
     /** 重新读取会话列表与名字表（渲染每帧一次；点击前再一次）。 */
     private void refreshConversations() {
-        conversationIds = ChatHistoryStorage.getConversationIds();
+        var rows = new ArrayList<Row>();
+        for (String id : ChatHistoryStorage.getConversationIds()) rows.add(new Row(id, null));
+        for (var player : PlayerConversationClient.conversations()) rows.add(new Row(null, player));
+        conversationIds = rows;
         Map<String, String> map = new HashMap<>();
         for (S2CMaidListPacket.MaidDisplayInfo info : MaidListCache.getList()) {
             String name = info.name();
@@ -262,6 +275,23 @@ public class MessageListPage extends PhonePage {
             return false; // 顶栏不滚
         }
         return list.mouseScrolled(scrollDelta);
+    }
+
+    private static String playerName(PlayerConversationClient.Conversation player) {
+        return player.name() == null || player.name().isBlank() ? PhoneText.tr("gui.huhutalk.call.unknown_name") : player.name();
+    }
+
+    private void renderPlayer(GuiGraphics g, int x, int y, int w, PlayerConversationClient.Conversation player) {
+        Font font = font();
+        int avatar = avatarSize(font), top = y + (itemH() - avatar) / 2;
+        int avatarX = x + PhoneText.px(6), textX = avatarX + avatar + PhoneText.px(6);
+        int textW = Math.max(1, w - avatar - PhoneText.px(14));
+        g.fill(avatarX, top, avatarX + avatar, top + avatar, AVATAR_PLACEHOLDER);
+        int nameH = PhoneText.height(font, PhoneText.scale(NAME_SCALE));
+        PhoneText.drawLeftIn(g, font, playerName(player), textX, top, textW, nameH, 0, colors().textPrimary(), PhoneText.scale(NAME_SCALE));
+        String preview = player.latest() == null ? PhoneText.tr("gui.huhutalk.messages.no_content") : player.latest().text();
+        PhoneText.draw(g, font, PhoneText.truncate(font, preview, textW, PhoneText.scale(SUMMARY_SCALE)), textX, top + nameH, colors().textSecondary(), PhoneText.scale(SUMMARY_SCALE));
+        g.fill(x + PhoneText.px(6), y + itemH() - 1, x + w - PhoneText.px(6), y + itemH(), SEPARATOR);
     }
 
     /** 渲染单个会话条目。{@code (x, y)} 是条目左上角的<b>屏幕</b>坐标，{@code w} 是列宽。 */
