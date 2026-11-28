@@ -86,11 +86,20 @@ public final class PlayerTextMessageStore {
                 if (peer.equals(operator)) continue;
                 PlayerConversationKey conversation = key(operator, peer);
                 if (!file(conversation).equals(path) || peer.toString().compareTo(after) <= 0) continue;
-                if (!load(conversation).isEmpty()) peers.add(peer);
+                peers.add(peer);
             }
         }
         peers.sort(java.util.Comparator.comparing(UUID::toString));
-        return List.copyOf(peers.subList(0, Math.min(limit, peers.size())));
+        List<UUID> result = new ArrayList<>();
+        for (UUID peer : peers) {
+            try {
+                if (!load(key(operator, peer)).isEmpty()) result.add(peer);
+            } catch (IOException invalid) {
+                LOG.warning("Skipping unreadable player conversation: " + file(key(operator, peer)));
+            }
+            if (result.size() == limit) break;
+        }
+        return List.copyOf(result);
     }
 
     public boolean hasConversation(UUID operator, UUID peer) throws IOException {

@@ -27,7 +27,10 @@ public final class PlayerTextMessageService {
         if (!NetworkRegistry.hasChannel(player.connection, S2CPlayerConversationListPacket.TYPE.id())) return;
         long now = System.nanoTime();
         Long last = listRequests.get(player);
-        if (last != null && now - last < 250_000_000L) return;
+        if (last != null && now - last < 250_000_000L) {
+            PacketDistributor.sendToPlayer(player, new S2CPlayerConversationListPacket(p.requestId(), false, List.of()));
+            return;
+        }
         listRequests.put(player, now);
         try {
             var peers = store(player).conversations(player.getUUID(), p.after(), p.limit());

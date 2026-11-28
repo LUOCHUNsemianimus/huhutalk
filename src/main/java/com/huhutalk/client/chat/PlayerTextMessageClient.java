@@ -14,7 +14,9 @@ import net.neoforged.neoforge.network.registration.NetworkRegistry;
 
 /** Connection-scoped state; callers and payload handlers must use the client thread. */
 public final class PlayerTextMessageClient {
-    public record Event(S2CPlayerTextPacket.Kind kind, S2CPlayerTextPacket.Status status, UUID requestId, UUID peer, List<PlayerTextMessage> messages) {}
+    public record Event(S2CPlayerTextPacket.Kind kind, S2CPlayerTextPacket.Status status, UUID requestId, UUID peer, List<PlayerTextMessage> messages, long nextCursor, boolean mayHaveMore) {}
+    /** Minimum delay before retrying a failed discovery request. */
+    public static final long DISCOVERY_RETRY_DELAY_MILLIS = 250;
     private record Pending(S2CPlayerTextPacket.Kind kind, UUID peer, long cursor, int limit) {}
     private static final Map<UUID, Pending> pending = new HashMap<>();
     private static final Map<UUID, LinkedHashMap<UUID, PlayerTextMessage>> messages = new HashMap<>();
@@ -61,14 +63,18 @@ public final class PlayerTextMessageClient {
     }
     public static void receive(S2CPlayerTextPacket packet) {
         var player = Minecraft.getInstance().player;
-        if (player == null || packet.peer().equals(player.getUUID())) return;
+        if (player == null) return;
+        receiveForPlayer(packet, player.getUUID());
+    }
+    static void receiveForPlayer(S2CPlayerTextPacket packet, UUID playerId) {
+        if (packet.peer().equals(playerId)) return;
         Pending request = pending.get(packet.requestId());
         if (packet.kind() != S2CPlayerTextPacket.Kind.DELIVERY && (request == null || request.kind() != packet.kind() || !request.peer().equals(packet.peer()))) return;
         long sequence = packet.kind() == S2CPlayerTextPacket.Kind.HISTORY ? request.cursor() : 0;
         if (packet.kind() == S2CPlayerTextPacket.Kind.HISTORY && packet.messages().size() > request.limit()) return;
         for (var message : packet.messages()) {
-            if (!message.sender().equals(player.getUUID()) && !message.sender().equals(packet.peer())) return;
-            if (packet.kind() == S2CPlayerTextPacket.Kind.SEND && !message.sender().equals(player.getUUID())) return;
+            if (!message.sender().equals(playerId) && !message.sender().equals(packet.peer())) return;
+            if (packet.kind() == S2CPlayerTextPacket.Kind.SEND && !message.sender().equals(playerId)) return;
             if (packet.kind() == S2CPlayerTextPacket.Kind.DELIVERY && !message.sender().equals(packet.peer())) return;
             if (message.sequence() <= sequence) return;
             sequence = message.sequence();
@@ -78,7 +84,9 @@ public final class PlayerTextMessageClient {
         List<PlayerTextMessage> added = new ArrayList<>();
         for (var message : packet.messages()) if (conversation.putIfAbsent(message.messageId(), message) == null) added.add(message);
         if (packet.kind() != S2CPlayerTextPacket.Kind.DELIVERY || packet.status() != S2CPlayerTextPacket.Status.OK || !added.isEmpty())
-            events.add(new Event(packet.kind(), packet.status(), packet.requestId(), packet.peer(), List.copyOf(added)));
+            events.add(new Event(packet.kind(), packet.status(), packet.requestId(), packet.peer(), List.copyOf(added),
+                    packet.kind() == S2CPlayerTextPacket.Kind.HISTORY && packet.status() == S2CPlayerTextPacket.Status.OK ? sequence : 0,
+                    packet.kind() == S2CPlayerTextPacket.Kind.HISTORY && packet.status() == S2CPlayerTextPacket.Status.OK && packet.messages().size() == request.limit()));
     }
     public static List<PlayerTextMessage> messages(UUID peer) {
         var conversation = messages.get(peer); return conversation == null ? List.of() : conversation.values().stream().sorted(Comparator.comparingLong(PlayerTextMessage::sequence)).toList();

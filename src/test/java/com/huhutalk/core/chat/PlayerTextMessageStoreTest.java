@@ -70,4 +70,20 @@ public class PlayerTextMessageStoreTest {
         assertThrows(IOException.class, () -> store.send(a, b, UUID.randomUUID(), "y"));
         assertEquals("broken", Files.readString(file));
     }
+    @Test public void discoverySkipsCorruptEntriesAndContinuesToFillPage() throws Exception {
+        Path root = folder.getRoot().toPath();
+        var store = new PlayerTextMessageStore(root);
+        UUID operator = UUID.fromString("00000000-0000-0000-0000-000000000000");
+        UUID bad = UUID.fromString("00000000-0000-0000-0000-000000000001");
+        UUID good = UUID.fromString("00000000-0000-0000-0000-000000000002");
+        store.send(operator, bad, UUID.randomUUID(), "bad");
+        store.send(operator, good, UUID.randomUUID(), "good");
+        Path corrupt = root.resolve("huhutalk_player_messages").resolve(operator + "_" + bad + ".json");
+        Files.writeString(corrupt, "broken");
+        assertEquals(List.of(good), store.conversations(operator, "", 1));
+        assertThrows(IOException.class, () -> store.history(operator, bad, 0, 1));
+        assertThrows(IOException.class, () -> store.send(operator, bad, UUID.randomUUID(), "replacement"));
+        assertEquals("broken", Files.readString(corrupt));
+    }
+
 }
