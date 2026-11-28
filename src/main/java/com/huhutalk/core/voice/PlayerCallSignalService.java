@@ -108,7 +108,6 @@ public final class PlayerCallSignalService {
     public static boolean permitsMedia(MinecraftServer server, UUID callId, UUID sender, UUID receiver, Kind kind) {
         PlayerCallSessions calls = SESSIONS.get(server);
         if (calls == null) return false;
-        publish(server, calls.tick());
         return calls.permitsMedia(callId, new PlayerIdentity(sender), new PlayerIdentity(receiver), kind);
     }
 }
