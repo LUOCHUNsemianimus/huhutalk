@@ -5,46 +5,79 @@ import com.huhutalk.init.HuhuTalkSounds;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Consumer;
 
-/**
- * 未读消息管理器（按世界隔离）。
- * 键为女仆 stableId（死亡/复活不变）。
- * 切换世界时调用 onWorldChanged，数据互不干扰。
- * <p>
- * 开启「消息免打扰」后，新增未读会被抑制（桌面红点/通知不再出现）。
- */
+/** 未读消息管理器：各世界及联系人类型分别保存。 */
 public class NotificationManager {
+    public enum ContactType { MAID, PLAYER }
+
+    /** contactId 为女仆 stableId 或玩家 UUID 字符串。 */
+    public record NewNotification(ContactType type, String contactId) {}
+
     private static String currentWorldKey = "default";
     private static final Map<String, Map<String, Integer>> UNREAD_BY_WORLD = new HashMap<>();
+    private static final Map<String, Map<UUID, Integer>> PLAYER_UNREAD_BY_WORLD = new HashMap<>();
+    private static final CopyOnWriteArrayList<Consumer<NewNotification>> LISTENERS = new CopyOnWriteArrayList<>();
 
-    /** 切换世界：保留各世界数据，只切换当前指向 */
+    /** 切换世界：保留各世界数据，只切换当前指向。 */
     public static void onWorldChanged(String newKey) {
         currentWorldKey = newKey;
-        UNREAD_BY_WORLD.putIfAbsent(newKey, new HashMap<>());
     }
 
-    /** 当前世界未读表 */
     private static Map<String, Integer> current() {
         return UNREAD_BY_WORLD.computeIfAbsent(currentWorldKey, k -> new HashMap<>());
     }
 
+    private static Map<UUID, Integer> currentPlayers() {
+        return PLAYER_UNREAD_BY_WORLD.computeIfAbsent(currentWorldKey, k -> new HashMap<>());
+    }
+
+    /** 注册或移除新通知监听器；回调在调用线程执行。 */
+    public static void addNotificationListener(Consumer<NewNotification> listener) {
+        LISTENERS.addIfAbsent(java.util.Objects.requireNonNull(listener));
+    }
+
+    public static void removeNotificationListener(Consumer<NewNotification> listener) {
+        LISTENERS.remove(listener);
+    }
+
     public static void addUnread(String stableId) {
-        if (HuhuTalkClientSettings.isDndEnabled()) return; // 消息免打扰：不再累计未读
-        current().merge(stableId, 1, NotificationManager::saturatingAdd);
-        // 界面外通知音（受 DND 影响，带 1.5s 限频）：产生未读红点时播放
-        HuhuTalkSounds.playMsgReceiveOuter();
+        addUnread(stableId, 1);
     }
 
-    /** 按指定条数累加未读（用于按断句分段计数的女仆回复） */
+    /** 按指定条数累加女仆未读。 */
     public static void addUnread(String stableId, int count) {
-        if (count <= 0) return;
-        if (HuhuTalkClientSettings.isDndEnabled()) return; // 消息免打扰：不再累计未读
-        current().merge(stableId, count, NotificationManager::saturatingAdd);
-        // 界面外通知音（受 DND 影响，带 1.5s 限频）：产生未读红点时播放
-        HuhuTalkSounds.playMsgReceiveOuter();
+        addUnread(stableId, count, HuhuTalkSounds::playMsgReceiveOuter);
     }
 
-    /** 防溢出的饱和加法（未读计数不越 int 上限，避免翻转为负数） */
+    static void addUnread(String stableId, int count, Runnable sound) {
+        if (stableId == null || stableId.isBlank() || count <= 0 || HuhuTalkClientSettings.isDndEnabled()) return;
+        current().merge(stableId, count, NotificationManager::saturatingAdd);
+        notifyNew(ContactType.MAID, stableId, sound);
+    }
+
+    public static void addPlayerUnread(UUID playerId) {
+        addPlayerUnread(playerId, 1);
+    }
+
+    public static void addPlayerUnread(UUID playerId, int count) {
+        addPlayerUnread(playerId, count, HuhuTalkSounds::playMsgReceiveOuter);
+    }
+
+    static void addPlayerUnread(UUID playerId, int count, Runnable sound) {
+        if (playerId == null || count <= 0 || HuhuTalkClientSettings.isDndEnabled()) return;
+        currentPlayers().merge(playerId, count, NotificationManager::saturatingAdd);
+        notifyNew(ContactType.PLAYER, playerId.toString(), sound);
+    }
+
+    private static void notifyNew(ContactType type, String contactId, Runnable sound) {
+        sound.run();
+        NewNotification notification = new NewNotification(type, contactId);
+        for (Consumer<NewNotification> listener : LISTENERS) listener.accept(notification);
+    }
+
     private static int saturatingAdd(int a, int b) {
         long s = (long) a + b;
         return s > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) s;
@@ -58,13 +91,24 @@ public class NotificationManager {
         current().put(stableId, 0);
     }
 
-    /** 当前世界所有未读总和 */
-    public static int getTotalUnread() {
-        return current().values().stream().mapToInt(Integer::intValue).sum();
+    public static int getPlayerUnread(UUID playerId) {
+        return currentPlayers().getOrDefault(playerId, 0);
     }
 
-    /** 清空当前世界所有未读 */
+    public static void clearPlayerUnread(UUID playerId) {
+        currentPlayers().remove(playerId);
+    }
+
+    /** 当前世界两类未读总和，饱和于 int 上限。 */
+    public static int getTotalUnread() {
+        int total = 0;
+        for (int count : current().values()) total = saturatingAdd(total, count);
+        for (int count : currentPlayers().values()) total = saturatingAdd(total, count);
+        return total;
+    }
+
     public static void clearAll() {
         current().clear();
+        currentPlayers().clear();
     }
 }
