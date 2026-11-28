@@ -16,6 +16,11 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.screens.ConnectScreen;
+import net.minecraft.client.gui.screens.TitleScreen;
+import net.minecraft.client.multiplayer.ServerData;
+import net.minecraft.client.multiplayer.resolver.ServerAddress;
+import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.EventPriority;
 import net.neoforged.bus.api.SubscribeEvent;
@@ -30,6 +35,7 @@ public final class NoMaidPlayerChatAcceptanceDriver {
     private static final long THROTTLE = 500_000_000L;
     private static final UUID UNKNOWN = UUID.fromString("dbe58bc2-b5b2-4f1a-90b5-7c813a5d0111");
     private static final String ALICE_TEXT = "fixture-alice-message-03d";
+    private static final String OFFLINE_TEXT = "fixture-alice-offline-message-03f";
     private static final String BOB_TEXT = "fixture-bob-message-03d";
     private static final List<String> trace = new ArrayList<>();
     private static long started, nextRequest;
@@ -39,6 +45,19 @@ public final class NoMaidPlayerChatAcceptanceDriver {
     private static String role, peerName;
     private static UUID self, peer, contactRequest, sendRequest, historyRequest;
     private static PlayerTextMessage sentMessage, deliveredMessage;
+    private static boolean offlineOk;
+    private static ServerData serverData;
+    private static ServerAddress serverAddress;
+    private static ClientPacketListener originalConnection;
+    private static UUID discoveryRequest;
+    private static String discoveryCursor = "";
+
+    private static boolean offlineProfile() {
+        return "no-maid-player-offline".equals(System.getProperty("huhutalk.playerChatSmokeProfile"));
+    }
+    private static Path signalPath() {
+        return Path.of(System.getProperty("huhutalk.playerChatSmokeOutput")).getParent().resolve("alice").resolve("offline-send-ready.signal");
+    }
 
     private NoMaidPlayerChatAcceptanceDriver() {}
 
@@ -58,15 +77,46 @@ public final class NoMaidPlayerChatAcceptanceDriver {
                 peerName = role.equals("Alice") ? "HuhuBob" : "HuhuAlice";
                 trace.add("role=" + role + ", maid absent, HuhuTalk loaded");
             }
+            if (offlineProfile() && role.equals("Bob") && phase == 17) {
+                if (mc.player == null && mc.level == null && mc.getConnection() == null && Files.exists(signalPath())) {
+                    trace.add("offline send signal received; reconnecting to captured server " + serverData.ip);
+                    phase = 18;
+                    ConnectScreen.startConnecting(new TitleScreen(), mc, serverAddress, serverData, false, null);
+                }
+                return;
+            }
             if (mc.player == null || mc.level == null || mc.getConnection() == null) return;
             if (self == null) {
                 require(mc.player.getGameProfile().getName().equals("Huhu" + role), "unexpected player name");
                 require(PlayerContactClient.available(), "contact channel unavailable");
                 self = mc.player.getUUID();
                 trace.add("connected as Huhu" + role + " UUID=" + self);
+                if (offlineProfile()) {
+                    serverData = mc.getCurrentServer();
+                    require(serverData != null, "missing original server data");
+                    serverAddress = ServerAddress.parseString(serverData.ip);
+                    originalConnection = mc.getConnection();
+                    trace.add("captured original server=" + serverData.ip);
+                }
             }
             for (var p : PlayerContactClient.drainEvents()) contactEvent(p);
             for (var e : PlayerTextMessageClient.drainEvents()) textEvent(e);
+            for (var e : PlayerTextMessageClient.drainConversationEvents()) {
+                if (phase != 20 || !e.requestId().equals(discoveryRequest)) continue;
+                trace.add("discovery response " + e);
+                discoveryRequest = null;
+                require(e.success(), "conversation discovery failed");
+                if (e.entries().stream().anyMatch(entry -> entry.peer().equals(peer) && entry.name().equals(peerName))) {
+                    phase = 21;
+                    historyRequest = UUID.randomUUID();
+                    require(PlayerTextMessageClient.history(historyRequest, peer, 2, 100), "offline history request failed locally");
+                    trace.add("offline history request=" + historyRequest + " cursor=2");
+                } else {
+                    require(e.entries().size() == 20, "Alice conversation not discovered");
+                    discoveryCursor = e.entries().get(e.entries().size() - 1).peer().toString();
+                    nextRequest = System.nanoTime() + THROTTLE;
+                }
+            }
             long now = System.nanoTime();
             if (phase <= 7 && contactRequest == null && now >= nextRequest) {
                 contactRequest = switch (phase) {
@@ -118,8 +168,40 @@ public final class NoMaidPlayerChatAcceptanceDriver {
             }
             if (phase == 13) {
                 historyOk = true;
-                finish(mc, "all checks passed");
+                if (!offlineProfile()) finish(mc, "all checks passed");
+                else phase = role.equals("Alice") ? 14 : 15;
             }
+            if (phase == 14 && contactRequest == null && now >= nextRequest) {
+                contactRequest = PlayerContactClient.online(peerName, 0);
+                require(contactRequest != null, "offline directory request failed locally");
+                trace.add("offline directory request=" + contactRequest);
+                nextRequest = now + THROTTLE;
+            }
+            if ((phase == 15 || phase == 16 || phase == 19) && contactRequest == null && now >= nextRequest) {
+                contactRequest = phase == 15 ? PlayerContactClient.remove(peer) : PlayerContactClient.saved(0);
+                require(contactRequest != null, "offline contact request failed locally");
+                trace.add("offline contact request phase=" + phase + " id=" + contactRequest);
+                nextRequest = now + THROTTLE;
+            }
+            if (phase == 17 && role.equals("Bob")) {
+                trace.add("disconnecting original connection");
+                mc.disconnect(new TitleScreen());
+                return;
+            }
+            if (phase == 18) {
+                require(mc.getConnection() != originalConnection, "connection generation did not change");
+                require(mc.player.getUUID().equals(self) && mc.player.getGameProfile().getName().equals("HuhuBob"), "reconnected player changed");
+                require(PlayerTextMessageClient.messages(peer).isEmpty(), "old connection message cache was not reset");
+                trace.add("reconnected as same player; connection changed and message cache reset");
+                phase = 19;
+            }
+            if (phase == 20 && discoveryRequest == null && now >= nextRequest) {
+                discoveryRequest = UUID.randomUUID();
+                require(PlayerTextMessageClient.discover(discoveryRequest, discoveryCursor, 20), "discovery request failed locally");
+                trace.add("discovery request=" + discoveryRequest + " after=" + discoveryCursor);
+                nextRequest = now + THROTTLE;
+            }
+            if (phase == 22) { offlineOk = true; finish(mc, "all checks passed"); }
         } catch (Throwable error) {
             trace.add("failure: " + error);
             finish(mc, error.toString());
@@ -131,6 +213,24 @@ public final class NoMaidPlayerChatAcceptanceDriver {
         trace.add("contact response phase=" + phase + " " + p);
         contactRequest = null;
         if (p.status() == Status.RATE_LIMITED) { nextRequest = System.nanoTime() + THROTTLE; return; }
+        if (phase == 14) {
+            require(p.status() == Status.OK, "offline directory failed: " + p.status());
+            if (p.entries().stream().anyMatch(e -> e.id().equals(peer))) { nextRequest = System.nanoTime() + THROTTLE; return; }
+            require(!p.hasMore(), "offline directory result incomplete");
+            sendRequest = UUID.randomUUID();
+            require(PlayerTextMessageClient.send(sendRequest, peer, OFFLINE_TEXT), "offline send failed locally");
+            trace.add("offline send request=" + sendRequest + " peer=" + peer + " text=" + OFFLINE_TEXT);
+            phase = 23;
+            return;
+        }
+        if (phase == 15 || phase == 16 || phase == 19) {
+            require(p.status() == Status.OK, "offline contact operation failed: " + p.status());
+            if (phase != 15) {
+                require(!p.hasMore() && p.entries().stream().noneMatch(e -> e.id().equals(peer)), "Alice remains in saved contacts");
+            }
+            phase = phase == 19 ? 20 : phase + 1;
+            return;
+        }
         if (phase == 7) require(p.status() == Status.INVALID_REQUEST, "self contact was not rejected");
         else if (phase == 8) require(p.status() == Status.UNKNOWN_PLAYER, "unknown contact was not rejected");
         else require(p.status() == Status.OK, "contact request failed: " + p.status());
@@ -159,6 +259,27 @@ public final class NoMaidPlayerChatAcceptanceDriver {
         trace.add("text event " + e);
         require(e.status() == S2CPlayerTextPacket.Status.OK || (phase == 12
                 && e.status() == S2CPlayerTextPacket.Status.UNKNOWN_PLAYER), "text error " + e.status());
+        if (phase == 23 && e.kind() == S2CPlayerTextPacket.Kind.SEND) {
+            require(e.peer().equals(peer) && e.messages().size() == 1, "offline send receipt shape mismatch");
+            PlayerTextMessage message = e.messages().get(0);
+            require(message.sender().equals(self) && message.text().equals(OFFLINE_TEXT) && message.sequence() == 3,
+                    "offline send contents mismatch");
+            try {
+                Files.createDirectories(signalPath().getParent());
+                Files.writeString(signalPath(), "ready");
+            } catch (java.io.IOException error) { throw new IllegalStateException("cannot signal reconnect", error); }
+            trace.add("offline send acknowledged; reconnect signal written");
+            phase = 22;
+            return;
+        }
+        if (phase == 21 && e.kind() == S2CPlayerTextPacket.Kind.HISTORY) {
+            require(e.peer().equals(peer) && e.messages().size() == 1, "offline history shape mismatch");
+            PlayerTextMessage message = e.messages().get(0);
+            require(message.sender().equals(peer) && message.text().equals(OFFLINE_TEXT) && message.sequence() == 3,
+                    "offline history contents mismatch");
+            phase = 22;
+            return;
+        }
         if (e.kind() == S2CPlayerTextPacket.Kind.DELIVERY) {
             require(e.messages().size() == 1, "unexpected delivery shape");
             PlayerTextMessage message = e.messages().get(0);
@@ -237,7 +358,13 @@ public final class NoMaidPlayerChatAcceptanceDriver {
                 Files.writeString(dir.resolve(file), gson.toJson(Map.of("ok", entry.getValue(), "reason", reason, "trace", trace)));
                 checks.put(id, Map.of("status", entry.getValue() ? "passed" : "failed", "evidence", List.of(file)));
             }
-            Files.writeString(dir.resolve("acceptance.json"), gson.toJson(Map.of("schema", 1, "profile", "no-maid-player-chat", "completed", true, "checks", checks)));
+            if (offlineProfile()) {
+                String id = role.equals("Alice") ? "alice-offline-send" : "bob-offline-sync";
+                String file = id + ".json";
+                Files.writeString(dir.resolve(file), gson.toJson(Map.of("ok", offlineOk, "reason", reason, "trace", trace)));
+                checks.put(id, Map.of("status", offlineOk ? "passed" : "failed", "evidence", List.of(file)));
+            }
+            Files.writeString(dir.resolve("acceptance.json"), gson.toJson(Map.of("schema", 1, "profile", offlineProfile() ? "no-maid-player-offline" : "no-maid-player-chat", "completed", true, "checks", checks)));
         } catch (Throwable error) {
             System.err.println("Player chat acceptance receipt failed: " + error);
         } finally { mc.stop(); }
