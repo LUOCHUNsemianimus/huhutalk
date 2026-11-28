@@ -64,7 +64,7 @@ public class ClientModEvents {
             "key.huhutalk.camera_facing", GLFW.GLFW_KEY_V, "key.category.huhutalk");
 
     public static final KeyMapping PHONE_CAMERA_ORIENTATION = new KeyMapping(
-            "key.huhutalk.camera_orientation", GLFW.GLFW_KEY_B, "key.category.huhutalk");
+            "key.huhutalk.camera_orientation", GLFW.GLFW_KEY_K, "key.category.huhutalk");
 
     /** 正在按住 H 说话的聊天页（用于松手时停止录音） */
     private static ChatPage quickVoicePage = null;
