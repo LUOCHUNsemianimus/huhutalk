@@ -675,5 +675,19 @@
   "gui.huhutalk.player_contacts.unavailable": "Contacts unavailable",
   "gui.huhutalk.player_contacts.rate_limited": "Please wait, then retry",
   "gui.huhutalk.player_contacts.failed": "Request failed",
-  "gui.huhutalk.player_contacts.confirm": "Delete %s from your contacts?"
+  "gui.huhutalk.player_contacts.confirm": "Delete %s from your contacts?",
+  "gui.huhutalk.player_chat.voice_message": "Voice message",
+  "gui.huhutalk.player_chat.voice_row": "Voice %s s · %s",
+  "gui.huhutalk.player_chat.record": "Record",
+  "gui.huhutalk.player_chat.stop_send": "Stop and send",
+  "gui.huhutalk.player_chat.processing": "Processing",
+  "gui.huhutalk.player_chat.voice_sending": "Sending voice",
+  "gui.huhutalk.player_chat.retry": "Retry",
+  "gui.huhutalk.player_chat.cancel_voice": "Cancel",
+  "gui.huhutalk.player_chat.voice_failed": "Voice failed",
+  "gui.huhutalk.player_chat.playback.idle": "Play",
+  "gui.huhutalk.player_chat.playback.loading": "Loading",
+  "gui.huhutalk.player_chat.playback.playing": "Pause",
+  "gui.huhutalk.player_chat.playback.paused": "Resume",
+  "gui.huhutalk.player_chat.playback.failed": "Retry"
 }

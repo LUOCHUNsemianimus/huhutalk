@@ -289,7 +289,8 @@ public class MessageListPage extends PhonePage {
         g.fill(avatarX, top, avatarX + avatar, top + avatar, AVATAR_PLACEHOLDER);
         int nameH = PhoneText.height(font, PhoneText.scale(NAME_SCALE));
         PhoneText.drawLeftIn(g, font, playerName(player), textX, top, textW, nameH, 0, colors().textPrimary(), PhoneText.scale(NAME_SCALE));
-        String preview = player.latest() == null ? PhoneText.tr("gui.huhutalk.messages.no_content") : player.latest().text();
+        var latest = PlayerConversationClient.latest(player.peer());
+        String preview = latest == null ? PhoneText.tr("gui.huhutalk.messages.no_content") : latest.voice() != null ? PhoneText.tr("gui.huhutalk.player_chat.voice_message") : latest.text().text();
         PhoneText.draw(g, font, PhoneText.truncate(font, preview, textW, PhoneText.scale(SUMMARY_SCALE)), textX, top + nameH, colors().textSecondary(), PhoneText.scale(SUMMARY_SCALE));
         g.fill(x + PhoneText.px(6), y + itemH() - 1, x + w - PhoneText.px(6), y + itemH(), SEPARATOR);
     }
