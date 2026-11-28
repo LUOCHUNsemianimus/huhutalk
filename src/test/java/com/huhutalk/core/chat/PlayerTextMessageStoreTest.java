@@ -178,4 +178,47 @@ public class PlayerTextMessageStoreTest {
         assertTrue(store.voiceHistory(a, b, 0, 10).isEmpty());
     }
 
+    private static byte[] png() {
+        return java.util.Base64.getDecoder().decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/aQAAAABJRU5ErkJggg==");
+    }
+
+    @Test public void mixedImageStorageIsScopedOrderedAndIdempotent() throws Exception {
+        Path root = folder.getRoot().toPath();
+        UUID a = UUID.randomUUID(), b = UUID.randomUUID(), c = UUID.randomUUID();
+        UUID textRequest = UUID.randomUUID(), voiceRequest = UUID.randomUUID(), imageRequest = UUID.randomUUID();
+        var store = new PlayerTextMessageStore(root);
+        var text = store.send(a, b, textRequest, "text");
+        var voice = store.sendVoice(b, a, voiceRequest, wav());
+        var image = store.sendImage(a, b, imageRequest, "caption", png());
+        assertEquals(3, image.sequence());
+        assertEquals(image, store.sendImage(a, b, imageRequest, "caption", png()));
+        assertThrows(IllegalStateException.class, () -> store.sendImage(a, b, imageRequest, "changed", png()));
+        byte[] changed = png(); changed[changed.length - 1] ^= 1;
+        assertThrows(IllegalStateException.class, () -> store.sendImage(a, b, imageRequest, "caption", changed));
+        assertThrows(IllegalStateException.class, () -> store.sendImage(a, b, textRequest, "caption", png()));
+        assertThrows(IllegalStateException.class, () -> store.send(a, b, imageRequest, "text"));
+        assertThrows(IllegalStateException.class, () -> store.sendVoice(a, b, imageRequest, wav()));
+        assertEquals(4, store.send(b, a, UUID.randomUUID(), "after").sequence());
+        var reopened = new PlayerTextMessageStore(root);
+        assertEquals(text, reopened.history(b, a, 0, 10).get(0));
+        assertEquals(List.of(voice), reopened.voiceHistory(a, b, 0, 10));
+        assertEquals(List.of(image), reopened.imageHistory(b, a, 0, 1));
+        assertTrue(reopened.imageHistory(a, b, 3, 1).isEmpty());
+        assertArrayEquals(png(), reopened.readImage(b, a, image.messageId()));
+        assertThrows(IOException.class, () -> reopened.readImage(c, a, image.messageId()));
+        assertThrows(IOException.class, () -> reopened.readImage(c, b, image.messageId()));
+        assertThrows(IllegalArgumentException.class, () -> reopened.imageHistory(a, b, 0, 101));
+        assertThrows(RuntimeException.class, () -> reopened.sendImage(a, b, UUID.randomUUID(), "", new byte[4]));
+        assertThrows(IllegalArgumentException.class, () -> reopened.sendImage(a, b, UUID.randomUUID(), "", new byte[1_000_001]));
+        Path asset;
+        try (var paths = Files.list(root.resolve("huhutalk_player_messages"))) {
+            asset = paths.filter(p -> p.toString().endsWith(".png")).findFirst().orElseThrow();
+        }
+        Files.write(asset, changed);
+        assertThrows(IOException.class, () -> reopened.readImage(a, b, image.messageId()));
+        Files.write(asset, new byte[png().length + 1]);
+        assertThrows(IOException.class, () -> reopened.readImage(a, b, image.messageId()));
+        assertThrows(IOException.class, () -> reopened.sendImage(a, b, UUID.randomUUID(), "", png()));
+    }
+
 }

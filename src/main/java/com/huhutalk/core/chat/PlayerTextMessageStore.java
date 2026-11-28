@@ -5,6 +5,9 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.huhutalk.common.chat.PlayerTextMessage;
+import com.huhutalk.common.chat.PlayerImageMessage;
+import com.huhutalk.core.archive.ArchiveAssetStore;
+import com.huhutalk.core.archive.ArchiveException;
 import com.huhutalk.common.chat.PlayerVoiceMessage;
 import com.huhutalk.common.voice.VoiceUploadProtocol;
 import com.huhutalk.core.voice.VoiceAudioInfo;
@@ -51,7 +54,7 @@ public final class PlayerTextMessageStore {
         }
         long sequence = entries.isEmpty() ? 1 : Math.addExact(entries.get(entries.size() - 1).sequence(), 1);
         PlayerTextMessage message = new PlayerTextMessage(UUID.randomUUID(), sequence, operator, text, System.currentTimeMillis());
-        entries.add(new Entry(requestId, message, null));
+        entries.add(new Entry(requestId, message, null, null));
         write(key, entries);
         return message;
     }
@@ -101,7 +104,7 @@ public final class PlayerTextMessageStore {
                 Files.move(temp, audioPath, StandardCopyOption.ATOMIC_MOVE);
             } finally { Files.deleteIfExists(temp); }
         }
-        entries.add(new Entry(requestId, null, message));
+        entries.add(new Entry(requestId, null, message, null));
         write(key, entries);
         return message;
     }
@@ -160,6 +163,80 @@ public final class PlayerTextMessageStore {
             }
         }
         throw new NoSuchFileException("Voice message not found in conversation");
+    }
+
+    /** Persist PNG content before publishing its conversation metadata. */
+    public PlayerImageMessage sendImage(UUID operator, UUID peer, UUID requestId, String caption, byte[] image) throws IOException {
+        PlayerConversationKey key = key(operator, peer);
+        Objects.requireNonNull(requestId, "requestId");
+        Objects.requireNonNull(caption, "caption");
+        byte[] bytes = Objects.requireNonNull(image, "image").clone();
+        if (bytes.length > 1_000_000) throw new IllegalArgumentException("Image exceeds size limit");
+        ArchiveAssetStore.validatePngBytes(bytes);
+        String hash = VoiceUploadProtocol.sha256Hex(bytes);
+        List<Entry> entries = load(key);
+        for (Entry entry : entries) {
+            if (entry.requestId.equals(requestId) && entry.sender().equals(operator)) {
+                if (entry.image == null || !entry.image.caption().equals(caption) || !entry.image.contentHash().equals(hash)
+                        || !java.util.Arrays.equals(readImage(operator, peer, entry.image.messageId()), bytes))
+                    throw new IllegalStateException("Request ID conflicts with existing message");
+                return entry.image;
+            }
+        }
+        long sequence = entries.isEmpty() ? 1 : Math.addExact(entries.get(entries.size() - 1).sequence(), 1);
+        PlayerImageMessage message = new PlayerImageMessage(UUID.randomUUID(), sequence, operator,
+                System.currentTimeMillis(), bytes.length, hash, caption);
+        Files.createDirectories(root);
+        Path path = imageFile(key, hash);
+        if (Files.exists(path)) {
+            if (!java.util.Arrays.equals(readBounded(path, bytes.length), bytes))
+                throw new IOException("Existing image content does not match");
+        } else {
+            Path temp = Files.createTempFile(root, ".player-image-", ".tmp");
+            try {
+                Files.write(temp, bytes);
+                Files.move(temp, path, StandardCopyOption.ATOMIC_MOVE);
+            } finally { Files.deleteIfExists(temp); }
+        }
+        entries.add(new Entry(requestId, null, null, message));
+        write(key, entries);
+        return message;
+    }
+
+    public List<PlayerImageMessage> imageHistory(UUID operator, UUID peer, long afterSequence, int limit) throws IOException {
+        PlayerConversationKey key = key(operator, peer);
+        if (afterSequence < 0 || limit < 1 || limit > 100) throw new IllegalArgumentException("Invalid page");
+        List<PlayerImageMessage> result = new ArrayList<>();
+        for (Entry entry : load(key)) {
+            if (entry.image != null && entry.sequence() > afterSequence) {
+                result.add(entry.image);
+                if (result.size() == limit) break;
+            }
+        }
+        return List.copyOf(result);
+    }
+
+    public byte[] readImage(UUID operator, UUID peer, UUID messageId) throws IOException {
+        Objects.requireNonNull(messageId, "messageId");
+        PlayerConversationKey conversation = key(operator, peer);
+        for (Entry entry : load(conversation)) {
+            if (entry.image != null && entry.image.messageId().equals(messageId)) {
+                PlayerImageMessage image = entry.image;
+                byte[] bytes = readBounded(imageFile(conversation, image.contentHash()), image.byteSize());
+                try {
+                    ArchiveAssetStore.validatePngBytes(bytes);
+                    if (!VoiceUploadProtocol.sha256Hex(bytes).equals(image.contentHash())) throw new IOException("Invalid image content");
+                } catch (ArchiveException invalid) {
+                    throw new IOException("Invalid image content", invalid);
+                }
+                return bytes;
+            }
+        }
+        throw new NoSuchFileException("Image message not found in conversation");
+    }
+
+    private Path imageFile(PlayerConversationKey key, String hash) {
+        return root.resolve(key.first().uuid() + "_" + key.second().uuid() + "_" + hash + ".png");
     }
 
     private Path audioFile(PlayerConversationKey key, String hash) {
@@ -221,10 +298,10 @@ public final class PlayerTextMessageStore {
         return root.resolve(key.first().uuid() + "_" + key.second().uuid() + ".json");
     }
 
-    private record Entry(UUID requestId, PlayerTextMessage text, PlayerVoiceMessage voice) {
-        UUID sender() { return text != null ? text.sender() : voice.sender(); }
-        UUID id() { return text != null ? text.messageId() : voice.messageId(); }
-        long sequence() { return text != null ? text.sequence() : voice.sequence(); }
+    private record Entry(UUID requestId, PlayerTextMessage text, PlayerVoiceMessage voice, PlayerImageMessage image) {
+        UUID sender() { return text != null ? text.sender() : voice != null ? voice.sender() : image.sender(); }
+        UUID id() { return text != null ? text.messageId() : voice != null ? voice.messageId() : image.messageId(); }
+        long sequence() { return text != null ? text.sequence() : voice != null ? voice.sequence() : image.sequence(); }
     }
 
     private List<Entry> load(PlayerConversationKey key) throws IOException {
@@ -249,10 +326,13 @@ public final class PlayerTextMessageStore {
                 long sequence = number(obj, "sequence"), timestamp = number(obj, "timestampMillis");
                 Entry entry;
                 if (!obj.has("type")) {
-                    entry = new Entry(request, new PlayerTextMessage(id, sequence, sender, string(obj, "text"), timestamp), null);
+                    entry = new Entry(request, new PlayerTextMessage(id, sequence, sender, string(obj, "text"), timestamp), null, null);
                 } else if (string(obj, "type").equals("voice")) {
                     entry = new Entry(request, null, new PlayerVoiceMessage(id, sequence, sender, timestamp,
-                            Math.toIntExact(number(obj, "byteSize")), number(obj, "durationMillis"), string(obj, "contentHash")));
+                            Math.toIntExact(number(obj, "byteSize")), number(obj, "durationMillis"), string(obj, "contentHash")), null);
+                } else if (string(obj, "type").equals("image")) {
+                    entry = new Entry(request, null, null, new PlayerImageMessage(id, sequence, sender, timestamp,
+                            Math.toIntExact(number(obj, "byteSize")), string(obj, "contentHash"), string(obj, "caption")));
                 } else throw new IllegalArgumentException("Unknown message type");
                 if ((!sender.equals(key.first().uuid()) && !sender.equals(key.second().uuid()))
                         || sequence <= previous || !requests.add(sender + ":" + request) || !ids.add(id))
@@ -293,12 +373,18 @@ public final class PlayerTextMessageStore {
             if (entry.text != null) {
                 row.addProperty("text", entry.text.text());
                 row.addProperty("timestampMillis", entry.text.timestampMillis());
-            } else {
+            } else if (entry.voice != null) {
                 row.addProperty("type", "voice");
                 row.addProperty("timestampMillis", entry.voice.timestampMillis());
                 row.addProperty("byteSize", entry.voice.byteSize());
                 row.addProperty("durationMillis", entry.voice.durationMillis());
                 row.addProperty("contentHash", entry.voice.contentHash());
+            } else {
+                row.addProperty("type", "image");
+                row.addProperty("timestampMillis", entry.image.createdAtMillis());
+                row.addProperty("byteSize", entry.image.byteSize());
+                row.addProperty("contentHash", entry.image.contentHash());
+                row.addProperty("caption", entry.image.caption());
             }
             rows.add(row);
         }
