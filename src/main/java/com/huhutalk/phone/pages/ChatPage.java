@@ -451,8 +451,7 @@ public class ChatPage implements PhoneCameraHost {
         voicePlayer.reset();
         // 只取消本页仍在按住录音的会话；已松手的识别/上传继续，不依赖本页继续存在。
         if (voiceActive) {
-            VoiceInput.stop(true);
-            voiceActive = false;
+            stopVoice(true);
         }
     }
 
@@ -687,8 +686,7 @@ public class ChatPage implements PhoneCameraHost {
             saveDraft(currentInput);
         }
         if (voiceActive) {
-            VoiceInput.stop(true);
-            voiceActive = false;
+            stopVoice(true);
         }
     }
 
@@ -777,11 +775,26 @@ public class ChatPage implements PhoneCameraHost {
 
     /** 开始录音（按住说话）。未配置 STT、已有语音会话或已在录音时不会重复开启。 */
     public void startVoice(VoiceSource source) {
-        if (playerId != null) return;
         if (demoIsolated) {
             return; // 演示页不录音（转文字会走真实发送）
         }
         if (voiceActive) return;
+        if (playerId != null) {
+            var state = PlayerConversationClient.voiceState(playerId);
+            if (state == PlayerConversationClient.VoiceState.PROCESSING || state == PlayerConversationClient.VoiceState.SENDING) return;
+            if (state == PlayerConversationClient.VoiceState.FAILED && PlayerConversationClient.voiceRetryable(playerId)) {
+                PlayerConversationClient.uploadVoice(playerId);
+                PhoneOverlay.requestRedraw();
+                return;
+            }
+            voicePlayer.reset();
+            HuhuTalkSounds.playVoiceHold();
+            PlayerConversationClient.record(playerId);
+            voiceActive = PlayerConversationClient.voiceState(playerId) == PlayerConversationClient.VoiceState.RECORDING;
+            voiceSource = source;
+            PhoneOverlay.requestRedraw();
+            return;
+        }
         if (VoiceInput.isBusy()) {
             notifyVoice("gui.huhutalk.chat.voice_processing");
             return;
@@ -813,6 +826,14 @@ public class ChatPage implements PhoneCameraHost {
 
     /** 停止录音并发送识别文字/原声。cancel=true 丢弃本次结果（右键取消）。 */
     public void stopVoice(boolean cancel) {
+        if (playerId != null) {
+            if (!voiceActive) return;
+            voiceActive = false;
+            if (cancel) PlayerConversationClient.cancelVoice(playerId);
+            else PlayerConversationClient.finishRecording(playerId);
+            PhoneOverlay.requestRedraw();
+            return;
+        }
         if (!voiceActive && !VoiceInput.isRecording()) return;
         voiceActive = false;
         VoiceInput.stop(cancel);
@@ -825,7 +846,9 @@ public class ChatPage implements PhoneCameraHost {
 
     /** 是否正在录音（供 PhoneOverlay 在右键时拦截为取消） */
     public boolean isVoiceRecording() {
-        return voiceActive && VoiceInput.isRecording();
+        return voiceActive && (playerId != null
+                ? PlayerConversationClient.voiceState(playerId) == PlayerConversationClient.VoiceState.RECORDING
+                : VoiceInput.isRecording());
     }
 
     /** 固定本地化提示，不携带请求/凭据/服务端错误原文。 */
@@ -1500,7 +1523,7 @@ public class ChatPage implements PhoneCameraHost {
             stopVoice(false);
         }
         // 19 秒自动结束后录音标志复位；识别/上传会话仍由 VoiceInput 继续。
-        if (voiceActive && !VoiceInput.isRecording()) {
+        if (voiceActive && !isVoiceRecording()) {
             voiceActive = false;
         }
         // 合并本帧新到/新恢复的语音消息；仅 revision 变化时扫描，不重复 append 历史。
@@ -2660,18 +2683,29 @@ public class ChatPage implements PhoneCameraHost {
         int d = voiceBtnD();
         int cx = baseX + w / 2;
         int cy = (pTop + pBottom) / 2;
-        boolean processing = !voiceActive && VoiceInput.isBusy();
+        var playerVoiceState = playerId == null ? null : PlayerConversationClient.voiceState(playerId);
+        boolean processing = !voiceActive && (playerId == null ? VoiceInput.isBusy()
+                : playerVoiceState == PlayerConversationClient.VoiceState.PROCESSING || playerVoiceState == PlayerConversationClient.VoiceState.SENDING);
+        if (playerId != null) {
+            voiceFeedbackKey = playerVoiceState == PlayerConversationClient.VoiceState.FAILED
+                    ? (PlayerConversationClient.voiceRetryable(playerId) ? "gui.huhutalk.chat.voice_upload_failed" : "gui.huhutalk.chat.voice_recording_failed")
+                    : null;
+            if (processing) PhoneOverlay.requestRedraw();
+        }
         // 录音中高亮为更深的强调色，处理中显示为中性灰
         int color = voiceActive ? 0xFFC2605A : processing ? 0xFF9A8A8A : 0xFFDE7E7E;
         PhoneShapes.fillRoundedRect(g, cx - d / 2, cy - d / 2, d, d, d / 2, color);
         String label = voiceActive ? PhoneText.tr("gui.huhutalk.chat.voice_release")
                 : processing ? PhoneText.tr("gui.huhutalk.chat.voice_processing")
-                : PhoneText.tr("gui.huhutalk.chat.voice_hold");
+                : playerId != null && playerVoiceState == PlayerConversationClient.VoiceState.FAILED && PlayerConversationClient.voiceRetryable(playerId)
+                ? PhoneText.tr("gui.huhutalk.player_chat.retry") : PhoneText.tr("gui.huhutalk.chat.voice_hold");
         float ts = PhoneText.scale(0.9f);
         PhoneText.draw(g, font, label, cx - font.width(label) * ts / 2f,
                 cy - Minecraft.getInstance().font.lineHeight * ts / 2f, 0xFFFFFFFF, ts);
         if (voiceFeedbackKey != null) {
-            String status = PhoneText.truncate(font, PhoneText.tr(voiceFeedbackKey),
+            String feedback = PhoneText.tr(voiceFeedbackKey);
+            if (playerId != null && PlayerConversationClient.voiceRetryable(playerId)) feedback += " " + PhoneText.tr("gui.huhutalk.player_chat.retry");
+            String status = PhoneText.truncate(font, feedback,
                     w - PhoneText.px(12), PhoneText.scale(0.72f));
             PhoneText.draw(g, font, status, cx - font.width(status) * PhoneText.scale(0.72f) / 2f,
                     cy + d / 2 + PhoneText.px(4), 0xFF8A5B5B, PhoneText.scale(0.72f));
@@ -2683,8 +2717,7 @@ public class ChatPage implements PhoneCameraHost {
     /** 进入相机模式（替代聊天界面）。默认后摄；进入时清掉上一次的前摄残留。 */
     private void enterCameraMode() {
         if (voiceActive) {
-            VoiceInput.stop(true);
-            voiceActive = false;
+            stopVoice(true);
         }
         voicePlayer.reset();
         cameraActive = true;
@@ -3979,6 +4012,13 @@ public class ChatPage implements PhoneCameraHost {
             int d = voiceBtnD();
             int cx = w / 2;
             int cy = voiceBtnCy();
+            if (playerId != null && PlayerConversationClient.voiceState(playerId) == PlayerConversationClient.VoiceState.FAILED
+                    && PlayerConversationClient.voiceRetryable(playerId) && relY >= cy + d / 2 + PhoneText.px(4)
+                    && relY < cy + d / 2 + PhoneText.px(4) + lh()) {
+                PlayerConversationClient.uploadVoice(playerId);
+                PhoneOverlay.requestRedraw();
+                return true;
+            }
             double dx = relX - cx, dy = relY - cy;
             double rr = d / 2.0;
             if (dx * dx + dy * dy <= rr * rr) {

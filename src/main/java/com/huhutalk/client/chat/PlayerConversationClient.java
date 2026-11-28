@@ -65,7 +65,7 @@ public final class PlayerConversationClient {
         voiceState = VoiceState.IDLE; voicePeer = voiceRequest = null; voiceAudio = null;
     }
     public static void cancelVoiceCapture() {
-        if (voicePeer != null && (voiceState == VoiceState.RECORDING || voiceState == VoiceState.PROCESSING)) cancelVoice(voicePeer);
+        if (voicePeer != null && voiceState == VoiceState.RECORDING) cancelVoice(voicePeer);
     }
     public static boolean voiceRetryable(UUID peer) { return peer.equals(voicePeer) && voiceAudio != null; }
     private static UUID active, visiblePeer, discoveryRequest;
@@ -76,7 +76,7 @@ public final class PlayerConversationClient {
     private PlayerConversationClient() {}
     private static State state(UUID peer) { return states.computeIfAbsent(peer, k -> new State()); }
     public static void open(UUID peer, String name) { active = peer; NotificationManager.clearPlayerUnread(peer); State s = state(peer); if (name != null && !name.isEmpty()) s.name = name; requestHistory(peer, s); queueVoice(peer, s); }
-    public static void close(UUID peer) { if (peer.equals(active)) active = null; if (peer.equals(voicePeer) && (voiceState == VoiceState.RECORDING || voiceState == VoiceState.PROCESSING)) cancelVoice(peer); }
+    public static void close(UUID peer) { if (peer.equals(active)) active = null; if (peer.equals(voicePeer) && voiceState == VoiceState.RECORDING) cancelVoice(peer); }
     public static UUID activePeer() { return com.huhutalk.phone.PhoneOverlay.isVisible() && (com.huhutalk.phone.PhoneOverlay.getCurrentPage() instanceof com.huhutalk.phone.pages.PlayerChatPage || com.huhutalk.phone.PhoneOverlay.getCurrentPage() instanceof com.huhutalk.phone.pages.ChatPage page && page.matchesPlayer(active)) ? active : null; }
     public static void addDeliveryListener(Consumer<PlayerTextMessageClient.Event> listener) { if (!listeners.contains(listener)) listeners.add(listener); }
     public static void removeDeliveryListener(Consumer<PlayerTextMessageClient.Event> listener) { listeners.remove(listener); }
@@ -137,8 +137,9 @@ public final class PlayerConversationClient {
         UUID displayed = activePeer();
         if (displayed != null && !displayed.equals(visiblePeer)) NotificationManager.clearPlayerUnread(displayed);
         visiblePeer = displayed;
-        if (voicePeer != null && (voiceState == VoiceState.RECORDING || voiceState == VoiceState.PROCESSING)
-                && (activePeer() == null || !voicePeer.equals(activePeer()) || VoiceAudioFocus.isCallActive())) cancelVoice(voicePeer);
+        if (voicePeer != null && voiceState == VoiceState.RECORDING
+                && (activePeer() == null || !voicePeer.equals(activePeer()) || VoiceAudioFocus.isCallActive()
+                || org.lwjgl.glfw.GLFW.glfwGetWindowAttrib(net.minecraft.client.Minecraft.getInstance().getWindow().getWindow(), org.lwjgl.glfw.GLFW.GLFW_FOCUSED) == 0)) cancelVoice(voicePeer);
         for (var result : PlayerVoiceMessageClient.drainResults()) {
             if (result.requestId().equals(voiceRequest) && result.peer().equals(voicePeer)) {
                 if (result.status() == PlayerVoiceMessageClient.Status.SUCCESS) { voiceState = VoiceState.IDLE; voicePeer = voiceRequest = null; voiceAudio = null; }
