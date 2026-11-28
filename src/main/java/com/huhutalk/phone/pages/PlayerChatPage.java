@@ -61,7 +61,7 @@ public final class PlayerChatPage extends PhonePage {
         if (!input.focused() && !input.value().equals(PlayerConversationClient.draft(peer))) input.value(PlayerConversationClient.draft(peer));
         rows = PlayerConversationClient.timeline(peer);
         list.invalidateLayout();
-        int ih = input.preferredHeight(font()); inputTop = Math.max(0, h - ih - 36);
+        int ih = input.preferredHeight(font()); inputTop = Math.max(0, h - ih - 48);
         list.setViewport(0, 0, w, inputTop);
         if (rows.size() != lastCount) { list.setScrollOffset(list.maxScroll()); lastCount = rows.size(); }
         list.render(g, x, y);
@@ -69,19 +69,24 @@ public final class PlayerChatPage extends PhonePage {
         input.bounds(2, inputTop, w - 4, ih); input.render(g, x, y);
         String key = PlayerConversationClient.error(peer);
         if (key.isEmpty() && PlayerConversationClient.sendState(peer) == PlayerConversationClient.SendState.SENDING) key = "gui.huhutalk.player_chat.sending";
-        if (!key.isEmpty()) g.drawString(font(), Component.translatable(key), x + 3, y + h - 18, colors().textPrimary(), false);
         var voiceState = PlayerConversationClient.voiceState(peer);
         String voiceKey = switch (voiceState) {
             case IDLE -> "record"; case RECORDING -> "stop_send"; case PROCESSING -> "processing";
             case SENDING -> "voice_sending"; case FAILED -> PlayerConversationClient.voiceRetryable(peer) ? "retry" : "record";
         };
         Component voiceLabel = Component.translatable("gui.huhutalk.player_chat." + voiceKey);
-        voiceX = 3; voiceY = h - 22; voiceWidth = font().width(voiceLabel);
-        g.drawString(font(), voiceLabel, x + voiceX, y + voiceY, colors().textPrimary(), false);
-        Component cancelLabel = Component.translatable("gui.huhutalk.player_chat.cancel_voice");
-        cancelX = voiceX + voiceWidth + 8; cancelWidth = font().width(cancelLabel);
-        if (voiceState != PlayerConversationClient.VoiceState.IDLE) g.drawString(font(), cancelLabel, x + cancelX, y + voiceY, colors().textPrimary(), false);
-        if (voiceState == PlayerConversationClient.VoiceState.FAILED) g.drawString(font(), Component.translatable("gui.huhutalk.player_chat.voice_failed"), x + 3, y + h - 10, colors().textPrimary(), false);
+        boolean showCancel = voiceState != PlayerConversationClient.VoiceState.IDLE;
+        voiceX = 3; voiceY = h - 22;
+        int voiceSpace = showCancel ? Math.max(0, (w - 10) / 2) : Math.max(0, w - 6);
+        String voiceText = font().plainSubstrByWidth(voiceLabel.getString(), voiceSpace);
+        voiceWidth = font().width(voiceText);
+        g.drawString(font(), voiceText, x + voiceX, y + voiceY, colors().textPrimary(), false);
+        cancelX = 3 + voiceSpace + 4;
+        String cancelText = font().plainSubstrByWidth(Component.translatable("gui.huhutalk.player_chat.cancel_voice").getString(), Math.max(0, w - cancelX - 3));
+        cancelWidth = font().width(cancelText);
+        if (showCancel) g.drawString(font(), cancelText, x + cancelX, y + voiceY, colors().textPrimary(), false);
+        if (key.isEmpty() && voiceState == PlayerConversationClient.VoiceState.FAILED) key = "gui.huhutalk.player_chat.voice_failed";
+        if (!key.isEmpty()) g.drawString(font(), font().plainSubstrByWidth(Component.translatable(key).getString(), Math.max(0, w - 6)), x + 3, y + h - 34, colors().textPrimary(), false);
         Component sendLabel = Component.translatable("gui.huhutalk.player_chat.send");
         sendWidth = font().width(sendLabel); sendHeight = font().lineHeight;
         sendX = w - 35; sendY = h - 10;

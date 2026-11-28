@@ -54,7 +54,7 @@ public final class PlayerVoiceMessageClient {
         var mc = Minecraft.getInstance();
         return mc.getConnection() == connection && mc.player != null && mc.player.getUUID().equals(owner);
     }
-    private static boolean available(UUID peer) {
+    public static boolean available(UUID peer) {
         var mc = Minecraft.getInstance(); var connection = mc.getConnection();
         return peer != null && mc.player != null && !peer.equals(mc.player.getUUID()) && connection != null
                 && NetworkRegistry.hasChannel(connection, C2SPlayerVoiceMessagePacket.TYPE.id())

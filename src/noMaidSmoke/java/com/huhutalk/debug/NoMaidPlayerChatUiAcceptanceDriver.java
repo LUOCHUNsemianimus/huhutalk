@@ -112,7 +112,8 @@ public final class NoMaidPlayerChatUiAcceptanceDriver {
                 var messages = PlayerConversationClient.messages(peer);
                 if (messages.size() != 2 || rows.size() != 2) return;
                 require(messages.get(0).sender().equals(self) && messages.get(0).text().equals(ALICE)
-                    && messages.get(1).sender().equals(peer) && messages.get(1).text().equals(BOB) && rows.equals(messages), "rendered conversation mismatch " + messages);
+                    && messages.get(1).sender().equals(peer) && messages.get(1).text().equals(BOB) && rows.equals(PlayerConversationClient.timeline(peer))
+                    && rows.stream().allMatch(row -> row instanceof PlayerConversationClient.TimelineRow timelineRow && timelineRow.text() != null), "rendered conversation mismatch " + messages);
                 trace.add("rendered chat page=" + page() + " peer=" + peer + " messages=" + messages);
                 click(1, PhoneOverlay.getStatusBarHeight() + 2, "back"); next();
             } else if (phase == 11 && PhoneOverlay.getCurrentPage() instanceof PlayerContactsPage && ready()) {

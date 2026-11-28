@@ -43,8 +43,9 @@ public final class PlayerConversationClient {
     private static byte[] voiceAudio;
     public static VoiceState voiceState(UUID peer) { return peer.equals(voicePeer) ? voiceState : VoiceState.IDLE; }
     public static void record(UUID peer) {
-        if (voiceState != VoiceState.IDLE && !(voiceState == VoiceState.FAILED && peer.equals(voicePeer))) return;
+        if (voiceState != VoiceState.IDLE && voiceState != VoiceState.FAILED) return;
         voicePeer = peer; voiceRequest = null; voiceAudio = null;
+        if (!PlayerVoiceMessageClient.available(peer)) { voiceState = VoiceState.FAILED; return; }
         voiceState = VoiceState.RECORDING;
         if (!recorder.start(new PlayerVoiceRecorder.Listener() {
             public void onAudio(byte[] wav) { voiceAudio = wav; voiceRequest = UUID.randomUUID(); uploadVoice(peer); }
@@ -61,6 +62,9 @@ public final class PlayerConversationClient {
         recorder.cancel();
         if (voiceState == VoiceState.SENDING && voiceRequest != null) PlayerVoiceMessageClient.cancel(voiceRequest);
         voiceState = VoiceState.IDLE; voicePeer = voiceRequest = null; voiceAudio = null;
+    }
+    public static void cancelVoiceCapture() {
+        if (voicePeer != null && (voiceState == VoiceState.RECORDING || voiceState == VoiceState.PROCESSING)) cancelVoice(voicePeer);
     }
     public static boolean voiceRetryable(UUID peer) { return peer.equals(voicePeer) && voiceAudio != null; }
     private static UUID active, discoveryRequest;
