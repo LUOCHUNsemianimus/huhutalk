@@ -17,6 +17,7 @@ import java.util.Map;
 import java.util.UUID;
 import net.minecraft.client.Minecraft;
 import net.neoforged.api.distmarker.Dist;
+import net.neoforged.bus.api.EventPriority;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.ModList;
 import net.neoforged.fml.common.EventBusSubscriber;
@@ -33,14 +34,15 @@ public final class NoMaidPlayerChatAcceptanceDriver {
     private static final List<String> trace = new ArrayList<>();
     private static long started, nextRequest;
     private static int phase;
-    private static boolean finished, contactOk, deliveryOk, historyOk, sent, retry;
+    private static boolean finished, contactOk, deliveryOk, historyOk, sent, retry, retryAck;
+    private static long historyCursor;
     private static String role, peerName;
     private static UUID self, peer, contactRequest, sendRequest, historyRequest;
     private static PlayerTextMessage sentMessage, deliveredMessage;
 
     private NoMaidPlayerChatAcceptanceDriver() {}
 
-    @SubscribeEvent
+    @SubscribeEvent(priority = EventPriority.HIGHEST)
     public static void tick(ClientTickEvent.Post event) {
         if (System.getProperty("huhutalk.playerChatSmokeRole") == null || finished) return;
         Minecraft mc = Minecraft.getInstance();
@@ -99,15 +101,13 @@ public final class NoMaidPlayerChatAcceptanceDriver {
                     retry = true;
                     nextRequest = now + THROTTLE;
                 }
-                if (retry && now >= nextRequest) {
-                    require(PlayerTextMessageClient.messages(peer).size() == 2, "retry duplicated local history");
+                if (retryAck) {
+                    require(PlayerTextMessageClient.messages(peer).equals(expectedMessages()), "retry changed local history");
                     deliveryOk = true;
                     // Clear only client cache so the history event exposes the actual persisted page.
                     PlayerTextMessageClient.onConnectionReset();
-                    historyRequest = UUID.randomUUID();
-                    require(PlayerTextMessageClient.history(historyRequest, peer, 0, 100), "history channel unavailable");
-                    trace.add("history request=" + historyRequest + " peer=" + peer);
                     phase = 10;
+                    requestHistoryPage();
                 }
             }
             if (phase == 11) {
@@ -127,8 +127,8 @@ public final class NoMaidPlayerChatAcceptanceDriver {
     }
 
     private static void contactEvent(S2CPlayerContactPacket p) {
+        if (!p.requestId().equals(contactRequest)) return;
         trace.add("contact response phase=" + phase + " " + p);
-        require(p.requestId().equals(contactRequest), "unexpected contact response");
         contactRequest = null;
         if (p.status() == Status.RATE_LIMITED) { nextRequest = System.nanoTime() + THROTTLE; return; }
         if (phase == 7) require(p.status() == Status.INVALID_REQUEST, "self contact was not rejected");
@@ -149,36 +149,68 @@ public final class NoMaidPlayerChatAcceptanceDriver {
     }
 
     private static void textEvent(PlayerTextMessageClient.Event e) {
+        if (e.kind() == S2CPlayerTextPacket.Kind.DELIVERY) {
+            if (peer == null || !peer.equals(e.peer())) return;
+        } else if (e.kind() == S2CPlayerTextPacket.Kind.SEND) {
+            if (!e.requestId().equals(sendRequest)) return;
+        } else if (e.kind() == S2CPlayerTextPacket.Kind.HISTORY) {
+            if (!e.requestId().equals(historyRequest)) return;
+        } else return;
         trace.add("text event " + e);
         require(e.status() == S2CPlayerTextPacket.Status.OK || (phase == 12
                 && e.status() == S2CPlayerTextPacket.Status.UNKNOWN_PLAYER), "text error " + e.status());
         if (e.kind() == S2CPlayerTextPacket.Kind.DELIVERY) {
             require(e.messages().size() == 1, "unexpected delivery shape");
-            deliveredMessage = e.messages().get(0);
-            require(deliveredMessage.sender().equals(e.peer()) && deliveredMessage.text().equals(peerText())
-                    && deliveredMessage.sequence() == (role.equals("Alice") ? 2 : 1), "delivery contents mismatch");
+            PlayerTextMessage message = e.messages().get(0);
+            require(message.sender().equals(peer) && message.text().equals(peerText())
+                    && message.sequence() == (role.equals("Alice") ? 2 : 1), "delivery contents mismatch");
+            if (deliveredMessage != null) require(deliveredMessage.equals(message), "delivery identity changed");
+            deliveredMessage = message;
         } else if (e.kind() == S2CPlayerTextPacket.Kind.SEND) {
-            require(e.requestId().equals(sendRequest) && e.peer().equals(peer) && e.messages().size() == 1, "send receipt mismatch");
-            sentMessage = e.messages().get(0);
-            require(sentMessage.sender().equals(self) && sentMessage.text().equals(ownText())
-                    && sentMessage.sequence() == (role.equals("Alice") ? 1 : 2), "send contents mismatch");
-        } else if (e.kind() == S2CPlayerTextPacket.Kind.HISTORY) {
-            require(e.requestId().equals(historyRequest), "history request mismatch");
-            if (phase == 10) {
-                require(e.peer().equals(peer) && e.messages().size() == 2, "persisted history scope or count mismatch");
-                var first = e.messages().get(0); var second = e.messages().get(1);
-                require(first.sequence() == 1 && second.sequence() == 2 && first.text().equals(ALICE_TEXT)
-                        && second.text().equals(BOB_TEXT), "persisted history order or text mismatch");
-                require(first.equals(role.equals("Alice") ? sentMessage : deliveredMessage)
-                        && second.equals(role.equals("Alice") ? deliveredMessage : sentMessage), "persisted message identity mismatch");
-                require(PlayerTextMessageClient.messages(peer).size() == 2, "history cache count mismatch");
-                phase = 11;
+            require(e.peer().equals(peer), "send receipt peer mismatch");
+            if (!retry) {
+                require(sentMessage == null && e.messages().size() == 1, "initial send receipt must contain one new message");
+                sentMessage = e.messages().get(0);
+                require(sentMessage.sender().equals(self) && sentMessage.text().equals(ownText())
+                        && sentMessage.sequence() == (role.equals("Alice") ? 1 : 2), "send contents mismatch");
             } else {
-                require(phase == 12 && e.peer().equals(UNKNOWN) && e.status() == S2CPlayerTextPacket.Status.UNKNOWN_PLAYER
-                        && e.messages().isEmpty(), "unknown conversation was not rejected");
-                phase = 13;
+                require(!retryAck && e.messages().isEmpty(), "retry receipt must contain no new message");
+                retryAck = true;
             }
+        } else if (phase == 10) {
+            require(e.peer().equals(peer), "persisted history peer mismatch");
+            if (historyCursor < 2) {
+                long expectedCursor = historyCursor + 1;
+                require(e.nextCursor() == expectedCursor && e.mayHaveMore(), "persisted history page cursor mismatch");
+                PlayerTextMessage expected = expectedMessages().get((int) historyCursor);
+                require(e.messages().isEmpty() || (e.messages().size() == 1 && e.messages().get(0).equals(expected)),
+                        "persisted history new message mismatch");
+                var cached = PlayerTextMessageClient.messages(peer);
+                require(cached.contains(expected), "persisted history missing from cache");
+                require(expectedMessages().containsAll(cached), "unexpected cached history message");
+                historyCursor = e.nextCursor();
+                requestHistoryPage();
+            } else {
+                require(e.nextCursor() == historyCursor && !e.mayHaveMore() && e.messages().isEmpty(),
+                        "persisted history did not end after two messages");
+                require(PlayerTextMessageClient.messages(peer).equals(expectedMessages()), "persisted history identity or order mismatch");
+                phase = 11;
+            }
+        } else {
+            require(phase == 12 && e.peer().equals(UNKNOWN) && e.status() == S2CPlayerTextPacket.Status.UNKNOWN_PLAYER
+                    && e.messages().isEmpty(), "unknown conversation was not rejected");
+            phase = 13;
         }
+    }
+
+    private static void requestHistoryPage() {
+        historyRequest = UUID.randomUUID();
+        require(PlayerTextMessageClient.history(historyRequest, peer, historyCursor, 1), "history channel unavailable");
+        trace.add("history request=" + historyRequest + " peer=" + peer + " cursor=" + historyCursor);
+    }
+
+    private static List<PlayerTextMessage> expectedMessages() {
+        return role.equals("Alice") ? List.of(sentMessage, deliveredMessage) : List.of(deliveredMessage, sentMessage);
     }
 
     private static void validateMessages() {
