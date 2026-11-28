@@ -29,6 +29,7 @@ public final class PlayerConversationClient {
         UUID request, historyRequest;
         long cursor, historyAt;
         boolean more = true;
+        boolean discovered;
         long voiceCursor;
         boolean voiceMore = true, voicePending;
         long imageCursor; boolean imageMore = true, imagePending;
@@ -94,6 +95,8 @@ public final class PlayerConversationClient {
     public static void addVoiceDeliveryListener(Consumer<PlayerVoiceMessageClient.NewVoice> listener) { if (!voiceListeners.contains(listener)) voiceListeners.add(listener); }
     public static void removeVoiceDeliveryListener(Consumer<PlayerVoiceMessageClient.NewVoice> listener) { voiceListeners.remove(listener); }
     public static List<Conversation> conversations() { return states.entrySet().stream().map(e -> { var m = messages(e.getKey()); return new Conversation(e.getKey(), e.getValue().name, m.isEmpty() ? null : m.get(m.size()-1)); }).toList(); }
+    public static boolean discoveryComplete() { return !discoveryMore; }
+    public static boolean hasInteraction(UUID peer) { State s = states.get(peer); return s != null && (s.discovered || latest(peer) != null); }
     public static List<PlayerTextMessage> messages(UUID peer) { return PlayerTextMessageClient.messages(peer); }
     public static List<PlayerVoiceMessage> voiceMessages(UUID peer) { return PlayerVoiceMessageClient.messages(peer); }
     public static List<TimelineRow> timeline(UUID peer) {
@@ -233,7 +236,7 @@ public final class PlayerConversationClient {
         for (var packet : PlayerTextMessageClient.drainConversationEvents()) {
             if (!packet.requestId().equals(discoveryRequest)) continue;
             discoveryRequest = null; discoveryNext = now + PlayerTextMessageClient.DISCOVERY_RETRY_DELAY_MILLIS;
-            if (packet.success()) { for (var entry : packet.entries()) { State s = state(entry.peer()); if (!entry.name().isEmpty()) s.name = entry.name(); requestHistory(entry.peer(), s); queueVoice(entry.peer(), s); queueImage(entry.peer(), s); } discoveryMore = packet.entries().size() == 20; if (discoveryMore) discoveryCursor = packet.entries().get(packet.entries().size()-1).peer().toString(); }
+            if (packet.success()) { for (var entry : packet.entries()) { State s = state(entry.peer()); s.discovered = true; if (!entry.name().isEmpty()) s.name = entry.name(); requestHistory(entry.peer(), s); queueVoice(entry.peer(), s); queueImage(entry.peer(), s); } discoveryMore = packet.entries().size() == 20; if (discoveryMore) discoveryCursor = packet.entries().get(packet.entries().size()-1).peer().toString(); }
         }
         if (discoveryRequest != null && now - discoveryAt >= TIMEOUT) { PlayerTextMessageClient.cancelDiscovery(discoveryRequest); discoveryRequest = null; discoveryNext = now + 1000; }
         if (discoveryMore && discoveryRequest == null && now >= discoveryNext) { UUID id = UUID.randomUUID(); if (PlayerMessageDiscover(id)) { discoveryRequest = id; discoveryAt = now; } else discoveryNext = now + 1000; }

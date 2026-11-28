@@ -104,27 +104,8 @@ public final class NoMaidPlayerChatUiAcceptanceDriver {
                 click(PhoneOverlay.getPhoneWidth() / 2.0, PhoneOverlay.getStatusBarHeight() + PhoneOverlay.getPhoneHeight() - raise - navH / 2.0, "contact tab"); next();
             } else if (phase == 3 && PhoneOverlay.getCurrentPage() instanceof ContactListPage p && ready()) {
                 if (!contactsReady(p)) return;
-                if (contactClick(p, null)) { phase = 5; frameAt = frames; }
-            } else if (phase == 5 && PhoneOverlay.getCurrentPage() instanceof PlayerContactPickerPage && ready()) {
-                click(10, contentTop() + PhoneText.px(13), "search input");
-                type(mc, "HuhuBob"); next();
-            } else if (phase == 6 && PhoneOverlay.getCurrentPage() instanceof PlayerContactPickerPage p && ready()) {
-                if (!"HuhuBob".equals(field(p, "prefix")) || field(p, "onlineRequest") != null || (long) field(p, "searchAt") != 0) return;
-                List<?> rows = (List<?>) field(p, "rows");
-                int index = indexOf(rows, peer);
-                if (index < 0) return;
-                click(PhoneOverlay.getPhoneWidth() - PhoneText.px(25), contentTop() + PhoneText.px(26 + 32 * index + 16), "candidate add UUID=" + peer);
-                require(peer.equals(field(p, "addTarget")) && field(p, "addRequest") != null, "candidate add request missing: " + pickerState(p));
-                recordPickerState(p); next();
-            } else if (phase == 7 && PhoneOverlay.getCurrentPage() instanceof PlayerContactPickerPage p) {
-                recordPickerState(p);
-                if (field(p, "addRequest") == null && (long) field(p, "addRetryAt") == 0) {
-                    require(((String) field(p, "error")).isEmpty(), "candidate add failed: " + pickerState(p));
-                    require(false, "candidate add has no request, retry, or error: " + pickerState(p));
-                }
-            } else if (phase == 7 && PhoneOverlay.getCurrentPage() instanceof ContactListPage p && ready()) {
-                if (!contactsReady(p) || !contactClick(p, peer)) return;
-                aliceContacts = p; contactOk = true; next();
+                if (!contactClick(p, peer)) return;
+                aliceContacts = p; contactOk = true; phase = 8; frameAt = frames;
             } else if (phase == 8 && PhoneOverlay.getCurrentPage() instanceof ChatPage p && ready()) {
                 require(p.matchesPlayer(peer), "chat peer mismatch");
                 chatInput(p, mc, ALICE); next();
@@ -204,31 +185,8 @@ public final class NoMaidPlayerChatUiAcceptanceDriver {
             }
             if (phase == 3 && PhoneOverlay.getCurrentPage() instanceof ContactListPage p && ready()) {
                 if (!contactsReady(p)) return;
-                if (contactClick(p, peer)) { phase = 7; frameAt = frames; return; }
-                if (contactClick(p, null)) next(); return;
-            }
-            if (phase == 4 && PhoneOverlay.getCurrentPage() instanceof PlayerContactPickerPage && ready()) {
-                click(10, contentTop() + PhoneText.px(13), "Bob search input"); type(mc, "HuhuAlice"); next(); return;
-            }
-            if (phase == 5 && PhoneOverlay.getCurrentPage() instanceof PlayerContactPickerPage p && ready()) {
-                if (!"HuhuAlice".equals(field(p, "prefix")) || field(p, "onlineRequest") != null || (long) field(p, "searchAt") != 0) return;
-                int index = indexOf((List<?>) field(p, "rows"), peer);
-                if (index < 0) return;
-                click(PhoneOverlay.getPhoneWidth() - PhoneText.px(25), contentTop() + PhoneText.px(26 + 32 * index + 16), "Bob candidate add UUID=" + peer);
-                require(peer.equals(field(p, "addTarget")) && field(p, "addRequest") != null, "Bob candidate add request missing: " + pickerState(p));
-                recordPickerState(p); next(); return;
-            }
-            if (phase == 6 && PhoneOverlay.getCurrentPage() instanceof PlayerContactPickerPage p) {
-                recordPickerState(p);
-                if (field(p, "addRequest") == null && (long) field(p, "addRetryAt") == 0) {
-                    require(((String) field(p, "error")).isEmpty(), "Bob candidate add failed: " + pickerState(p));
-                    require(false, "Bob candidate add has no request, retry, or error: " + pickerState(p));
-                }
+                if (contactClick(p, peer)) { phase = 7; frameAt = frames; }
                 return;
-            }
-            if (phase == 6 && PhoneOverlay.getCurrentPage() instanceof ContactListPage p && ready()) {
-                if (!contactsReady(p) || !contactClick(p, peer)) return;
-                next(); return;
             }
             if (phase == 7 && PhoneOverlay.getCurrentPage() instanceof ChatPage p && ready()) {
                 require(p.matchesPlayer(peer), "Bob chat peer mismatch");
@@ -266,7 +224,7 @@ public final class NoMaidPlayerChatUiAcceptanceDriver {
         click(layout(p, "sendX") + 1, PhoneOverlay.getStatusBarHeight() + layout(p, "sendY") + 1, "send");
     }
     private static boolean contactsReady(ContactListPage p) throws ReflectiveOperationException {
-        return field(p, "savedRequest") == null && (long) field(p, "refreshAt") == 0 && (boolean) field(p, "playerInitialized");
+        return PlayerConversationClient.discoveryComplete();
     }
     private static boolean contactClick(ContactListPage p, UUID id) throws ReflectiveOperationException {
         List<?> rows = (List<?>) field(p, "rows"); PhoneList<?> list = (PhoneList<?>) field(p, "list");

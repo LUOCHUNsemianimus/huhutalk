@@ -5,10 +5,8 @@ import com.huhutalk.api.phone.ui.PhoneList;
 import com.huhutalk.api.phone.ui.PhonePage;
 import com.huhutalk.api.phone.ui.PhoneText;
 import com.huhutalk.client.MaidAvatarManager;
-import com.huhutalk.client.contact.PlayerContactClient;
+import com.huhutalk.client.chat.PlayerConversationClient;
 import com.huhutalk.common.contact.PlayerContactProtocol.Entry;
-import com.huhutalk.common.contact.PlayerContactProtocol.Kind;
-import com.huhutalk.common.contact.PlayerContactProtocol.Status;
 import java.util.UUID;
 import com.huhutalk.client.MaidGroupHelper;
 import com.huhutalk.client.MaidListCache;
@@ -108,15 +106,8 @@ public class ContactListPage extends PhonePage {
      * 两次之间列表若变了就会越界。
      */
     private static final String PLAYER_GROUP = "\u0000players";
+    private static final String STRANGER_GROUP = "\u0000strangers";
     private List<Row> rows = List.of();
-    private List<Entry> players = List.of();
-    private int playerPage;
-    private boolean playerHasMore, playerInitialized;
-    private UUID savedRequest, removeRequest;
-    private Entry confirmPlayer;
-    private String playerError = "";
-    private long refreshAt;
-    private int viewHeight;
     /** 已收起的分组（其余默认展开） */
     private final Set<String> collapsedGroups = new HashSet<>();
 
@@ -148,8 +139,6 @@ public class ContactListPage extends PhonePage {
                                   int x, int y, int w, int h, boolean hovered) {
             if (row.player() != null) {
                 renderPlayerItem(g, x, y, w, row.player());
-            } else if (row.group() == null && row.maid() == null) {
-                renderPlayerControls(g, x, y, w, h);
             } else if (row.header()) {
                 renderGroupHeader(g, x, y, w, row.group());
             } else {
@@ -186,7 +175,6 @@ public class ContactListPage extends PhonePage {
 
     @Override
     public void onOpen() {
-        if (!playerInitialized) { playerInitialized = true; requestPlayerPage(0); }
         if (!MaidModPresence.isLoaded()) {
             return;
         }
@@ -258,12 +246,6 @@ public class ContactListPage extends PhonePage {
 
     @Override
     protected void renderContent(GuiGraphics g, int originX, int originY, int w, int h, float partialTick) {
-        receivePlayerEvents();
-        if (refreshAt != 0 && savedRequest == null && System.nanoTime() >= refreshAt) {
-            savedRequest = PlayerContactClient.saved(playerPage);
-            if (savedRequest == null) { refreshAt = 0; playerError = "gui.huhutalk.player_contacts.unavailable"; }
-        }
-        viewHeight = h;
         refreshRows();
 
         if (rows.isEmpty()) {
@@ -273,43 +255,17 @@ public class ContactListPage extends PhonePage {
         }
         list.setViewport(0, 0, w, h);
         list.render(g, originX, originY);
-        if (confirmPlayer != null) renderConfirm(g, originX, originY, w, h);
     }
 
     @Override
     protected boolean onContentClick(double localX, double localY, int button, int action) {
-        if (button == GLFW.GLFW_MOUSE_BUTTON_LEFT && action == GLFW.GLFW_PRESS) {
-            if (confirmPlayer != null) {
-                int boxY = viewHeight / 2 - PhoneText.px(30), boxH = PhoneText.px(60), w = width();
-                if (removeRequest == null && hit(6, boxY + boxH / 2, w / 2 - 8, boxH / 2 - 3, localX, localY)) { confirmPlayer = null; playerError = ""; }
-                else if (removeRequest == null && hit(w / 2 + 2, boxY + boxH / 2, w / 2 - 8, boxH / 2 - 3, localX, localY)) {
-                    removeRequest = PlayerContactClient.remove(confirmPlayer.id());
-                    playerError = removeRequest == null ? "gui.huhutalk.player_contacts.unavailable" : "";
-                }
-                return true;
-            }
-            refreshRows();
-            int index = list.indexAt(localX, localY);
-            if (index >= 0 && index < rows.size()) {
-                Row row = rows.get(index);
-                if (row.player() != null && localX >= width() - PhoneText.px(55)) { confirmPlayer = row.player(); playerError = ""; return true; }
-                if (!row.header() && row.group() == null && row.maid() == null && row.player() == null) {
-                    if (savedRequest == null && removeRequest == null && refreshAt == 0) {
-                        if (localX < width() / 4 && playerPage > 0) requestPlayerPage(playerPage - 1);
-                        else if (localX < width() / 2 && !playerError.isEmpty()) requestPlayerPage(playerPage);
-                        else if (localX < width() * 3 / 4 && playerHasMore) requestPlayerPage(playerPage + 1);
-                        else if (localX >= width() * 3 / 4) PhoneOverlay.pushPage(new PlayerContactPickerPage(this::refreshAfterChange));
-                    }
-                    return true;
-                }
-            } // 命中用的行序列必须与渲染同一份
-        }
+        refreshRows();
         return list.mouseClicked(localX, localY, button, action);
     }
 
     @Override
     public boolean mouseScrolled(double relX, double relY, double scrollDelta) {
-        if (confirmPlayer != null || relY < contentTop()) {
+        if (relY < contentTop()) {
             return false; // 顶栏不滚
         }
         return list.mouseScrolled(scrollDelta);
@@ -327,7 +283,8 @@ public class ContactListPage extends PhonePage {
         int headerH = PhoneText.px(GROUP_HEADER_H);
         float groupScale = PhoneText.scale(GROUP_SCALE);
         // ⚠ 显示用译文；group 本身是稳定分组标识，收起状态与排序都用它
-        String shown = PLAYER_GROUP.equals(group) ? PhoneText.tr("gui.huhutalk.contacts.players_group") : MaidGroupHelper.displayGroup(group);
+        String shown = PLAYER_GROUP.equals(group) ? PhoneText.tr("gui.huhutalk.contacts.players_group")
+                : STRANGER_GROUP.equals(group) ? PhoneText.tr("gui.huhutalk.contacts.strangers_group") : MaidGroupHelper.displayGroup(group);
         PhoneText.draw(g, font, shown,
                 x + PhoneText.px(10),
                 y + (headerH - PhoneText.height(font, groupScale)) / 2f,
@@ -423,10 +380,31 @@ public class ContactListPage extends PhonePage {
     /** 将全量女仆列表按分组聚合成行序列；已收起的分组只保留标题行 */
     private List<Row> buildRows() {
         List<Row> out = new ArrayList<>();
+        var mc = Minecraft.getInstance();
+        Map<UUID, String> online = new LinkedHashMap<>();
+        if (mc.getConnection() != null && mc.player != null) {
+            for (var info : mc.getConnection().getOnlinePlayers()) {
+                var profile = info.getProfile();
+                if (!profile.getId().equals(mc.player.getUUID())) online.put(profile.getId(), profile.getName());
+            }
+        }
+        List<Entry> history = new ArrayList<>();
+        for (var conversation : PlayerConversationClient.conversations()) {
+            if (!PlayerConversationClient.hasInteraction(conversation.peer())) continue;
+            String name = online.getOrDefault(conversation.peer(), conversation.name());
+            if (name == null || name.isEmpty()) name = conversation.peer().toString();
+            history.add(new Entry(conversation.peer(), name));
+        }
+        history.sort(Comparator.comparing(Entry::name, String.CASE_INSENSITIVE_ORDER));
         out.add(new Row(true, PLAYER_GROUP, null, null));
         if (!collapsedGroups.contains(PLAYER_GROUP)) {
-            for (Entry player : players) out.add(new Row(false, null, null, player));
-            out.add(new Row(false, null, null, null));
+            for (Entry player : history) out.add(new Row(false, null, null, player));
+        }
+        out.add(new Row(true, STRANGER_GROUP, null, null));
+        if (PlayerConversationClient.discoveryComplete() && !collapsedGroups.contains(STRANGER_GROUP)) {
+            online.entrySet().stream().filter(e -> !PlayerConversationClient.hasInteraction(e.getKey()))
+                    .sorted(Map.Entry.comparingByValue(String.CASE_INSENSITIVE_ORDER))
+                    .forEach(e -> out.add(new Row(false, null, null, new Entry(e.getKey(), e.getValue()))));
         }
         if (!MaidModPresence.isLoaded()) return out;
         Map<String, List<S2CMaidListPacket.MaidDisplayInfo>> groups = new LinkedHashMap<>();
@@ -451,65 +429,21 @@ public class ContactListPage extends PhonePage {
         return out;
     }
 
-    private void refreshAfterChange() { refreshAt = System.nanoTime() + 150_000_000L; playerError = ""; }
-
-    private void requestPlayerPage(int page) {
-        refreshAt = 0; playerPage = page;
-        savedRequest = PlayerContactClient.saved(page);
-        playerError = savedRequest == null ? "gui.huhutalk.player_contacts.unavailable" : "";
-    }
-
-    private void receivePlayerEvents() {
-        for (var event : PlayerContactClient.drainEvents()) {
-            if (event.kind() == Kind.SAVED && event.requestId().equals(savedRequest)) {
-                savedRequest = null;
-                if (event.status() == Status.OK) {
-                    players = event.entries(); playerHasMore = event.hasMore(); playerError = ""; refreshAt = 0;
-                    if (players.isEmpty() && playerPage > 0) requestPlayerPage(playerPage - 1);
-                } else if (event.status() == Status.RATE_LIMITED && refreshAt != 0) refreshAt = System.nanoTime() + 150_000_000L;
-                else playerError = event.status() == Status.RATE_LIMITED ? "gui.huhutalk.player_contacts.rate_limited" : "gui.huhutalk.player_contacts.failed";
-            } else if (event.kind() == Kind.REMOVE && event.requestId().equals(removeRequest)) {
-                removeRequest = null;
-                if (event.status() == Status.OK) { confirmPlayer = null; refreshAfterChange(); }
-                else playerError = event.status() == Status.RATE_LIMITED ? "gui.huhutalk.player_contacts.rate_limited" : "gui.huhutalk.player_contacts.failed";
-            }
-        }
-    }
-
-    private void playerButton(GuiGraphics g, int x, int y, int w, int h, String label) {
-        g.fill(x, y, x + w, y + h, colors().cardBg());
-        float scale = PhoneText.scale(0.7f);
-        PhoneText.drawCenteredIn(g, font(), PhoneText.truncate(font(), label, Math.max(0, w - 4), scale), x, y, w, h, TEXT_COLOR, scale);
-    }
-
-    private void renderPlayerControls(GuiGraphics g, int x, int y, int w, int h) {
-        int quarter = w / 4;
-        playerButton(g, x, y, quarter, h, PhoneText.tr("gui.huhutalk.player_contacts.previous"));
-        String middle = savedRequest != null || refreshAt != 0 ? PhoneText.tr("gui.huhutalk.player_contacts.loading") : !playerError.isEmpty() ? PhoneText.tr("gui.huhutalk.player_contacts.retry") : Integer.toString(playerPage + 1);
-        playerButton(g, x + quarter, y, quarter, h, middle);
-        playerButton(g, x + 2 * quarter, y, quarter, h, PhoneText.tr("gui.huhutalk.player_contacts.next"));
-        playerButton(g, x + 3 * quarter, y, w - 3 * quarter, h, PhoneText.tr("gui.huhutalk.player_contacts.add"));
-    }
-
     private void renderPlayerItem(GuiGraphics g, int x, int y, int w, Entry player) {
         int avatar = avatarSize(), ax = x + PhoneText.px(10), ay = y + (itemH() - avatar) / 2;
         PhoneImages.drawPlayerHead(g, player.id(), ax, ay, avatar);
-        int nameX = ax + avatar + PhoneText.px(8), deleteWidth = PhoneText.px(55);
-        float scale = PhoneText.scale(NAME_SCALE);
-        PhoneText.draw(g, font(), PhoneText.truncate(font(), player.name(), Math.max(0, w - (nameX - x) - deleteWidth), scale), nameX, y + (itemH() - PhoneText.height(font(), scale)) / 2f, TEXT_COLOR, scale);
-        playerButton(g, x + w - deleteWidth, y + PhoneText.px(4), deleteWidth - PhoneText.px(4), itemH() - PhoneText.px(8), PhoneText.tr("gui.huhutalk.player_contacts.delete"));
+        int nameX = ax + avatar + PhoneText.px(8);
+        float nameScale = PhoneText.scale(NAME_SCALE), statusScale = PhoneText.scale(STATUS_SCALE);
+        int nameH = PhoneText.height(font(), nameScale), statusH = PhoneText.height(font(), statusScale);
+        int nameY = y + itemH() / 2 - (nameH + statusH) / 2;
+        int favSize = (int) (font().lineHeight * PhoneText.scale(FAV_BOX_SCALE));
+        int maxW = Math.max(0, w - (nameX - x) - favSize - PhoneText.px(16));
+        PhoneText.draw(g, font(), PhoneText.truncate(font(), player.name(), maxW, nameScale), nameX, nameY, TEXT_COLOR, nameScale);
+        var connection = Minecraft.getInstance().getConnection();
+        String status = PhoneText.tr(connection != null && connection.getPlayerInfo(player.id()) != null
+                ? "gui.huhutalk.maid_status.online" : "gui.huhutalk.maid_status.offline");
+        PhoneText.draw(g, font(), PhoneText.truncate(font(), status, maxW, statusScale), nameX, nameY + nameH + 1, TEXT_SUB, statusScale);
         g.fill(x + PhoneText.px(10), y + itemH() - 1, x + w - PhoneText.px(10), y + itemH(), SEPARATOR);
-    }
-
-    private void renderConfirm(GuiGraphics g, int x, int y, int w, int h) {
-        g.fill(x, y, x + w, y + h, 0xAA000000);
-        int boxY = y + h / 2 - PhoneText.px(30), boxH = PhoneText.px(60);
-        g.fill(x + 4, boxY, x + w - 4, boxY + boxH, colors().cardBg());
-        float scale = PhoneText.scale(0.8f);
-        String label = playerError.isEmpty() ? PhoneText.tr("gui.huhutalk.player_contacts.confirm", confirmPlayer.name()) : PhoneText.tr(playerError);
-        PhoneText.drawCenteredIn(g, font(), PhoneText.truncate(font(), label, Math.max(0, w - 12), scale), x + 4, boxY, w - 8, boxH / 2, TEXT_COLOR, scale);
-        playerButton(g, x + 6, boxY + boxH / 2, w / 2 - 8, boxH / 2 - 3, PhoneText.tr("gui.huhutalk.maid_info.confirm.cancel"));
-        playerButton(g, x + w / 2 + 2, boxY + boxH / 2, w / 2 - 8, boxH / 2 - 3, PhoneText.tr("gui.huhutalk.maid_info.confirm.confirm"));
     }
 
     private static String statusText(MaidStatus status) {
