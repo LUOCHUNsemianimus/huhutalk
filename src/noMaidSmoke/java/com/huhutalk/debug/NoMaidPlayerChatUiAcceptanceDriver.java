@@ -189,7 +189,7 @@ public final class NoMaidPlayerChatUiAcceptanceDriver {
                     if (!disappeared) return;
                     trace.add("received with phone closed unread=1; bubble entered, held, exited and disappeared");
                 }
-                if (!PhoneOverlay.isVisible()) KeyMapping.click(ClientModEvents.TOGGLE_PHONE.getKey());
+                if (!PhoneOverlay.isFloatingScreen()) KeyMapping.click(ClientModEvents.TOGGLE_PHONE.getKey());
                 next(); return;
             }
             if (phase == 1 && PhoneOverlay.isFloatingScreen() && PhoneOverlay.getCurrentPage() instanceof MainPage && ready()) {
