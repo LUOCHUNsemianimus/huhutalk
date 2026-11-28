@@ -41,6 +41,7 @@ public final class VideoCallPage extends PhonePage {
     }
 
     public boolean isPlayerCall() { return playerId != null; }
+    public boolean matchesPlayer(UUID peer) { return playerId != null && playerId.equals(peer); }
 
     public String callMaidId() {
         return stableId;

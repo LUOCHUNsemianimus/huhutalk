@@ -73,5 +73,6 @@ public final class PlayerIncomingCallUi {
     public static void reset() {
         stopRinging();
         presented = null;
+        VoiceCallHud.reset();
     }
 }

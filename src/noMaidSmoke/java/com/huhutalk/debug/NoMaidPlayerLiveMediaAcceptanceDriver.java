@@ -7,6 +7,8 @@ import com.huhutalk.client.render.PlayerCallVideoCapture;
 import com.huhutalk.client.voice.PlayerCallClient;
 import com.huhutalk.client.voice.PlayerCallMediaClient;
 import com.huhutalk.client.voice.PlayerCallPcmDevice;
+import com.huhutalk.client.voice.VoiceCallHud;
+import com.huhutalk.client.settings.HuhuTalkClientSettings;
 import com.huhutalk.common.voice.PlayerCallState;
 import com.huhutalk.common.voice.PlayerCallMediaFrame;
 import com.huhutalk.network.C2SPlayerCallMediaPacket;
@@ -42,6 +44,11 @@ public final class NoMaidPlayerLiveMediaAcceptanceDriver {
     private static long renderFloor = -1;
     private static Object drainedPixels;
     private static boolean renderedFloor;
+    private static VideoCallPage suspendedPage;
+    private static boolean resumed;
+    private static long measureFrom;
+    private static Object measuredPixels;
+    private static int installedFrames;
     private NoMaidPlayerLiveMediaAcceptanceDriver() {}
 
     @SubscribeEvent public static void tick(ClientTickEvent.Post event) {
@@ -61,6 +68,8 @@ public final class NoMaidPlayerLiveMediaAcceptanceDriver {
                 if (info.isEmpty()) return;
                 peer = info.get().getProfile().getId();
                 mc.options.fov().set(100);
+                HuhuTalkClientSettings.setRealisticVideoCall(true);
+                HuhuTalkClientSettings.setVideoCallFps(0);
                 signal(role + "-ready", "ready");
                 phaseAt = System.nanoTime();
                 trace.add("ready peer=" + peer + " fov=" + mc.options.fov().get());
@@ -80,17 +89,42 @@ public final class NoMaidPlayerLiveMediaAcceptanceDriver {
             } else if (role.equals("Bob") && phase == 0 && s != null && s.kind() == PlayerCallState.Kind.VIDEO
                     && s.phase() == PlayerCallState.Phase.RINGING && mc.screen == null) {
                 if (!PhoneOverlay.isVisible()) { PhoneOverlay.toggle(); return; }
-                if (!ready()) return;
+                if (!ready() || !s.callId().equals(field(VoiceCallHud.class, "identity"))
+                        || System.nanoTime() - number(VoiceCallHud.class, "started") < 250_000_000L) return;
                 call = s.callId();
                 click(PhoneOverlay.getPhoneWidth() - com.huhutalk.api.phone.ui.PhoneText.px(38), com.huhutalk.api.phone.ui.PhoneText.px(22)); phase = 2; phaseAt = System.nanoTime(); trace.add("accepted " + call);
             }
+            if (phase == 2 && role.equals("Alice") && suspendedPage != null && !resumed
+                    && PhoneOverlay.getCurrentPage() instanceof ChatPage && ready()) {
+                require(s != null && call.equals(s.callId()) && s.phase() == PlayerCallState.Phase.CONNECTED
+                        && generation == PlayerCallMediaClient.generation(), "back ended or replaced the call");
+                if (!(boolean) field(VoiceCallHud.class, "suspendedRendered")) return;
+                click(PhoneOverlay.getPhoneWidth() / 2.0, com.huhutalk.api.phone.ui.PhoneText.px(16));
+                require(PhoneOverlay.getCurrentPage() == suspendedPage, "banner did not restore the same video page");
+                resumed = true;
+                trace.add("back and banner restored the same connected call, generation and video page");
+                return;
+            }
             if (phase == 2 && s != null && s.kind() == PlayerCallState.Kind.VIDEO && s.phase() == PlayerCallState.Phase.CONNECTED
-                    && PhoneOverlay.getCurrentPage() instanceof VideoCallPage && ready() && mc.screen == null) {
+                    && PhoneOverlay.getCurrentPage() instanceof VideoCallPage page && ready() && mc.screen == null) {
                 if (call == null) call = s.callId();
                 require(call.equals(s.callId()), "call mismatch");
                 generation = PlayerCallMediaClient.generation();
                 if (!live) return;
-                live = true; videoSequence = number(PlayerCallMediaClient.class, "videoIn");
+                if (role.equals("Alice") && suspendedPage == null) {
+                    suspendedPage = page;
+                    click(com.huhutalk.api.phone.ui.PhoneText.px(5),
+                            PhoneOverlay.getStatusBarHeight() + com.huhutalk.api.phone.ui.PhoneText.px(5));
+                    require(PhoneOverlay.getCurrentPage() instanceof ChatPage, "back did not return to chat");
+                    return;
+                }
+                long now = System.nanoTime();
+                if (measureFrom == 0) measureFrom = now;
+                if (now - measureFrom < 5_000_000_000L) return;
+                require(installedFrames > 0, "no fresh remote texture frames during cadence sample");
+                trace.add(String.format(Locale.ROOT, "realistic / unlimited: installed %d fresh remote frames in %.2f s (%.2f fps)",
+                        installedFrames, (now - measureFrom) / 1e9, installedFrames * 1e9 / (now - measureFrom)));
+                videoSequence = number(PlayerCallMediaClient.class, "videoIn");
                 signal(role + "-live", call.toString()); next("live page call=" + call + " generation=" + generation + " videoIn=" + videoSequence);
             }
             if (phase == 3 && exists(other() + "-live")) {
@@ -155,6 +189,14 @@ public final class NoMaidPlayerLiveMediaAcceptanceDriver {
         try {
             if (mc.screen != null || !PhoneOverlay.isVisible() || !(PhoneOverlay.getCurrentPage() instanceof VideoCallPage) || !ready()) return;
             if (!validTexture(mc)) return;
+            if (phase == 2 && measureFrom != 0) {
+                var texture = (DynamicTexture) mc.getTextureManager().getTexture(PlayerCallRemoteVideoTexture.location(call));
+                Object pixels = texture.getPixels();
+                if (pixels != measuredPixels) {
+                    measuredPixels = pixels;
+                    installedFrames++;
+                }
+            }
             if (phase == 2 && !live) {
                 Path dir = Path.of(System.getProperty("huhutalk.playerChatSmokeOutput"));
                 Files.createDirectories(dir);

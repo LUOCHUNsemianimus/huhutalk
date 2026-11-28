@@ -618,6 +618,8 @@
   "gui.huhutalk.call.redial": "Call again",
   "gui.huhutalk.call.hangup": "Hang up",
   "gui.huhutalk.call.cancel_outgoing": "Cancel",
+  "gui.huhutalk.call.ongoing_video": "Video call in progress",
+  "gui.huhutalk.call.ongoing_voice": "Voice call in progress",
   "gui.huhutalk.call.mute": "Mute",
   "gui.huhutalk.call.unmute": "Unmute",
   "gui.huhutalk.call.interrupt": "Interrupt & listen",

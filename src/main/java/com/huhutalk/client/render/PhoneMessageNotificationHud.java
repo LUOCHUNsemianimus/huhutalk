@@ -80,14 +80,23 @@ public final class PhoneMessageNotificationHud {
 
     public static void render(GuiGraphics g, int phoneX, int phoneY, int phoneWidth, int phoneHeight) {
         Minecraft mc = Minecraft.getInstance();
+        VoiceCallHud.startBannerFrame();
         if (VoiceCallHud.hasIncomingCall()) { lastFrame = 0; VoiceCallHud.renderPhone(g, phoneX, phoneY, phoneWidth, phoneHeight); return; }
-        if (current == null || mc.player == null || mc.level == null || mc.options.hideGui) return;
+        if (mc.player == null || mc.level == null || mc.options.hideGui) return;
+        if (current == null) {
+            VoiceCallHud.renderSuspended(g, phoneX, phoneY, phoneWidth, phoneHeight);
+            return;
+        }
         long now = System.nanoTime();
         if (lastFrame != 0) visibleNanos += now - lastFrame;
         lastFrame = now;
         boolean animate = HuhuTalkClientSettings.isUiAnimationEnabled();
         long animationNanos = animate ? 250_000_000L : 0;
-        if (visibleNanos >= HOLD_NANOS + animationNanos) { reset(); return; }
+        if (visibleNanos >= HOLD_NANOS + animationNanos) {
+            reset();
+            VoiceCallHud.renderSuspended(g, phoneX, phoneY, phoneWidth, phoneHeight);
+            return;
+        }
         float visibility = 1f;
         if (animate && visibleNanos < animationNanos) {
             visibility = AnimEasing.easeOut((float) visibleNanos / animationNanos);

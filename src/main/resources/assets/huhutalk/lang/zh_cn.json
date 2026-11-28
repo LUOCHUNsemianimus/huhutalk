@@ -618,6 +618,8 @@
   "gui.huhutalk.call.redial": "重新拨号",
   "gui.huhutalk.call.hangup": "挂断",
   "gui.huhutalk.call.cancel_outgoing": "取消",
+  "gui.huhutalk.call.ongoing_video": "正在视频通话",
+  "gui.huhutalk.call.ongoing_voice": "正在语音通话",
   "gui.huhutalk.call.mute": "静音",
   "gui.huhutalk.call.unmute": "取消静音",
   "gui.huhutalk.call.interrupt": "打断并重听",

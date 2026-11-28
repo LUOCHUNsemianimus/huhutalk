@@ -248,6 +248,10 @@ public final class VoiceCallClient {
         return STATE.maidId();
     }
 
+    public static synchronized String connectedCallId() {
+        return STATE.status() == VoiceCallClientState.Status.ACTIVE ? STATE.callId() : null;
+    }
+
     public static synchronized String displayName() {
         return displayName == null ? "" : displayName;
     }

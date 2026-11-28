@@ -1464,6 +1464,7 @@ public class PhoneOverlay {
     /** 返回上一页；HuhuTalk App 内顶层页右键返回桌面 */
     public static void popPage() {
         if (pageStack.isEmpty()) return;
+        if (pageStack.size() > 1 || inChatApp) VoiceCallHud.onPageBack(pageStack.peek());
         if (pageStack.size() > 1) {
             // 内部页 pop 转场：当前页向右缩回，露出下层已渲染的上一级页
             IPhonePage closed = pageStack.pop();
