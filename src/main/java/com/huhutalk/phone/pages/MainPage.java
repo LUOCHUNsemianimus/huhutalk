@@ -9,12 +9,14 @@ import com.huhutalk.phone.IPhonePage;
 import com.huhutalk.phone.PhoneOverlay;
 import com.huhutalk.api.phone.ui.PhoneShapes;
 import com.huhutalk.api.phone.ui.PhoneText;
+import com.mojang.blaze3d.platform.NativeImage;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.resources.ResourceLocation;
 import org.lwjgl.glfw.GLFW;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -409,10 +411,26 @@ public class MainPage implements IPhonePage {
         } else {
             file = ALL_EMOJI[RANDOM.nextInt(ALL_EMOJI.length)];
         }
-        stickerTex = ResourceLocation.fromNamespaceAndPath(EMOJI_NAMESPACE, EMOJI_DIR + "/" + file);
+        ResourceLocation emoji = ResourceLocation.fromNamespaceAndPath(EMOJI_NAMESPACE, EMOJI_DIR + "/" + file);
         int[] sz = parseEmojiSize(file);
-        stickerW = sz[0];
-        stickerH = sz[1];
+        if (readableSticker(emoji)) {
+            stickerTex = emoji;
+            stickerW = sz[0];
+            stickerH = sz[1];
+        } else {
+            stickerTex = ICON_SYMBOL;
+            stickerW = ICON_SYMBOL_SIZE;
+            stickerH = ICON_SYMBOL_SIZE;
+        }
+    }
+
+    private static boolean readableSticker(ResourceLocation texture) {
+        try (var stream = Minecraft.getInstance().getResourceManager().open(texture);
+             var image = NativeImage.read(stream)) {
+            return image.getWidth() > 0 && image.getHeight() > 0;
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     /** 从文件名解析表情尺寸：`-24x24.png` → 24x24；无尺寸后缀默认 24x24。与 TLM 规则一致。 */
@@ -518,7 +536,15 @@ public class MainPage implements IPhonePage {
         if (!stickerChosen) {
             chooseSticker();
         }
-        if (stickerTex != null) {
+        var resources = Minecraft.getInstance().getResourceManager();
+        boolean hasSticker = stickerTex != null && resources.getResource(stickerTex).isPresent();
+        if (!hasSticker && stickerTex != ICON_SYMBOL) {
+            stickerTex = ICON_SYMBOL;
+            stickerW = ICON_SYMBOL_SIZE;
+            stickerH = ICON_SYMBOL_SIZE;
+            hasSticker = resources.getResource(stickerTex).isPresent();
+        }
+        if (hasSticker) {
             int s = (int) (w * STICKER_WIDTH_RATIO);
             int sx = baseX + (w - s) / 2;
             int sy = baseY + (h - s) / 2;

@@ -1,6 +1,7 @@
 package com.huhutalk.debug;
 
 import com.google.gson.GsonBuilder;
+import com.mojang.blaze3d.platform.NativeImage;
 import com.huhutalk.client.render.PhoneScreenTarget;
 import com.huhutalk.client.settings.HuhuTalkClientSettings;
 import com.huhutalk.api.phone.ui.PhonePage;
@@ -16,6 +17,7 @@ import com.huhutalk.phone.pages.MainPage;
 import net.minecraft.client.CameraType;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.item.ItemStack;
 import net.neoforged.api.distmarker.Dist;
@@ -42,7 +44,7 @@ import java.util.Map;
 @EventBusSubscriber(modid = "huhutalk", value = Dist.CLIENT)
 public final class NoMaidClientAcceptanceDriver {
     private static final String[] IDS = {"maid-absent", "player-ready", "floating-phone", "held-phone",
-            "settings-drawer-floating", "settings-drawer-held"};
+            "settings-drawer-floating", "settings-drawer-held", "desktop-sticker"};
     private static final Map<String, Map<String, Object>> RESULTS = new LinkedHashMap<>();
     private static final long TIMEOUT = 120_000_000_000L;
     private static long started;
@@ -124,6 +126,26 @@ public final class NoMaidClientAcceptanceDriver {
         if (!Boolean.getBoolean("huhutalk.noMaidSmoke") || finished) return;
         try {
             frames++;
+            if (phase == 5 && !RESULTS.containsKey("desktop-sticker")
+                    && PhoneOverlay.getCurrentPage() instanceof MainPage page
+                    && (Boolean) field(MainPage.class, "stickerChosen", page)) {
+                ResourceLocation texture = (ResourceLocation) field(MainPage.class, "stickerTex", page);
+                int width = (Integer) field(MainPage.class, "stickerW", page);
+                int height = (Integer) field(MainPage.class, "stickerH", page);
+                ResourceLocation fox = ResourceLocation.fromNamespaceAndPath("huhutalk", "textures/huhutalk_symbol_legacy.png");
+                int imageWidth;
+                int imageHeight;
+                try (var stream = Minecraft.getInstance().getResourceManager().open(texture);
+                     var image = NativeImage.read(stream)) {
+                    imageWidth = image.getWidth();
+                    imageHeight = image.getHeight();
+                }
+                boolean ok = fox.equals(texture) && width == 32 && height == 32
+                        && imageWidth == 32 && imageHeight == 32;
+                record("desktop-sticker", ok, "rendered desktop must select the readable 32px HuhuTalk fox",
+                        Map.of("texture", texture.toString(), "width", width, "height", height,
+                                "imageWidth", imageWidth, "imageHeight", imageHeight, "frameCompleted", true));
+            }
             if ((phase == 5 || phase == 6) && drawerStep == 2
                     && field(PhoneOverlay.class, "transTween", null) != null
                     && (Boolean) field(PhoneOverlay.class, "transFromLeft", null)
