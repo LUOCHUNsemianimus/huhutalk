@@ -157,6 +157,7 @@ public class HuhuTalk {
     private void setupPackets(RegisterPayloadHandlersEvent event) {
         var registrar = event.registrar(NETWORK_VERSION);
         com.huhutalk.network.PlayerTextPayloadRegistration.register(registrar);
+        com.huhutalk.network.PlayerContactPayloadRegistration.register(registrar);
         if (com.huhutalk.integration.maid.MaidModPresence.isLoaded()) {
             // 客户端 → 服务端：文字和图片聊天
             MaidChatPayloadRegistration.registerChat(registrar);
