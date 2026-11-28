@@ -1,22 +1,26 @@
 package com.huhutalk.core.voice;
 
+import com.huhutalk.core.chat.PlayerTextMessageStore;
 import com.huhutalk.common.contact.PlayerIdentity;
 import com.huhutalk.common.voice.PlayerCallState;
 import com.huhutalk.common.voice.PlayerCallState.Kind;
 import com.huhutalk.integration.maid.MaidModPresence;
 import com.huhutalk.network.C2SPlayerCallPacket;
 import com.huhutalk.network.S2CPlayerCallPacket;
+import java.io.IOException;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
 import java.util.WeakHashMap;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.level.storage.LevelResource;
 import net.neoforged.neoforge.network.PacketDistributor;
 import net.neoforged.neoforge.network.registration.NetworkRegistry;
 
 /** Server-thread adapter. Register handle, tick, logout and stop with the host lifecycle. */
 public final class PlayerCallSignalService {
+    private static final org.slf4j.Logger LOGGER = com.mojang.logging.LogUtils.getLogger();
     private static final long TIMEOUT = 30_000_000_000L;
     private static final long DIAL_INTERVAL = 1_000_000_000L;
     private static final Map<MinecraftServer, PlayerCallSessions> SESSIONS = new HashMap<>();
@@ -63,6 +67,17 @@ public final class PlayerCallSignalService {
                 case HANGUP -> calls.hangup(actor, packet.subject());
                 case DIAL -> throw new IllegalStateException();
             };
+        }
+        PlayerCallState accepted = result.state();
+        if (packet.operation() == C2SPlayerCallPacket.Operation.ACCEPT
+                && result.code() == PlayerCallSessions.Code.OK && accepted != null
+                && accepted.phase() == PlayerCallState.Phase.CONNECTED) {
+            try {
+                new PlayerTextMessageStore(server.getWorldPath(LevelResource.ROOT))
+                        .recordConnectedCall(accepted.caller().uuid(), accepted.recipient().uuid());
+            } catch (IOException failure) {
+                LOGGER.warn("Failed to persist a connected HuhuTalk call", failure);
+            }
         }
         send(player, new S2CPlayerCallPacket(packet.requestId(), result.code(), result.state()));
         if (result.state() != null) {

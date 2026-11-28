@@ -51,6 +51,21 @@ public class PlayerTextMessageStoreTest {
         assertEquals("offline", store.history(b, a, 0, 1).get(0).text());
     }
 
+    @Test public void aConnectedCallIsDiscoveredAfterRestartWithoutAnyMessages() throws Exception {
+        Path root = folder.getRoot().toPath();
+        UUID alice = UUID.randomUUID(), bob = UUID.randomUUID(), outsider = UUID.randomUUID();
+        var store = new PlayerTextMessageStore(root);
+        store.recordConnectedCall(alice, bob);
+        store.recordConnectedCall(bob, alice);
+        var reopened = new PlayerTextMessageStore(root);
+        assertEquals(List.of(bob), reopened.conversations(alice, "", 20));
+        assertEquals(List.of(alice), reopened.conversations(bob, "", 20));
+        assertTrue(reopened.conversations(outsider, "", 20).isEmpty());
+        assertTrue(reopened.history(alice, bob, 0, 20).isEmpty());
+        reopened.send(alice, bob, UUID.randomUUID(), "follow-up");
+        assertEquals(List.of(bob), reopened.conversations(alice, "", 20));
+    }
+
     @Test public void validationAndUnreadableFilesDoNotOverwrite() throws Exception {
         Path root = folder.getRoot().toPath();
         UUID a = UUID.randomUUID(), b = UUID.randomUUID(), request = UUID.randomUUID();

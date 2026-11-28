@@ -17,6 +17,7 @@ import com.huhutalk.common.contact.PlayerIdentity;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
@@ -282,12 +283,13 @@ public final class PlayerTextMessageStore {
         Objects.requireNonNull(operator, "operator");
         if (after == null || limit < 1 || limit > 20) throw new IllegalArgumentException("Invalid page");
         if (!after.isEmpty() && !UUID.fromString(after).toString().equals(after)) throw new IllegalArgumentException("Invalid cursor");
-        List<UUID> peers = new ArrayList<>();
+        Set<UUID> peers = new java.util.TreeSet<>(java.util.Comparator.comparing(UUID::toString));
         if (!Files.isDirectory(root)) return List.of();
         try (var paths = Files.list(root)) {
             for (Path path : (Iterable<Path>) paths::iterator) {
                 String name = path.getFileName().toString();
-                if (name.length() != 78 || name.charAt(36) != '_' || !name.endsWith(".json")) continue;
+                if (name.length() != 78 || name.charAt(36) != '_'
+                        || !(name.endsWith(".json") || name.endsWith(".call"))) continue;
                 UUID first, second;
                 try { first = UUID.fromString(name.substring(0, 36)); second = UUID.fromString(name.substring(37, 73)); }
                 catch (IllegalArgumentException invalid) { continue; }
@@ -295,15 +297,15 @@ public final class PlayerTextMessageStore {
                 UUID peer = first.equals(operator) ? second : first;
                 if (peer.equals(operator)) continue;
                 PlayerConversationKey conversation = key(operator, peer);
-                if (!file(conversation).equals(path) || peer.toString().compareTo(after) <= 0) continue;
+                if (!(file(conversation).equals(path) || callMarker(conversation).equals(path))
+                        || peer.toString().compareTo(after) <= 0) continue;
                 peers.add(peer);
             }
         }
-        peers.sort(java.util.Comparator.comparing(UUID::toString));
         List<UUID> result = new ArrayList<>();
         for (UUID peer : peers) {
             try {
-                if (!load(key(operator, peer)).isEmpty()) result.add(peer);
+                if (hasConversation(operator, peer)) result.add(peer);
             } catch (IOException invalid) {
                 LOG.warning("Skipping unreadable player conversation: " + file(key(operator, peer)));
             }
@@ -313,7 +315,22 @@ public final class PlayerTextMessageStore {
     }
 
     public boolean hasConversation(UUID operator, UUID peer) throws IOException {
-        return !load(key(operator, peer)).isEmpty();
+        PlayerConversationKey conversation = key(operator, peer);
+        return Files.isRegularFile(callMarker(conversation)) || !load(conversation).isEmpty();
+    }
+
+    public void recordConnectedCall(UUID operator, UUID peer) throws IOException {
+        Path path = callMarker(key(operator, peer));
+        Files.createDirectories(root);
+        try {
+            Files.createFile(path);
+        } catch (FileAlreadyExistsException exists) {
+            if (!Files.isRegularFile(path)) throw exists;
+        }
+    }
+
+    private Path callMarker(PlayerConversationKey conversation) {
+        return root.resolve(conversation.first().uuid() + "_" + conversation.second().uuid() + ".call");
     }
 
     private static PlayerConversationKey key(UUID operator, UUID peer) {

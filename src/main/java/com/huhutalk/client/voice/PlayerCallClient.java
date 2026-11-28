@@ -1,5 +1,6 @@
 package com.huhutalk.client.voice;
 
+import com.huhutalk.client.chat.PlayerConversationClient;
 import com.huhutalk.common.contact.PlayerIdentity;
 import com.huhutalk.common.voice.PlayerCallState;
 import com.huhutalk.core.voice.PlayerCallSessions.Code;
@@ -145,6 +146,9 @@ public final class PlayerCallClient {
         connectedAt = incoming.phase() == PlayerCallState.Phase.CONNECTED ? System.nanoTime() : 0L;
         state = incoming;
         if (incoming.phase() == PlayerCallState.Phase.CONNECTED && audio) {
+            UUID peer = incoming.caller().uuid().equals(self) ? incoming.recipient().uuid() : incoming.caller().uuid();
+            var info = Minecraft.getInstance().getConnection().getPlayerInfo(peer);
+            PlayerConversationClient.recordInteraction(peer, info == null ? null : info.getProfile().getName());
             VoiceAudioFocus.acquirePlayer();
             PhoneVoicePlayer.resetAll();
         } else if (incoming.phase() == PlayerCallState.Phase.ENDED) {
