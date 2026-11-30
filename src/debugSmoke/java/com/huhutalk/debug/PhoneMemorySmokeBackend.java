@@ -3,7 +3,9 @@ package com.huhutalk.debug;
 import com.github.tartaricacid.touhoulittlemaid.ai.agent.tool.ITool;
 import com.github.tartaricacid.touhoulittlemaid.ai.agent.tool.ToolRegister;
 import com.github.tartaricacid.touhoulittlemaid.ai.manager.entity.LLMCallback;
+import com.github.tartaricacid.touhoulittlemaid.ai.manager.entity.MaidAIChatManager;
 import com.github.tartaricacid.touhoulittlemaid.ai.manager.response.ResponseChat;
+import com.github.tartaricacid.touhoulittlemaid.ai.service.llm.LLMMessage;
 import com.github.tartaricacid.touhoulittlemaid.config.subconfig.AIConfig;
 import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
 import com.google.gson.JsonArray;
@@ -98,6 +100,7 @@ public final class PhoneMemorySmokeBackend {
     private static int pendingScenario = -1;
     private static int pendingWait;
     private static ArchiveTurnContext pendingTurn;
+    private static List<LLMMessage> sharedHistoryBeforeReply;
     private static PhoneMessageQuote pendingQuote;
     private static final String REPLY_TEXT =
             "我翻到那段话了，星糖的事我一直记得，现在就告诉你。";
@@ -387,8 +390,20 @@ public final class PhoneMemorySmokeBackend {
     }
 
     private static HuhuTalkChatCallback phoneCallback(String stable, ArchiveTurnContext turn) {
-        return new HuhuTalkChatCallback(maid.getAiChatManager(), new ArrayList<>(), owner, stable,
-                false, turn);
+        return phoneCallback(owner, stable, turn);
+    }
+
+    private static HuhuTalkChatCallback phoneCallback(ServerPlayer sender, String stable, ArchiveTurnContext turn) {
+        // Use the same package-private factory as live private phone text without exposing it to other callers.
+        try {
+            var factory = HuhuTalkChatCallback.class.getDeclaredMethod("privateOwnerText",
+                    MaidAIChatManager.class, List.class, ServerPlayer.class, String.class, ArchiveTurnContext.class);
+            factory.setAccessible(true);
+            return (HuhuTalkChatCallback) factory.invoke(null,
+                    maid.getAiChatManager(), new ArrayList<>(), sender, stable, turn);
+        } catch (ReflectiveOperationException failure) {
+            throw new IllegalStateException("Could not create private phone callback for the fixture", failure);
+        }
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})
@@ -472,6 +487,8 @@ public final class PhoneMemorySmokeBackend {
                         && ToolRegister.getTool(GetPhoneMessageTool.TOOL_ID) != null,
                 "search+get via ToolRegister");
 
+        var sharedHistory = maid.getAiChatManager().getHistory().getDeque();
+        var historyBefore = List.copyOf(sharedHistory);
         HuhuTalkChatCallback callback = phoneCallback(stableId, null);
         JsonObject playerSearch = search(callback, "星糖", null);
         check("toolSearchDefaultPlayerOnly",
@@ -525,6 +542,8 @@ public final class PhoneMemorySmokeBackend {
         JsonObject missing = read(callback, fixtureId("missing-message"), true);
         check("quoteClearedOnMissing", callback.getQuote() == null,
                 "status=" + status(missing) + " quote=" + callback.getQuote());
+        check("privateToolResultsStayOutOfSharedHistory", historyBefore.equals(List.copyOf(sharedHistory)),
+                "private searches, reads and quote requests");
         storageReadOnly(server);
         permissionChecks(server);
     }
@@ -602,6 +621,18 @@ public final class PhoneMemorySmokeBackend {
                     "context_unavailable".equals(status(read(plain, CASE_IDS[0], false))),
                     "ordinary LLMCallback");
 
+            for (boolean immersive : new boolean[] {false, true}) {
+                var compatible = new HuhuTalkChatCallback(maid.getAiChatManager(), new ArrayList<>(),
+                        owner, stableId, immersive, null);
+                var deniedSearch = search(compatible, "星糖", "all");
+                var deniedRead = read(compatible, CASE_IDS[0], true);
+                check(immersive ? "authMutedCompatibleRejected" : "authPublicCompatibleRejected",
+                        "context_unavailable".equals(status(deniedSearch)) && records(deniedSearch).isEmpty()
+                                && "context_unavailable".equals(status(deniedRead)) && !deniedRead.has("text")
+                                && compatible.getQuote() == null,
+                        "search=" + status(deniedSearch) + " read=" + status(deniedRead));
+            }
+
             HuhuTalkChatCallback wrongStable = phoneCallback(secondStableId, null);
             check("authStableMismatchRejected",
                     "forbidden".equals(status(read(wrongStable, CASE_IDS[0], false))),
@@ -609,8 +640,7 @@ public final class PhoneMemorySmokeBackend {
 
             ServerPlayer replaced = new ServerPlayer(server, owner.serverLevel(),
                     owner.getGameProfile(), ClientInformation.createDefault());
-            HuhuTalkChatCallback replacedCallback = new HuhuTalkChatCallback(
-                    maid.getAiChatManager(), new ArrayList<>(), replaced, stableId, false, null);
+            HuhuTalkChatCallback replacedCallback = phoneCallback(replaced, stableId, null);
             check("authReplacedPlayerRejected",
                     "context_unavailable".equals(status(read(replacedCallback, CASE_IDS[0], false))),
                     "same UUID but not in PlayerList");
@@ -674,6 +704,7 @@ public final class PhoneMemorySmokeBackend {
         pendingScenario = index;
         pendingWait = 0;
         try {
+            sharedHistoryBeforeReply = List.copyOf(maid.getAiChatManager().getHistory().getDeque());
             ArchiveTurnContext turn = ArchiveService.recordPlayerText(server, owner, maid, stableId,
                     prompt(index));
             HuhuTalkChatCallback callback = phoneCallback(stableId, turn);
@@ -749,9 +780,9 @@ public final class PhoneMemorySmokeBackend {
             check("scenario_" + (index + 1) + "_replyQuoteSeparated", related && quoted,
                     "related=" + (present ? reply.get().relatedMessageId() : "none")
                             + " quoted=" + (present ? reply.get().quotedMessageId() : "none"));
-            check("scenario_" + (index + 1) + "_history", !maid.getAiChatManager()
-                            .getHistory().getDeque().isEmpty(),
-                    "assistant history recorded");
+            check("scenario_" + (index + 1) + "_history", sharedHistoryBeforeReply.equals(
+                            List.copyOf(maid.getAiChatManager().getHistory().getDeque())),
+                    "private read and reply preserved shared history");
             pendingTurn = null;
         } catch (Throwable throwable) {
             error("verifyScenario_" + (index + 1), throwable);

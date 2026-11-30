@@ -84,6 +84,24 @@ public class ChatHistoryStorage {
         saveToDisk(currentWorldKey); // 写入即落盘
     }
 
+    public static boolean appendMaidOuting(String stableId, UUID messageId, String body) {
+        List<ChatMessageEntry> entries = currentHistory().computeIfAbsent(stableId, key -> new ArrayList<>());
+        if (entries.stream().anyMatch(entry -> messageId.equals(entry.outingId()))) return false;
+        entries.add(new ChatMessageEntry(body, false, false, false, currentGameTime(),
+                null, null, null, null, null, null, messageId));
+        saveToDisk(currentWorldKey);
+        return true;
+    }
+
+    public static void appendForwardedPost(String stableId, java.util.UUID postId) {
+        long time = currentGameTime();
+        currentHistory().computeIfAbsent(stableId, k -> new ArrayList<>())
+                .add(new ChatMessageEntry("", true, false, false, time, null, null, null, null, null, postId));
+        saveToDisk(currentWorldKey);
+        if (com.huhutalk.phone.PhoneOverlay.getCurrentPage() instanceof com.huhutalk.phone.pages.ChatPage chat
+                && chat.matchesMaid(stableId)) chat.onForwardedPost(postId, time);
+    }
+
     /**
      * 追加一条女仆语音消息（正文 + 只读音频引用）。同一 messageId 只落一次，
      * 返回 {@code true} 表示真的写入了新记录；引用里没有字节/URL/key/进度。
@@ -220,6 +238,7 @@ public class ChatHistoryStorage {
             return "";
         }
         ChatMessageEntry last = list.get(list.size() - 1);
+        if (last.postId() != null) return PhoneText.tr("gui.huhutalk.space.forwarded_post");
         if (last.voice() != null) {
             return PhoneText.tr("gui.huhutalk.chat.preview.voice");
         }
@@ -441,7 +460,17 @@ public class ChatHistoryStorage {
                                    String emote, String image,
                                    com.huhutalk.phone.ItemTransfer.Payload item,
                                    PhoneMessageQuote quote,
-                                   VoiceMessageRef voice) {
+                                   VoiceMessageRef voice, java.util.UUID postId, UUID outingId) {
+        public ChatMessageEntry(String text, boolean isPlayer, boolean isError, boolean pending, long gameTime,
+                                String emote, String image, com.huhutalk.phone.ItemTransfer.Payload item,
+                                PhoneMessageQuote quote, VoiceMessageRef voice, UUID postId) {
+            this(text, isPlayer, isError, pending, gameTime, emote, image, item, quote, voice, postId, null);
+        }
+        public ChatMessageEntry(String text, boolean isPlayer, boolean isError, boolean pending, long gameTime,
+                                String emote, String image, com.huhutalk.phone.ItemTransfer.Payload item,
+                                PhoneMessageQuote quote, VoiceMessageRef voice) {
+            this(text, isPlayer, isError, pending, gameTime, emote, image, item, quote, voice, null);
+        }
         /** 兼容旧的无 voice 字段的 9 参构造（voice 默认 null；旧 JSON 同样得到 null）。 */
         public ChatMessageEntry(String text, boolean isPlayer, boolean isError, boolean pending, long gameTime,
                                 String emote, String image,

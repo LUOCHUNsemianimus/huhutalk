@@ -40,6 +40,7 @@ public class ClientCacheEvents {
         String worldKey = WorldKeyHelper.getCurrentWorldKey(event.getPlayer());
         ChatHistoryStorage.onWorldChanged(worldKey); // 内部会保存旧世界 + 加载新世界
         NotificationManager.onWorldChanged(worldKey);
+        NotificationManager.setPreferencesOwner(event.getPlayer().getUUID() + "/" + WorldKeyHelper.getCurrentSaveKey());
         MaidListCache.clear();
         MaidStatusCache.clear();
         // 档案读取按连接代次隔离：登录即作废旧世界/旧连接的迟到响应。

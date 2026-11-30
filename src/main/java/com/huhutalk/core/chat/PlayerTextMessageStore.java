@@ -47,15 +47,29 @@ public final class PlayerTextMessageStore {
         Objects.requireNonNull(requestId, "requestId");
         Objects.requireNonNull(text, "text");
         if (text.isBlank() || text.length() > 2048) throw new IllegalArgumentException("Invalid message text");
+        return send(key, operator, requestId, text, null);
+    }
+
+    public PlayerTextMessage sendForwardedPost(UUID operator, UUID peer, UUID requestId, UUID postId) throws IOException {
+        return send(key(operator, peer), operator, Objects.requireNonNull(requestId, "requestId"), null,
+                Objects.requireNonNull(postId, "postId"));
+    }
+
+    private PlayerTextMessage send(PlayerConversationKey key, UUID operator, UUID requestId, String text, UUID postId)
+            throws IOException {
         List<Entry> entries = load(key);
         for (Entry entry : entries) {
             if (entry.requestId.equals(requestId) && entry.sender().equals(operator)) {
-                if (entry.text == null || !entry.text.text().equals(text)) throw new IllegalStateException("Request ID conflicts with existing message");
+                if (entry.text == null || !Objects.equals(entry.text.text(), text)
+                        || !Objects.equals(entry.text.postId(), postId)) {
+                    throw new IllegalStateException("Request ID conflicts with existing message");
+                }
                 return entry.text;
             }
         }
         long sequence = entries.isEmpty() ? 1 : Math.addExact(entries.get(entries.size() - 1).sequence(), 1);
-        PlayerTextMessage message = new PlayerTextMessage(UUID.randomUUID(), sequence, operator, text, System.currentTimeMillis());
+        PlayerTextMessage message = new PlayerTextMessage(UUID.randomUUID(), sequence, operator, text,
+                System.currentTimeMillis(), postId);
         entries.add(new Entry(requestId, message, null, null, null));
         write(key, entries);
         return message;
@@ -445,6 +459,9 @@ public final class PlayerTextMessageStore {
                 Entry entry;
                 if (!obj.has("type")) {
                     entry = new Entry(request, new PlayerTextMessage(id, sequence, sender, string(obj, "text"), timestamp), null, null, null);
+                } else if (string(obj, "type").equals("space_post")) {
+                    entry = new Entry(request, PlayerTextMessage.forwardedPost(id, sequence, sender, timestamp,
+                            UUID.fromString(string(obj, "postId"))), null, null, null);
                 } else if (string(obj, "type").equals("voice")) {
                     entry = new Entry(request, null, new PlayerVoiceMessage(id, sequence, sender, timestamp,
                             Math.toIntExact(number(obj, "byteSize")), number(obj, "durationMillis"), string(obj, "contentHash")), null, null);
@@ -502,7 +519,12 @@ public final class PlayerTextMessageStore {
             row.addProperty("sequence", entry.sequence());
             row.addProperty("sender", entry.sender().toString());
             if (entry.text != null) {
-                row.addProperty("text", entry.text.text());
+                if (entry.text.postId() == null) {
+                    row.addProperty("text", entry.text.text());
+                } else {
+                    row.addProperty("type", "space_post");
+                    row.addProperty("postId", entry.text.postId().toString());
+                }
                 row.addProperty("timestampMillis", entry.text.timestampMillis());
             } else if (entry.voice != null) {
                 row.addProperty("type", "voice");

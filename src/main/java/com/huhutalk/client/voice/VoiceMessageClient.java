@@ -171,7 +171,8 @@ public final class VoiceMessageClient {
         if (!isPlayer) {
             if (onCurrentChat) {
                 // 与文字消息一致：页面在但手机收起时补一声界面外提示音。
-                if (!PhoneOverlay.isVisible()) {
+                if (!PhoneOverlay.isVisible()
+                        && !NotificationManager.preferences(NotificationManager.ContactType.MAID, maidId).muted()) {
                     HuhuTalkSounds.playMsgReceiveOuter();
                 }
             } else {

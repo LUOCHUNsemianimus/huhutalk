@@ -3,7 +3,6 @@ package com.huhutalk.client;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.player.AbstractClientPlayer;
 import net.minecraft.client.server.IntegratedServer;
-import net.minecraft.world.level.Level;
 
 /**
  * 计算当前世界的唯一标识。
@@ -14,25 +13,27 @@ import net.minecraft.world.level.Level;
 public class WorldKeyHelper {
 
     public static String getCurrentWorldKey(AbstractClientPlayer player) {
-        Level level = player.level();
-        String dimension = level.dimension().location().toString();
+        return getCurrentSaveKey() + "/" + player.level().dimension().location();
+    }
 
+    /** Persistent client settings are shared across dimensions of a save or server. */
+    public static String getCurrentSaveKey() {
         Minecraft mc = Minecraft.getInstance();
 
         // 多人服务器：按 IP 区分
         if (mc.getCurrentServer() != null) {
             String ip = mc.getCurrentServer().ip;
-            return "server/" + ip + "/" + dimension;
+            return "server/" + ip;
         }
 
         // 单机：从集成服务器取世界名（不同存档名不同）
         IntegratedServer integrated = mc.getSingleplayerServer();
         if (integrated != null) {
             String levelName = integrated.getWorldData().getLevelName();
-            return "single/" + levelName + "/" + dimension;
+            return "single/" + levelName;
         }
 
         // 兜底（理论上不会走到）
-        return "single/unknown/" + dimension;
+        return "single/unknown";
     }
 }

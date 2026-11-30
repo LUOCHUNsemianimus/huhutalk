@@ -13,6 +13,11 @@ public final class ClientboundPayloadRegistration {
 
     public static void register(PayloadRegistrar registrar) {
         if (com.huhutalk.integration.maid.MaidModPresence.isLoaded()) {
+            registrar.playToClient(S2CMaidOutingPacket.TYPE, S2CMaidOutingPacket.STREAM_CODEC, (packet, context) -> {
+                if (FMLEnvironment.dist == Dist.CLIENT) {
+                    context.enqueueWork(() -> com.huhutalk.client.MaidOutingClient.receive(packet));
+                }
+            });
             registrar.playToClient(S2CMaidChatResponsePacket.TYPE, S2CMaidChatResponsePacket.STREAM_CODEC, (packet, context) -> {
                     if (FMLEnvironment.dist == Dist.CLIENT) ClientPayloadSetup.handleResponse(packet, context);
                 });

@@ -180,6 +180,26 @@ public final class VoiceCallClient {
 
     /** 明确由用户操作发起；旧 VoiceInput/麦克风忙碌或 STT 不支持时拒绝。 */
     public static synchronized boolean dial(String maidId, String displayName) {
+        String nonce = UUID.randomUUID().toString();
+        if (!beginCall(maidId, displayName, nonce)) return false;
+        send(VoiceCallProtocol.Request.dial(nonce, maidId));
+        return true;
+    }
+
+    static synchronized boolean prepareInvitation(UUID invitationId, String maidId, String displayName) {
+        return beginCall(maidId, displayName, invitationId.toString());
+    }
+
+    static synchronized boolean completeInvitation(UUID invitationId) {
+        if (!invitationId.toString().equals(STATE.nonce())) return false;
+        if (STATE.status() == VoiceCallClientState.Status.ACTIVE) return true;
+        if (STATE.status() == VoiceCallClientState.Status.DIALING) {
+            finish("message.huhutalk.voice_call.dial_timeout", false);
+        }
+        return false;
+    }
+
+    private static boolean beginCall(String maidId, String displayName, String nonce) {
         if (isActive()) {
             setError("message.huhutalk.voice_call.busy");
             return false;
@@ -205,6 +225,7 @@ public final class VoiceCallClient {
 
         SPEECH.cancel();
         AUDIO.reset();
+        AUDIO.setPlaybackMuted(false);
         // 新通话不复用上一次通话已消费的动作 cue 身份。
         MaidCallExpression.resetGestureState();
         VoiceAudioFocus.release();
@@ -223,7 +244,6 @@ public final class VoiceCallClient {
         endedAtNanos = 0L;
         timeoutWaitDeadlineNanos = 0L;
         retryAtNanos = 0L;
-        String nonce = UUID.randomUUID().toString();
         if (!STATE.begin(connectionEpoch, nonce, maidId)) {
             setError("message.huhutalk.voice_call.internal");
             return false;
@@ -236,7 +256,6 @@ public final class VoiceCallClient {
         dialDeadlineNanos = now + millis(DIAL_TIMEOUT_MILLIS);
         lastServerPacketNanos = now;
         lastHeartbeatNanos = now;
-        send(VoiceCallProtocol.Request.dial(nonce, maidId));
         return true;
     }
 
@@ -388,6 +407,14 @@ public final class VoiceCallClient {
         }
     }
 
+    public static boolean isPlaybackMuted() {
+        return AUDIO.isPlaybackMuted();
+    }
+
+    public static synchronized void togglePlaybackMute() {
+        if (isActive()) AUDIO.setPlaybackMuted(!AUDIO.isPlaybackMuted());
+    }
+
     public static synchronized void toggleMute() {
         mute(!muted);
     }
@@ -525,6 +552,7 @@ public final class VoiceCallClient {
         CANCELED_DIALS.clear();
         SPEECH.cancel();
         AUDIO.reset();
+        AUDIO.setPlaybackMuted(false);
         MaidCallExpression.resetGestureState();
         VoiceAudioFocus.release();
         clearVideoCamera();
@@ -780,6 +808,7 @@ public final class VoiceCallClient {
         }
         SPEECH.cancel();
         AUDIO.reset();
+        AUDIO.setPlaybackMuted(false);
         // 显式手势是渲染层短寿命状态；挂断/断线/错误结束时立即清掉，不等下一帧。
         MaidCallExpression.resetGestureState();
         VoiceAudioFocus.release();

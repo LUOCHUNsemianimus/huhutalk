@@ -55,6 +55,18 @@ public final class PlayerTextMessageService {
     private static void reply(ServerPlayer player, S2CPlayerTextPacket packet) {
         if (NetworkRegistry.hasChannel(player.connection, S2CPlayerTextPacket.TYPE.id())) PacketDistributor.sendToPlayer(player, packet);
     }
+
+    /** SpaceService has already checked current read access for both participants. */
+    public static boolean forwardPost(ServerPlayer player, UUID peer, UUID requestId, UUID postId) throws IOException {
+        if (player.getUUID().equals(peer) || (!known(player, peer) && !related(player, peer))) return false;
+        var message = store(player).sendForwardedPost(player.getUUID(), peer, requestId, postId);
+        reply(player, new S2CPlayerTextPacket(S2CPlayerTextPacket.Kind.FORWARDED,
+                S2CPlayerTextPacket.Status.OK, requestId, peer, List.of(message)));
+        var target = player.getServer().getPlayerList().getPlayer(peer);
+        if (target != null) reply(target, new S2CPlayerTextPacket(S2CPlayerTextPacket.Kind.DELIVERY,
+                S2CPlayerTextPacket.Status.OK, requestId, player.getUUID(), List.of(message)));
+        return true;
+    }
     public static void send(ServerPlayer player, C2SPlayerTextSendPacket p) {
         var kind = S2CPlayerTextPacket.Kind.SEND;
         var status = S2CPlayerTextPacket.Status.OK;

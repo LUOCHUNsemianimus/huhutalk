@@ -1,10 +1,16 @@
 package com.huhutalk.core.voice;
 
+import com.huhutalk.core.social.MaidLifeProfile.Kind;
+import com.huhutalk.core.space.SpaceService;
+
 import com.github.tartaricacid.touhoulittlemaid.ai.service.llm.LLMSite;
 import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
 import com.huhutalk.HuhuTalk;
 import com.huhutalk.common.PhoneHelper;
+import com.huhutalk.common.voice.MaidCallInvitation;
 import com.huhutalk.common.voice.VoiceCallProtocol;
+import com.huhutalk.network.C2SMaidCallAnswerPacket;
+import com.huhutalk.network.S2CMaidCallInvitationPacket;
 import com.huhutalk.common.voice.VideoCameraAngles;
 import com.huhutalk.network.S2CVideoCameraAnglesPacket;
 import com.huhutalk.network.S2CMaidVideoCameraFacingPacket;
@@ -31,6 +37,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.BooleanSupplier;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 
@@ -199,6 +206,98 @@ public final class VoiceCallService {
         return state != null && state.byPlayer.containsKey(playerId);
     }
 
+    /** Reservation gate for autonomous social work on the server thread. */
+    public static boolean hasReservedCall(MinecraftServer server, UUID playerId, String maidId) {
+        State state = STATES.get(server);
+        return PlayerCallSignalService.hasActiveCall(server, playerId) || occupiesPlayer(server, playerId)
+                || state != null && (state.byMaid.containsKey(maidId) || state.invitations.hasMaid(maidId));
+    }
+
+    /** Player-call signaling shares the device reservation with maid invitations and media. */
+    static boolean occupiesPlayer(MinecraftServer server, UUID playerId) {
+        State state = STATES.get(server);
+        return state != null && (state.byPlayer.containsKey(playerId) || state.invitations.hasPlayer(playerId));
+    }
+
+    /**
+     * Trusted server producer entry point. Reuse the invitation ID when retrying the same event.
+     * Only the current owner can receive an offer. Must run on that player's server thread.
+     */
+    public static boolean invite(ServerPlayer player, String maidId, UUID invitationId) {
+        return invite(player, maidId, invitationId, MaidCallInvitation.Mode.VIDEO, () -> true);
+    }
+
+    public static boolean canInvite(ServerPlayer player, String maidId) {
+        return eligibleInviteMaid(player, maidId) != null;
+    }
+
+    private static EntityMaid eligibleInviteMaid(ServerPlayer player, String maidId) {
+        MinecraftServer server = player.getServer();
+        if (server == null || !server.isSameThread() || !isCurrentPlayer(server, player)
+                || !supportsInvitations(player) || maidId == null || maidId.isBlank()
+                || maidId.length() > VoiceCallProtocol.MAX_MAID_ID_CHARS) return null;
+        State state = STATES.get(server);
+        if (hasReservedCall(server, player.getUUID(), maidId)
+                || state != null && state.byCallId.size() >= MAX_CALLS) return null;
+        EntityMaid maid = MaidChatHandler.findMaidByStableId(server, maidId);
+        return callEligibility(server, player, maid) == null ? maid : null;
+    }
+
+    public static boolean invite(ServerPlayer player, String maidId, UUID invitationId,
+                                 MaidCallInvitation.Mode mode, BooleanSupplier stillAllowed) {
+        EntityMaid maid = eligibleInviteMaid(player, maidId);
+        if (maid == null || !stillAllowed.getAsBoolean()) return false;
+        MinecraftServer server = player.serverLevel().getServer();
+        State state = STATES.computeIfAbsent(server, State::new);
+        String name = maid.getName().getString();
+        int limit = MaidCallInvitation.MAX_NAME_CHARS;
+        if (name.length() > limit) {
+            name = name.substring(0, Character.isHighSurrogate(name.charAt(limit - 1)) ? limit - 1 : limit);
+        }
+        MaidCallInvitation invitation = new MaidCallInvitation(invitationId, maidId, name, mode);
+        if (!state.invitations.offer(player.getUUID(), invitation, server.getTickCount(), stillAllowed)) return false;
+        PacketDistributor.sendToPlayer(player, new S2CMaidCallInvitationPacket(invitationId, invitation));
+        return true;
+    }
+
+    /** The answer carries no caller or recipient identity. Only this connection's offer is consumable. */
+    public static void answerInvitation(ServerPlayer player, MaidCallInvitation.Answer answer) {
+        MinecraftServer server = player.getServer();
+        if (server == null || !server.isSameThread() || !isCurrentPlayer(server, player)
+                || !supportsInvitations(player)) return;
+        State state = STATES.get(server);
+        if (state == null) return;
+        var pending = state.invitations.take(player.getUUID(), answer.invitationId());
+        if (pending == null) return;
+        MaidCallInvitation invitation = pending.invitation();
+        try {
+            if (!pending.accepts(answer.decision(), server.getTickCount())) return;
+            String maidId = invitation.maidId();
+            String nonce = invitation.id().toString();
+            EntityMaid maid = MaidChatHandler.findMaidByStableId(server, maidId);
+            var error = busy(state, player.getUUID(), maidId)
+                    ? VoiceCallProtocol.ErrorCode.BUSY : callEligibility(server, player, maid);
+            if (error != null) {
+                sendError(player, nonce, null, maidId, error);
+                return;
+            }
+            startCall(state, player, maid, maidId, nonce);
+        } finally {
+            closeInvitation(player, invitation.id());
+        }
+    }
+
+    private static boolean supportsInvitations(ServerPlayer player) {
+        return NetworkRegistry.hasChannel(player.connection, C2SMaidCallAnswerPacket.TYPE.id())
+                && NetworkRegistry.hasChannel(player.connection, S2CMaidCallInvitationPacket.TYPE.id());
+    }
+
+    private static void closeInvitation(ServerPlayer player, UUID invitationId) {
+        if (player != null && supportsInvitations(player)) {
+            PacketDistributor.sendToPlayer(player, new S2CMaidCallInvitationPacket(invitationId, null));
+        }
+    }
+
     /** 该玩家当前是否有通话。 */
     public static boolean hasActiveCallForPlayer(UUID playerId) {
         if (playerId == null) {
@@ -268,6 +367,7 @@ public final class VoiceCallService {
             return;
         }
         for (State state : STATES.values()) {
+            state.invitations.logout(playerId);
             Call call = state.byPlayer.get(playerId);
             if (call != null) {
                 release(state, call);
@@ -300,10 +400,13 @@ public final class VoiceCallService {
             return;
         }
         State state = STATES.get(server);
-        if (state == null || state.byCallId.isEmpty()) {
+        if (state == null) {
             return;
         }
         long now = server.getTickCount();
+        state.invitations.expire(now, (playerId, invitationId) ->
+                closeInvitation(server.getPlayerList().getPlayer(playerId), invitationId));
+        if (state.byCallId.isEmpty()) return;
         for (Call call : new ArrayList<>(state.byCallId.values())) {
             if (state.byCallId.get(call.callId) != call) {
                 continue;
@@ -352,65 +455,55 @@ public final class VoiceCallService {
             }
             return;
         }
-        if (PlayerCallSignalService.hasActiveCall(state.server, player.getUUID())
-                || state.byPlayer.containsKey(player.getUUID())
-                || state.byMaid.containsKey(request.maidStableId())
-                || state.byCallId.size() >= MAX_CALLS) {
+        if (busy(state, player.getUUID(), request.maidStableId())) {
             sendError(player, request.dialNonce(), null, request.maidStableId(),
                     VoiceCallProtocol.ErrorCode.BUSY);
             return;
         }
         MinecraftServer server = state.server;
         EntityMaid maid = MaidChatHandler.findMaidByStableId(server, request.maidStableId());
-        if (maid == null || !maid.isAlive()) {
-            sendError(player, request.dialNonce(), null, request.maidStableId(),
-                    VoiceCallProtocol.ErrorCode.MAID_OFFLINE);
+        var error = callEligibility(server, player, maid);
+        if (error != null) {
+            sendError(player, request.dialNonce(), null, request.maidStableId(), error);
             return;
         }
-        if (!maid.isOwnedBy(player)) {
-            sendError(player, request.dialNonce(), null, request.maidStableId(),
-                    VoiceCallProtocol.ErrorCode.NO_PERMISSION);
-            return;
-        }
-        if (!PhoneHelper.hasPhone(maid)) {
-            sendError(player, request.dialNonce(), null, request.maidStableId(),
-                    VoiceCallProtocol.ErrorCode.NO_PHONE);
-            return;
-        }
+        startCall(state, player, maid, request.maidStableId(), request.dialNonce());
+    }
+
+    private static boolean busy(State state, UUID playerId, String maidId) {
+        return hasReservedCall(state.server, playerId, maidId) || state.byCallId.size() >= MAX_CALLS;
+    }
+
+    private static VoiceCallProtocol.ErrorCode callEligibility(MinecraftServer server, ServerPlayer player,
+                                                               EntityMaid maid) {
+        var permission = maidPermission(player, maid);
+        if (permission != null) return permission;
         LLMSite site = maid.getAiChatManager().getLLMSite();
         if (site == null || !site.enabled()) {
-            sendError(player, request.dialNonce(), null, request.maidStableId(),
-                    VoiceCallProtocol.ErrorCode.LLM_DISABLED);
-            return;
+            return VoiceCallProtocol.ErrorCode.LLM_DISABLED;
         }
         try {
             if (!VoiceSettingsService.credentials(server).configured()) {
-                sendError(player, request.dialNonce(), null, request.maidStableId(),
-                        VoiceCallProtocol.ErrorCode.NO_CREDENTIALS);
-                return;
+                return VoiceCallProtocol.ErrorCode.NO_CREDENTIALS;
             }
         } catch (VoiceException exception) {
-            sendError(player, request.dialNonce(), null, request.maidStableId(),
-                    VoiceCallProtocol.ErrorCode.NO_CREDENTIALS);
-            return;
+            return VoiceCallProtocol.ErrorCode.NO_CREDENTIALS;
         } catch (RuntimeException exception) {
-            sendError(player, request.dialNonce(), null, request.maidStableId(),
-                    VoiceCallProtocol.ErrorCode.INTERNAL);
-            return;
+            return VoiceCallProtocol.ErrorCode.INTERNAL;
         }
-        if (HuhuTalkChatCallback.isPhoneChatActive(maid)) {
-            sendError(player, request.dialNonce(), null, request.maidStableId(),
-                    VoiceCallProtocol.ErrorCode.BUSY);
-            return;
-        }
+        return HuhuTalkChatCallback.isPhoneChatActive(maid) ? VoiceCallProtocol.ErrorCode.BUSY : null;
+    }
 
+    private static void startCall(State state, ServerPlayer player, EntityMaid maid, String maidId, String nonce) {
+        MinecraftServer server = state.server;
         UUID callId = UUID.randomUUID();
-        Call call = new Call(callId, player.getUUID(), request.dialNonce(),
-                request.maidStableId(), server.getTickCount());
+        Call call = new Call(callId, player.getUUID(), nonce, maidId, maid, server.getTickCount());
         state.byCallId.put(call.callId, call);
         state.byPlayer.put(call.playerId, call);
         state.byMaid.put(call.maidStableId, call);
-        state.byDial.put(nonceKey, call);
+        state.byDial.put(player.getUUID() + "|" + nonce, call);
+        SpaceService.recordMaidLifeEvent(server, maid, call.playerId, call.maidStableId,
+                Kind.CALL_STARTED, callId.toString());
         sendState(call);
     }
 
@@ -725,6 +818,8 @@ public final class VoiceCallService {
         state.byPlayer.remove(call.playerId);
         state.byMaid.remove(call.maidStableId);
         state.byDial.entrySet().removeIf(entry -> entry.getValue() == call);
+        SpaceService.recordMaidLifeEvent(state.server, call.maidAtDial, call.playerId, call.maidStableId,
+                Kind.CALL_ENDED, call.callId.toString());
         closePhoneSource(call);
     }
 
@@ -747,17 +842,12 @@ public final class VoiceCallService {
     private static VoiceCallProtocol.ErrorCode invalidMaidReason(MinecraftServer server,
                                                                  ServerPlayer player,
                                                                  String stableId) {
-        EntityMaid maid = MaidChatHandler.findMaidByStableId(server, stableId);
-        if (maid == null || !maid.isAlive()) {
-            return VoiceCallProtocol.ErrorCode.MAID_OFFLINE;
-        }
-        if (!maid.isOwnedBy(player)) {
-            return VoiceCallProtocol.ErrorCode.NO_PERMISSION;
-        }
-        if (!PhoneHelper.hasPhone(maid)) {
-            return VoiceCallProtocol.ErrorCode.NO_PHONE;
-        }
-        return null;
+        return maidPermission(player, MaidChatHandler.findMaidByStableId(server, stableId));
+    }
+
+    private static VoiceCallProtocol.ErrorCode maidPermission(ServerPlayer player, EntityMaid maid) {
+        return MaidCallInvitations.permission(maid != null && maid.isAlive(),
+                () -> maid.isOwnedBy(player), () -> PhoneHelper.hasPhone(maid));
     }
 
     private static boolean isCurrentPlayer(MinecraftServer server, ServerPlayer player) {
@@ -846,6 +936,7 @@ public final class VoiceCallService {
         private final Map<UUID, Call> byPlayer = new HashMap<>();
         private final Map<String, Call> byMaid = new HashMap<>();
         private final Map<String, Call> byDial = new HashMap<>();
+        private final MaidCallInvitations invitations = new MaidCallInvitations();
 
         private State(MinecraftServer server) {
             this.server = server;
@@ -857,6 +948,7 @@ public final class VoiceCallService {
         private final UUID playerId;
         private final String dialNonce;
         private final String maidStableId;
+        private final EntityMaid maidAtDial;
         private VoiceCallState.Phase phase = VoiceCallState.Phase.LISTENING;
         private int turn;
         private int part;
@@ -878,11 +970,12 @@ public final class VoiceCallService {
         private byte[] currentAudio;
 
         private Call(UUID callId, UUID playerId, String dialNonce, String maidStableId,
-                     long nowTick) {
+                     EntityMaid maidAtDial, long nowTick) {
             this.callId = callId;
             this.playerId = playerId;
             this.dialNonce = dialNonce;
             this.maidStableId = maidStableId;
+            this.maidAtDial = maidAtDial;
             this.lastHeartbeatTick = nowTick;
             this.nextValidationTick = nowTick + VALIDATION_INTERVAL_TICKS;
         }

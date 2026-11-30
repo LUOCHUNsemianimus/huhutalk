@@ -8,12 +8,14 @@ import com.github.tartaricacid.touhoulittlemaid.ai.service.function.schema.param
 import com.github.tartaricacid.touhoulittlemaid.ai.service.function.schema.parameter.StringParameter;
 import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
 import com.huhutalk.core.chat.HuhuTalkChatCallback;
+import com.huhutalk.core.agent.AgentGoalService;
 import com.huhutalk.core.archive.ArchiveTurnContext;
 import com.mojang.serialization.Codec;
 import com.mojang.serialization.codecs.RecordCodecBuilder;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 
 import java.util.List;
 
@@ -94,6 +96,13 @@ public class SendItemTool implements ITool<SendItemTool.Result> {
                     "send_item: item cannot be empty. Ask the master which item to send and try again.", toolCallId);
         }
         Item type = MaidTransferService.resolveItem(maid, query);
+        if (hc.blocksOrdinaryItemSend(type) || (type == Items.IRON_INGOT
+                && AgentGoalService.protectsIronReturn(owner, maid))) {
+            return callback.addToolResult(
+                    "send_item: the returning iron order uses its own guarded phone attachment and manual backpack handoff. "
+                            + "No item was taken by this tool. Follow the transfer outcome supplied in this turn.",
+                    toolCallId);
+        }
         if (type == null) {
             return callback.addToolResult(
                     "send_item: you do not seem to have any item matching \"" + query

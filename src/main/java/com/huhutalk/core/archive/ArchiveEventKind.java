@@ -10,7 +10,8 @@ public enum ArchiveEventKind {
     ITEMS_SENT("items_sent"),
     ITEMS_CLAIMED("items_claimed"),
     ITEMS_DROPPED("items_dropped"),
-    EMOTE("emote");
+    EMOTE("emote"),
+    SPACE_POST_FORWARDED("space_post_forwarded");
 
     private final String jsonName;
 

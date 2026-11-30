@@ -15,7 +15,7 @@ import org.slf4j.LoggerFactory;
 /**
  * 手机档案工具的共享授权与错误映射。
  *
- * <p>只接受 HuhuTalk 手机聊天回调：sender 必须是当前在线且未被替换的同一
+ * <p>只接受 HuhuTalk 主人私聊回调：sender 必须是当前在线且未被替换的同一
  * {@link ServerPlayer}，女仆必须存活、已加载、stableId 与实体一致、当前仍归属该玩家、
  * 并仍佩戴手机。模型参数里没有 owner/stable/path，不能借此跨会话读取。</p>
  */
@@ -44,7 +44,7 @@ public final class PhoneMemoryToolSupport {
     }
 
     static Scope requireScope(LLMCallback callback) {
-        if (!(callback instanceof HuhuTalkChatCallback phoneCallback)) {
+        if (!(callback instanceof HuhuTalkChatCallback phoneCallback) || !phoneCallback.isPrivateOwnerText()) {
             throw new ToolFailure("context_unavailable");
         }
         EntityMaid maid = phoneCallback.getMaid();

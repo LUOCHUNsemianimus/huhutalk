@@ -19,7 +19,13 @@ import java.util.List;
  * 这样即使重进存档仍能画出气泡与“和其余 x 个物品 / x个文件待领取 / 已接收”，领取时再拿 transferId 找服务端。
  */
 public final class ItemTransfer {
+    public static final String IRON_RETURN_ID_PREFIX = "iron-return-";
+
     private ItemTransfer() {
+    }
+
+    public static boolean isIronReturn(String transferId) {
+        return transferId != null && transferId.startsWith(IRON_RETURN_ID_PREFIX);
     }
 
     /** 一个用于渲染的预览物品。 */

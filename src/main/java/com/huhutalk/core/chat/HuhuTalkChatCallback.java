@@ -4,7 +4,10 @@ import com.github.tartaricacid.touhoulittlemaid.ai.manager.entity.LLMCallback;
 import com.github.tartaricacid.touhoulittlemaid.ai.manager.entity.MaidAIChatManager;
 import com.github.tartaricacid.touhoulittlemaid.ai.manager.response.ResponseChat;
 import com.github.tartaricacid.touhoulittlemaid.ai.service.llm.LLMMessage;
+import com.github.tartaricacid.touhoulittlemaid.ai.service.llm.LLMClient;
+import com.github.tartaricacid.touhoulittlemaid.ai.service.llm.openai.response.Message;
 import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
+import com.google.gson.Gson;
 import com.huhutalk.common.SystemText;
 import com.huhutalk.common.PhoneHelper;
 import com.huhutalk.common.StableIdProvider;
@@ -12,11 +15,20 @@ import com.huhutalk.common.voice.MaidSelfieFraming;
 import com.huhutalk.common.voice.VoiceProtocol;
 import com.huhutalk.core.archive.ArchiveException;
 import com.huhutalk.core.archive.ArchiveService;
+import com.huhutalk.core.archive.ArchiveSource;
 import com.huhutalk.core.archive.ArchiveTurnContext;
+import com.huhutalk.core.social.MaidAgreementDecision;
+import com.huhutalk.core.social.MaidAgreementStore.Agreement;
+import com.huhutalk.core.social.MaidLifeProfile.Kind;
+import com.huhutalk.core.social.SocialModel;
+import com.huhutalk.core.social.SocialPolicyStore.Status;
+import com.huhutalk.core.space.SpaceService;
+import com.huhutalk.integration.maid.MaidSocialModel;
 import com.huhutalk.core.voice.VoiceMessageService;
 import com.huhutalk.core.voice.VoiceSendIntent;
 import com.huhutalk.network.S2CMaidChatErrorPacket;
 import com.huhutalk.network.S2CMaidChatInfoPacket;
+import com.huhutalk.network.S2CMaidChatResponsePacket;
 import com.huhutalk.network.S2CMaidFramedSelfiePacket;
 import com.huhutalk.network.S2CMaidSelfiePacket;
 import com.huhutalk.network.S2CPhoneVoiceMessagePacket;
@@ -28,6 +40,7 @@ import net.neoforged.neoforge.network.registration.NetworkRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
 import java.net.http.HttpRequest;
 import java.util.HashMap;
 import java.util.Iterator;
@@ -89,6 +102,8 @@ public class HuhuTalkChatCallback extends LLMCallback {
      * 系统注入和其他 TLM 入口保持关闭。目标是服务端状态，不随回调成功/失败创建。
      */
     private boolean agentGoalEnabled;
+    private boolean protectsIronReturn;
+    private boolean ironReturnAttachmentRequest;
     private String agentGoalRequestText = "";
     /** 本回调在 Agent 会话登记中的身份令牌；生命周期结束即撤销，不能跨回调复用。 */
     private final Object agentSessionToken = new Object();
@@ -104,6 +119,13 @@ public class HuhuTalkChatCallback extends LLMCallback {
     private volatile PhoneMessageQuote pendingQuote;
     /** 构造时登记了普通手机聊天活动，结束时必须只清一次。 */
     private final boolean phoneChatActivityRegistered;
+    private final UUID forwardedPostId;
+    private final boolean privateOwnerText;
+    private boolean agreementWriteClaimed;
+    private Agreement agreementDraft;
+    private final MaidAgreementDecision agreementDecision = new MaidAgreementDecision();
+    private Optional<SocialModel> agreementFallback = Optional.empty();
+    private final AtomicBoolean privateReplyFinished = new AtomicBoolean();
 
     public HuhuTalkChatCallback(MaidAIChatManager chatManager, List<LLMMessage> messages,
                                 ServerPlayer sender, String stableId) {
@@ -132,13 +154,32 @@ public class HuhuTalkChatCallback extends LLMCallback {
     protected HuhuTalkChatCallback(MaidAIChatManager chatManager, List<LLMMessage> messages,
                                    ServerPlayer sender, String stableId, boolean immersive,
                                    ArchiveTurnContext archiveTurn, boolean subagents) {
-        super(chatManager, messages, subagents);
+        this(chatManager, messages, sender, stableId, immersive, archiveTurn, subagents, null, false);
+    }
+
+    static HuhuTalkChatCallback privateReply(MaidAIChatManager manager, List<LLMMessage> messages,
+                                              ServerPlayer sender, String stableId, ArchiveTurnContext turn, UUID postId) {
+        return new HuhuTalkChatCallback(manager, messages, sender, stableId, true, turn, false, postId, false);
+    }
+
+    static HuhuTalkChatCallback privateOwnerText(MaidAIChatManager manager, List<LLMMessage> messages,
+                                                ServerPlayer sender, String stableId, ArchiveTurnContext turn) {
+        return new HuhuTalkChatCallback(manager, messages, sender, stableId, true, turn, false, null, true);
+    }
+
+    private HuhuTalkChatCallback(MaidAIChatManager chatManager, List<LLMMessage> messages,
+                                ServerPlayer sender, String stableId, boolean immersive,
+                                ArchiveTurnContext archiveTurn, boolean subagents, UUID forwardedPostId,
+                                boolean privateOwnerText) {
+        super(chatManager, messages, subagents || forwardedPostId != null || privateOwnerText);
+        this.privateOwnerText = privateOwnerText;
         this.sender = sender;
         this.stableId = stableId;
         this.immersive = immersive;
         this.archiveTurn = archiveTurn;
         this.archiveReplyMessageId = archiveTurn == null ? "" : UUID.randomUUID().toString();
-        this.needAddTools = true;
+        this.forwardedPostId = forwardedPostId;
+        this.needAddTools = forwardedPostId == null;
         this.phoneChatActivityRegistered = !subagents;
         if (phoneChatActivityRegistered) {
             markPhoneChatActive(chatManager.getMaid());
@@ -360,6 +401,15 @@ public class HuhuTalkChatCallback extends LLMCallback {
         maidSelfieCancelled = true;
     }
 
+    synchronized void protectIronReturn(boolean attachmentRequest) {
+        protectsIronReturn = true;
+        ironReturnAttachmentRequest = attachmentRequest;
+    }
+
+    public synchronized boolean blocksOrdinaryItemSend(net.minecraft.world.item.Item item) {
+        return ironReturnAttachmentRequest || (protectsIronReturn && item == net.minecraft.world.item.Items.IRON_INGOT);
+    }
+
     /**
      * 仅由真实普通手机在线文本入口显式启用 Agent 目标能力，并附上本轮玩家原话。
      * 构造入口保持默认关闭，因此语音通话、图片聊天、系统注入和 TLM 其他入口都不会
@@ -484,13 +534,129 @@ public class HuhuTalkChatCallback extends LLMCallback {
         return archiveTurn;
     }
 
+    public final boolean isPrivateOwnerText() {
+        return privateOwnerText;
+    }
+
+    boolean claimAgreementWrite() {
+        if (agreementWriteClaimed) return false;
+        agreementWriteClaimed = true;
+        return true;
+    }
+
+    void prepareAgreementDecision() {
+        if (!privateOwnerText || archiveTurn == null || archiveTurn.source() != ArchiveSource.ONLINE_PHONE_TEXT) return;
+        try {
+            var agreements = SpaceService.privateAgreements(sender, getMaid(), stableId);
+            if (agreements == null) return;
+            agreementDraft = agreements.activeDraft(sender, getMaid(), archiveTurn);
+            if (agreementDraft == null) return;
+            agreementFallback = MaidSocialModel.agreementDecision(getMaid());
+            messages.add(messages.size() - 1, LLMMessage.systemChat(getMaid(), """
+                    A verified private agreement draft is active. Before replying, call
+                    huhutalk_record_private_agreement exactly once with either confirm or noop for the draft.
+                    For confirm, omit item, metric and goal so the verified draft is reused.
+                    After the tool result, reply normally using the result as the agreement status.
+                    """ + MaidAgreementDecision.RULE));
+        } catch (IOException failure) {
+            LOGGER.warn("Could not prepare private draft decision for maid {}", stableId, failure);
+        }
+    }
+
+    Agreement agreementDraft() {
+        return agreementDraft;
+    }
+
+    boolean claimDraftDecision() {
+        return agreementDecision.claim();
+    }
+
+    private void completePrivateReply(MinecraftServer server, ResponseChat responseChat) {
+        if (responseChat != null && responseChat.getChatText() != null && !responseChat.getChatText().isBlank()
+                && canDeliverPrivateText(server) && isAgentGoalEnabled() && agreementFallback.isPresent()) {
+            try {
+                var agreements = SpaceService.privateAgreements(sender, getMaid(), stableId);
+                if (agreements != null && agreementDraft.equals(agreements.activeDraft(sender, getMaid(), archiveTurn))) {
+                    String ownerText = getAgentGoalRequestText();
+                    String draftFacts = new Gson().toJson(Map.of("item", agreementDraft.item(),
+                            "goal", agreementDraft.goal(), "metric", agreementDraft.metric()));
+                    var recovery = agreementDecision.recover(agreementFallback.get(), draftFacts, ownerText);
+                    if (recovery.isPresent()) {
+                        recovery.get().whenComplete((reply, failure) -> server.execute(() -> {
+                            try {
+                                if (failure != null) {
+                                    LOGGER.warn("Private agreement classification failed for maid {}", stableId, failure);
+                                } else if (reply.status() != Status.SUCCEEDED) {
+                                    LOGGER.warn("Private agreement classification ended for maid {} ({})", stableId, reply.result());
+                                } else if (canDeliverPrivateText(server)) {
+                                    MaidAgreementDecision.confirmation(reply, ownerText).ifPresent(terms ->
+                                            runWithActiveAgentSession(() ->
+                                                    MaidAgreementTool.confirmDraft(this, terms)));
+                                }
+                            } finally {
+                                completeSuccess(responseChat);
+                            }
+                        }));
+                        return;
+                    }
+                }
+            } catch (IOException failure) {
+                LOGGER.warn("Could not recheck private draft for maid {}", stableId, failure);
+            }
+        }
+        completeSuccess(responseChat);
+    }
+
+    @Override
+    public LLMCallback addToolResult(String result, String callId) {
+        if (!privateOwnerText) return super.addToolResult(result, callId);
+        if (!isOnServerThread()) throw new IllegalStateException("Private tool result requires the server thread");
+        messages.add(LLMMessage.toolChat(getMaid(), result, callId));
+        return this;
+    }
+
+    @Override
+    public void refreshWaitingChatBubble(String text) {
+        if (!privateOwnerText) super.refreshWaitingChatBubble(text);
+    }
+
+    @Override
+    public void refreshWaitingChatBubble(net.minecraft.network.chat.Component text) {
+        if (!privateOwnerText) super.refreshWaitingChatBubble(text);
+    }
+
+    private boolean canDeliverPrivateText(MinecraftServer server) {
+        return server.getPlayerList().getPlayer(sender.getUUID()) == sender && sender.isAlive()
+                && getMaid().isAlive() && !getMaid().isRemoved() && getMaid().isOwnedBy(sender)
+                && PhoneHelper.hasPhone(getMaid());
+    }
+
     @Override
     public void onSuccess(ResponseChat responseChat) {
+        if (forwardedPostId != null) {
+            if (privateReplyFinished.compareAndSet(false, true)) completeForwardedPost(responseChat.getChatText());
+            return;
+        }
+        if (privateOwnerText && !privateReplyFinished.compareAndSet(false, true)) return;
+        if (agreementDraft != null && sender.getServer() != null) {
+            var server = sender.getServer();
+            server.execute(() -> completePrivateReply(server, responseChat));
+            return;
+        }
+        completeSuccess(responseChat);
+    }
+
+    private void completeSuccess(ResponseChat responseChat) {
         clearPhoneChatActivity();
         revokeAgentSession();
+        if (privateOwnerText && (responseChat == null || responseChat.getChatText() == null
+                || responseChat.getChatText().isBlank())) {
+            if (sender.getServer() != null) sender.getServer().submit(this::closePhoneSource);
+            return;
+        }
         // 气泡抑制已由 ImmersiveBubbleController 在聊天发起时处理（覆盖整个回复周期 + 全局生效），
         // 这里无需再临时关气泡。
-        super.onSuccess(responseChat);
+        if (!privateOwnerText) super.onSuccess(responseChat);
 
         // 注意：这里【不】关闭手机来源窗口。
         // 窗口需要覆盖"思考 + 逐条打字显示"整段，而逐条显示是纯客户端行为（节拍由玩家的
@@ -509,7 +675,11 @@ public class HuhuTalkChatCallback extends LLMCallback {
             if (archiveReplySubmitted.compareAndSet(false, true)) {
                 MinecraftServer server = archiveLevel.getServer();
                 String messageId = archiveReplyMessageId;
-                server.submit(() -> archiveReply(server, messageId, replyText, emote, quote));
+                server.submit(() -> {
+                    if (!privateOwnerText || canDeliverPrivateText(server)) {
+                        archiveReply(server, messageId, replyText, emote, quote);
+                    }
+                });
             }
         }
 
@@ -518,7 +688,8 @@ public class HuhuTalkChatCallback extends LLMCallback {
                 MinecraftServer server = serverLevel.getServer();
                 server.submit(() -> {
                     // 按玩家所在维度应用信号延迟：主世界满格 / 其余维度中等 / 地狱差
-                    SignalDelayManager.sendDelayedReply(sender, stableId, replyText, emote, quote);
+                    SignalDelayManager.sendDelayedReply(sender, stableId, replyText, emote, quote,
+                            () -> !privateOwnerText || canDeliverPrivateText(server));
                 });
             }
         }
@@ -544,12 +715,23 @@ public class HuhuTalkChatCallback extends LLMCallback {
 
     @Override
     public void onFailure(HttpRequest request, Throwable throwable, int errorCode) {
+        if (forwardedPostId != null) {
+            if (privateReplyFinished.compareAndSet(false, true)) {
+                LOGGER.warn("Private space reaction failed for maid {} (code {}, {})", stableId, errorCode,
+                        throwable.getClass().getSimpleName());
+                completeForwardedPost("");
+            }
+            return;
+        }
+        if (privateOwnerText && !privateReplyFinished.compareAndSet(false, true)) return;
         clearPhoneChatActivity();
         revokeAgentSession();
         // 失败轮次不允许再发送语音或自拍；consume 此后恒为 null/false。
         voiceIntent.cancel();
         cancelMaidSelfieIntent();
-        super.onFailure(request, throwable, errorCode);
+        if (!privateOwnerText) super.onFailure(request, throwable, errorCode);
+        else LOGGER.warn("Private phone chat failed for maid {} (code {}, {})", stableId, errorCode,
+                throwable.getClass().getSimpleName());
         // 失败没有回复可显示，不会再有客户端回执 → 立即关闭窗口，避免动画卡在持机状态
         closePhoneSource();
         if (sender != null && sender.isAlive()) {
@@ -563,6 +745,54 @@ public class HuhuTalkChatCallback extends LLMCallback {
                 });
             }
         }
+    }
+
+    @Override
+    public void onFunctionCall(Message message, LLMClient client) {
+        if (forwardedPostId != null) {
+            onFailure(null, new IllegalStateException("Private space reaction returned an unexpected tool call"), 0);
+        } else if (!privateOwnerText || !privateReplyFinished.get()) {
+            super.onFunctionCall(message, client);
+        }
+    }
+
+    @Override
+    public boolean shouldCacheTokenUsage() {
+        return forwardedPostId == null && super.shouldCacheTokenUsage();
+    }
+
+    private void completeForwardedPost(String reply) {
+        var server = sender.getServer();
+        if (server == null) {
+            clearPhoneChatActivity();
+            return;
+        }
+        server.submit(() -> {
+            try {
+                if (server.getPlayerList().getPlayer(sender.getUUID()) != sender || !getMaid().isAlive()
+                        || !getMaid().isOwnedBy(sender)) {
+                    closePhoneSource();
+                    return;
+                }
+                if (!reply.isBlank() && SpaceService.postForMaidForward(sender, getMaid(), forwardedPostId).isPresent()) {
+                    PacketDistributor.sendToPlayer(sender, new S2CMaidChatResponsePacket(stableId, reply, ""));
+                    archiveReply(server, archiveReplyMessageId, reply, "", null);
+                    return;
+                }
+                failForwardedPost();
+            } catch (IOException failure) {
+                LOGGER.warn("Could not recheck a forwarded post for maid {}", stableId, failure);
+                failForwardedPost();
+            } finally {
+                clearPhoneChatActivity();
+            }
+        });
+    }
+
+    private void failForwardedPost() {
+        closePhoneSource();
+        PacketDistributor.sendToPlayer(sender, new S2CMaidChatErrorPacket(stableId,
+                SystemText.of("message.huhutalk.chat.space_reaction_unavailable")));
     }
 
     /**
@@ -610,6 +840,7 @@ public class HuhuTalkChatCallback extends LLMCallback {
         int safeRoll = MaidSelfieFraming.clampRoll(roll);
         if (!preset.isPortrait() || safeRoll != 0) {
             // 新通道只在此类请求时使用；没有通道时明确失败，绝不悄悄退回普通构图。
+            // 合影同样只发给本轮已核验的聊天玩家；客户端以该连接的本地玩家入镜。
             if (!NetworkRegistry.hasChannel(owner.connection,
                     S2CMaidFramedSelfiePacket.TYPE.id())) {
                 PacketDistributor.sendToPlayer(owner, new S2CMaidChatInfoPacket(stableId,
@@ -644,6 +875,8 @@ public class HuhuTalkChatCallback extends LLMCallback {
                     try {
                         ArchiveService.recordMaidReply(server, maid, archiveTurn,
                                 pending.messageId(), pending.text());
+                        SpaceService.recordMaidLifeEvent(server, maid, archiveTurn.ownerUuid(),
+                                archiveTurn.maidStableId(), Kind.MAID_REPLY, pending.messageId());
                     } catch (ArchiveException exception) {
                         // 归档失败不挡语音投递；只记录固定类别。
                         LOGGER.error("[HuhuTalk] 语音原话归档失败 turnId={}",
@@ -667,6 +900,8 @@ public class HuhuTalkChatCallback extends LLMCallback {
         try {
             ArchiveService.recordMaidReply(server, getMaid(), archiveTurn, messageId, replyText,
                     emote, quote == null ? null : quote.messageId());
+            SpaceService.recordMaidLifeEvent(server, getMaid(), archiveTurn.ownerUuid(),
+                    archiveTurn.maidStableId(), Kind.MAID_REPLY, messageId);
         } catch (ArchiveException exception) {
             // 只限捕获归档错误：不改变原聊天/LLM 错误处理，也不阻断回复发送。
             LOGGER.error("[HuhuTalk] 在线手机女仆回复归档失败 turnId={}",

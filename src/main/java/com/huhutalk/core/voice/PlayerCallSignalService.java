@@ -36,7 +36,7 @@ public final class PlayerCallSignalService {
                 && NetworkRegistry.hasChannel(p.connection, S2CPlayerCallPacket.TYPE.id());
     }
     private static boolean maidBusy(MinecraftServer server, UUID id) {
-        return MaidModPresence.isLoaded() && VoiceCallService.hasActiveCallForPlayer(server, id);
+        return MaidModPresence.isLoaded() && VoiceCallService.occupiesPlayer(server, id);
     }
     public static void handle(ServerPlayer player, C2SPlayerCallPacket packet) {
         MinecraftServer server = player.getServer();

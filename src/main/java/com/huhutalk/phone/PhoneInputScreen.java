@@ -24,6 +24,7 @@ import org.lwjgl.glfw.GLFW;
 public class PhoneInputScreen extends Screen {
     private final ChatPage chatPage;
     private EditBox hiddenBox;
+    private final PhoneInputConfirmation confirmation = new PhoneInputConfirmation();
 
     public PhoneInputScreen(ChatPage chatPage) {
         super(Component.translatable("gui.huhutalk.screen.phone_input"));
@@ -42,6 +43,7 @@ public class PhoneInputScreen extends Screen {
         this.hiddenBox.moveCursorTo(chatPage.getCurrentInputText().length(), false);
         this.hiddenBox.setResponder(chatPage::onInputChanged);
         this.addRenderableWidget(this.hiddenBox);
+        setInitialFocus(this.hiddenBox);
         syncCursorToChatPage();
     }
 
@@ -65,11 +67,7 @@ public class PhoneInputScreen extends Screen {
     @Override
     public boolean keyPressed(int keyCode, int scanCode, int modifiers) {
         // 回车 = 发送
-        if (keyCode == GLFW.GLFW_KEY_ENTER || keyCode == GLFW.GLFW_KEY_KP_ENTER) {
-            chatPage.onInputFinished(this.hiddenBox.getValue(), true);
-            if (this.minecraft != null) this.minecraft.setScreen(null);
-            return true;
-        }
+        if (confirmation.keyPressed(keyCode, this::send)) return true;
         // ESC = 保留草稿关闭
         if (keyCode == GLFW.GLFW_KEY_ESCAPE) {
             chatPage.onInputFinished(this.hiddenBox.getValue(), false);
@@ -118,8 +116,7 @@ public class PhoneInputScreen extends Screen {
         if (button == GLFW.GLFW_MOUSE_BUTTON_LEFT) {
             // 点击发送按钮（输入状态下也能发送）
             if (chatPage.isSendButtonHitScreen(mouseX, mouseY)) {
-                chatPage.onInputFinished(this.hiddenBox.getValue(), true);
-                if (this.minecraft != null) this.minecraft.setScreen(null);
+                confirmation.confirm(this::send);
                 return true;
             }
 
@@ -149,6 +146,11 @@ public class PhoneInputScreen extends Screen {
             return true;
         }
         return super.mouseScrolled(mouseX, mouseY, scrollX, scrollY);
+    }
+
+    private void send() {
+        chatPage.onInputFinished(hiddenBox.getValue(), true);
+        if (this.minecraft != null && this.minecraft.screen == this) this.minecraft.setScreen(null);
     }
 
     @Override

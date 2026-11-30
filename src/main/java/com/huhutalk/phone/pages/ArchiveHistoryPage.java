@@ -4,6 +4,7 @@ import com.huhutalk.api.phone.ui.PhoneLayout;
 import com.huhutalk.api.phone.ui.PhonePage;
 import com.huhutalk.api.phone.ui.PhoneShapes;
 import com.huhutalk.api.phone.ui.PhoneText;
+import com.huhutalk.core.archive.ArchiveSource;
 import com.huhutalk.client.ArchiveAssetClient;
 import com.huhutalk.client.ArchiveHistoryClient;
 import com.huhutalk.client.theme.ColorScheme;
@@ -203,7 +204,9 @@ public final class ArchiveHistoryPage extends PhonePage {
                 int labelColor = roleColor(record.role());
                 List<FormattedCharSequence> lines = new ArrayList<>();
                 if (!record.text().isEmpty()) {
-                    lines.addAll(font.split(Component.literal(record.text()), wrapPx));
+                    String text = record.source() == ArchiveSource.MAID_INITIATED_LIFE
+                            ? PhoneText.system(record.text()) : record.text();
+                    lines.addAll(font.split(Component.literal(text), wrapPx));
                 }
                 for (String eventLine : eventLines(record.event())) {
                     if (!eventLine.isEmpty()) {
@@ -294,6 +297,8 @@ public final class ArchiveHistoryPage extends PhonePage {
                     nullToEmpty(event.visualSite()), nullToEmpty(event.visualModel())));
         } else if (kind == ArchiveEventKind.VISION_FAILED) {
             lines.add(PhoneText.tr("gui.huhutalk.archive.event.vision_failed"));
+        } else if (kind == ArchiveEventKind.SPACE_POST_FORWARDED) {
+            lines.add(PhoneText.tr("gui.huhutalk.space.forwarded_post"));
         } else if (kind == ArchiveEventKind.EMOTE) {
             lines.add(PhoneText.tr("gui.huhutalk.archive.event.emote",
                     nullToEmpty(event.emoteResource())));

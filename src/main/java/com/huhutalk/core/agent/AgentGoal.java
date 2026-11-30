@@ -35,7 +35,8 @@ public record AgentGoal(
         AgentFirstIngotBudget.Progress planningBudget,
         AgentProspectStair.State prospectStair,
         Origin origin,
-        AgentCaveRoute caveRoute
+        AgentCaveRoute caveRoute,
+        PerceptionMode perceptionMode
 ) {
 
     public AgentGoal(String id, UUID ownerUuid, String stableId, UUID maidUuid,
@@ -48,6 +49,37 @@ public record AgentGoal(
         this(id, ownerUuid, stableId, maidUuid, dimension, requestText, createdGameTime,
                 contract, baseline, deliveries, completionEvidence, status, statusReason,
                 endedGameTime, planningBudget, prospectStair, origin, null);
+    }
+
+    public AgentGoal(String id, UUID ownerUuid, String stableId, UUID maidUuid,
+                     ResourceKey<Level> dimension, String requestText, long createdGameTime,
+                     AgentGoalProgress.Contract contract, AgentGoalProgress.Baseline baseline,
+                     List<AgentGoalProgress.Delivery> deliveries,
+                     List<AgentGoalProgress.ItemProgress> completionEvidence, Status status,
+                     String statusReason, long endedGameTime, AgentFirstIngotBudget.Progress planningBudget,
+                     AgentProspectStair.State prospectStair, Origin origin, AgentCaveRoute caveRoute) {
+        this(id, ownerUuid, stableId, maidUuid, dimension, requestText, createdGameTime,
+                contract, baseline, deliveries, completionEvidence, status, statusReason,
+                endedGameTime, planningBudget, prospectStair, origin, caveRoute, PerceptionMode.LIMITED);
+    }
+
+    public enum PerceptionMode {
+        LIMITED("limited"),
+        UNLIMITED("unlimited");
+
+        private final String id;
+
+        PerceptionMode(String id) {
+            this.id = id;
+        }
+
+        public String id() {
+            return id;
+        }
+
+        static PerceptionMode fromSavedId(String id) {
+            return UNLIMITED.id.equals(id) ? UNLIMITED : LIMITED;
+        }
     }
 
     public record Origin(ResourceKey<Level> dimension, BlockPos position) {
@@ -85,6 +117,7 @@ public record AgentGoal(
     }
 
     public AgentGoal {
+        java.util.Objects.requireNonNull(perceptionMode, "perceptionMode");
         contract = contract == null
                 ? AgentGoalProgress.Contract.unverified("missing_contract") : contract;
         baseline = baseline == null
@@ -116,10 +149,18 @@ public record AgentGoal(
                            ResourceKey<Level> dimension, String requestText, long createdGameTime,
                            AgentGoalProgress.Contract contract, AgentGoalProgress.Baseline baseline,
                            Origin origin) {
+        return begin(id, ownerUuid, stableId, maidUuid, dimension, requestText, createdGameTime,
+                contract, baseline, origin, PerceptionMode.LIMITED);
+    }
+
+    static AgentGoal begin(String id, UUID ownerUuid, String stableId, UUID maidUuid,
+                           ResourceKey<Level> dimension, String requestText, long createdGameTime,
+                           AgentGoalProgress.Contract contract, AgentGoalProgress.Baseline baseline,
+                           Origin origin, PerceptionMode perceptionMode) {
         return new AgentGoal(id, ownerUuid, stableId, maidUuid, dimension, requestText,
                 createdGameTime, contract, baseline, List.of(), List.of(),
                 Status.ACTIVE, "", 0L, AgentFirstIngotBudget.Progress.fresh(),
-                AgentProspectStair.State.fresh(id), origin);
+                AgentProspectStair.State.fresh(id), origin, null, perceptionMode);
     }
 
     /**
@@ -136,34 +177,34 @@ public record AgentGoal(
         combined.addAll(appended);
         return new AgentGoal(id, ownerUuid, stableId, maidUuid, dimension, requestText,
                 createdGameTime, contract, baseline, combined, completionEvidence,
-                status, statusReason, endedGameTime, planningBudget, prospectStair, origin, caveRoute);
+                status, statusReason, endedGameTime, planningBudget, prospectStair, origin, caveRoute, perceptionMode);
     }
 
     /** 同一目标追加/替换已持久化的规划预算；不改变目标生命周期或冻结契约。 */
     AgentGoal withPlanningBudget(AgentFirstIngotBudget.Progress budget) {
         return new AgentGoal(id, ownerUuid, stableId, maidUuid, dimension, requestText,
                 createdGameTime, contract, baseline, deliveries, completionEvidence,
-                status, statusReason, endedGameTime, budget, prospectStair, origin, caveRoute);
+                status, statusReason, endedGameTime, budget, prospectStair, origin, caveRoute, perceptionMode);
     }
 
     /** 同一目标追加/替换唯一探挖阶梯状态；不改变目标生命周期或冻结契约。 */
     AgentGoal withProspectStair(AgentProspectStair.State stair) {
         return new AgentGoal(id, ownerUuid, stableId, maidUuid, dimension, requestText,
                 createdGameTime, contract, baseline, deliveries, completionEvidence,
-                status, statusReason, endedGameTime, planningBudget, stair, origin, caveRoute);
+                status, statusReason, endedGameTime, planningBudget, stair, origin, caveRoute, perceptionMode);
     }
 
     AgentGoal withCaveRoute(AgentCaveRoute route) {
         return new AgentGoal(id, ownerUuid, stableId, maidUuid, dimension, requestText,
                 createdGameTime, contract, baseline, deliveries, completionEvidence,
-                status, statusReason, endedGameTime, planningBudget, prospectStair, origin, route);
+                status, statusReason, endedGameTime, planningBudget, prospectStair, origin, route, perceptionMode);
     }
 
     /** 同一目标进入非完成终态；不刷新开始时间，也不改写冻结契约。 */
     public AgentGoal withStatus(Status terminalStatus, String reason, long gameTime) {
         return new AgentGoal(id, ownerUuid, stableId, maidUuid, dimension, requestText,
                 createdGameTime, contract, baseline, deliveries, List.of(),
-                terminalStatus, reason, gameTime, planningBudget, prospectStair, origin, caveRoute);
+                terminalStatus, reason, gameTime, planningBudget, prospectStair, origin, caveRoute, perceptionMode);
     }
 
     /** 完成时冻结每项已验证进度，之后库存变化或存档回读都不再重算。 */
@@ -171,6 +212,6 @@ public record AgentGoal(
                                     String reason, long gameTime) {
         return new AgentGoal(id, ownerUuid, stableId, maidUuid, dimension, requestText,
                 createdGameTime, contract, baseline, deliveries, evidence,
-                Status.COMPLETED, reason, gameTime, planningBudget, prospectStair, origin, caveRoute);
+                Status.COMPLETED, reason, gameTime, planningBudget, prospectStair, origin, caveRoute, perceptionMode);
     }
 }

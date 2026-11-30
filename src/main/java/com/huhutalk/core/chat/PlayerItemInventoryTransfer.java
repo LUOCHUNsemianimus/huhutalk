@@ -1,7 +1,6 @@
 package com.huhutalk.core.chat;
 
 import com.huhutalk.common.chat.PlayerItemMessage;
-import com.huhutalk.mixin.PlayerListSaveAccessor;
 import com.mojang.logging.LogUtils;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -46,10 +45,15 @@ public final class PlayerItemInventoryTransfer {
         var store = store(actor);
         var existing = store.itemByRequest(actor.getUUID(), peer, request);
         if (existing != null) return new SendResult(existing, false);
+        ItemStack[] next = snapshot(actor);
+        var outgoing = planDebit(actor, slots, next);
+        return new SendResult(transact(actor, new Pending(UUID.randomUUID(), peer, request, outgoing), next), true);
+    }
+
+    public static List<PlayerItemMessage.Stack> planDebit(ServerPlayer actor, List<Integer> slots, ItemStack[] next) {
         if (slots.isEmpty() || slots.size() > MAX_STACKS || new HashSet<>(slots).size() != slots.size()) {
             throw new IllegalArgumentException("Invalid item slots");
         }
-        ItemStack[] next = snapshot(actor);
         var outgoing = new ArrayList<PlayerItemMessage.Stack>();
         var ops = actor.registryAccess().createSerializationContext(NbtOps.INSTANCE);
         for (int slot : slots) {
@@ -64,7 +68,7 @@ public final class PlayerItemInventoryTransfer {
             outgoing.add(new PlayerItemMessage.Stack(itemId, stack.getCount(), nbt));
             next[slot] = ItemStack.EMPTY;
         }
-        return new SendResult(transact(actor, new Pending(UUID.randomUUID(), peer, request, List.copyOf(outgoing)), next), true);
+        return List.copyOf(outgoing);
     }
 
     public static PlayerItemMessage claim(ServerPlayer actor, UUID peer, UUID messageId) throws IOException {
@@ -73,33 +77,49 @@ public final class PlayerItemInventoryTransfer {
         if (!item.recipient().equals(actor.getUUID())) throw new SecurityException("Only recipient can claim");
         if (!item.pending()) return item;
         ItemStack[] next = snapshot(actor);
-        var ops = actor.registryAccess().createSerializationContext(NbtOps.INSTANCE);
-        for (var data : item.stacks()) {
+        for (ItemStack stack : decode(actor.registryAccess(), item.stacks())) {
+            if (!planInsertion(next, stack, (slot, incoming) -> incoming.getMaxStackSize())) throw new InventoryFull();
+        }
+        return transact(actor, new Pending(UUID.randomUUID(), peer, messageId, List.of()), next);
+    }
+
+    public static List<ItemStack> decode(net.minecraft.core.HolderLookup.Provider registries,
+                                         List<PlayerItemMessage.Stack> stacks) throws IOException {
+        var ops = registries.createSerializationContext(NbtOps.INSTANCE);
+        var items = new ArrayList<ItemStack>();
+        for (var data : stacks) {
             ItemStack stack = ItemStack.SINGLE_ITEM_CODEC.parse(ops, parseStackTag(data.stackNbt()))
                     .result().orElseThrow(() -> new IOException("Invalid stored item"));
             if (stack.isEmpty() || !BuiltInRegistries.ITEM.getKey(stack.getItem()).toString().equals(data.itemId())) {
                 throw new IOException("Stored item ID mismatch");
             }
-            int count = data.count();
-            for (ItemStack held : next) {
-                if (count == 0) break;
-                if (held.isEmpty() || !ItemStack.isSameItemSameComponents(held, stack)) continue;
-                int added = Math.min(count, Math.max(0, held.getMaxStackSize() - held.getCount()));
-                held.grow(added);
-                count -= added;
-            }
-            for (int i = 0; count > 0 && i < next.length; i++) {
-                if (!next[i].isEmpty()) continue;
-                int added = Math.min(count, stack.getMaxStackSize());
-                next[i] = stack.copyWithCount(added);
-                count -= added;
-            }
-            if (count != 0) throw new InventoryFull();
+            items.add(stack.copyWithCount(data.count()));
         }
-        return transact(actor, new Pending(UUID.randomUUID(), peer, messageId, List.of()), next);
+        return items;
     }
 
-    private static ItemStack[] snapshot(ServerPlayer actor) {
+    /** Plans an all-or-nothing delivery on copies. The caller discards the plan when any stack does not fit. */
+    public static boolean planInsertion(ItemStack[] next, ItemStack stack,
+                                        java.util.function.ToIntBiFunction<Integer, ItemStack> capacity) {
+        int count = stack.getCount();
+        for (int slot = 0; slot < next.length && count > 0; slot++) {
+            ItemStack held = next[slot];
+            if (held.isEmpty() || !ItemStack.isSameItemSameComponents(held, stack)) continue;
+            int added = Math.min(count, Math.max(0, capacity.applyAsInt(slot, stack) - held.getCount()));
+            held.grow(added);
+            count -= added;
+        }
+        for (int slot = 0; slot < next.length && count > 0; slot++) {
+            if (!next[slot].isEmpty()) continue;
+            int added = Math.min(count, capacity.applyAsInt(slot, stack));
+            if (added <= 0) continue;
+            next[slot] = stack.copyWithCount(added);
+            count -= added;
+        }
+        return count == 0;
+    }
+
+    public static ItemStack[] snapshot(ServerPlayer actor) {
         ItemStack[] items = new ItemStack[MAIN_SLOTS];
         for (int i = 0; i < items.length; i++) items[i] = actor.getInventory().getItem(i).copy();
         return items;
@@ -108,14 +128,18 @@ public final class PlayerItemInventoryTransfer {
     private static PlayerItemMessage transact(ServerPlayer actor, Pending pending, ItemStack[] next) throws IOException {
         writeJournal(actor, pending);
         actor.getPersistentData().putUUID(MARKER, pending.mark());
+        apply(actor, next);
+        requireSaved(actor, pending.mark());
+        return finish(actor, pending);
+    }
+
+    public static void apply(ServerPlayer actor, ItemStack[] next) {
         for (int i = 0; i < next.length; i++) {
             if (!ItemStack.matches(actor.getInventory().getItem(i), next[i])) actor.getInventory().setItem(i, next[i]);
         }
         actor.getInventory().setChanged();
         actor.inventoryMenu.broadcastChanges();
         actor.containerMenu.broadcastChanges();
-        requireSaved(actor, pending.mark());
-        return finish(actor, pending);
     }
 
     public static void onLogin(PlayerEvent.PlayerLoggedInEvent event) {
@@ -150,22 +174,9 @@ public final class PlayerItemInventoryTransfer {
     }
 
     private static void requireSaved(ServerPlayer actor, UUID mark) throws IOException {
-        var server = actor.getServer();
-        boolean host = server.isSingleplayerOwner(actor.getGameProfile());
-        Path path = host ? server.getWorldPath(LevelResource.LEVEL_DATA_FILE)
-                : server.getWorldPath(LevelResource.PLAYER_DATA_DIR).resolve(actor.getUUID() + ".dat");
-        if (savedMarker(path, host, mark)) return;
-        if (host) server.saveEverything(true, false, false);
-        else ((PlayerListSaveAccessor) server.getPlayerList()).huhutalk$savePlayer(actor);
-        if (!savedMarker(path, host, mark)) throw new IOException("Player inventory save was not confirmed");
-    }
-
-    private static boolean savedMarker(Path path, boolean host, UUID mark) throws IOException {
-        if (!Files.exists(path)) return false;
-        CompoundTag saved = NbtIo.readCompressed(path, NbtAccounter.unlimitedHeap());
-        if (host) saved = saved.getCompound("Data").getCompound("Player");
-        CompoundTag data = saved.getCompound("NeoForgeData");
-        return data.hasUUID(MARKER) && data.getUUID(MARKER).equals(mark);
+        java.util.function.Predicate<CompoundTag> receipt =
+                data -> data.hasUUID(MARKER) && data.getUUID(MARKER).equals(mark);
+        if (!InventorySaveReceipt.playerHasSaved(actor, receipt)) InventorySaveReceipt.savePlayer(actor, receipt);
     }
 
     private static PlayerTextMessageStore store(ServerPlayer actor) {

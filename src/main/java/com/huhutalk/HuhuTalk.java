@@ -12,6 +12,13 @@ import com.huhutalk.integration.maid.MaidRescueSupplyRegistration;
 import com.huhutalk.integration.maid.MaidSosPayloadRegistration;
 import com.huhutalk.integration.maid.MaidStatusEventRegistration;
 import com.huhutalk.integration.maid.MaidVisionPayloadRegistration;
+import com.huhutalk.core.space.SpaceService;
+import com.huhutalk.core.social.GroupChatScheduler;
+import com.huhutalk.core.social.GroupReminderService;
+import com.huhutalk.network.SpacePayloadRegistration;
+import com.huhutalk.network.SocialSettingsPayloads;
+import net.neoforged.neoforge.event.entity.EntityJoinLevelEvent;
+import net.neoforged.neoforge.event.entity.EntityLeaveLevelEvent;
 import com.huhutalk.integration.maid.MaidVisionStartupRegistration;
 import com.huhutalk.command.ModCommands;
 import com.huhutalk.core.event.PlayerStarterKit;
@@ -57,7 +64,7 @@ public class HuhuTalk {
      * 手机聊天网络协议版本。引用字段改变了回复包布局，旧客户端必须因版本不匹配被拒绝，
      * 而不是按旧布局错解包。服务端与客户端注册必须共用这个常量。
      */
-    public static final String NETWORK_VERSION = "huhutalk-phone-voice-v2";
+    public static final String NETWORK_VERSION = "huhutalk-phone-social-outing-v4";
     public static final Logger LOGGER = LoggerFactory.getLogger(MOD_ID);
 
     public HuhuTalk(IEventBus modEventBus) {
@@ -94,6 +101,11 @@ public class HuhuTalk {
         NeoForge.EVENT_BUS.addListener(PlayerEvent.PlayerLoggedInEvent.class, PlayerStarterKit::onPlayerLoggedIn);
         if (maidLoaded) {
             MaidBubbleLifecycleRegistration.registerRestoreOnLogout(NeoForge.EVENT_BUS);
+            NeoForge.EVENT_BUS.addListener(PlayerEvent.PlayerLoggedInEvent.class, event -> {
+                if (event.getEntity() instanceof net.minecraft.server.level.ServerPlayer owner) {
+                    com.huhutalk.core.transfer.MaidTransferService.restoreIronReturnInbox(owner);
+                }
+            });
         }
         NeoForge.EVENT_BUS.addListener(PlayerEvent.PlayerLoggedOutEvent.class, e -> ChatBannerMuteController.restoreAll());
         if (maidLoaded) {
@@ -142,6 +154,39 @@ public class HuhuTalk {
             if (e.getEntity() instanceof net.minecraft.server.level.ServerPlayer player) com.huhutalk.core.chat.PlayerImageMessageService.onPlayerGone(player);
         });
         NeoForge.EVENT_BUS.addListener(ServerStoppingEvent.class, e -> com.huhutalk.core.chat.PlayerImageMessageService.onServerStopping(e.getServer()));
+        NeoForge.EVENT_BUS.addListener(ServerTickEvent.Post.class, e -> SpaceService.tick(e.getServer()));
+        NeoForge.EVENT_BUS.addListener(ServerTickEvent.Post.class, e -> GroupChatScheduler.tick(e.getServer()));
+        NeoForge.EVENT_BUS.addListener(ServerTickEvent.Post.class,
+                e -> com.huhutalk.core.social.GroupMediaService.tick(e.getServer()));
+        NeoForge.EVENT_BUS.addListener(PlayerEvent.PlayerLoggedOutEvent.class, e -> {
+            if (e.getEntity() instanceof net.minecraft.server.level.ServerPlayer player) {
+                com.huhutalk.core.social.GroupMediaService.onPlayerGone(player);
+            }
+        });
+        NeoForge.EVENT_BUS.addListener(ServerTickEvent.Post.class, e -> GroupReminderService.tick(e.getServer()));
+        NeoForge.EVENT_BUS.addListener(ServerTickEvent.Post.class,
+                e -> com.huhutalk.core.social.GroupItemService.tick(e.getServer()));
+        NeoForge.EVENT_BUS.addListener(ServerStoppingEvent.class, e -> GroupReminderService.stop(e.getServer()));
+        NeoForge.EVENT_BUS.addListener(ServerStoppingEvent.class, e -> GroupChatScheduler.stop(e.getServer()));
+        NeoForge.EVENT_BUS.addListener(ServerStoppingEvent.class, e -> SpaceService.onServerStopping(e.getServer()));
+        NeoForge.EVENT_BUS.addListener(PlayerEvent.PlayerLoggedOutEvent.class, e -> {
+            if (e.getEntity() instanceof net.minecraft.server.level.ServerPlayer player) SpaceService.clearPlayer(player);
+        });
+        NeoForge.EVENT_BUS.addListener(PlayerEvent.PlayerChangedDimensionEvent.class, e -> {
+            if (e.getEntity() instanceof net.minecraft.server.level.ServerPlayer player) SpaceService.clearPlayer(player);
+        });
+        if (maidLoaded) {
+            NeoForge.EVENT_BUS.addListener(EntityJoinLevelEvent.class, e -> {
+                if (!e.isCanceled() && e.getLevel() instanceof net.minecraft.server.level.ServerLevel level) {
+                    SpaceService.onEntityJoin(level.getServer(), e.getEntity());
+                }
+            });
+            NeoForge.EVENT_BUS.addListener(EntityLeaveLevelEvent.class, e -> {
+                if (e.getLevel() instanceof net.minecraft.server.level.ServerLevel level) {
+                    SpaceService.onEntityLeave(level.getServer(), e.getEntity());
+                }
+            });
+        }
         // 玩家原声分块上传：每 tick 清 60 秒过期会话；登出/停服释放 buffer。
         NeoForge.EVENT_BUS.addListener(ServerTickEvent.Post.class,
                 e -> PlayerVoiceService.tick(e.getServer()));
@@ -180,7 +225,10 @@ public class HuhuTalk {
         var registrar = event.registrar(NETWORK_VERSION);
         com.huhutalk.network.PlayerVoiceMessagePayloadRegistration.register(registrar);
         com.huhutalk.network.PlayerImageMessagePayloadRegistration.register(registrar);
+        SpacePayloadRegistration.register(registrar);
+        SocialSettingsPayloads.register(registrar);
         com.huhutalk.network.PlayerTextPayloadRegistration.register(registrar);
+        com.huhutalk.network.GroupChatPayloads.register(registrar);
         com.huhutalk.network.PlayerContactPayloadRegistration.register(registrar);
         com.huhutalk.network.PlayerCallPayloadRegistration.register(registrar);
         com.huhutalk.network.PlayerCallMediaPayloadRegistration.register(registrar);

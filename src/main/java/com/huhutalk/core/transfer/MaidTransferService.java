@@ -13,6 +13,7 @@ import com.huhutalk.core.archive.ArchiveException;
 import com.huhutalk.core.archive.ArchiveTransferFacts;
 import com.huhutalk.core.archive.ArchiveTurnContext;
 import com.huhutalk.core.chat.MaidChatHandler;
+import com.huhutalk.phone.ItemTransfer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.MinecraftServer;
@@ -31,6 +32,7 @@ import net.neoforged.neoforge.network.PacketDistributor;
 import javax.annotation.Nullable;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 import java.util.function.Predicate;
 import java.util.function.ToIntFunction;
 
@@ -104,6 +106,9 @@ public final class MaidTransferService {
         if (!mayClaim) {
             // 未授权不读取/修改收件箱，也不生成成功档案。
             return new ClaimResult(0, 0, false, false);
+        }
+        if (ItemTransfer.isIronReturn(transferId)) {
+            return IronReturnAttachments.claim(player, stableId, transferId);
         }
         MaidTransferData data = MaidTransferData.get(player.server);
         List<ItemStack> batch = data.getBatch(stableId, transferId);
@@ -546,6 +551,11 @@ public final class MaidTransferService {
         }
         List<ItemStack> queued = data.getBatch(stableId, tid);
         TransferArchiveRecorder.recordQueued(player, stableId, archiveTurn, tid, queued);
+        pushAttachmentBubble(player, stableId, tid, files);
+        return true;
+    }
+
+    static void pushAttachmentBubble(ServerPlayer player, String stableId, String tid, List<ItemStack> files) {
         java.util.List<com.huhutalk.phone.ItemTransfer.Preview> previews = new ArrayList<>();
         int shown = Math.min(3, files.size());
         for (int i = 0; i < shown; i++) {
@@ -555,7 +565,44 @@ public final class MaidTransferService {
         PacketDistributor.sendToPlayer(player,
                 new com.huhutalk.network.S2CMaidItemTransferPacket(
                         stableId, tid, previews, files.size(), files.size(), false, ""));
-        return true;
+    }
+
+    public enum IronReturnResult {
+        QUEUED, CLAIMED, FULL, UNAVAILABLE, UNCONFIRMED;
+
+        public String chatContext() {
+            return switch (this) {
+                case QUEUED -> "One self-produced iron ingot is in your owner's phone inbox as a claimable attachment.";
+                case CLAIMED -> "The iron attachment for this trip has already been claimed.";
+                case FULL -> "The phone inbox is full. The iron ingot stays in your backpack.";
+                case UNAVAILABLE -> "No returning iron delivery is eligible for early sending.";
+                case UNCONFIRMED -> "An iron attachment transfer could not be verified. Its record is held for reconciliation.";
+            };
+        }
+    }
+
+    public static IronReturnResult sendIronReturn(ServerPlayer owner, EntityMaid maid, String stableId,
+                                                String goal, IItemHandler bag, boolean eligible,
+                                                ArchiveTurnContext turn) {
+        if (!owner.server.isSameThread() || !maid.isAlive() || !maid.isOwnedBy(owner)
+                || !PhoneHelper.hasPhone(maid)
+                || owner.server.getPlayerList().getPlayer(owner.getUUID()) != owner) {
+            return IronReturnResult.UNAVAILABLE;
+        }
+        return IronReturnAttachments.send(owner, maid, stableId, goal, bag, eligible, turn);
+    }
+
+    @Nullable
+    public static String ironReturnHandoff(EntityMaid maid, String goal, UUID owner) {
+        return IronReturnAttachments.handoff(maid, goal, owner);
+    }
+
+    public static void restoreIronReturnInbox(ServerPlayer owner) {
+        IronReturnAttachments.restoreInbox(owner);
+    }
+
+    public static void recoverIronReturnDebit(ServerPlayer owner, EntityMaid maid, String goal) {
+        IronReturnAttachments.recoverDebit(owner, maid, goal);
     }
 
     /**

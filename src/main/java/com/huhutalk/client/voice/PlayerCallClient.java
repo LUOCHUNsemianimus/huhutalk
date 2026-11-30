@@ -7,6 +7,7 @@ import com.huhutalk.core.voice.PlayerCallSessions.Code;
 import com.huhutalk.network.C2SPlayerCallPacket;
 import com.huhutalk.network.C2SPlayerCallPacket.Operation;
 import com.huhutalk.network.S2CPlayerCallPacket;
+import com.huhutalk.phone.PhoneOverlay;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
 import net.minecraft.client.Minecraft;
@@ -72,6 +73,7 @@ public final class PlayerCallClient {
     private static boolean request(Operation op, UUID subject, PlayerCallState.Kind kind) {
         UUID id = UUID.randomUUID();
         pending = new Pending(id, op, subject, kind, System.nanoTime() + REQUEST_TIMEOUT);
+        if (kind == PlayerCallState.Kind.VIDEO) PhoneOverlay.requestRedraw();
         lastCode = null; timedOut = false;
         PacketDistributor.sendToServer(new C2SPlayerCallPacket(id, op, subject, kind));
         return true;
@@ -80,7 +82,13 @@ public final class PlayerCallClient {
         canceled.put(p.requestId(), new Canceled(p.subject(), p.kind(), System.nanoTime() + CANCELED_RETENTION));
         while (canceled.size() > HISTORY_LIMIT) canceled.remove(canceled.keySet().iterator().next());
     }
-    public static void tick() { tick(System.nanoTime()); }
+    public static void tick() {
+        Pending before = pending;
+        tick(System.nanoTime());
+        if (before != null && before.kind() == PlayerCallState.Kind.VIDEO && pending == null) {
+            PhoneOverlay.requestRedraw();
+        }
+    }
     static void tick(long now) {
         canceled.values().removeIf(c -> now - c.expires() >= 0);
         if (pending != null && now - pending.deadline() >= 0) {
@@ -120,7 +128,10 @@ public final class PlayerCallClient {
         }
         Pending request = id != null && pending != null && id.equals(pending.requestId()) ? pending : null;
         if (packet.code() != Code.OK) {
-            if (request != null && incoming == null) { pending = null; lastCode = packet.code(); timedOut = false; }
+            if (request != null && incoming == null) {
+                pending = null; lastCode = packet.code(); timedOut = false;
+                if (audio && request.kind() == PlayerCallState.Kind.VIDEO) PhoneOverlay.requestRedraw();
+            }
             return;
         }
         if (incoming == null || !incoming.contains(new PlayerIdentity(self)) || retired.contains(incoming.callId())) return;
@@ -145,6 +156,7 @@ public final class PlayerCallClient {
         }
         connectedAt = incoming.phase() == PlayerCallState.Phase.CONNECTED ? System.nanoTime() : 0L;
         state = incoming;
+        if (audio) PlayerIncomingCallUi.onPlayerSnapshot();
         if (incoming.phase() == PlayerCallState.Phase.CONNECTED && audio) {
             UUID peer = incoming.caller().uuid().equals(self) ? incoming.recipient().uuid() : incoming.caller().uuid();
             var info = Minecraft.getInstance().getConnection().getPlayerInfo(peer);

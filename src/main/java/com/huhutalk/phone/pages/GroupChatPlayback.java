@@ -1,0 +1,57 @@
+package com.huhutalk.phone.pages;
+
+import java.util.List;
+import java.util.TreeMap;
+
+/** Client-side presentation of complete messages, keyed by their original sequence. */
+final class GroupChatPlayback {
+    private final TreeMap<Long, List<String>> segments = new TreeMap<>();
+    private long active;
+    private List<Long> schedule = List.of();
+    private int visible;
+
+    void show(long sequence, List<String> parts, List<Long> timing) {
+        if (parts.size() <= 1) return;
+        segments.put(sequence, parts);
+        if (!timing.isEmpty()) {
+            active = sequence;
+            schedule = timing;
+            visible = 0;
+        }
+    }
+
+    List<String> visibleParts(long sequence, String fullText) {
+        var parts = segments.get(sequence);
+        if (parts == null) return List.of(fullText);
+        return sequence == active ? parts.subList(0, visible) : parts;
+    }
+
+    boolean complete(long sequence) {
+        return sequence != active;
+    }
+
+    boolean active() {
+        return active != 0;
+    }
+
+    boolean advance(long now) {
+        int before = visible;
+        while (visible < schedule.size() && now >= schedule.get(visible)) visible++;
+        if (before == visible) return false;
+        if (visible == schedule.size()) flush();
+        return true;
+    }
+
+    boolean flush() {
+        if (active == 0) return false;
+        active = 0;
+        schedule = List.of();
+        visible = 0;
+        return true;
+    }
+
+    void clearThrough(long sequence) {
+        if (active <= sequence) flush();
+        segments.headMap(sequence, true).clear();
+    }
+}

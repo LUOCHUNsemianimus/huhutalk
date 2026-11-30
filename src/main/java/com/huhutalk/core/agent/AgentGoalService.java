@@ -1,9 +1,15 @@
 package com.huhutalk.core.agent;
 
 import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
+import com.google.gson.JsonParser;
 import com.huhutalk.common.PhoneHelper;
 import com.huhutalk.common.StableIdProvider;
 import com.huhutalk.core.chat.HuhuTalkChatCallback;
+import com.huhutalk.core.archive.ArchiveTurnContext;
+import com.huhutalk.core.transfer.MaidTransferService;
+import com.huhutalk.core.space.SpaceService;
+import com.huhutalk.core.social.MaidLifeProfile.Kind;
+import com.huhutalk.core.social.MaidLifeFacts.ItemCount;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceLocation;
@@ -190,20 +196,35 @@ public final class AgentGoalService {
      * 已有有效目标时返回 busy 与现有目标标识，不覆盖；失效目标会被清除后允许重建。
      */
     public static String begin(HuhuTalkChatCallback callback) {
-        return runWithActiveSession(callback, () -> beginLocked(callback));
+        return begin(callback, AgentGoalBeginTool.Result.INSTANCE);
     }
 
-    private static String beginLocked(HuhuTalkChatCallback callback) {
+    static String begin(HuhuTalkChatCallback callback, AgentGoalBeginTool.Result parameters) {
+        return runWithActiveSession(callback, () -> beginLocked(callback, parameters));
+    }
+
+    private static String beginLocked(HuhuTalkChatCallback callback, AgentGoalBeginTool.Result parameters) {
         Validation validation = validate(callback);
         if (!validation.ok()) {
             return AgentGoalJson.error(validation.reason());
         }
-        String request = callback.getAgentGoalRequestText();
-        if (request == null || request.isBlank()) {
+        String phoneText = callback.getAgentGoalRequestText();
+        if (phoneText == null || phoneText.isBlank()) {
             return AgentGoalJson.error("request_empty");
         }
-        if (request.length() > MAX_REQUEST_CHARS) {
+        if (phoneText.length() > MAX_REQUEST_CHARS) {
             return AgentGoalJson.error("request_too_long");
+        }
+        AgentDelegation delegation = AgentDelegation.fromPhoneText(phoneText);
+        String request = delegation.request();
+        if (request.isBlank()) {
+            return AgentGoalJson.error("request_empty");
+        }
+        boolean unlimited = delegation.mode() == AgentGoal.PerceptionMode.UNLIMITED;
+        AgentMaterialRun.Order material = unlimited
+                ? AgentMaterialRun.Order.resolve(parameters.item(), parameters.count()) : null;
+        if (unlimited && material == null) {
+            return AgentGoalJson.error("material_item_and_count_required");
         }
         if (AgentSingleBlockOrder.startsWithCommand(request) && AgentSingleBlockOrder.parse(request) == null) {
             return AgentGoalJson.error("single_block_order_required");
@@ -212,6 +233,11 @@ public final class AgentGoalService {
             return AgentGoalJson.error("scaffold_order_required");
         }
         EntityMaid maid = validation.maid();
+        if (unlimited && validation.owner().level() != maid.level()) {
+            return AgentGoalJson.error("dimension_mismatch");
+        }
+        AgentGoalProgress.Baseline materialBaseline = unlimited ? inventorySnapshot(maid) : null;
+        if (unlimited && !materialBaseline.valid()) return AgentGoalJson.error(materialBaseline.reason());
         PerServer state = state(validation.server());
         synchronized (state) {
             purgeExpired(validation.server(), state);
@@ -227,6 +253,9 @@ public final class AgentGoalService {
                     }
                 }
                 // 终态或失效目标不再占用单女仆槽位；释放其动作后允许建立新目标。
+                closeMaterial(state, existing, maid, "goal_replaced");
+                closeIronReturn(state, maid.getUUID());
+                AgentGoalSavedData.get(validation.server()).removeIronReturn(maid.getUUID());
                 state.goals.remove(maid.getUUID());
                 dequeueVerification(state, maid.getUUID());
                 cancelReachAction(state, maid.getUUID(), "goal_replaced", maid, now);
@@ -234,14 +263,14 @@ public final class AgentGoalService {
                 AgentWorkWalk.release(validation.server(), maid.getUUID(), maid);
                 discardOutcomes(state, existing.id());
             }
-            AgentGoalProgress.Contract contract = AgentGoalProgress.freeze(request);
-            AgentGoalProgress.Baseline baseline = inventorySnapshot(maid);
+            AgentGoalProgress.Contract contract = unlimited ? material.contract() : AgentGoalProgress.freeze(request);
+            AgentGoalProgress.Baseline baseline = unlimited ? materialBaseline : inventorySnapshot(maid);
             AgentGoal goal = AgentGoal.begin(UUID.randomUUID().toString(),
                     validation.owner().getUUID(), callback.getStableId(), maid.getUUID(),
                     maid.level().dimension(), request, now, contract, baseline,
                     new AgentGoal.Origin(validation.owner().level().dimension(),
-                            validation.owner().blockPosition()));
-            if (isCaveCommand(request) || isRawIronContract(contract)) {
+                            validation.owner().blockPosition()), delegation.mode());
+            if (!unlimited && (isCaveCommand(request) || isRawIronContract(contract))) {
                 goal = goal.withCaveRoute(AgentCaveRoute.fresh(maid.blockPosition()));
                 state.caveActions.put(maid.getUUID(), new AgentCaveRouteAction(goal.id()));
             }
@@ -256,15 +285,21 @@ public final class AgentGoalService {
             state.yieldedStairs.remove(maid.getUUID());
             state.prospectStairs.remove(maid.getUUID());
             state.goals.put(maid.getUUID(), goal);
+            state.materialReceipts.remove(maid.getUUID());
+            if (unlimited) {
+                state.materialRuns.put(maid.getUUID(), new AgentMaterialRun(goal, material,
+                        validation.server().getLevel(goal.dimension()), maid));
+            }
             AgentAutonomousWork.enter(maid, goal);
-            enqueueVerification(state, maid.getUUID());
+            if (!unlimited) enqueueVerification(state, maid.getUUID());
             persist(validation.server(), goal);
             // 目标登记成功即交给后台续跑；首轮会等普通手机回合结束后才派发。
-            if (goal.caveRoute() == null)
+            if (!unlimited && goal.caveRoute() == null)
                 AgentDecisionLoop.onGoalBegun(validation.server(), goal, maid);
             return "{\"ok\":true,\"status\":\"begun\",\"goal_id\":\""
                     + AgentGoalJson.escape(goal.id()) + "\",\"goal\":{\"status\":\"active\""
                     + ",\"id\":\"" + AgentGoalJson.escape(goal.id())
+                    + "\",\"perception_mode\":\"" + goal.perceptionMode().id()
                     + "\",\"dimension\":\"" + AgentGoalJson.escape(goal.dimension().location().toString())
                     + "\",\"request\":\"" + AgentGoalJson.escape(goal.requestText())
                     + "\",\"contract_status\":\"" + AgentGoalJson.escape(contract.status())
@@ -311,6 +346,9 @@ public final class AgentGoalService {
             // 观察只读：这里不把库存达到要求改写成完成终态，也不谎报完成；完成判定由
             // 服务端 tick/行动入口提交，本入口只展示“数量已到但待核验”。
             AgentGoalProgress.Report report = progressForObservation(goal, maid);
+            if (goal.perceptionMode() == AgentGoal.PerceptionMode.UNLIMITED) {
+                return materialObservation(validation.server(), state, goal, report, maid);
+            }
             return AgentGoalObservation.build(goal, maid,
                     state.actions.get(maid.getUUID()), state.terminals.get(maid.getUUID()),
                     resourceFactJson(state, goal, maid.getUUID()),
@@ -351,6 +389,14 @@ public final class AgentGoalService {
                 return AgentGoalJson.error("goal_id_mismatch");
             }
             if (goal.status().terminal()) {
+                var saved = AgentGoalSavedData.get(validation.server());
+                var trip = saved.ironReturn(maid.getUUID());
+                if (trip != null && trip.matches(goal) && trip.returning()) {
+                    pauseIronReturnPath(state, maid.getUUID());
+                    saved.putIronReturn(maid.getUUID(), trip.finish(AgentIronReturnState.Phase.INTERRUPTED, "goal_cancelled"));
+                    return "{\"ok\":true,\"status\":\"cancelled\",\"goal_id\":\""
+                            + AgentGoalJson.escape(goal.id()) + "\"}";
+                }
                 return AgentGoalJson.error("goal_not_active");
             }
             String invalid = goalInvalidReason(goal, validation);
@@ -408,6 +454,9 @@ public final class AgentGoalService {
             }
             if (goal.ownerUuid() == null || !goal.ownerUuid().equals(player.getUUID())) {
                 return ClaimResult.fail("owner_changed");
+            }
+            if (goal.perceptionMode() == AgentGoal.PerceptionMode.UNLIMITED) {
+                return ClaimResult.fail(isSingleIronIngotGoal(goal) ? "material_kept_in_backpack" : "material_automatic_handoff");
             }
             EntityMaid maid = findMaidForGoal(server, goal);
             if (maid == null) {
@@ -557,6 +606,8 @@ public final class AgentGoalService {
                 String binding = goalBindingReason(goal, v);
                 if (binding != null) return AgentGoalJson.error(binding);
                 if (!goal.id().equals(goalId)) return AgentGoalJson.error("goal_id_mismatch");
+                if (goal.perceptionMode() == AgentGoal.PerceptionMode.UNLIMITED)
+                    return AgentGoalJson.error("material_automatic_action", goalId);
                 if (goal.status().terminal()) return AgentGoalJson.error("goal_not_active");
                 String invalid = goalInvalidReason(goal, v);
                 if (invalid != null) return AgentGoalJson.error(invalid, goalId);
@@ -639,6 +690,8 @@ public final class AgentGoalService {
             if (!goal.id().equals(goalId)) {
                 return AgentGoalJson.error("goal_id_mismatch");
             }
+            if (goal.perceptionMode() == AgentGoal.PerceptionMode.UNLIMITED)
+                return AgentGoalJson.error("material_automatic_action", goalId);
             if (goal.status().terminal()) {
                 return AgentGoalJson.error("goal_not_active");
             }
@@ -969,6 +1022,24 @@ public final class AgentGoalService {
      * 路径。这里保持原公开签名，供 Mixin 与游戏内路径调用。</p>
      */
     public static boolean shouldYieldFollowOwner(EntityMaid maid) {
+        if (maid != null && maid.level() instanceof ServerLevel level) {
+            var state = existingState(level.getServer());
+            if (state != null) {
+                synchronized (state) {
+                    AgentGoal goal = state.goals.get(maid.getUUID());
+                    if (goal != null && goal.perceptionMode() == AgentGoal.PerceptionMode.UNLIMITED) {
+                        if (keepsIronReturnTask(level.getServer(), goal, maid)) {
+                            return AgentWorkWalk.highPriorityAllowsYield(maid);
+                        }
+                        AgentMaterialRun run = state.materialRuns.get(maid.getUUID());
+                        ServerPlayer owner = level.getServer().getPlayerList().getPlayer(goal.ownerUuid());
+                        return run != null && run.matches(goal) && owner != null && owner.level() == level
+                                && AgentMaterialRun.priorityClear(maid)
+                                && AgentWorkWalk.workYieldActive(level.getServer(), goal, maid);
+                    }
+                }
+            }
+        }
         return AgentWorkWalk.shouldYieldFollowOwner(maid);
     }
 
@@ -1959,6 +2030,7 @@ public final class AgentGoalService {
                     : AgentReachInteract.Status.BLOCKED;
             reason = outcome.ok() ? "crafted" : outcome.reason();
             if (outcome.ok()) {
+                recordCraftOutput(level, goal, action.actionId(), outcome);
                 if (countBackpackItem(maid, Items.WOODEN_PICKAXE) > woodenBefore) {
                     recordFirstIngotMilestone(level.getServer(), state, maid.getUUID(),
                             goal.id(), AgentFirstIngotBudget.Milestone.WOODEN_PICKAXE);
@@ -1989,6 +2061,7 @@ public final class AgentGoalService {
             resultJson = outcome.json();
             status = outcome.ok() ? AgentReachInteract.Status.SUCCEEDED : AgentReachInteract.Status.BLOCKED;
             reason = outcome.ok() ? "gathered" : outcome.reason();
+            if (outcome.ok()) recordGatherOutput(level, goal, action.actionId(), outcome);
             if (outcome.ok() && gatherKind == AgentResourceAction.Kind.STONE
                     && AgentFirstIngotPrerequisites.appliesTo(goal)) {
                 state.resourceMemories.put(maid.getUUID(), mutableMemory(state, goal, maid.getUUID())
@@ -2002,6 +2075,7 @@ public final class AgentGoalService {
             status = outcome.ok() ? AgentReachInteract.Status.SUCCEEDED
                     : AgentReachInteract.Status.BLOCKED;
             reason = outcome.ok() ? "mined" : outcome.reason();
+            if (outcome.ok()) recordGatherOutput(level, goal, action.actionId(), outcome);
             if (outcome.ok() && countAvailableItem(maid, Items.RAW_IRON) > rawIronBefore) {
                 recordFirstIngotMilestone(level.getServer(), state, maid.getUUID(), goal.id(),
                         AgentFirstIngotBudget.Milestone.RAW_IRON);
@@ -2178,7 +2252,8 @@ public final class AgentGoalService {
             if (goal == null || !goal.id().equals(goalId)) {
                 return java.util.Optional.empty();
             }
-            if (goal.status().terminal() || scaffoldMatches(state, maidId, goalId)) {
+            if (goal.status().terminal() || goal.perceptionMode() == AgentGoal.PerceptionMode.UNLIMITED
+                    || scaffoldMatches(state, maidId, goalId)) {
                 return java.util.Optional.empty();
             }
             EntityMaid maid = findMaidForGoal(server, goal);
@@ -2359,7 +2434,8 @@ public final class AgentGoalService {
                         terminalStatusFor(invalid), invalid, maid, now);
                 return AgentGoalJson.error("goal_invalidated");
             }
-            if (AgentSingleBlockOrder.parse(goal.requestText()) != null || AgentAnimalAction.isMilkGoal(goal.contract())) {
+            if (goal.perceptionMode() == AgentGoal.PerceptionMode.UNLIMITED
+                    || AgentSingleBlockOrder.parse(goal.requestText()) != null || AgentAnimalAction.isMilkGoal(goal.contract())) {
                 return AgentGoalJson.error("action_not_authorized_for_goal", goal.id());
             }
             BlockPos target = new BlockPos(x, y, z);
@@ -2580,6 +2656,7 @@ public final class AgentGoalService {
                     AgentResourceAction.gather(context.level(), context.maid(), goal, target);
             recordActionResult(state, maidId, goal, "gather", outcome.ok(), outcome.reason(),
                     target, null, outcome.json());
+            if (outcome.ok()) recordGatherOutput(context.level(), goal, UUID.randomUUID().toString(), outcome);
             if (outcome.ok() && ironOre
                     && countAvailableItem(context.maid(), Items.RAW_IRON) > rawIronBefore) {
                 recordFirstIngotMilestone(server, state, maidId, goal.id(),
@@ -3091,6 +3168,7 @@ public final class AgentGoalService {
             recordActionResult(state, maidId, goal, "craft", outcome.ok(), outcome.reason(),
                     null, null, outcome.json());
             if (outcome.ok()) {
+                recordCraftOutput(context.level(), goal, UUID.randomUUID().toString(), outcome);
                 if (countBackpackItem(context.maid(), Items.WOODEN_PICKAXE) > woodenPickaxeBefore) {
                     recordFirstIngotMilestone(server, state, maidId, goal.id(),
                             AgentFirstIngotBudget.Milestone.WOODEN_PICKAXE);
@@ -3529,6 +3607,11 @@ public final class AgentGoalService {
      * 选择加载半径；不创建状态、不遍历世界、不加载区块。复核复用 tick 路径的
      * UUID/主人/stableId/维度/手机与游戏刻判断，失效目标不会继续扩大票据。
      */
+    /** Native navigation evidence shared with the life sampler. */
+    public static boolean isFollowingOwner(EntityMaid maid) {
+        return AgentNavigation.isFollowingOwner(maid);
+    }
+
     public static boolean hasActiveGoal(EntityMaid maid) {
         if (maid == null || !(maid.level() instanceof ServerLevel level)) {
             return false;
@@ -3591,6 +3674,8 @@ public final class AgentGoalService {
         if (server == null || !server.isSameThread()) {
             return;
         }
+        tickMaterialTrips(server);
+        tickIronReturns(server);
         tickScaffoldSteps(server);
         tickActions(server);
         tickProspectStairs(server);
@@ -3610,6 +3695,230 @@ public final class AgentGoalService {
     static boolean isRawIronContract(AgentGoalProgress.Contract contract) {
         return contract != null && contract.isVerified() && contract.requirements().size() == 1
                 && "minecraft:raw_iron".equals(contract.requirements().get(0).itemId());
+    }
+
+    private static void tickMaterialTrips(MinecraftServer server) {
+        PerServer state = existingState(server);
+        if (state == null) return;
+        synchronized (state) {
+            long now = server.overworld().getGameTime();
+            for (var entry : new ArrayList<>(state.materialRuns.entrySet())) {
+                AgentGoal goal = state.goals.get(entry.getKey());
+                AgentMaterialRun run = entry.getValue();
+                if (goal == null || !run.matches(goal) || goal.status().terminal()) {
+                    run.close(null, "goal_invalidated");
+                    state.materialRuns.remove(entry.getKey(), run);
+                    continue;
+                }
+                EntityMaid maid = findMaidForGoal(server, goal);
+                ServerPlayer owner = server.getPlayerList().getPlayer(goal.ownerUuid());
+                String invalid = maid == null ? "maid_unavailable" : invalidReasonForTick(goal, maid, server, now);
+                if (invalid == null && owner.level() != maid.level()) invalid = "dimension_mismatch";
+                if (invalid != null) {
+                    markTerminal(server, state, goal, terminalStatusFor(invalid), invalid, maid, now);
+                    continue;
+                }
+                if (!AgentMaterialRun.priorityClear(maid)) {
+                    markTerminal(server, state, goal, AgentGoal.Status.INVALIDATED,
+                            "material_movement_interrupted", maid, now);
+                    continue;
+                }
+                if (HuhuTalkChatCallback.isPhoneChatActive(maid) && !run.started()) continue;
+                AgentGoalProgress.Report report = evaluateProgress(goal, maid);
+                String result = run.tick(maid, owner, goal, report, now);
+                if (result != null) {
+                    markTerminal(server, state, goal, AgentGoal.Status.INVALIDATED, result, maid, now);
+                } else if (run.productionComplete()) {
+                    AgentGoalProgress.Report confirmed = evaluateProgress(goal, maid);
+                    if (confirmed.complete()) {
+                        markCompleted(server, state, goal, confirmed, maid, now);
+                        AgentGoalSavedData.get(server).putIronReturn(maid.getUUID(), new AgentIronReturnState(
+                                goal.id(), owner.blockPosition(), run.productionTrail(), run.ingotsBeforeCollection(),
+                                state.materialReceipts.get(maid.getUUID()), AgentIronReturnState.Phase.RETURNING,
+                                "production_complete", true));
+                        state.ironWalks.put(maid.getUUID(), new AgentIronReturnWalk());
+                    } else {
+                        markTerminal(server, state, goal, AgentGoal.Status.INVALIDATED,
+                                "produced_ingot_progress_unverified", maid, now);
+                    }
+                } else if (run.handoffReady(now)) {
+                    AgentGoalDelivery.Result delivery = AgentGoalDelivery.claim(maid, owner, goal, report);
+                    run.recordDelivery(delivery);
+                    if (!delivery.ok()) continue;
+                    AgentGoal updated = goal.withDeliveries(delivery.receipts());
+                    state.goals.put(maid.getUUID(), updated);
+                    AgentGoalProgress.Report confirmed = evaluateProgress(updated, maid);
+                    if (run.delivered() && confirmed.complete()) {
+                        markCompleted(server, state, updated, confirmed, maid, now);
+                    } else {
+                        persist(server, updated);
+                    }
+                }
+            }
+        }
+    }
+
+    private static void closeMaterial(PerServer state, AgentGoal goal, EntityMaid maid, String reason) {
+        AgentMaterialRun run = state.materialRuns.get(goal.maidUuid());
+        if (run == null || !run.matches(goal)) return;
+        run.close(maid, reason);
+        state.materialRuns.remove(goal.maidUuid(), run);
+        state.materialReceipts.put(goal.maidUuid(), run.receipt());
+    }
+
+    static boolean keepsIronReturnTask(MinecraftServer server, AgentGoal goal, EntityMaid maid) {
+        if (goal.status() != AgentGoal.Status.COMPLETED || goal.perceptionMode() != AgentGoal.PerceptionMode.UNLIMITED
+                || !isSingleIronIngotGoal(goal) || !maid.level().dimension().equals(goal.dimension())
+                || !ownsIronReturn(goal, maid) || !AgentAutonomousWork.ownsTask(maid, goal)) return false;
+        var trip = AgentGoalSavedData.get(server).ironReturn(goal.maidUuid());
+        return trip != null && trip.matches(goal) && trip.returning();
+    }
+
+    private static boolean ownsIronReturn(AgentGoal goal, EntityMaid maid) {
+        return goal.ownerUuid().equals(maid.getOwnerUUID()) && maid instanceof StableIdProvider provider
+                && goal.stableId().equals(provider.getStableId());
+    }
+
+    /** The ordinary item tool must leave this trip's iron to its authorized handoff. */
+    public static boolean protectsIronReturn(ServerPlayer owner, EntityMaid maid) {
+        var saved = AgentGoalSavedData.get(owner.server);
+        var goal = saved.get(maid.getUUID());
+        var trip = saved.ironReturn(maid.getUUID());
+        return trip != null && trip.matches(goal) && goal.ownerUuid().equals(owner.getUUID())
+                && ownsIronReturn(goal, maid);
+    }
+
+    public static MaidTransferService.IronReturnResult requestIronReturnAttachment(
+            ServerPlayer owner, EntityMaid maid, String stableId, ArchiveTurnContext turn) {
+        if (!owner.server.isSameThread() || !protectsIronReturn(owner, maid)) {
+            return MaidTransferService.IronReturnResult.UNAVAILABLE;
+        }
+        var saved = AgentGoalSavedData.get(owner.server);
+        var goal = saved.get(maid.getUUID());
+        var trip = saved.ironReturn(maid.getUUID());
+        var bag = AgentCraftAction.backpack(maid);
+        boolean eligible = keepsIronReturnTask(owner.server, goal, maid)
+                && owner.isAlive() && owner.level() == maid.level()
+                && !maid.isOrderedToSit() && !maid.isHomeModeEnable()
+                && !AgentIronReturnWalk.ownerReached(maid, owner)
+                && hasFirstIronReceipt(trip)
+                && bag != null && trip.hasBackpackGain(AgentIronProduction.countVanillaIngots(bag));
+        return MaidTransferService.sendIronReturn(owner, maid, stableId, goal.id(), bag, eligible, turn);
+    }
+
+    static boolean hasFirstIronReceipt(AgentIronReturnState trip) {
+        var receipt = trip.productionReceipt();
+        if (!matchesReceipt(receipt, "goal_id", trip.goalId())
+                || !matchesReceipt(receipt, "item", "minecraft:iron_ingot")
+                || !matchesReceipt(receipt, "requested", "1") || !receipt.has("production")
+                || !receipt.get("production").isJsonObject()) return false;
+        var production = receipt.getAsJsonObject("production");
+        if (!matchesReceipt(production, "phase", "ingot_in_backpack") || !production.has("furnace")
+                || !production.get("furnace").isJsonObject()) return false;
+        var furnace = production.getAsJsonObject("furnace");
+        if (!matchesReceipt(furnace, "goal_id", trip.goalId())
+                || !matchesReceipt(furnace, "item", "minecraft:iron_ingot")
+                || !furnace.has("pickup") || !furnace.get("pickup").isJsonObject()) return false;
+        var pickup = furnace.getAsJsonObject("pickup");
+        return matchesReceipt(pickup, "status", "collected") && matchesReceipt(pickup, "proven_items", "1")
+                && matchesReceipt(pickup, "inventory_gain", "1");
+    }
+
+    private static boolean matchesReceipt(com.google.gson.JsonObject receipt, String key, String value) {
+        var field = receipt.get(key);
+        return field != null && field.isJsonPrimitive() && value.equals(field.getAsString());
+    }
+
+    private static void tickIronReturns(MinecraftServer server) {
+        PerServer state = existingState(server);
+        if (state == null || state.ironWalks.isEmpty()) return;
+        synchronized (state) {
+            var saved = AgentGoalSavedData.get(server);
+            long now = server.overworld().getGameTime();
+            var walks = state.ironWalks.entrySet().iterator();
+            while (walks.hasNext()) {
+                var entry = walks.next();
+                UUID maidId = entry.getKey();
+                var walk = entry.getValue();
+                var trip = saved.ironReturn(maidId);
+                var goal = state.goals.get(maidId);
+                if (trip == null || !trip.matches(goal) || !trip.gainPresent()) {
+                    walk.close();
+                    walks.remove();
+                    continue;
+                }
+                if (!trip.returning() && now % 20 != 0) continue;
+                var maid = findMaidForGoal(server, goal);
+                var owner = server.getPlayerList().getPlayer(goal.ownerUuid());
+                var updated = tickIronReturn(walk, trip, goal, maid, owner, now);
+                if (updated != trip) saved.putIronReturn(maidId, updated);
+            }
+        }
+    }
+
+    private static AgentIronReturnState tickIronReturn(AgentIronReturnWalk walk, AgentIronReturnState trip,
+                                                       AgentGoal goal, EntityMaid maid, ServerPlayer owner, long now) {
+        if (maid == null) return trip.returning() ? walk.pause(trip, "maid_unloaded") : trip;
+        if (!ownsIronReturn(goal, maid)) {
+            walk.close();
+            return trip.loseGain().finish(AgentIronReturnState.Phase.INTERRUPTED, "binding_changed");
+        }
+        if (owner != null && now % 20 == 0) {
+            MaidTransferService.recoverIronReturnDebit(owner, maid, goal.id());
+        }
+        var bag = AgentCraftAction.backpack(maid);
+        if (bag != null && !trip.hasBackpackGain(AgentIronProduction.countVanillaIngots(bag))
+                && MaidTransferService.ironReturnHandoff(maid, goal.id(), goal.ownerUuid()) == null) {
+            walk.close();
+            return trip.loseGain();
+        }
+        if (!trip.returning()) return trip;
+        if (!AgentAutonomousWork.ownsTask(maid, goal) || maid.isOrderedToSit() || maid.isHomeModeEnable()) {
+            walk.close();
+            return trip.finish(AgentIronReturnState.Phase.INTERRUPTED, "player_control");
+        }
+        if (owner == null || !owner.isAlive()) return walk.pause(trip, "owner_unavailable");
+        if (owner.level() != maid.level()) return walk.pause(trip, "owner_other_dimension");
+        if (bag == null) return walk.pause(trip, "backpack_unavailable");
+        return walk.tick(trip, maid, owner.serverLevel(), owner, goal, now);
+    }
+
+    private static void pauseIronReturnPath(PerServer state, UUID maidId) {
+        var walk = state.ironWalks.get(maidId);
+        if (walk != null) walk.close();
+    }
+
+    private static void closeIronReturn(PerServer state, UUID maidId) {
+        var walk = state.ironWalks.remove(maidId);
+        if (walk != null) walk.close();
+    }
+
+    private static String materialObservation(MinecraftServer server, PerServer state, AgentGoal goal,
+                                              AgentGoalProgress.Report progress, EntityMaid maid) {
+        StringBuilder json = new StringBuilder("{\"ok\":true,\"goal\":{\"id\":\"")
+                .append(AgentGoalJson.escape(goal.id())).append("\",\"status\":\"")
+                .append(goal.status().jsonName()).append("\",\"perception_mode\":\"unlimited\",\"reason\":\"")
+                .append(AgentGoalJson.escape(goal.statusReason())).append("\",\"request\":\"")
+                .append(AgentGoalJson.escape(goal.requestText())).append("\"}");
+        AgentGoalObservation.appendProgress(json, progress, goal.deliveries());
+        AgentMaterialRun run = state.materialRuns.get(goal.maidUuid());
+        var receipt = goal.status().terminal() ? state.materialReceipts.get(goal.maidUuid())
+                : run != null && run.matches(goal) ? run.receipt() : null;
+        var trip = AgentGoalSavedData.get(server).ironReturn(goal.maidUuid());
+        if (trip != null && trip.matches(goal)) {
+            if (receipt == null) receipt = trip.productionReceipt();
+            var bag = AgentCraftAction.backpack(maid);
+            int count = bag == null ? 0 : AgentIronProduction.countVanillaIngots(bag);
+            var observation = trip.observation(count);
+            String earlyHandoff = MaidTransferService.ironReturnHandoff(maid, goal.id(), goal.ownerUuid());
+            if (earlyHandoff != null) {
+                observation.addProperty("unsent_in_backpack", 0);
+                observation.addProperty("handoff", earlyHandoff);
+            }
+            json.append(",\"iron_return\":").append(observation);
+        }
+        if (receipt != null) json.append(",\"material_trip\":").append(receipt);
+        return json.append('}').toString();
     }
 
     enum LookGate { WAIT, CLUE, CLEAR }
@@ -4435,6 +4744,29 @@ public final class AgentGoalService {
         }
     }
 
+    private static void recordCraftOutput(ServerLevel level, AgentGoal goal, String reference,
+                                          AgentCraftAction.Outcome outcome) {
+        var result = JsonParser.parseString(outcome.json()).getAsJsonObject().getAsJsonObject("result");
+        var item = new ItemCount(result.get("id").getAsString(), result.get("count").getAsInt());
+        SpaceService.recordMaidWorkOutput(level, goal.maidUuid(), goal.ownerUuid(), goal.stableId(),
+                Kind.CRAFT_OUTPUT, reference, List.of(item));
+    }
+
+    private static void recordGatherOutput(ServerLevel level, AgentGoal goal, String reference,
+                                           AgentResourceAction.Outcome outcome) {
+        var receipt = JsonParser.parseString(outcome.json()).getAsJsonObject().getAsJsonObject("pickup");
+        var items = new ArrayList<ItemCount>();
+        for (var entity : receipt.getAsJsonArray("entities")) {
+            var drop = entity.getAsJsonObject();
+            int proven = drop.get("proven").getAsInt();
+            if (proven > 0) items.add(new ItemCount(drop.get("item").getAsString(), proven));
+        }
+        if (!items.isEmpty()) {
+            SpaceService.recordMaidWorkOutput(level, goal.maidUuid(), goal.ownerUuid(), goal.stableId(),
+                    Kind.GATHER_OUTPUT, reference, items);
+        }
+    }
+
     /** 目标离开活动表时移除其核验排队项；残留队列项也会在出队时被跳过。 */
     private static void dequeueVerification(PerServer state, UUID maidId) {
         if (maidId != null && state.verifyQueued.remove(maidId)) {
@@ -4485,6 +4817,11 @@ public final class AgentGoalService {
                 if (current != null && current.id().equals(job.goalId())) {
                     recordActionResult(state, maidId, current, "smelt", proved, result.reason(),
                             job.pos(), null, result.json());
+                    if (proved) {
+                        SpaceService.recordMaidWorkOutput(level, current.maidUuid(), current.ownerUuid(), current.stableId(),
+                                Kind.SMELT_OUTPUT, job.actionId(),
+                                List.of(new ItemCount(job.expectedId(), job.expectedCount())));
+                    }
                 }
                 state.resourceOutcomes.put(maidId, new ResourceOutcome(
                         job.goalId(), job.actionId(), result.status(), result.reason()));
@@ -5937,6 +6274,12 @@ public final class AgentGoalService {
                     }
                     AgentDecisionLoop.scoutArrived(level.getServer(), maid.getUUID(), active.id(),
                             action.actionId(), level.dimension().location().toString(), feet);
+                    if (publishOutcome && !active.status().terminal() && active.origin() != null
+                            && active.origin().position() != null && active.origin().dimension().equals(level.dimension())
+                            && active.dimension().equals(level.dimension()) && action.dimension().equals(level.dimension())) {
+                        SpaceService.onAgentArrival(level, maid.getUUID(), active.ownerUuid(), active.stableId(),
+                                active.id(), AgentScoutObservation.horizontalDistanceSquared(feet, active.origin().position()));
+                    }
                 }
             } else if (status == AgentNavigation.Status.BLOCKED) {
                 rememberNavigationFailure(state, active, maid, action.target(), reason, now);
@@ -6008,6 +6351,20 @@ public final class AgentGoalService {
         }
         AgentDecisionLoop.onServerStopping(server);
         HuhuTalkChatCallback.onServerStopping(server);
+        PerServer state = existingState(server);
+        if (state != null) {
+            synchronized (state) {
+                state.ironWalks.values().forEach(AgentIronReturnWalk::close);
+                for (UUID maidId : new ArrayList<>(state.materialRuns.keySet())) {
+                    AgentGoal goal = state.goals.get(maidId);
+                    if (goal != null) {
+                        markTerminal(server, state, goal, AgentGoal.Status.INVALIDATED,
+                                "material_server_stopping", findMaidForGoal(server, goal),
+                                server.overworld().getGameTime());
+                    }
+                }
+            }
+        }
         AgentWorkWalk.clear(server);
         synchronized (SERVERS) {
             SERVERS.remove(server);
@@ -6045,9 +6402,20 @@ public final class AgentGoalService {
                 return;
             }
             state.restored = true;
-            for (AgentGoal goal : AgentGoalSavedData.get(server).all()) {
+            AgentGoalSavedData saved = AgentGoalSavedData.get(server);
+            for (AgentGoal stored : saved.all()) {
+                AgentGoal goal = stored;
                 if (goal.maidUuid() != null) {
+                    if (!goal.status().terminal() && goal.perceptionMode() == AgentGoal.PerceptionMode.UNLIMITED) {
+                        goal = goal.withStatus(AgentGoal.Status.INVALIDATED, "material_interrupted_on_reload",
+                                server.overworld().getGameTime());
+                        saved.put(goal);
+                    }
                     state.goals.putIfAbsent(goal.maidUuid(), goal);
+                    var iron = saved.ironReturn(goal.maidUuid());
+                    if (iron != null && iron.matches(goal) && iron.gainPresent()) {
+                        state.ironWalks.put(goal.maidUuid(), new AgentIronReturnWalk());
+                    }
                     // 恢复只登记状态并交给服务端生命周期核验；不重放动作、不启动后台规划。
                     if (!goal.status().terminal()) {
                         enqueueVerification(state, goal.maidUuid());
@@ -6450,6 +6818,7 @@ public final class AgentGoalService {
         if (goal == null || goal.status().terminal()) {
             return goal;
         }
+        closeMaterial(state, goal, maid, reason);
         boolean scaffold = finishScaffold(state, goal.maidUuid(), goal.id(), "blocked", reason, maid);
         stopProspectStairs(state, goal, reason);
         state.goals.remove(goal.maidUuid(), goal);
@@ -6479,6 +6848,7 @@ public final class AgentGoalService {
         if (goal == null || goal.status().terminal() || report == null || !report.complete()) {
             return goal;
         }
+        closeMaterial(state, goal, maid, "requirements_met");
         stopProspectStairs(state, goal, "requirements_met");
         state.goals.remove(goal.maidUuid(), goal);
         forgetTableMemory(state, goal);
@@ -6808,6 +7178,9 @@ public final class AgentGoalService {
         /** 首次访问时从当前存档恢复目标；恢复只读数据，不重放任何动作。 */
         private boolean restored;
         private final Map<UUID, AgentGoal> goals = new HashMap<>();
+        private final Map<UUID, AgentMaterialRun> materialRuns = new HashMap<>();
+        private final Map<UUID, AgentIronReturnWalk> ironWalks = new HashMap<>();
+        private final Map<UUID, com.google.gson.JsonObject> materialReceipts = new HashMap<>();
         /** 当前目标最近一次真实成功放置的工作台坐标；观察时用它避免把离开视野当成消失。 */
         private final Map<UUID, AgentPlaceMemory.State> placeMemories = new HashMap<>();
         private final Map<UUID, AgentResourceMemory.UnreachableTable> unreachableTables = new HashMap<>();

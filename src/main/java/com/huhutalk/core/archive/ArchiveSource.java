@@ -5,9 +5,12 @@ public enum ArchiveSource {
     ONLINE_PHONE_TEXT,
     ONLINE_PHONE_IMAGE,
     ONLINE_PHONE_ITEMS,
+    ONLINE_PHONE_SPACE_FORWARD,
     SYSTEM_INJECTION,
     TOOL_OUTPUT,
-    OBSERVATION;
+    OBSERVATION,
+    MAID_INITIATED_OUTING,
+    MAID_INITIATED_LIFE;
 
     public static ArchiveSource fromJson(String value) {
         if (value == null) {

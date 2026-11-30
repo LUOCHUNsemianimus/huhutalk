@@ -22,8 +22,9 @@ import com.huhutalk.phone.pages.ChatPage;
 import com.mojang.blaze3d.platform.InputConstants;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
-import net.minecraft.resources.ResourceLocation;
+import net.minecraft.client.gui.LayeredDraw;
 import net.neoforged.api.distmarker.Dist;
+import net.neoforged.bus.api.EventPriority;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.EventBusSubscriber;
 import net.neoforged.neoforge.client.event.CalculatePlayerTurnEvent;
@@ -32,6 +33,7 @@ import net.neoforged.neoforge.client.event.ClientTickEvent;
 import net.neoforged.neoforge.client.event.RegisterGuiLayersEvent;
 import net.neoforged.neoforge.client.event.RegisterKeyMappingsEvent;
 import net.neoforged.neoforge.client.event.RenderFrameEvent;
+import net.neoforged.neoforge.client.event.RenderGuiEvent;
 import net.neoforged.neoforge.client.event.RenderLevelStageEvent;
 import net.neoforged.neoforge.network.PacketDistributor;
 import org.lwjgl.glfw.GLFW;
@@ -297,11 +299,25 @@ public class ClientModEvents {
     @SubscribeEvent
     public static void registerGuiLayers(RegisterGuiLayersEvent event) {
         PhoneMessageNotificationHud.register();
-        event.registerAboveAll(
-                ResourceLocation.fromNamespaceAndPath("huhutalk", "phone_overlay"),
-                (guiGraphics, deltaTracker) -> PhoneOverlay.render(guiGraphics, deltaTracker.getGameTimeDeltaTicks())
-        );
+    }
 
+    @SubscribeEvent(priority = EventPriority.LOWEST)
+    public static void renderFloatingPhone(RenderGuiEvent.Post event) {
+        // JourneyMap draws its minimap at normal priority in this event, after the registered HUD layers.
+        if (PhoneOverlay.isFloatingScreen()) {
+            var graphics = event.getGuiGraphics();
+            graphics.flush();
+            var pose = graphics.pose();
+            pose.pushPose();
+            try {
+                // The HUD manager has already popped its per-layer depth offsets.
+                pose.translate(0, 0, Minecraft.getInstance().gui.getLayerCount() * LayeredDraw.Z_SEPARATION);
+                PhoneOverlay.render(graphics, event.getPartialTick().getGameTimeDeltaTicks());
+                graphics.flush();
+            } finally {
+                pose.popPose();
+            }
+        }
     }
 
     /**

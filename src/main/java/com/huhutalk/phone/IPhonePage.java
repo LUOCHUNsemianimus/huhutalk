@@ -104,6 +104,15 @@ public interface IPhonePage {
      */
     default boolean onLongPress(double relX, double relY) { return false; }
 
+    /** Captures a primary-button target at the starting point while normal drag scrolling remains available. */
+    default boolean beginPrimaryHold(double relX, double relY) { return false; }
+
+    /** Returns whether the captured target is still under the pointer. The threshold remains true until release. */
+    default boolean updatePrimaryHold(double relX, double relY, boolean reachedThreshold) { return true; }
+
+    /** Resolves a captured press once. A cancelled press only clears feedback. */
+    default void endPrimaryHold(boolean cancelled, boolean longPress) {}
+
     /**
      * 「按住拖动」开始时问页面：<b>这次拖动你自己接管吗？</b>
      *

@@ -191,8 +191,15 @@ public class FileTransferPage extends PhonePage {
     }
 
     /** 分区横栏顶（内容坐标 0 起） */
-    private int sectionBarTop() {
+    int sectionBarTop() {
         return 0;
+    }
+
+    int transferFooterHeight() { return 0; }
+
+    String queueTitle() {
+        return PhoneText.tr(owner.isPlayerTransfer()
+                ? "gui.huhutalk.file_transfer.to_player" : "gui.huhutalk.file_transfer.to_maid");
     }
 
     /** 背包网格顶（横栏 + 细分隔线下） */
@@ -203,7 +210,7 @@ public class FileTransferPage extends PhonePage {
     /** 底部队列区横栏顶（从内容区底部反推） */
     private int queueBarTop() {
         int margin = Math.max(2, ln() / 2);
-        return contentViewHeight() - (barH() + 1 + 2 * cell() + gap() + margin);
+        return contentViewHeight() - transferFooterHeight() - (barH() + 1 + 2 * cell() + gap() + margin);
     }
 
     /** 队列格网顶 */
@@ -264,7 +271,7 @@ public class FileTransferPage extends PhonePage {
 
         // 底部横栏：发送给女仆 + 右侧计数
         drawHeaderBar(g, originX, originY + queueBarTop(), w,
-                PhoneText.tr(owner.isPlayerTransfer() ? "gui.huhutalk.file_transfer.to_player" : "gui.huhutalk.file_transfer.to_maid"),
+                queueTitle(),
                 PhoneText.tr("gui.huhutalk.file_transfer.pending", owner.transferCount()), 0.75f);
 
         queueGrid.setViewport(0, queueGridTop(), w, 2 * cell() + gap());

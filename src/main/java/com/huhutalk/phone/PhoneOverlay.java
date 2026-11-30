@@ -1,7 +1,10 @@
 package com.huhutalk.phone;
 
 import com.huhutalk.client.render.PhoneMessageNotificationHud;
+import com.huhutalk.client.voice.PlayerIncomingCallUi;
 import com.huhutalk.client.voice.VoiceCallHud;
+import com.huhutalk.phone.pages.IncomingVideoCallScreen;
+import com.huhutalk.phone.pages.VideoCallPage;
 
 import com.huhutalk.HuhuTalk;
 import com.huhutalk.api.phone.camera.PhoneCameraHost;
@@ -20,6 +23,7 @@ import com.huhutalk.phone.anim.AnimTween;
 import com.huhutalk.phone.pages.ChatPage;
 import com.huhutalk.phone.pages.ContactListPage;
 import com.huhutalk.phone.pages.MainPage;
+import com.huhutalk.phone.pages.FeedPage;
 import com.huhutalk.phone.pages.MessageListPage;
 import com.huhutalk.phone.pages.SettingsPage;
 import com.huhutalk.api.phone.ui.PhoneShapes;
@@ -40,7 +44,7 @@ import java.util.Stack;
 /**
  * 手机悬浮窗总控。
  * <p>
- * <b>底部导航</b>：HuhuTalk 内容区底部固定三栏——消息 / 联系人 / 设置。
+ * <b>底部导航</b>：HuhuTalk 内容区底部固定三栏——消息 / 联系人 / 动态。
  * 每次打开默认进入「消息」页。底部导航仅当处于顶层页（栈深 1）时显示；
  * 点击女仆进入聊天/详情/信息页（内部页）后导航隐藏，返回后恢复。
  * <p>
@@ -54,7 +58,7 @@ import java.util.Stack;
 public class PhoneOverlay {
     /** 底部导航三栏 */
     public enum Tab {
-        MESSAGE, CONTACT, SETTINGS
+        MESSAGE, CONTACT, FEED
     }
 
     /**
@@ -304,6 +308,8 @@ public class PhoneOverlay {
      * 图库的"长按进入多选"就靠它。
      */
     public static final long LONG_PRESS_MS = 1000L;
+    private static IPhonePage primaryHoldOwner;
+    private static boolean primaryHoldCancelled;
     /** 本次左键按住开始的时间戳（毫秒），用于松开时算出按住了多久 */
     private static long pressStartAt = 0L;
     /**
@@ -370,6 +376,7 @@ public class PhoneOverlay {
         dragTotalY = 0f;
         scrollRemainder = 0.0;
         cancelReorderOwner();
+        clearPrimaryHold();
         cursorResetPending = true;
     }
 
@@ -538,6 +545,7 @@ public class PhoneOverlay {
             }
             dragTotalX += dx;
             dragTotalY += dy;
+            updatePrimaryHold(reachedLongPress());
             // 主轴由页面决定：图库是横向画廊，其余（消息列表、表情网格）都是纵向列表。
             // 坐标与 mouseClicked/mouseScrolled 一致：内容区相对坐标（扣掉顶部状态栏）。
             //
@@ -586,7 +594,7 @@ public class PhoneOverlay {
         } else {
             // 悬停高亮：把移动转发给页面（坐标与点击完全一致）
             IPhonePage page = getCurrentPage();
-            if (page != null && cursorLocalY() >= PhoneText.px(STATUSBAR_H)) {
+            if (page != null && !hasFullscreenCall() && cursorLocalY() >= PhoneText.px(STATUSBAR_H)) {
                 page.mouseMoved(cursorLocalX(), cursorLocalY() - PhoneText.px(STATUSBAR_H));
             }
         }
@@ -629,7 +637,7 @@ public class PhoneOverlay {
             if (clickButton) {
                 // 悬浮窗顶栏：确认侧键按下即转发 handleMouseClicked 开始整窗拖动。
                 // 关闭 X 区域由它自己处理；MODEL 没有窗口拖动语义，不转发（见 handleMouseClicked）。
-                if (isFloatingScreen() && !isCameraInputExclusive() && isCursorInTopBar()) {
+                if (isFloatingScreen() && !hasFullscreenCall() && !isCameraInputExclusive() && isCursorInTopBar()) {
                     handleMouseClicked(cursorLocalX() + phoneX, cursorLocalY() + renderedPhoneY,
                             GLFW.GLFW_MOUSE_BUTTON_LEFT, GLFW.GLFW_PRESS);
                     return;
@@ -640,13 +648,17 @@ public class PhoneOverlay {
                 dragTotalY = 0f;
                 scrollRemainder = 0.0;
                 pressStartAt = System.currentTimeMillis();
+                clearPrimaryHold();
                 // 按下那一刻问一次页面：「这次拖动你自己接管吗？」
                 // 只有"桌面图标管理"这种要拖放的页会答应；答应了就整段手势归它，
                 // 于是它不会在移动 4 像素后被劫持成滚动（见 IPhonePage#beginDragReorder）。
                 IPhonePage cur = getCurrentPage();
-                if (cur != null
+                if (cur != null && !hasFullscreenCall()
                         && cur.beginDragReorder(cursorLocalX(), cursorLocalY() - PhoneText.px(STATUSBAR_H))) {
                     reorderOwner = cur;
+                } else if (canTrackPrimaryHold(cur)
+                        && cur.beginPrimaryHold(cursorLocalX(), cursorLocalY() - PhoneText.px(STATUSBAR_H))) {
+                    primaryHoldOwner = cur;
                 }
             } else {
                 handlePhoneLocalMouse(cursorLocalX(), cursorLocalY(), GLFW.GLFW_MOUSE_BUTTON_RIGHT, GLFW.GLFW_PRESS);
@@ -675,6 +687,14 @@ public class PhoneOverlay {
                 } else {
                     owner.cancelDragReorder();
                 }
+            } else if (primaryHoldOwner != null) {
+                boolean longPress = reachedLongPress();
+                updatePrimaryHold(longPress);
+                var owner = primaryHoldOwner;
+                boolean cancelled = primaryHoldCancelled;
+                primaryHoldOwner = null;
+                primaryHoldCancelled = false;
+                if (!cancelled) owner.endPrimaryHold(false, longPress);
             } else if (!dragIsScroll) {
                 double relX = cursorLocalX();
                 double relY = cursorLocalY();
@@ -682,7 +702,7 @@ public class PhoneOverlay {
                 // 消费掉了就不再补普通点击（见 IPhonePage#onLongPress 的说明）。
                 IPhonePage cur = getCurrentPage();
                 boolean longPressed = cur != null
-                        && System.currentTimeMillis() - pressStartAt >= LONG_PRESS_MS
+                        && reachedLongPress()
                         && cur.onLongPress(relX, relY - PhoneText.px(STATUSBAR_H));
                 if (!longPressed) {
                     handlePhoneLocalMouse(relX, relY, GLFW.GLFW_MOUSE_BUTTON_LEFT, GLFW.GLFW_PRESS);
@@ -691,6 +711,33 @@ public class PhoneOverlay {
             }
             dragIsScroll = false;
         }
+    }
+
+    private static boolean reachedLongPress() {
+        return System.currentTimeMillis() - pressStartAt >= LONG_PRESS_MS;
+    }
+
+    private static boolean canTrackPrimaryHold(IPhonePage page) {
+        return page != null && page == getCurrentPage() && isOperatingPhone() && !hasFullscreenCall()
+                && !VoiceCallHud.hasIncomingCall()
+                && (!uiAnimEnabled() || (containerAnim == ContainerAnim.IDLE && transTween == null && !launchActive));
+    }
+
+    private static void updatePrimaryHold(boolean reachedThreshold) {
+        if (primaryHoldOwner == null || primaryHoldCancelled) return;
+        if (!canTrackPrimaryHold(primaryHoldOwner)
+                || Math.hypot(dragTotalX, dragTotalY) > DRAG_SCROLL_THRESHOLD
+                || !primaryHoldOwner.updatePrimaryHold(cursorLocalX(), cursorLocalY() - PhoneText.px(STATUSBAR_H),
+                        reachedThreshold)) {
+            primaryHoldCancelled = true;
+            primaryHoldOwner.endPrimaryHold(true, false);
+        }
+    }
+
+    private static void clearPrimaryHold() {
+        if (primaryHoldOwner != null && !primaryHoldCancelled) primaryHoldOwner.endPrimaryHold(true, false);
+        primaryHoldOwner = null;
+        primaryHoldCancelled = false;
     }
 
     /**
@@ -805,6 +852,7 @@ public class PhoneOverlay {
 
     /** 手机局部坐标滚轮（独立光标拖动滚动用），守卫条件与 {@link #handleMouseScroll} 保持一致 */
     private static boolean handlePhoneLocalScroll(double relX, double relY, double scrollDelta) {
+        if (hasFullscreenCall()) return true;
         if (uiAnimEnabled() && containerAnim != ContainerAnim.IDLE) {
             return true;
         }
@@ -947,6 +995,7 @@ public class PhoneOverlay {
             cursorPressing = false;
             dragIsScroll = false;
             cancelReorderOwner();
+            clearPrimaryHold();
         }
         boolean active = ProPhoneHandRenderer.isActive();
         boolean held = isHoldingPhone();
@@ -963,6 +1012,7 @@ public class PhoneOverlay {
             renderMode = RenderMode.MODEL;
             containerAnim = ContainerAnim.IDLE;
             containerTween = null;
+            PlayerIncomingCallUi.revealVideoOnPhoneEntry();
             // 掏出手机 = 光标重新出生：回到顶栏正中（见 defaultCursorNY 的取舍说明）
             resetCursorToSpawn();
         } else if (phoneOpen && renderMode == RenderMode.MODEL && !held) {
@@ -973,6 +1023,8 @@ public class PhoneOverlay {
             // 用 doHideNow 而不是 hide()：退场动画是给"手里那台手机"看的，手机都没了没人看它。
             doHideNow();
         }
+        if (isOperatingPhone()) PlayerIncomingCallUi.revealVideoOnPhoneEntry();
+        if (primaryHoldOwner != null) updatePrimaryHold(reachedLongPress());
     }
 
     /**
@@ -1001,6 +1053,22 @@ public class PhoneOverlay {
         return phoneOpen && renderMode != RenderMode.NONE;
     }
 
+    public static boolean isPhoneEntered() {
+        return isVisible() && containerAnim != ContainerAnim.EXIT;
+    }
+
+    public static boolean isOperatingPhone() {
+        return isPhoneEntered() && Minecraft.getInstance().screen == null && isScreenControl();
+    }
+
+    private static boolean hasFullscreenIncoming() {
+        return PlayerIncomingCallUi.fullscreen() != null;
+    }
+
+    private static boolean hasFullscreenCall() {
+        return hasFullscreenIncoming() || getCurrentPage() instanceof VideoCallPage video && video.hasActiveVideo();
+    }
+
     /** 是否正在把 UI 贴到主手那台 3D 手机上 */
     public static boolean isModelScreen() {
         return isVisible() && renderMode == RenderMode.MODEL;
@@ -1023,7 +1091,7 @@ public class PhoneOverlay {
      * 把"相机"这件能力锁在了内置聊天页上。
      */
     public static boolean isCameraMode() {
-        return phoneOpen && getCurrentPage() instanceof PhoneCameraHost host && host.isCameraMode();
+        return phoneOpen && !hasFullscreenIncoming() && getCurrentPage() instanceof PhoneCameraHost host && host.isCameraMode();
     }
 
     /**
@@ -1033,17 +1101,17 @@ public class PhoneOverlay {
      * 它仍然是相机（侧键照旧），但<b>绝对不能透明</b>，否则照片半透、世界穿过来。
      */
     public static boolean isCameraScreenTransparent() {
-        return phoneOpen && getCurrentPage() instanceof PhoneCameraHost host && host.cameraScreenTransparent();
+        return phoneOpen && !hasFullscreenIncoming() && getCurrentPage() instanceof PhoneCameraHost host && host.cameraScreenTransparent();
     }
 
     /** 侧键 4/5 此刻是否归属于相机（路由到相机的动作方法 + 长按手势生效）。 */
     public static boolean isCameraSideKeysActive() {
-        return phoneOpen && getCurrentPage() instanceof PhoneCameraHost host && host.cameraSideKeysActive();
+        return phoneOpen && !hasFullscreenIncoming() && getCurrentPage() instanceof PhoneCameraHost host && host.cameraSideKeysActive();
     }
 
     /** 相机此刻是否独占输入（不画独立光标 + 吞掉鼠标点击），把鼠标完整留给"转视角取景"。 */
     public static boolean isCameraInputExclusive() {
-        return phoneOpen && getCurrentPage() instanceof PhoneCameraHost host && host.cameraInputExclusive();
+        return phoneOpen && !hasFullscreenIncoming() && getCurrentPage() instanceof PhoneCameraHost host && host.cameraInputExclusive();
     }
 
     /**
@@ -1191,6 +1259,7 @@ public class PhoneOverlay {
             return;
         }
         if (renderMode == RenderMode.MODEL) {
+            PlayerIncomingCallUi.revealVideoOnPhoneEntry();
             // 模型屏优先，但 O 是玩家按下的显式意图 —— 让位给悬浮窗，手机仍拿在手里
             renderMode = RenderMode.FLOATING;
             containerAnim = ContainerAnim.IDLE;
@@ -1241,6 +1310,7 @@ public class PhoneOverlay {
         endWindowDrag(false);
         // 收屏时清掉侧键按住状态，避免下次打开残留「按住中」
         cursorPressing = false;
+        clearPrimaryHold();
         // 相机长按同理：若在"按住侧键4"期间手机被收起，不能让状态悬挂到下次打开
         cameraHoldButton = 0;
         cameraHoldFired = false;
@@ -1270,6 +1340,7 @@ public class PhoneOverlay {
     private static void show() {
         phoneOpen = true;
         renderMode = RenderMode.FLOATING;
+        PlayerIncomingCallUi.revealVideoOnPhoneEntry();
         // 掏出手机 = 光标重新出生：回到顶栏正中（见 defaultCursorNY 的取舍说明）
         resetCursorToSpawn();
         if (uiAnimEnabled()) {
@@ -1515,7 +1586,7 @@ public class PhoneOverlay {
         return switch (tab) {
             case MESSAGE -> new MessageListPage();
             case CONTACT -> new ContactListPage();
-            case SETTINGS -> new SettingsPage();
+            case FEED -> new FeedPage();
         };
     }
 
@@ -1852,69 +1923,77 @@ public class PhoneOverlay {
         fillRoundedRect(graphics, phoneX, ry, phoneWidth, totalHeight, PhoneText.px(STATUSBAR_H), PhoneText.px(WATERMARK_H),
                 cameraTransparent ? 0x00111111 : 0xFF111111);
 
-        // 统一状态栏（圆角顶）
-        renderStatusBar(graphics, phoneX, ry, phoneWidth);
+        var incomingVideo = PlayerIncomingCallUi.fullscreen();
+        if (incomingVideo != null) {
+            IncomingVideoCallScreen.render(graphics, incomingVideo, phoneX, ry, phoneWidth, totalHeight);
+        } else if (page instanceof VideoCallPage video && video.hasActiveVideo()
+                && transTween == null && !launchActive) {
+            video.renderFullscreen(graphics, phoneX, ry, phoneWidth, totalHeight, cursorLocalX(), cursorLocalY());
+        } else {
+            // 统一状态栏（圆角顶）
+            renderStatusBar(graphics, phoneX, ry, phoneWidth);
 
-        // 当前页面内容区：从状态栏下方开始，到水印栏上方结束。
-        // 转场中同时绘制退场页(向右滑出+淡出)与进场页(自右滑入+淡入)，否则只绘制当前顶页。
-        int contentBaseX = phoneX;
-        int contentBaseY = ry + PhoneText.px(STATUSBAR_H);
-        if (uiAnimEnabled() && launchActive && launchTween != null) {
-            // APP 桌面启动：底层首页原地淡入 0→1，顶层 APP 色块由小放大、1→0 淡出
-            float raw = launchTween.raw();
-            float e = AnimEasing.easeOut(raw);
-            if (page != null) {
-                renderPageTranslated(graphics, page, contentBaseX, contentBaseY, e);
-            }
-            // 色块裁剪到内容区，避免放大溢出到手机壳/屏幕外
-            graphics.enableScissor(contentBaseX, contentBaseY, contentBaseX + phoneWidth, contentBaseY + phoneHeight);
-            int cover = Math.round((float) Math.hypot(phoneWidth, phoneHeight) * 2.5f);
-            int blockSize = Math.round(launchIconW + (cover - launchIconW) * e);
-            int alpha = Math.round((1f - e) * 255);
-            int blockColor = (alpha << 24) | (launchBlockColorRgb & 0xFFFFFF);
-            PhoneShapes.fillRoundedRect(graphics, Math.round(launchCx - blockSize / 2f), Math.round(launchCy - blockSize / 2f),
-                    blockSize, blockSize, Math.max(2, blockSize / 4), blockColor);
-            graphics.disableScissor();
-            if (raw >= 1f) {
-                launchActive = false;
-                launchTween = null;
-            }
-        } else if (uiAnimEnabled() && transTween != null && transFrom != null && transTo != null) {
-            float raw = transTween.raw();
-            float ease = transIsPush ? AnimEasing.easeOut(raw) : AnimEasing.easeIn(raw);
-            // 移动页在最上层：push=新页自右盖入(alpha 0.3→1)；pop=当前页向右缩回(alpha 1→0.3)
-            int moveDx = transIsPush
-                    ? Math.round(phoneWidth * (1f - ease))   // +width → 0
-                    : Math.round(phoneWidth * ease);         // 0 → +width
-            if (transFromLeft) moveDx = -moveDx;
-            float moveAlpha = transIsPush ? 0.3f + 0.7f * ease : 1f - 0.7f * ease;
-            // 静止垫底页在最下层（alpha 恒为 1）
-            IPhonePage under = transIsPush ? transFrom : transTo;
-            IPhonePage moving = transIsPush ? transTo : transFrom;
+            // 当前页面内容区：从状态栏下方开始，到水印栏上方结束。
+            // 转场中同时绘制退场页(向右滑出+淡出)与进场页(自右滑入+淡入)，否则只绘制当前顶页。
+            int contentBaseX = phoneX;
+            int contentBaseY = ry + PhoneText.px(STATUSBAR_H);
+            if (uiAnimEnabled() && launchActive && launchTween != null) {
+                // APP 桌面启动：底层首页原地淡入 0→1，顶层 APP 色块由小放大、1→0 淡出
+                float raw = launchTween.raw();
+                float e = AnimEasing.easeOut(raw);
+                if (page != null) {
+                    renderPageTranslated(graphics, page, contentBaseX, contentBaseY, e);
+                }
+                // 色块裁剪到内容区，避免放大溢出到手机壳/屏幕外
+                graphics.enableScissor(contentBaseX, contentBaseY, contentBaseX + phoneWidth, contentBaseY + phoneHeight);
+                int cover = Math.round((float) Math.hypot(phoneWidth, phoneHeight) * 2.5f);
+                int blockSize = Math.round(launchIconW + (cover - launchIconW) * e);
+                int alpha = Math.round((1f - e) * 255);
+                int blockColor = (alpha << 24) | (launchBlockColorRgb & 0xFFFFFF);
+                PhoneShapes.fillRoundedRect(graphics, Math.round(launchCx - blockSize / 2f), Math.round(launchCy - blockSize / 2f),
+                        blockSize, blockSize, Math.max(2, blockSize / 4), blockColor);
+                graphics.disableScissor();
+                if (raw >= 1f) {
+                    launchActive = false;
+                    launchTween = null;
+                }
+            } else if (uiAnimEnabled() && transTween != null && transFrom != null && transTo != null) {
+                float raw = transTween.raw();
+                float ease = transIsPush ? AnimEasing.easeOut(raw) : AnimEasing.easeIn(raw);
+                // 移动页在最上层：push=新页自右盖入(alpha 0.3→1)；pop=当前页向右缩回(alpha 1→0.3)
+                int moveDx = transIsPush
+                        ? Math.round(phoneWidth * (1f - ease))   // +width → 0
+                        : Math.round(phoneWidth * ease);         // 0 → +width
+                if (transFromLeft) moveDx = -moveDx;
+                float moveAlpha = transIsPush ? 0.3f + 0.7f * ease : 1f - 0.7f * ease;
+                // 静止垫底页在最下层（alpha 恒为 1）
+                IPhonePage under = transIsPush ? transFrom : transTo;
+                IPhonePage moving = transIsPush ? transTo : transFrom;
 
-            // 裁剪到手机内容区，防止滑动的页面溢出到手机壳/屏幕外
-            graphics.enableScissor(contentBaseX, contentBaseY, contentBaseX + phoneWidth, contentBaseY + phoneHeight);
-            renderPageTranslated(graphics, under, contentBaseX, contentBaseY, 1f);
-            renderPageTranslated(graphics, moving, contentBaseX + moveDx, contentBaseY, moveAlpha);
-            graphics.disableScissor();
+                // 裁剪到手机内容区，防止滑动的页面溢出到手机壳/屏幕外
+                graphics.enableScissor(contentBaseX, contentBaseY, contentBaseX + phoneWidth, contentBaseY + phoneHeight);
+                renderPageTranslated(graphics, under, contentBaseX, contentBaseY, 1f);
+                renderPageTranslated(graphics, moving, contentBaseX + moveDx, contentBaseY, moveAlpha);
+                graphics.disableScissor();
 
-            if (raw >= 1f) {
-                transTween = null;
-                transFrom = null;
-                transTo = null;
-                transIsPush = false;
+                if (raw >= 1f) {
+                    transTween = null;
+                    transFrom = null;
+                    transTo = null;
+                    transIsPush = false;
+                }
+            } else if (page != null) {
+                page.render(graphics, contentBaseX, contentBaseY, partialTick);
             }
-        } else if (page != null) {
-            page.render(graphics, contentBaseX, contentBaseY, partialTick);
+
+            // 底部导航（仅 HuhuTalk App 内且处于顶层页时显示），悬浮于水印栏上方并上抬留出空隙
+            if (inChatApp && !isInSubPage()) {
+                renderBottomNav(graphics, phoneX, ry + totalHeight - PhoneText.px(WATERMARK_H) - bottomNavH() - navRaise(), phoneWidth);
+            }
+
+            // 底部水印栏（圆角底）
+            renderWatermark(graphics, phoneX, ry + totalHeight - PhoneText.px(WATERMARK_H), phoneWidth, PhoneText.px(WATERMARK_H));
         }
-
-        // 底部导航（仅 HuhuTalk App 内且处于顶层页时显示），悬浮于水印栏上方并上抬留出空隙
-        if (inChatApp && !isInSubPage()) {
-            renderBottomNav(graphics, phoneX, ry + totalHeight - PhoneText.px(WATERMARK_H) - bottomNavH() - navRaise(), phoneWidth);
-        }
-
-        // 底部水印栏（圆角底）
-        renderWatermark(graphics, phoneX, ry + totalHeight - PhoneText.px(WATERMARK_H), phoneWidth, PhoneText.px(WATERMARK_H));
 
         // 屏幕亮度滤镜：按设置叠一层黑色圆角蒙版，把「手机屏 + 手机壳」一起变暗（0~70% 不透明度）。
         // 亮度 1 = 满亮度不调；往低调，蒙版越不透明（最低叠 70%）。不拦截点击。
@@ -1936,10 +2015,11 @@ public class PhoneOverlay {
             }
         }
 
-        PhoneMessageNotificationHud.render(graphics, phoneX, ry, phoneWidth, totalHeight);
-
-        // 屏内气泡（"保存成功"这类结果提示）画在光标之下、一切页面内容之上
-        renderBubble(graphics, phoneX, ry + PhoneText.px(STATUSBAR_H), phoneWidth, phoneHeight);
+        if (incomingVideo == null) {
+            PhoneMessageNotificationHud.render(graphics, phoneX, ry, phoneWidth, totalHeight);
+            // 屏内气泡（"保存成功"这类结果提示）画在光标之下、一切页面内容之上
+            renderBubble(graphics, phoneX, ry + PhoneText.px(STATUSBAR_H), phoneWidth, phoneHeight);
+        }
 
         // 独立光标画在最上层。必须在 render 内部（而不是 GUI 层），才能随 Overlay 一起进离屏纹理。
         renderCursor(graphics, phoneX, ry);
@@ -2172,9 +2252,9 @@ public class PhoneOverlay {
         fillRoundedRect(graphics, cx - 1, baseY - 1, cw + 2, h + 2, r + 1, r + 1, 0xB3FFFFFF);   // 白描边 70%
         fillRoundedRect(graphics, cx, baseY, cw, h, r, r, 0xB3D9C3D4);                          // #d9c3d4 70%
 
-        String[] emojis = {"✉", "🦊", "⚙"};
+        String[] emojis = {"✉", "🦊", "✦"};
         // 语言键在渲染时解析，切语言下一帧即生效；绝不缓存静态译文
-        String[] labels = {"gui.huhutalk.nav.messages", "gui.huhutalk.contacts.title", "gui.huhutalk.settings.title"};
+        String[] labels = {"gui.huhutalk.nav.messages", "gui.huhutalk.contacts.title", "gui.huhutalk.feed.title"};
         int slotW = cw / 3;
         int activeIdx = activeTab.ordinal();
         float ts = PhoneText.scale(0.75f); // 文字/图标缩放（随全局倍率）
@@ -2225,6 +2305,15 @@ public class PhoneOverlay {
             return true;
         }
 
+        if (hasFullscreenIncoming()) {
+            int height = phoneHeight + getStatusBarHeight() + PhoneText.px(WATERMARK_H);
+            double x = screenX - phoneX;
+            double y = screenY - renderedPhoneY;
+            if (x < 0 || y < 0 || x >= phoneWidth || y >= height) return false;
+            IncomingVideoCallScreen.click(phoneWidth, height, x, y, button, action);
+            return true;
+        }
+
         // 页面转场/启动动画期间：普通点击屏蔽；
         // 右键为全局最高抢占，强制打断当前动画并出栈返回（可连续右键连续出栈）。
         if (uiAnimEnabled() && (transTween != null || launchActive)) {
@@ -2250,6 +2339,11 @@ public class PhoneOverlay {
         }
 
         if (VoiceCallHud.handleClick(relX, relY, phoneWidth, button, action)) return true;
+        if (getCurrentPage() instanceof VideoCallPage video && video.hasActiveVideo()) {
+            if (button == GLFW.GLFW_MOUSE_BUTTON_RIGHT && action == GLFW.GLFW_PRESS) popPage();
+            else video.clickFullscreen(phoneWidth, phoneTotalHeight, relX, relY, button, action);
+            return true;
+        }
 
         // 状态栏 / 底部导航 / 水印栏 / 右键返回：仅在按下时处理
         if (action == GLFW.GLFW_PRESS) {
@@ -2325,6 +2419,7 @@ public class PhoneOverlay {
 
     public static boolean handleMouseScroll(double screenX, double screenY, double scrollDelta) {
         if (!isVisible()) return false;
+        if (hasFullscreenCall()) return true;
         PhoneScreenTarget.markDirty();
         // 容器动画期间吞掉滚轮（呼出/收起时不可滚动页面）
         if (uiAnimEnabled() && containerAnim != ContainerAnim.IDLE) {

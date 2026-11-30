@@ -20,7 +20,7 @@ import org.lwjgl.glfw.GLFW;
 
 /** Phone-local call status and controls, sharing the message banner background. */
 public final class VoiceCallHud {
-    private static Object identity;
+    private static UUID identity;
     private static long started;
     private static int visibleY;
     private record ConnectedCall(String id, UUID player, String maid, boolean video) {}
@@ -29,14 +29,8 @@ public final class VoiceCallHud {
     private static boolean suspendedRendered;
     private VoiceCallHud() {}
 
-    private static PlayerCallState player() {
-        PlayerCallState s = PlayerCallClient.snapshot();
-        var local = Minecraft.getInstance().player;
-        return s != null && local != null && s.phase() == PlayerCallState.Phase.RINGING
-                && s.recipient().uuid().equals(local.getUUID()) ? s : null;
-    }
     public static boolean hasIncomingCall() {
-        if (player() != null) return true;
+        if (PlayerIncomingCallUi.bubble() != null) return true;
         identity = null;
         return false;
     }
@@ -50,6 +44,10 @@ public final class VoiceCallHud {
         suspended = new SuspendedCall(call, leaving);
         suspendedRendered = false;
         PhoneOverlay.requestRedraw();
+    }
+
+    static void suspendVideo(VideoCallPage page) {
+        onPageBack(page);
     }
 
     private static ConnectedCall connectedCall(boolean video) {
@@ -127,10 +125,9 @@ public final class VoiceCallHud {
     }
     public static void renderPhone(GuiGraphics g, int px, int py, int width, int height) {
         Minecraft mc = Minecraft.getInstance();
-        if (!hasIncomingCall() || mc.level == null || mc.options.hideGui) return;
-        PlayerCallState s = player();
-        UUID peer = s.caller().uuid();
-        UUID key = s.callId();
+        var call = PlayerIncomingCallUi.bubble();
+        if (call == null || mc.level == null || mc.options.hideGui) return;
+        UUID key = call.id();
         if (!key.equals(identity)) { identity = key; started = System.nanoTime(); }
         float progress = HuhuTalkClientSettings.isUiAnimationEnabled() ? Math.min(1f, (System.nanoTime() - started) / 250_000_000f) : 1f;
         int margin = PhoneStatusBanner.margin(), h = PhoneStatusBanner.height(), x = px + margin, w = Math.max(1, width - margin * 2);
@@ -139,9 +136,8 @@ public final class VoiceCallHud {
         var colors = ThemeManager.getActive();
         g.enableScissor(px, py, px + width, py + height);
         PhoneStatusBanner.render(g, x, y, w, h, colors);
-        PhoneImages.drawPlayerHead(g, peer, ax, ay, avatar);
-        var info = mc.getConnection() == null ? null : mc.getConnection().getPlayerInfo(peer);
-        String name = info == null ? peer.toString() : info.getProfile().getName();
+        call.drawAvatar(g, ax, ay, avatar);
+        String name = call.name(true);
         int button = PhoneStatusBanner.button(), gap = PhoneStatusBanner.gap(), right = x + w - inset;
         int bx = right - button, by = y + (h - button) / 2;
         PhoneShapes.fillRoundedRect(g, bx, by, button, button, PhoneStatusBanner.margin(), colors.dangerBg());
@@ -151,22 +147,22 @@ public final class VoiceCallHud {
         PhoneShapes.fillRoundedRect(g, bx, by, button, button, PhoneStatusBanner.margin(), colors.accent());
         PhoneText.drawCenteredIn(g, mc.font, "✓", bx, by, button, button, 0xFFFFFFFF, scale);
         int tx = ax + avatar + inset, tw = Math.max(1, bx - gap - tx), line = Math.max(1, PhoneText.height(mc.font, scale));
-        boolean video = s.kind() == PlayerCallState.Kind.VIDEO;
-        String status = PhoneText.tr(video ? "gui.huhutalk.chat.tool_video_call" : "gui.huhutalk.maid_info.action.voice_call");
+        String status = PhoneText.tr(call.video() ? "gui.huhutalk.chat.tool_video_call" : "gui.huhutalk.maid_info.action.voice_call");
         PhoneText.draw(g, mc.font, PhoneText.truncate(mc.font, name == null ? "" : name, tw, scale), tx, y + PhoneStatusBanner.margin(), colors.textPrimary(), scale);
         PhoneText.draw(g, mc.font, PhoneText.truncate(mc.font, status, tw, scale), tx, y + PhoneStatusBanner.px(5) + line, colors.textSecondary(), scale);
         g.disableScissor();
     }
     public static boolean handleClick(double x, double y, int width, int button, int action) {
         if (button != GLFW.GLFW_MOUSE_BUTTON_LEFT) return false;
-        if (!hasIncomingCall()) return handleSuspendedClick(x, y, width, action);
-        if (!player().callId().equals(identity)) return false;
+        var call = PlayerIncomingCallUi.bubble();
+        if (call == null) return handleSuspendedClick(x, y, width, action);
+        if (!call.id().equals(identity)) return false;
         int margin = PhoneStatusBanner.margin(), h = PhoneStatusBanner.height(), size = PhoneStatusBanner.button(), gap = PhoneStatusBanner.gap();
         int buttonY = visibleY + (h - size) / 2;
         if (y < Math.max(0, buttonY) || y >= buttonY + size) return false;
         int right = width - margin - PhoneStatusBanner.margin();
         if (x >= right - size && x < right) {
-            if (action == GLFW.GLFW_PRESS) PlayerCallClient.reject();
+            if (action == GLFW.GLFW_PRESS) PlayerIncomingCallUi.reject();
             return true;
         }
         if (x >= right - size * 2 - gap && x < right - size - gap) {

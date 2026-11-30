@@ -98,7 +98,9 @@ public final class ChatCallUiAcceptanceDriver {
             "bauble-sync", "attachment-audio", "attachment-video", "camera-payloads", "single-request", "narrow-layout",
             "back-cancel", "failure-retry", "repeat-click", "contact-names", "dialing-cancel",
             PhoneDropdownAcceptance.SETTINGS_CHECK, PhoneDropdownAcceptance.NARROW_CHECK,
-            PhoneDropdownAcceptance.GROUPS_CHECK, PhoneDropdownAcceptance.SOS_CHECK
+            PhoneDropdownAcceptance.GROUPS_CHECK, PhoneDropdownAcceptance.SOS_CHECK,
+            GroupSelfieAcceptance.GROUP, GroupSelfieAcceptance.SOLO, GroupSelfieAcceptance.FAR,
+            GroupSelfieAcceptance.OCCLUDED, GroupSelfieAcceptance.OTHER_DIMENSION
     };
     private static final long MAX_RUN_NANOS = 330_000_000_000L;
     private static final String DIAL_OBSERVER_NAME = "huhutalk_acceptance_dial_observer";
@@ -133,6 +135,7 @@ public final class ChatCallUiAcceptanceDriver {
     private static MinecraftServer server;
     private static ChatPage chatA;
     private static ChatPage chatB;
+    private static GroupSelfieAcceptance groupSelfie;
     private static int normalPhoneWidth;
     private static int normalPhoneHeight;
     private static int narrowPhoneWidth;
@@ -723,6 +726,9 @@ public final class ChatCallUiAcceptanceDriver {
             }
             case 47 -> finalizeScenarios(mc);
             case 48 -> waitCameraApplied(mc);
+            case 49 -> {
+                if (groupSelfie.tick(mc, uiSettled())) finish(mc);
+            }
             default -> {
                 put("attachment-audio", "phaseError", "unknown phase " + phase);
                 finish(mc);
@@ -1533,12 +1539,64 @@ public final class ChatCallUiAcceptanceDriver {
         put("attachment-video", "serverCallCount",
                 VoiceCallSmokeBackend.serverCallCount(server));
         put("attachment-video", "videoPageActiveVideo", page.hasActiveVideo());
+        if (!checkMaidVideoControls(page)) {
+            mark("attachment-video", false, "maid video controls were not a centered four-button row");
+            abortRemaining(mc, "maid_video_controls_layout", "expected interrupt, microphone, speaker and hangup");
+            return;
+        }
         put("attachment-video", "serverMaidStableId", info.maidStableId());
         put("attachment-video", "narrow", true);
         recordState("attachment-video", "videoAccepted");
         cameraPlayerId = mc.player.getUUID();
         ticks = 0;
         phase = 48;
+    }
+
+    private static boolean checkMaidVideoControls(VideoCallPage page) {
+        try {
+            var hasControl = java.util.Arrays.stream(VideoCallPage.class.getDeclaredMethods())
+                    .filter(method -> method.getName().equals("hasControl")).findFirst().orElseThrow();
+            Class<?> iconType = hasControl.getParameterTypes()[0];
+            var controlButton = VideoCallPage.class.getDeclaredMethod("controlButton", iconType, int.class, int.class);
+            var phoneHeight = PhoneOverlay.class.getDeclaredField("phoneTotalHeight");
+            hasControl.setAccessible(true);
+            controlButton.setAccessible(true);
+            phoneHeight.setAccessible(true);
+            int width = PhoneOverlay.getPhoneWidth();
+            int height = phoneHeight.getInt(null);
+            List<String> visible = new java.util.ArrayList<>();
+            List<Integer> bottomX = new java.util.ArrayList<>();
+            int bottomY = -1;
+            int size = 0;
+            for (Object icon : iconType.getEnumConstants()) {
+                if (!(boolean) hasControl.invoke(page, icon)) continue;
+                String name = ((Enum<?>) icon).name();
+                visible.add(name);
+                if (name.equals("MINIMIZE") || name.equals("FLIP")) continue;
+                Object button = controlButton.invoke(page, icon, width, height);
+                var x = button.getClass().getDeclaredField("x");
+                var y = button.getClass().getDeclaredField("y");
+                var buttonSize = button.getClass().getDeclaredField("size");
+                x.setAccessible(true);
+                y.setAccessible(true);
+                buttonSize.setAccessible(true);
+                int controlY = y.getInt(button);
+                if (bottomY != -1 && controlY != bottomY) return false;
+                bottomY = controlY;
+                size = buttonSize.getInt(button);
+                bottomX.add(x.getInt(button));
+            }
+            put("attachment-video", "videoControls", visible);
+            put("attachment-video", "videoBottomX", bottomX);
+            if (!visible.equals(List.of("MINIMIZE", "FLIP", "INTERRUPT", "MIC", "SPEAKER", "HANGUP"))) return false;
+            int gap = bottomX.get(1) - bottomX.get(0);
+            return bottomY > height / 2 && gap >= size
+                    && bottomX.get(2) - bottomX.get(1) == gap && bottomX.get(3) - bottomX.get(2) == gap
+                    && Math.abs(bottomX.get(0) + bottomX.get(3) + size - width) <= 1;
+        } catch (ReflectiveOperationException failure) {
+            put("attachment-video", "videoControlsError", failure.toString());
+            return false;
+        }
     }
 
     private static C2SVideoCameraModePacket observedMode(boolean enabled) {
@@ -2675,7 +2733,8 @@ public final class ChatCallUiAcceptanceDriver {
                         + reopenedName);
         // 到期探针与 UI 并行，退出前等待真实服务端事件。
         if (!bubbleExpiryComplete) return;
-        finish(mc);
+        groupSelfie = new GroupSelfieAcceptance(server, current, stableA, outputDirectory());
+        phase = 49;
     }
 
     // ------------------------------------------------------------------
@@ -3033,7 +3092,7 @@ public final class ChatCallUiAcceptanceDriver {
         list.add(session);
     }
 
-    private static Map<String, Object> display(Minecraft mc) {
+    static Map<String, Object> display(Minecraft mc) {
         Map<String, Object> display = new LinkedHashMap<>();
         display.put("windowWidth", mc.getWindow().getWidth());
         display.put("windowHeight", mc.getWindow().getHeight());
@@ -3096,6 +3155,7 @@ public final class ChatCallUiAcceptanceDriver {
                 ensureRestartResult();
                 writeRestartAcceptance();
             } else {
+                if (groupSelfie != null) groupSelfie.finish(mc);
                 cleanup();
                 writeRestartReady();
                 writeAcceptance();
@@ -3514,7 +3574,7 @@ public final class ChatCallUiAcceptanceDriver {
     }
 
     @SuppressWarnings("unchecked")
-    private static void addEvidence(String id, String file) {
+    static void addEvidence(String id, String file) {
         Map<String, Object> scenario = scenario(id);
         Object value = scenario.get("evidence");
         List<String> list;
@@ -3598,7 +3658,7 @@ public final class ChatCallUiAcceptanceDriver {
         throw new NoSuchMethodException(type.getName() + "#" + name);
     }
 
-    private static Object fieldValue(Object target, String name) throws Exception {
+    static Object fieldValue(Object target, String name) throws Exception {
         for (Class<?> current = target.getClass(); current != null; current = current.getSuperclass()) {
             try {
                 Field field = current.getDeclaredField(name);

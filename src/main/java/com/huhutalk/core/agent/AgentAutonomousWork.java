@@ -35,6 +35,11 @@ public final class AgentAutonomousWork {
                 || maid.getNavigation().getPath() != null && !maid.getNavigation().isDone();
     }
 
+    static boolean ownsTask(EntityMaid maid, AgentGoal goal) {
+        return maid.getTask() == TaskAutonomousWork.INSTANCE
+                && goal.id().equals(maid.getPersistentData().getCompound(KEY).getString("goal"));
+    }
+
     static void reconcile(EntityMaid maid) {
         if (!(maid.level() instanceof ServerLevel level)) return;
         CompoundTag persistent = maid.getPersistentData();
@@ -48,6 +53,8 @@ public final class AgentAutonomousWork {
             return;
         }
         AgentGoal goal = AgentGoalService.goalFor(level.getServer(), maid.getUUID());
+        if (goal != null && ownsTask(maid, goal)
+                && AgentGoalService.keepsIronReturnTask(level.getServer(), goal, maid)) return;
         if (goal != null && token.getString("goal").equals(goal.id()) && !goal.status().terminal()
                 && AgentGoalService.invalidReasonForTick(goal, maid, level.getServer(), level.getServer().overworld().getGameTime()) == null) return;
         if (hasActivePath(maid)

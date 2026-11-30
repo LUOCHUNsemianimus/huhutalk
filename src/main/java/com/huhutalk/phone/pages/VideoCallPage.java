@@ -2,6 +2,8 @@ package com.huhutalk.phone.pages;
 
 import com.huhutalk.api.phone.ui.PhonePage;
 import com.huhutalk.api.phone.ui.PhoneShapes;
+import com.huhutalk.phone.pages.VideoCallControls.Button;
+import com.huhutalk.phone.pages.VideoCallControls.Icon;
 import com.huhutalk.api.phone.ui.PhoneText;
 import com.huhutalk.client.render.VideoCallView;
 import com.huhutalk.client.settings.HuhuTalkClientSettings;
@@ -25,6 +27,8 @@ public final class VideoCallPage extends PhonePage {
     private final String maidName;
     private final UUID playerId;
     private boolean playerRearCamera;
+    private static final Icon[] PLAYER_CONTROLS = {Icon.MIC, Icon.SPEAKER, Icon.HANGUP};
+    private static final Icon[] MAID_CONTROLS = {Icon.INTERRUPT, Icon.MIC, Icon.SPEAKER, Icon.HANGUP};
 
     public boolean playerRearCamera() { return playerRearCamera; }
 
@@ -63,9 +67,9 @@ public final class VideoCallPage extends PhonePage {
         return HuhuTalkClientSettings.isRealisticVideoCall();
     }
 
-    /** 玩家小窗是否显示（只有真实布局有主画面之外的玩家小窗）。 */
+    /** Realistic mode keeps the self-view open. In performance mode a maid call shows it while the rear camera is selected. */
     public boolean showsPlayerVideo() {
-        return usesRealisticVideoLayout();
+        return usesRealisticVideoLayout() || (!isPlayerCall() && playerRearCamera);
     }
 
     /**
@@ -122,120 +126,162 @@ public final class VideoCallPage extends PhonePage {
     }
 
     @Override
-    protected void renderContent(GuiGraphics graphics, int x, int y, int width, int height, float partialTick) {
-        int margin = px(8);
-        int viewW = Math.max(1, width - 2 * margin);
-        int viewH = Math.max(1, height - controlsHeight() - margin);
-        int left = x + margin;
-        int top = y + margin;
-        boolean connected = hasActiveVideo();
-        if (!connected) playerRearCamera = false;
-        boolean realistic = showsPlayerVideo();
-        String error = isPlayerCall() ? null : VoiceCallClient.localizedErrorKey();
-        String state = isPlayerCall() ? playerStatus() : PhoneText.tr(!VoiceCallClient.isActive() && error != null
-                ? error : VoiceCallClient.statusKey());
-        graphics.fill(left, top, left + viewW, top + viewH, 0xFF050506);
-        // 断开时连旧预览 blit 都不调用，避免挂断当帧残留上一通电话的画面。
-        // 两档主画面都是女仆；性能档不额外绘制玩家小窗，也不保留玩家空位。
-        // 女仆未加载/出图失败时沿用既有占位文字，绝不用玩家画面补主画面。
-        boolean mainDrawn = connected && (isPlayerCall()
-                ? drawRemotePlayer(graphics, left, top, viewW, viewH)
-                : VideoCallView.drawMaid(this, graphics, left, top, viewW, viewH));
-        if (!connected || !mainDrawn) {
-            centerText(graphics, connected ? PhoneText.tr(isPlayerCall() ? "gui.huhutalk.player_call.waiting_video" : "gui.huhutalk.call.video.unavailable") : state,
-                    left, top, viewW, viewH, 1.0F);
-        }
-        if (connected && realistic) {
-            int pipW = Math.max(1, Math.min(viewW / 4, viewH / 3));
-            int pipH = Math.max(1, pipW * 3 / 2);
-            int pipX = left + viewW - pipW - margin;
-            int pipY = top + margin;
-            graphics.fill(pipX - 1, pipY - 1, pipX + pipW + 1, pipY + pipH + 1, 0xFFFFFFFF);
-            graphics.fill(pipX, pipY, pipX + pipW, pipY + pipH, 0xFF050506);
-            if (isPlayerCall()) PlayerCallVideoCapture.drawLocalPreview(graphics, pipX, pipY, pipW, pipH);
-            else VideoCallView.drawPlayer(this, graphics, pipX, pipY, pipW, pipH);
-            if (!isPlayerCall() || PlayerCallMediaClient.available()) {
-            int switchH = Math.min(pipH, px(18));
-            PhoneShapes.fillRoundedRect(graphics, pipX, pipY + pipH - switchH, pipW, switchH, px(4), 0xB0545561);
-            centerText(graphics, PhoneText.tr("gui.huhutalk.call.video.switch_camera"), pipX, pipY + pipH - switchH, pipW, switchH, 0.7F);
-            }
-        }
-        PhoneShapes.drawViewfinderCorners(graphics, left, top, viewW, viewH);
-
-        if (connected) {
-            String timer = VoiceCallPage.formatElapsed(isPlayerCall() ? PlayerCallClient.elapsedMillis() : VoiceCallClient.elapsedMillis()) + "  ";
-            centerText(graphics, timer + state, x, y + height - controlsHeight() + margin,
-                    width, px(14), 0.85F);
-        }
-
-        boolean ownCall = ownsActiveCall();
-        if (canShowControls()) {
-            int columns = controlCount();
-            int buttonWidth = Math.max(1, (width - 2 * margin) / columns);
-            for (int column = 0; column < columns; column++) {
-                int buttonX = x + margin + column * buttonWidth;
-                int buttonY = y + buttonTop(height);
-                int filledWidth = Math.max(1, buttonWidth - px(4));
-                PhoneShapes.fillRoundedRect(graphics, buttonX, buttonY, filledWidth, buttonHeight(),
-                        buttonHeight() / 2, ownCall && column == 0 ? 0xFFD94F59 : 0xFF545561);
-                centerText(graphics, controlText(ownCall, column), buttonX, buttonY,
-                        filledWidth, buttonHeight(), 0.85F);
-            }
-        }
+    protected boolean showTopBar() {
+        return !hasActiveVideo();
     }
 
     @Override
-    protected boolean onContentClick(double x, double y, int button, int action) {
-        if (button != GLFW.GLFW_MOUSE_BUTTON_LEFT || action != GLFW.GLFW_PRESS) {
-            return false;
+    protected void renderContent(GuiGraphics graphics, int x, int y, int width, int height, float partialTick) {
+        if (hasActiveVideo()) {
+            renderFullscreen(graphics, x, y, width, height, -1, -1);
+        } else {
+            playerRearCamera = false;
+            centerText(graphics, status(), x, y, width, height, 1.0F);
         }
-        boolean ownCall = ownsActiveCall();
-        if (hasActiveVideo() && showsPlayerVideo() && (!isPlayerCall() || PlayerCallMediaClient.available())) {
+    }
+
+    public void renderFullscreen(GuiGraphics graphics, int x, int y, int width, int height,
+                                 double mouseX, double mouseY) {
+        graphics.enableScissor(x, y, x + width, y + height);
+        try {
+            graphics.fill(x, y, x + width, y + height, 0xFF050506);
+            boolean mainDrawn = isPlayerCall() ? drawRemotePlayer(graphics, x, y, width, height)
+                    : VideoCallView.drawMaid(this, graphics, x, y, width, height);
+            if (!mainDrawn) {
+                centerText(graphics, PhoneText.tr(isPlayerCall() ? "gui.huhutalk.player_call.waiting_video"
+                        : "gui.huhutalk.call.video.unavailable"), x, y, width, height, 1.0F);
+            }
+
             int margin = px(8);
-            int viewW = Math.max(1, width() - 2 * margin);
-            int viewH = Math.max(1, contentViewHeight() - controlsHeight() - margin);
-            int pipW = Math.max(1, Math.min(viewW / 4, viewH / 3));
-            int pipH = Math.max(1, pipW * 3 / 2);
-            int pipX = margin + viewW - pipW - margin;
-            int pipY = margin + margin;
-            int switchH = Math.min(pipH, px(18));
-            if (hit(pipX, pipY + pipH - switchH, pipW, switchH, x, y)) {
-                if (isPlayerCall()) PlayerCallVideoCapture.toggleFacing();
-                else playerRearCamera = !playerRearCamera;
-                PhoneOverlay.requestRedraw();
-                return true;
+            Button flip = controlButton(Icon.FLIP, width, height);
+            if (showsPlayerVideo()) {
+                int pipW = Math.max(1, Math.min(width / 4, height / 5));
+                int pipH = Math.max(1, pipW * 3 / 2);
+                int pipX = x + width - margin - pipW;
+                int pipY = y + flip.y() + flip.size() + margin;
+                graphics.fill(pipX - 1, pipY - 1, pipX + pipW + 1, pipY + pipH + 1, 0xA0FFFFFF);
+                graphics.fill(pipX, pipY, pipX + pipW, pipY + pipH, 0xFF050506);
+                if (isPlayerCall()) PlayerCallVideoCapture.drawLocalPreview(graphics, pipX, pipY, pipW, pipH);
+                else VideoCallView.drawPlayer(this, graphics, pipX, pipY, pipW, pipH);
             }
-        }
-        if (!isPlayerCall() && !VoiceCallClient.isActive()) playerRearCamera = false;
-        if (!canShowControls()) {
-            return false;
-        }
-        int margin = px(8);
-        int columns = controlCount();
-        int columnWidth = Math.max(1, (width() - 2 * margin) / columns);
-        for (int column = 0; column < columns; column++) {
-            if (!hit(margin + column * columnWidth, buttonTop(contentViewHeight()),
-                    Math.max(1, columnWidth - px(4)), buttonHeight(), x, y)) {
-                continue;
+
+            String elapsed = VoiceCallPage.formatElapsed(isPlayerCall()
+                    ? PlayerCallClient.elapsedMillis() : VoiceCallClient.elapsedMillis());
+            int statusInset = flip.size() + 2 * margin;
+            int statusWidth = Math.max(1, width - 2 * statusInset);
+            int lineHeight = Math.max(1, flip.size() / 2);
+            centerText(graphics, elapsed, x + statusInset, y + margin, statusWidth, lineHeight, 0.85F);
+            centerText(graphics, status(), x + statusInset, y + margin + lineHeight, statusWidth, lineHeight, 0.75F);
+
+            Icon hovered = null;
+            for (Icon icon : Icon.values()) {
+                if (!hasControl(icon)) continue;
+                Button button = controlButton(icon, width, height);
+                boolean muted = muted(icon);
+                int color = icon == Icon.HANGUP ? VideoCallControls.HANGUP
+                        : muted ? VideoCallControls.MUTED : VideoCallControls.NEUTRAL;
+                if (icon == Icon.FLIP && (isPlayerCall() ? PlayerCallVideoCapture.isRear() : playerRearCamera)) {
+                    color = colors().accent();
+                }
+                if (isPlayerCall() && icon == Icon.HANGUP && PlayerCallClient.pending() != null) {
+                    color = VideoCallControls.DISABLED;
+                }
+                button.draw(graphics, x, y, icon, color, muted);
+                if (button.hit(mouseX, mouseY)) hovered = icon;
             }
-            if (isPlayerCall()) {
-                PlayerCallState state = playerState();
-                if (column == 0) {
-                    if (state != null && state.phase() == PlayerCallState.Phase.CONNECTED) PlayerCallClient.hangup();
-                    else PlayerCallClient.cancel();
-                } else if (column == 1) PlayerCallMediaClient.setMuted(!PlayerCallMediaClient.isMuted());
-                else PlayerCallVideoCapture.toggleFacing();
-            } else if (column == 0) {
-                VoiceCallClient.hangup();
-            } else if (column == 1) {
-                VoiceCallClient.toggleMute();
-            } else {
-                VoiceCallClient.interrupt();
+            if (hovered != null) {
+                Button button = controlButton(hovered, width, height);
+                int labelY = hovered == Icon.MINIMIZE || hovered == Icon.FLIP
+                        ? button.y() + button.size() + px(2) : button.y() - px(17);
+                PhoneShapes.fillRoundedRect(graphics, x + margin, y + labelY, width - 2 * margin,
+                        px(15), px(4), VideoCallControls.NEUTRAL);
+                centerText(graphics, controlLabel(hovered), x + margin, y + labelY, width - 2 * margin, px(15), 0.8F);
+            }
+        } finally {
+            graphics.disableScissor();
+        }
+    }
+
+    public void clickFullscreen(int width, int height, double x, double y, int button, int action) {
+        if (!hasActiveVideo() || button != GLFW.GLFW_MOUSE_BUTTON_LEFT || action != GLFW.GLFW_PRESS) return;
+        for (Icon icon : Icon.values()) {
+            if (!hasControl(icon) || !controlButton(icon, width, height).hit(x, y)) continue;
+            switch (icon) {
+                case MINIMIZE -> PhoneOverlay.popPage();
+                case FLIP -> {
+                    if (isPlayerCall()) PlayerCallVideoCapture.toggleFacing();
+                    else playerRearCamera = !playerRearCamera;
+                }
+                case INTERRUPT -> VoiceCallClient.interrupt();
+                case MIC -> {
+                    if (isPlayerCall()) PlayerCallMediaClient.setMuted(!PlayerCallMediaClient.isMuted());
+                    else VoiceCallClient.toggleMute();
+                }
+                case SPEAKER -> {
+                    if (isPlayerCall()) PlayerCallMediaClient.togglePlaybackMute();
+                    else VoiceCallClient.togglePlaybackMute();
+                }
+                case HANGUP -> {
+                    if (isPlayerCall()) PlayerCallClient.hangup();
+                    else VoiceCallClient.hangup();
+                }
+                case ANSWER -> throw new IllegalStateException("Answer is an incoming-call control");
             }
             PhoneOverlay.requestRedraw();
-            return true;
+            return;
         }
-        return false;
+    }
+
+    private boolean hasControl(Icon icon) {
+        return switch (icon) {
+            case ANSWER -> false;
+            case FLIP -> !isPlayerCall() || PlayerCallMediaClient.available();
+            case INTERRUPT -> !isPlayerCall();
+            default -> true;
+        };
+    }
+
+    private Button controlButton(Icon icon, int width, int height) {
+        int margin = px(8);
+        if (icon == Icon.MINIMIZE || icon == Icon.FLIP) {
+            int size = Math.max(1, Math.min(px(26), width / 5));
+            return new Button(icon == Icon.MINIMIZE ? margin : width - margin - size, margin, size);
+        }
+        Icon[] controls = isPlayerCall() ? PLAYER_CONTROLS : MAID_CONTROLS;
+        int gap = Math.max(1, Math.min(px(7), width / 16));
+        int size = Math.max(1, Math.min(px(38), (width - 2 * margin - (controls.length - 1) * gap) / controls.length));
+        for (int i = 0; i < controls.length; i++) {
+            if (controls[i] == icon) {
+                return VideoCallControls.bottomButton(width, height, size, gap, margin, controls.length, i);
+            }
+        }
+        throw new IllegalArgumentException("Control is unavailable: " + icon);
+    }
+
+    private boolean muted(Icon icon) {
+        return switch (icon) {
+            case MIC -> isPlayerCall() ? PlayerCallMediaClient.isMuted() : VoiceCallClient.muted();
+            case SPEAKER -> isPlayerCall() ? PlayerCallMediaClient.isPlaybackMuted() : VoiceCallClient.isPlaybackMuted();
+            default -> false;
+        };
+    }
+
+    private String controlLabel(Icon icon) {
+        return PhoneText.tr(switch (icon) {
+            case MINIMIZE -> "gui.huhutalk.call.video.minimize";
+            case FLIP -> "gui.huhutalk.call.video.switch_camera";
+            case INTERRUPT -> "gui.huhutalk.call.video.interrupt";
+            case MIC -> muted(icon) ? "gui.huhutalk.call.video.mic_on" : "gui.huhutalk.call.video.mic_off";
+            case SPEAKER -> muted(icon) ? "gui.huhutalk.call.video.sound_on" : "gui.huhutalk.call.video.sound_off";
+            case HANGUP -> "gui.huhutalk.call.hangup";
+            case ANSWER -> "gui.huhutalk.player_call.incoming.accept";
+        });
+    }
+
+    private String status() {
+        if (isPlayerCall()) return playerStatus();
+        String error = VoiceCallClient.localizedErrorKey();
+        return PhoneText.tr(!VoiceCallClient.isActive() && error != null ? error : VoiceCallClient.statusKey());
     }
 
     private boolean ownsActiveCall() {
@@ -250,34 +296,10 @@ public final class VideoCallPage extends PhonePage {
         return VoiceCallClient.isActive() && stableId.equals(VoiceCallClient.maidId());
     }
 
-    private String controlText(boolean ownCall, int column) {
-        if (!ownCall) {
-            return PhoneText.tr("gui.huhutalk.call.dial");
-        }
-        return PhoneText.tr(switch (column) {
-            case 0 -> "gui.huhutalk.call.hangup";
-            case 1 -> (isPlayerCall() ? PlayerCallMediaClient.isMuted() : VoiceCallClient.muted()) ? "gui.huhutalk.call.unmute" : "gui.huhutalk.call.mute";
-            default -> isPlayerCall() ? "gui.huhutalk.call.video.switch_camera" : "gui.huhutalk.call.video.interrupt";
-        });
-    }
-
     private PlayerCallState playerState() {
         PlayerCallState state = PlayerCallClient.snapshot();
         return state != null && state.kind() == PlayerCallState.Kind.VIDEO
                 && (state.caller().uuid().equals(playerId) || state.recipient().uuid().equals(playerId)) ? state : null;
-    }
-
-    private boolean canShowControls() {
-        return ownsActiveCall() && hasActiveVideo();
-    }
-
-    private int controlCount() {
-        if (!ownsActiveCall()) return 1;
-        if (isPlayerCall()) {
-            if (!hasActiveVideo()) return 1;
-            return showsPlayerVideo() || !PlayerCallMediaClient.available() ? 2 : 3;
-        }
-        return 3;
     }
 
     private String playerStatus() {
@@ -313,7 +335,4 @@ public final class VideoCallPage extends PhonePage {
         PhoneText.drawCenteredIn(graphics, font(), fit, x, y, w, h, 0xFFFFFFFF, scale);
     }
 
-    private int buttonHeight() { return px(28); }
-    private int controlsHeight() { return px(62); }
-    private int buttonTop(int height) { return height - buttonHeight() - px(8); }
 }

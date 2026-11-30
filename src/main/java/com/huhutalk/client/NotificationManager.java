@@ -21,6 +21,7 @@ public class NotificationManager {
     }
 
     private static String currentWorldKey = "default";
+    private static String preferencesOwner = "default";
     private static final Map<String, Map<String, Integer>> UNREAD_BY_WORLD = new HashMap<>();
     private static final Map<String, Map<UUID, Integer>> PLAYER_UNREAD_BY_WORLD = new HashMap<>();
     private static final CopyOnWriteArrayList<Consumer<NewNotification>> LISTENERS = new CopyOnWriteArrayList<>();
@@ -28,6 +29,18 @@ public class NotificationManager {
     /** 切换世界：保留各世界数据，只切换当前指向。 */
     public static void onWorldChanged(String newKey) {
         currentWorldKey = newKey;
+    }
+
+    static void setPreferencesOwner(String owner) {
+        preferencesOwner = owner;
+    }
+
+    public static HuhuTalkClientSettings.ContactPreferences preferences(ContactType type, String contactId) {
+        return HuhuTalkClientSettings.getContactPreferences(preferencesOwner, type.name(), contactId);
+    }
+
+    public static void setPreferences(ContactType type, String contactId, HuhuTalkClientSettings.ContactPreferences preferences) {
+        HuhuTalkClientSettings.setContactPreferences(preferencesOwner, type.name(), contactId, preferences);
     }
 
     private static Map<String, Integer> current() {
@@ -93,6 +106,7 @@ public class NotificationManager {
     }
 
     private static void notifyNew(ContactType type, String contactId, String preview, Runnable sound) {
+        if (preferences(type, contactId).muted()) return;
         sound.run();
         NewNotification notification = new NewNotification(type, contactId, preview);
         for (Consumer<NewNotification> listener : LISTENERS) listener.accept(notification);

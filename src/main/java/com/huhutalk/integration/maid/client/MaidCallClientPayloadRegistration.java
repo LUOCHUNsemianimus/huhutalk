@@ -2,8 +2,10 @@ package com.huhutalk.integration.maid.client;
 
 import com.huhutalk.HuhuTalk;
 import com.huhutalk.client.voice.VoiceCallClient;
+import com.huhutalk.client.voice.PlayerIncomingCallUi;
 import com.huhutalk.common.voice.VoiceCallProtocol;
 import com.huhutalk.network.S2CVoiceCallPacket;
+import com.huhutalk.network.S2CMaidCallInvitationPacket;
 import com.huhutalk.network.S2CVideoCameraAnglesPacket;
 import com.huhutalk.network.S2CMaidVideoCameraFacingPacket;
 import net.minecraft.client.player.LocalPlayer;
@@ -17,6 +19,17 @@ public final class MaidCallClientPayloadRegistration {
     }
 
     public static void register(PayloadRegistrar registrar) {
+        registrar.versioned(S2CMaidCallInvitationPacket.VERSION).optional().playToClient(S2CMaidCallInvitationPacket.TYPE,
+                S2CMaidCallInvitationPacket.STREAM_CODEC, (packet, context) -> {
+                    if (FMLEnvironment.dist == Dist.CLIENT) {
+                        var player = context.player();
+                        context.enqueueWork(() -> {
+                            if (net.minecraft.client.Minecraft.getInstance().player == player) {
+                                PlayerIncomingCallUi.receiveMaidInvitation(packet);
+                            }
+                        });
+                    }
+                });
         // 服务端 → 客户端：即时语音通话 STATE/AUDIO_CHUNK/ERROR
         registrar.playToClient(S2CVoiceCallPacket.TYPE,
                 S2CVoiceCallPacket.STREAM_CODEC,

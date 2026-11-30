@@ -11,6 +11,7 @@ import com.github.tartaricacid.touhoulittlemaid.client.renderer.entity.GeckoEnti
 import com.github.tartaricacid.touhoulittlemaid.entity.task.TaskManager;
 import com.github.tartaricacid.touhoulittlemaid.item.bauble.BaubleManager;
 import com.huhutalk.integration.maid.client.MaidGeckoLayerRegistration;
+import com.huhutalk.integration.maid.MaidPicnicMovement;
 import com.huhutalk.core.agent.AgentGoalBeginTool;
 import com.huhutalk.core.agent.AgentGatherStoneTool;
 import com.huhutalk.core.agent.AgentGatherLogTool;
@@ -28,6 +29,9 @@ import com.huhutalk.core.archive.GetPhoneMessageTool;
 import com.huhutalk.core.archive.SearchPhoneHistoryTool;
 import com.huhutalk.core.chat.MaidPhoneContexts;
 import com.huhutalk.core.chat.SendEmoteTool;
+import com.huhutalk.core.chat.SetMaidSpaceVisibilityTool;
+import com.huhutalk.core.chat.CommentMaidSpaceTool;
+import com.huhutalk.core.chat.ReplyMaidSpaceTool;
 import com.huhutalk.core.chat.TakeMaidSelfieTool;
 import com.huhutalk.core.voice.SendVoiceTool;
 import com.huhutalk.core.voice.AdjustVideoCameraTool;
@@ -72,6 +76,7 @@ public class HuhuTalkTLMExtension implements ILittleMaid {
     @Override
     public void addMaidTask(TaskManager manager) {
         manager.add(TaskMoveTo.INSTANCE);
+        manager.add(MaidPicnicMovement.TASK);
         manager.add(TaskAutonomousWork.INSTANCE);
         NeoForge.EVENT_BUS.addListener(AgentAutonomousWork::onMaidTick);
         // 远程补给：主人血量/饱食度低时自动从她背包里出东西（需求 2.1，图标金苹果）
@@ -93,6 +98,10 @@ public class HuhuTalkTLMExtension implements ILittleMaid {
         register.register(new AdjustVideoCameraTool());
         // 手机自拍：普通在线手机聊天里请求为女仆拍一张真实模型 + 身后世界的独立图片消息
         register.register(new TakeMaidSelfieTool());
+        register.register(new SetMaidSpaceVisibilityTool());
+        register.register(new CommentMaidSpaceTool());
+        register.register(new ReplyMaidSpaceTool());
+        register.register(new com.huhutalk.core.chat.MaidAgreementTool());
         // Agent 目标：仅在真实普通在线手机文本回合内建立/观察/取消一个服务端目标；
         // 观察只读女仆附近已加载区域，本卡不执行挖掘或拾取动作。
         register.register(new AgentGoalBeginTool());

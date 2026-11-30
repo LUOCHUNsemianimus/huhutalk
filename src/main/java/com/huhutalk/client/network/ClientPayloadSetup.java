@@ -263,8 +263,15 @@ public class ClientPayloadSetup {
     /** 收到女仆发来的一批文件（M→P）：落盘 + 若正打开该聊天则实时显示物品气泡。 */
     public static void handleItemTransfer(S2CMaidItemTransferPacket packet, IPayloadContext context) {
         context.enqueueWork(() -> {
-            ChatHistoryStorage.appendItemTransfer(packet.stableId(), packet.toPayload());
             IPhonePage current = PhoneOverlay.getCurrentPage();
+            if (com.huhutalk.phone.ItemTransfer.isIronReturn(packet.transferId())
+                    && ChatHistoryStorage.updateItemTransfer(packet.stableId(), packet.transferId(), packet.pending())) {
+                if (current instanceof ChatPage chatPage && chatPage.matchesMaid(packet.stableId())) {
+                    chatPage.onItemClaimResult(packet.transferId(), packet.pending());
+                }
+                return;
+            }
+            ChatHistoryStorage.appendItemTransfer(packet.stableId(), packet.toPayload());
             if (current instanceof ChatPage chatPage && chatPage.matchesMaid(packet.stableId())) {
                 chatPage.onReceiveItemTransfer(packet.toPayload());
             }

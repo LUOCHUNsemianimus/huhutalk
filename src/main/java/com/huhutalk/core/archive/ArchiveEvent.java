@@ -9,6 +9,7 @@ import com.google.gson.JsonPrimitive;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.UUID;
 import java.util.regex.Pattern;
 
 /**
@@ -27,7 +28,8 @@ public record ArchiveEvent(
         String relatedEventId,
         String visualSite,
         String visualModel,
-        String emoteResource
+        String emoteResource,
+        UUID postId
 ) {
     public static final int MAX_ITEMS = 256;
     public static final int MAX_VISUAL_FIELD_LENGTH = 256;
@@ -39,6 +41,9 @@ public record ArchiveEvent(
         if (kind == null) {
             throw new ArchiveException(ArchiveException.Code.VALIDATION,
                     "archive event kind must not be null");
+        }
+        if ((kind == ArchiveEventKind.SPACE_POST_FORWARDED) != (postId != null)) {
+            throw new ArchiveException(ArchiveException.Code.VALIDATION, "invalid forwarded space post reference");
         }
         if (items == null) {
             throw new ArchiveException(ArchiveException.Code.VALIDATION,
@@ -105,6 +110,17 @@ public record ArchiveEvent(
         }
     }
 
+    public ArchiveEvent(ArchiveEventKind kind, ArchiveTransferDirection direction, ArchiveTransferOutcome outcome,
+                        List<ArchiveItemSummary> items, String transferId, String relatedEventId, String visualSite,
+                        String visualModel, String emoteResource) {
+        this(kind, direction, outcome, items, transferId, relatedEventId, visualSite, visualModel, emoteResource, null);
+    }
+
+    static ArchiveEvent spacePostForwarded(UUID postId) {
+        return new ArchiveEvent(ArchiveEventKind.SPACE_POST_FORWARDED, null, null, List.of(),
+                null, null, null, null, null, postId);
+    }
+
     /**
      * 生成只读展示副本：删除 transferId / relatedEventId 及物品上的相关传输审计 ID。
      * 档案页只需要事实，不能把审计关联误用成“历史领取/重新执行”的入口。
@@ -115,7 +131,7 @@ public record ArchiveEvent(
             readOnlyItems.add(item.readOnlyCopy());
         }
         return new ArchiveEvent(kind, direction, outcome, readOnlyItems, null, null,
-                visualSite, visualModel, emoteResource);
+                visualSite, visualModel, emoteResource, postId);
     }
 
     public static ArchiveEvent imageSent() {
@@ -169,6 +185,7 @@ public record ArchiveEvent(
                 ? JsonNull.INSTANCE : new JsonPrimitive(visualModel));
         object.add("emoteResource", emoteResource == null
                 ? JsonNull.INSTANCE : new JsonPrimitive(emoteResource));
+        if (postId != null) object.addProperty("postId", postId.toString());
         return object;
     }
 
@@ -200,8 +217,9 @@ public record ArchiveEvent(
         String visualSite = ArchiveItemSummary.optionalString(object, "visualSite");
         String visualModel = ArchiveItemSummary.optionalString(object, "visualModel");
         String emoteResource = ArchiveItemSummary.optionalString(object, "emoteResource");
+        String postId = ArchiveItemSummary.optionalString(object, "postId");
         return new ArchiveEvent(kind, direction, outcome, items, transferId, relatedEventId,
-                visualSite, visualModel, emoteResource);
+                visualSite, visualModel, emoteResource, postId == null ? null : UUID.fromString(postId));
     }
 
     public boolean sameContent(ArchiveEvent other) {
@@ -214,7 +232,8 @@ public record ArchiveEvent(
                 && Objects.equals(relatedEventId, other.relatedEventId)
                 && Objects.equals(visualSite, other.visualSite)
                 && Objects.equals(visualModel, other.visualModel)
-                && Objects.equals(emoteResource, other.emoteResource);
+                && Objects.equals(emoteResource, other.emoteResource)
+                && Objects.equals(postId, other.postId);
     }
 
     private static String optionalBounded(String value, String field, int maxLength) {

@@ -56,6 +56,7 @@ public final class VideoCallView {
     /** 本次快照的取景预设/相对滚转；只在该快照作用域内有效。 */
     private static MaidSelfieFraming snapshotFraming;
     private static int snapshotRoll;
+    private static MaidGroupSelfieCamera.Pose groupSnapshotPose;
 
     private VideoCallView() {}
 
@@ -68,6 +69,10 @@ public final class VideoCallView {
     static float snapshotFov() {
         return maidSnapshot && snapshotFraming != null && snapshotFraming.isScenic()
                 ? snapshotFraming.fov() : 0.0F;
+    }
+
+    public static MaidGroupSelfieCamera.Pose groupSnapshotPose() {
+        return SelfieCameraTarget.isRendering() ? groupSnapshotPose : null;
     }
 
     /**
@@ -101,8 +106,22 @@ public final class VideoCallView {
      */
     static boolean renderMaidSnapshot(EntityMaid maid, DeltaTracker deltaTracker, TextureTarget output,
                                       MaidSelfieFraming framing, int roll) {
-        if (maid == null || output == null || framing == null || maidSnapshot) {
+        if (maid == null || output == null || framing == null || maidSnapshot || groupSnapshotPose != null) {
             return false;
+        }
+        if (framing == MaidSelfieFraming.GROUP) {
+            Minecraft mc = Minecraft.getInstance();
+            groupSnapshotPose = MaidGroupSelfieCamera.find(mc, maid, deltaTracker, MaidSelfieFraming.clampRoll(roll));
+            if (groupSnapshotPose == null) {
+                LogUtils.getLogger().debug("[HuhuTalk/Selfie] No visible group camera position");
+                return false;
+            }
+            try {
+                // Keep the local player as the detached camera entity so the normal world pass draws both models.
+                return SelfieCameraTarget.renderVideoFrame(output, mc.player, deltaTracker, null, false, null);
+            } finally {
+                groupSnapshotPose = null;
+            }
         }
         MaidVideoCamera.reset();
         maidSnapshot = true;
@@ -206,19 +225,19 @@ public final class VideoCallView {
 
         MaidCallExpression.sampleFrame(true);
         boolean realistic = page.usesRealisticVideoLayout();
+        boolean playerPreview = page.showsPlayerVideo();
         int fps = HuhuTalkClientSettings.getVideoCallFps();
         // 模式/档位切换必须发生在限速早退之前：立即释放已禁用画路并清掉旧调度。
-        // 真实档需要女仆主画面 + 玩家小窗，性能档只需要女仆主画面；
-        // 因此真实转性能时要先释放玩家靶，女仆靶和目标实体都保留，避免女仆画面重新等待。
+        // 真实档常驻玩家小窗。性能档只在选用后摄时显示小窗，关闭小窗就释放玩家靶。
         if (!frameProfileInitialized || realistic != lastRealistic || fps != lastFps) {
             if (frameProfileInitialized && realistic != lastRealistic) MaidVideoCamera.reset();
             frameProfileInitialized = true;
             lastRealistic = realistic;
             lastFps = fps;
             nextFrame = 0L;
-            if (!realistic && PLAYER.close(mc)) {
-                PhoneOverlay.requestRedraw();
-            }
+        }
+        if (!playerPreview && PLAYER.close(mc)) {
+            PhoneOverlay.requestRedraw();
         }
 
         boolean maidRear = VoiceCallClient.maidRearCamera();
@@ -252,7 +271,7 @@ public final class VideoCallView {
         // 真实档女仆缺位时，玩家小窗是当帧唯一实际出图分支；noMaid 必须记进该分支打开的窗口。
         boolean missingMaid = false;
         try {
-            // 两档都以女仆为主画面：性能档只做这一路，真实档再加玩家小窗。
+            // 两档都以女仆为主画面。
             String stableId = page.callMaidId();
             if (subject == null || !matches(subject, stableId, mc)) {
                 subject = null;
@@ -277,15 +296,14 @@ public final class VideoCallView {
                 long maidStart = VideoCallMetrics.beginMaidFrame();
                 boolean maidRendered = false;
                 try {
-                    // playerPreview 只用于诊断标签：性能档为 false，真实档才为 true。
-                    maidRendered = MAID.render(mc, subject, deltaTracker, uiSegment, realistic);
+                    maidRendered = MAID.render(mc, subject, deltaTracker, uiSegment, playerPreview);
                 } finally {
                     renderingMaid = false;
                     VideoCallMetrics.endMaidFrame(maidStart, maidRendered);
                 }
             }
-            if (realistic) {
-                // 真实档：玩家路始终是女仆主画面上的小窗。女仆已开启视频窗口时玩家不重复计段
+            if (playerPreview) {
+                // 玩家路始终是女仆主画面上的小窗。女仆已开启视频窗口时玩家不重复计段
                 // （避免同一窗口来回切换），但仍以固定 Feed 标识记录小窗自己的实际分支与尺寸。
                 String playerSegment = subject != null ? null : uiSegment;
                 long playerStart = VideoCallMetrics.beginPlayerFrame();
@@ -299,8 +317,7 @@ public final class VideoCallView {
             // PLAYER.render / MAID.render 已按本帧实际分支打开/延续窗口，再计缺女仆次数，
             // 避免每帧重开分段。
             if (missingMaid) {
-                // 性能档没有任何出图分支，首次缺位不会自然打开窗口；补一个独立 noMaid 段，
-                // 让 noMaidUpdates 有窗口承载。真实档已由玩家小窗建立同一段，不重复开窗。
+                // 小窗关闭且缺女仆时补一个独立 noMaid 段，供 noMaidUpdates 计数。
                 if (uiSegment != null && !VideoCallMetrics.hasVideoWindow()) {
                     VideoCallMetrics.enterVideoWindow(uiSegment, realistic, "noMaid");
                 }

@@ -640,6 +640,10 @@ public final class SelfieCameraTarget {
     @SubscribeEvent
     public static void onComputeFov(ViewportEvent.ComputeFov event) {
         if (rendering && !isRearCameraPass()) {
+            if (MaidModPresence.isLoaded() && VideoCallView.groupSnapshotPose() != null) {
+                event.setFOV(MaidGroupSelfieCamera.FOV);
+                return;
+            }
             // 手部相机有效时用女仆视频日常广角；挂点不可用则回退到原来的安全镜头/FOV。
             boolean maidVideo = MaidModPresence.isLoaded() && VideoCallView.isMaidCamera(passSubject)
                     && MaidVideoCamera.cameraPose(passSubject) != null;

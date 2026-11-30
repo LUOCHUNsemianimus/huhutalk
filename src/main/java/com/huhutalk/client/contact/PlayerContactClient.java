@@ -36,4 +36,20 @@ public final class PlayerContactClient {
         pending.remove(p.requestId()); events.add(p);
     }
     public static List<S2CPlayerContactPacket> drainEvents() { var result = List.copyOf(events); events.clear(); return result; }
+
+    public static S2CPlayerContactPacket take(UUID requestId) {
+        for (var iterator = events.iterator(); iterator.hasNext();) {
+            var result = iterator.next();
+            if (result.requestId().equals(requestId)) {
+                iterator.remove();
+                return result;
+            }
+        }
+        return null;
+    }
+
+    public static void cancel(UUID requestId) {
+        pending.remove(requestId);
+        events.removeIf(event -> event.requestId().equals(requestId));
+    }
 }

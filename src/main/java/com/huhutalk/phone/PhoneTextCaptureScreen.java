@@ -39,6 +39,7 @@ public class PhoneTextCaptureScreen extends Screen {
 
     private final PhoneTextEditable target;
     private EditBox box;
+    private final PhoneInputConfirmation confirmation = new PhoneInputConfirmation();
 
     public PhoneTextCaptureScreen(PhoneTextEditable target) {
         super(Component.translatable("gui.huhutalk.screen.text_input"));
@@ -49,13 +50,33 @@ public class PhoneTextCaptureScreen extends Screen {
     protected void init() {
         // 用 addWidget（而不是 addRenderableWidget）：只进 children 收事件，不进 renderables，
         // 于是它一个像素都不会被画出来。
-        this.box = new EditBox(this.font, 0, 0, 1, 1, Component.empty());
+        this.box = createEditBox();
         this.box.setMaxLength(target.maxLengthValue());
         this.box.setBordered(false);
         this.box.setValue(target.value() == null ? "" : target.value());
         this.box.setFocused(true);
         this.addWidget(this.box);
-        target.beginEdit();
+        setInitialFocus(this.box);
+        if (!target.focused()) target.beginEdit();
+        this.box.moveCursorTo(initialCursor(), false);
+        syncEditor();
+    }
+
+    protected EditBox createEditBox() {
+        return new EditBox(this.font, 0, 0, 1, 1, Component.empty());
+    }
+
+    protected int initialCursor() {
+        return box.getValue().length();
+    }
+
+    protected final void moveCursor(int position) {
+        box.moveCursorTo(position, false);
+        syncEditor();
+    }
+
+    private void syncEditor() {
+        target.updateEditingText(this.box.getValue(), this.box.getCursorPosition());
     }
 
     @Override
@@ -71,17 +92,14 @@ public class PhoneTextCaptureScreen extends Screen {
 
     @Override
     public boolean keyPressed(int keyCode, int scanCode, int modifiers) {
-        if (keyCode == GLFW.GLFW_KEY_ENTER || keyCode == GLFW.GLFW_KEY_KP_ENTER) {
-            finish(true);
-            return true;
-        }
+        if (confirmation.keyPressed(keyCode, this::applyConfirmation)) return true;
         if (keyCode == GLFW.GLFW_KEY_ESCAPE) {
             finish(false);
             return true;
         }
         this.box.setFocused(true);
         boolean handled = this.box.keyPressed(keyCode, scanCode, modifiers);
-        target.updateEditingText(this.box.getValue(), this.box.getCursorPosition());
+        syncEditor();
         return handled;
     }
 
@@ -89,7 +107,7 @@ public class PhoneTextCaptureScreen extends Screen {
     public boolean charTyped(char codePoint, int modifiers) {
         this.box.setFocused(true);
         boolean handled = this.box.charTyped(codePoint, modifiers);
-        target.updateEditingText(this.box.getValue(), this.box.getCursorPosition());
+        syncEditor();
         return handled;
     }
 
@@ -102,10 +120,21 @@ public class PhoneTextCaptureScreen extends Screen {
         return super.mouseClicked(mouseX, mouseY, button);
     }
 
-    /** 提交或取消，然后关掉本屏（走 {@link #onClose()} 的统一收尾）。 */
+    protected final void confirmEditing() {
+        confirmation.confirm(this::applyConfirmation);
+    }
+
+    private void applyConfirmation() {
+        finish(true);
+        onConfirmed();
+    }
+
+    protected void onConfirmed() {}
+
+    /** 提交或取消，然后关掉本屏。 */
     private void finish(boolean commit) {
         target.endEdit(commit);
-        if (this.minecraft != null) {
+        if (this.minecraft != null && this.minecraft.screen == this) {
             this.minecraft.setScreen(null);
         }
     }

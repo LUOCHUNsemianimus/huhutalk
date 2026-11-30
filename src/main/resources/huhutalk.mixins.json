@@ -6,7 +6,18 @@
   "refmap": "huhutalk.refmap.json",
   "mixins": [
     "PathNavigationMixin",
-    "PlayerListSaveAccessor"
+    "PlayerListSaveAccessor",
+    "IronTransferStorageAccess$Level",
+    "IronTransferStorageAccess$Sections",
+    "IronTransferStorageAccess$Storage",
+    "maid.CharacterSettingAccessor",
+    "MaidFarmHarvestMixin",
+    "MaidWirelessStorageMixin",
+    "MaidAgreementWirelessMixin",
+    "MaidPrivateToolHistoryMixin",
+    "MaidSpaceReplyChatMixin",
+    "MaidAgreementContainerMixin",
+    "maid.SocialModelUsageMixin"
   ],
   "client": [
     "MouseHandlerMixin",

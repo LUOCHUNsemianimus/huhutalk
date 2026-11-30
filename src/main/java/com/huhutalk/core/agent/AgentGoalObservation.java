@@ -106,6 +106,7 @@ final class AgentGoalObservation {
 
         String stage = goal.status().terminal() ? goal.status().jsonName() : progress.stage();
         json.append("{\"ok\":true,\"goal\":{\"id\":\"").append(AgentGoalJson.escape(goal.id()))
+                .append("\",\"perception_mode\":\"").append(goal.perceptionMode().id())
                 .append("\",\"status\":\"").append(goal.status().jsonName())
                 .append("\",\"stage\":\"").append(AgentGoalJson.escape(stage))
                 .append("\",\"request\":\"").append(AgentGoalJson.escape(goal.requestText()))
@@ -349,6 +350,7 @@ final class AgentGoalObservation {
             StringBuilder minimal = new StringBuilder(512);
             minimal.append("{\"ok\":true,\"truncated\":true,\"goal\":{\"id\":\"")
                     .append(AgentGoalJson.escape(goal.id()))
+                    .append("\",\"perception_mode\":\"").append(goal.perceptionMode().id())
                     .append("\",\"status\":\"").append(goal.status().jsonName())
                     .append("\",\"stage\":\"").append(AgentGoalJson.escape(stage))
                     .append("\",\"request\":\"").append(AgentGoalJson.escape(goal.requestText()))
@@ -516,7 +518,7 @@ final class AgentGoalObservation {
      * 服务端对账结果；verified=false 表示当前进度缺少有效证据，不是已完成。
      * 交付证据直接来自目标记录中持久化的收据，观察只读展示，不重新转移物品。
      */
-    private static void appendProgress(StringBuilder json, AgentGoalProgress.Report progress,
+    static void appendProgress(StringBuilder json, AgentGoalProgress.Report progress,
                                        List<AgentGoalProgress.Delivery> deliveries) {
         List<AgentGoalProgress.Delivery> receipts = new ArrayList<>();
         if (deliveries != null) {
@@ -976,6 +978,7 @@ final class AgentGoalObservation {
     static String heldReturnObservation(AgentGoal goal, BlockPos feet, String failedReturnJson, boolean available, String recoveryJson) {
         StringBuilder json = new StringBuilder(512);
         json.append("{\"ok\":true,\"goal\":{\"id\":\"").append(AgentGoalJson.escape(goal.id()))
+                .append("\",\"perception_mode\":\"").append(goal.perceptionMode().id())
                 .append("\",\"request\":\"").append(AgentGoalJson.escape(goal.requestText())).append('"');
         appendCaveRoute(json, goal.caveRoute());
         json.append("},\"maid\":{\"dimension\":\"")

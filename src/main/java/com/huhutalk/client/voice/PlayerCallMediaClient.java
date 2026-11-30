@@ -22,7 +22,7 @@ public final class PlayerCallMediaClient {
     private static int nextFragment, fragmentCount;
     private static ByteArrayOutputStream partial;
     private static byte[] published, received;
-    private static boolean muted;
+    private static boolean muted, playbackMuted;
     private PlayerCallMediaClient() {}
 
     public static boolean available() {
@@ -48,10 +48,18 @@ public final class PlayerCallMediaClient {
     }
     public static synchronized void setMuted(boolean value) { muted = value; DEVICE.setMuted(value); }
     public static synchronized boolean isMuted() { return muted; }
+    public static synchronized boolean isPlaybackMuted() { return playbackMuted; }
+    public static synchronized void togglePlaybackMute() {
+        if (call == null || kind != PlayerCallState.Kind.VIDEO) return;
+        playbackMuted = !playbackMuted;
+        DEVICE.setPlaybackMuted(playbackMuted);
+    }
     public static PlayerCallPcmDevice.Failure failure(PlayerCallPcmDevice.Direction direction) { return DEVICE.failure(direction); }
     public static synchronized void reset() {
         generation++; call = null; peer = null; kind = null;
         DEVICE.stop(); published = null; received = null; partial = null;
+        playbackMuted = false;
+        DEVICE.setPlaybackMuted(false);
         audioOut = videoOut = 0; audioIn = videoIn = -1; nextFragment = fragmentCount = 0;
     }
     /** Reconcile immediately on signaling changes and periodically on channel changes. */

@@ -9,10 +9,14 @@ import com.huhutalk.client.CameraAppRegistration;
 import com.huhutalk.api.phone.camera.PhoneCameraPage;
 import com.huhutalk.api.phone.camera.PhotoOrientation;
 import com.huhutalk.client.settings.HuhuTalkClientSettings;
+import com.huhutalk.client.space.SpaceClient;
 import com.huhutalk.api.phone.ui.PhonePage;
 import com.huhutalk.api.phone.ui.PhoneSwitch;
 import com.huhutalk.api.phone.ui.PhoneText;
 import com.huhutalk.phone.pages.MessageListPage;
+import com.huhutalk.phone.pages.ContactListPage;
+import com.huhutalk.phone.pages.FeedPage;
+import net.minecraft.client.Screenshot;
 import com.huhutalk.phone.pages.SettingsPage;
 import org.lwjgl.glfw.GLFW;
 import com.huhutalk.event.ClientModEvents;
@@ -53,7 +57,7 @@ import java.util.Map;
 @EventBusSubscriber(modid = "huhutalk", value = Dist.CLIENT)
 public final class NoMaidClientAcceptanceDriver {
     private static final String[] IDS = {"maid-absent", "player-ready", "floating-phone", "held-phone",
-            "settings-drawer-floating", "settings-drawer-held", "desktop-sticker"};
+            "settings-drawer-floating", "settings-drawer-held", "desktop-sticker", "feed-floating", "feed-held"};
     private static final boolean CAMERA_SMOKE = Boolean.getBoolean("huhutalk.noMaidCameraSmoke");
     private static final Map<String, Map<String, Object>> RESULTS = new LinkedHashMap<>();
     private static final long TIMEOUT = 120_000_000_000L;
@@ -64,6 +68,10 @@ public final class NoMaidClientAcceptanceDriver {
     private static ItemStack mainHand;
     private static ItemStack offHand;
     private static CameraType camera;
+    private static float originalPitch;
+    private static long heldPoseAt;
+    private static int screenshotStep = -1;
+    private static long screenshotStableAt;
     private static int drawerStep;
     private static long frames;
     private static long frameBaseline;
@@ -72,6 +80,7 @@ public final class NoMaidClientAcceptanceDriver {
     private static boolean changedDnd;
     private static boolean leftTransition;
     private static Map<String, Object> drawerEvidence;
+    private static Map<String, Object> feedEvidence;
     private static int cameraStep;
     private static String cameraWait = "desktop return";
     private static Set<String> galleryBefore;
@@ -103,6 +112,7 @@ public final class NoMaidClientAcceptanceDriver {
                 mainHand = mc.player.getMainHandItem().copy();
                 offHand = mc.player.getOffhandItem().copy();
                 camera = mc.options.getCameraType();
+                originalPitch = mc.player.getXRot();
                 mc.player.setItemInHand(InteractionHand.MAIN_HAND, ItemStack.EMPTY);
                 mc.player.setItemInHand(InteractionHand.OFF_HAND, ItemStack.EMPTY);
                 mc.options.setCameraType(CameraType.FIRST_PERSON);
@@ -118,6 +128,9 @@ public final class NoMaidClientAcceptanceDriver {
             } else if (phase == 3 && !PhoneOverlay.isVisible()) {
                 baselineRedraw = redrawTime();
                 mc.player.setItemInHand(InteractionHand.MAIN_HAND, new ItemStack(HuhuTalkItems.PHONE_SMART.get()));
+                mc.player.setXRot(60.0f);
+                mc.player.xRotO = 60.0f;
+                heldPoseAt = System.nanoTime();
                 phase = 4;
             } else if (phase == 5 || phase == 6) {
                 exerciseDrawer(mc, phase == 6);
@@ -162,6 +175,42 @@ public final class NoMaidClientAcceptanceDriver {
                         Map.of("texture", texture.toString(), "width", width, "height", height,
                                 "imageWidth", imageWidth, "imageHeight", imageHeight, "frameCompleted", true));
             }
+            if ((phase == 5 || phase == 6) && (drawerStep == 11 || drawerStep == 13 || drawerStep == 20 || drawerStep == 22 || drawerStep == 24) && idle()) {
+                if (drawerStep == 11) {
+                    Object page = PhoneOverlay.getCurrentPage();
+                    if (!(page instanceof FeedPage)) throw new IllegalStateException("feed missing before screenshot");
+                    String status = (String) inheritedField(page, "status");
+                    if (!status.isEmpty()) throw new IllegalStateException("feed load failed: " + status);
+                    if (!SpaceClient.available() || !(Boolean) inheritedCall(page, "current")
+                            || (Boolean) inheritedField(page, "refresh") || (Boolean) inheritedField(page, "refreshing")
+                            || (Boolean) inheritedField(page, "loading") || (Integer) inheritedField(page, "loadedPages") == 0) {
+                        screenshotStep = -1;
+                        return;
+                    }
+                    if (!((List<?>) inheritedField(page, "posts")).isEmpty()
+                            || (Long) inheritedField(page, "nextCursor") != 0L)
+                        throw new IllegalStateException("feed is not empty");
+                }
+                if (screenshotStep != drawerStep) {
+                    screenshotStep = drawerStep;
+                    screenshotStableAt = System.nanoTime();
+                    return;
+                }
+                if (System.nanoTime() - screenshotStableAt < 750_000_000L) return;
+                String state = switch (drawerStep) { case 11 -> "empty"; case 13 -> "drawer"; case 20 -> "returned"; case 22 -> "editor"; default -> "cancelled"; };
+                String name = "feed-" + (phase == 6 ? "held" : "floating") + "-" + state + ".png";
+                Path dir = Path.of(System.getProperty("huhutalk.noMaidSmokeOutput"));
+                Files.createDirectories(dir);
+                try (var image = Screenshot.takeScreenshot(Minecraft.getInstance().getMainRenderTarget())) {
+                    if (image == null) throw new IllegalStateException("screenshot unavailable");
+                    image.writeToFile(dir.resolve(name));
+                    feedEvidence.put("framebuffer", List.of(image.getWidth(), image.getHeight()));
+                }
+                feedEvidence.put(state + "Screenshot", name);
+                feedEvidence.put(state + "Page", observations());
+                screenshotStep = -1;
+                drawerStep++;
+            }
             if ((phase == 5 || phase == 6) && drawerStep == 2
                     && field(PhoneOverlay.class, "transTween", null) != null
                     && (Boolean) field(PhoneOverlay.class, "transFromLeft", null)
@@ -169,7 +218,8 @@ public final class NoMaidClientAcceptanceDriver {
                 leftTransition = true;
             }
             long redraw = redrawTime();
-            if (phase == 4 && redraw > baselineRedraw && PhoneOverlay.hasModelScreen()) {
+            if (phase == 4 && redraw > baselineRedraw && PhoneOverlay.hasModelScreen()
+                    && System.nanoTime() - heldPoseAt > 2_000_000_000L) {
                 Map<String, Object> seen = observations();
                 seen.put("redrawBefore", baselineRedraw);
                 seen.put("redrawAfter", redraw);
@@ -193,6 +243,29 @@ public final class NoMaidClientAcceptanceDriver {
         return f.get(instance);
     }
 
+    private static Object inheritedField(Object target, String name) throws ReflectiveOperationException {
+        for (Class<?> type = target.getClass(); type != null; type = type.getSuperclass()) {
+            for (var member : type.getDeclaredFields()) {
+                if (member.getName().equals(name)) {
+                    member.setAccessible(true);
+                    return member.get(target);
+                }
+            }
+        }
+        throw new NoSuchFieldException(target.getClass().getSimpleName() + "." + name);
+    }
+
+    private static Object inheritedCall(Object target, String name) throws ReflectiveOperationException {
+        for (Class<?> type = target.getClass(); type != null; type = type.getSuperclass()) {
+            for (var member : type.getDeclaredMethods()) {
+                if (member.getName().equals(name) && member.getParameterCount() == 0) {
+                    member.setAccessible(true);
+                    return member.invoke(target);
+                }
+            }
+        }
+        throw new NoSuchMethodException(target.getClass().getSimpleName() + "." + name);
+    }
     private static int topBar(Object page) throws ReflectiveOperationException {
         var method = PhonePage.class.getDeclaredMethod("topBarHeight");
         method.setAccessible(true);
@@ -203,6 +276,11 @@ public final class NoMaidClientAcceptanceDriver {
         return field(PhoneOverlay.class, "transTween", null) == null
                 && !(Boolean) field(PhoneOverlay.class, "launchActive", null)
                 && field(PhoneOverlay.class, "containerAnim", null).toString().equals("IDLE");
+    }
+
+    private static double feedHeaderY(double logicalY) throws ReflectiveOperationException {
+        return PhoneOverlay.getStatusBarHeight() + (Integer) inheritedCall(originalPage, "contentTop")
+                + logicalY - (Integer) inheritedCall(originalPage, "scrollOffset");
     }
 
     private static void click(double x, double y, int button) {
@@ -278,24 +356,149 @@ public final class NoMaidClientAcceptanceDriver {
             if (PhoneOverlay.getCurrentPage() != originalPage) throw new IllegalStateException("original page missing after return render");
             drawerEvidence.put("returnedPage", observations());
             drawerEvidence.put("returnInput", "drawer top-bar back");
+            drawerStep = 10;
+        } else if (drawerStep == 10) {
+            if (held) record("settings-drawer-held", true, "", drawerEvidence);
+            feedEvidence = new LinkedHashMap<>();
+            feedEvidence.put("mode", held ? "held" : "floating");
+            var window = mc.getWindow();
+            feedEvidence.put("resolution", List.of(window.getScreenWidth(), window.getScreenHeight()));
+            feedEvidence.put("guiScale", window.getGuiScale());
+            feedEvidence.put("framebuffer", List.of(window.getWidth(), window.getHeight()));
+            feedEvidence.put("fov", mc.options.fov().get());
+            feedEvidence.put("pitch", mc.player.getXRot());
+            feedEvidence.put("phoneSize", List.of(PhoneOverlay.getPhoneWidth(), PhoneOverlay.getPhoneHeight()));
+            feedEvidence.put("clickCoordinates", "phone-local pixels");
+            navClick(2, "feedInput");
+            drawerStep = 11;
+        } else if (drawerStep == 12) {
+            if (!(PhoneOverlay.getCurrentPage() instanceof FeedPage)
+                    || field(PhoneOverlay.class, "activeTab", null) != PhoneOverlay.Tab.FEED)
+                throw new IllegalStateException("feed tab not selected");
+            originalPage = PhoneOverlay.getCurrentPage();
+            feedEvidence.put("feed", observations());
+            int pad = (Integer) inheritedCall(originalPage, "pad");
+            int size = (Integer) inheritedCall(originalPage, "identityHeight");
+            double x = pad + size / 2.0;
+            double y = feedHeaderY(pad + size / 2.0);
+            feedEvidence.put("avatarInput", List.of(x, y));
+            click(x, y, GLFW.GLFW_MOUSE_BUTTON_LEFT);
+            if (!(PhoneOverlay.getCurrentPage() instanceof SettingsPage)
+                    || !PhoneOverlay.isSettingsDrawer(PhoneOverlay.getCurrentPage()))
+                throw new IllegalStateException("feed avatar did not open drawer");
+            drawerStep = 13;
+        } else if (drawerStep == 14) {
+            Object drawer = PhoneOverlay.getCurrentPage();
+            navClick(0, "blockedNavInput");
+            if (PhoneOverlay.getCurrentPage() != drawer || field(PhoneOverlay.class, "activeTab", null) != PhoneOverlay.Tab.FEED)
+                throw new IllegalStateException("drawer did not intercept navigation");
+            feedEvidence.put("drawerInterceptedNavigation", true);
+            double backY = PhoneOverlay.getStatusBarHeight() + topBar(drawer) / 2.0;
+            feedEvidence.put("drawerBackInput", List.of(1, backY));
+            click(1, backY, GLFW.GLFW_MOUSE_BUTTON_LEFT);
+            if (PhoneOverlay.getCurrentPage() != originalPage) throw new IllegalStateException("feed not restored");
+            drawerStep = 20;
+        } else if (drawerStep == 21) {
+            if (PhoneOverlay.getCurrentPage() != originalPage) throw new IllegalStateException("feed not retained after drawer render");
+            feedEvidence.put("returnedPage", observations());
+            int pad = (Integer) inheritedCall(originalPage, "pad");
+            int half = (Integer) inheritedCall(originalPage, "headerButtonWidth");
+            double x = 2 * pad + 1.5 * half;
+            double y = feedHeaderY((Integer) inheritedCall(originalPage, "composeTop")
+                    + (Integer) inheritedCall(originalPage, "controlHeight") / 2.0);
+            feedEvidence.put("composeInput", List.of(x, y));
+            click(x, y, GLFW.GLFW_MOUSE_BUTTON_LEFT);
+            if (!PhoneOverlay.getCurrentPage().getClass().getSimpleName().equals("ComposePostPage"))
+                throw new IllegalStateException("compose button did not open editor");
+            feedEvidence.put("editor", observations());
+            drawerStep = 22;
+        } else if (drawerStep == 23) {
+            Object editor = PhoneOverlay.getCurrentPage();
+            double y = PhoneOverlay.getStatusBarHeight() + topBar(editor) / 2.0;
+            feedEvidence.put("cancelInput", List.of(1, y));
+            click(1, y, GLFW.GLFW_MOUSE_BUTTON_LEFT);
+            if (PhoneOverlay.getCurrentPage() != originalPage) throw new IllegalStateException("cancel did not restore feed");
+            feedEvidence.put("cancelledPage", observations());
+            drawerStep = 24;
+        } else if (drawerStep == 25) {
+            int pad = (Integer) inheritedCall(originalPage, "pad");
+            int half = (Integer) inheritedCall(originalPage, "headerButtonWidth");
+            double x = pad + half / 2.0;
+            double y = feedHeaderY((Integer) inheritedCall(originalPage, "composeTop")
+                    + (Integer) inheritedCall(originalPage, "controlHeight") / 2.0);
+            click(x, y, GLFW.GLFW_MOUSE_BUTTON_LEFT);
+            var space = PhoneOverlay.getCurrentPage();
+            if (!space.getClass().getSimpleName().equals("AuthorSpacePage")
+                    || !com.huhutalk.common.space.SpaceSubject.player(mc.player.getUUID())
+                            .equals(field(space.getClass(), "author", space))) {
+                throw new IllegalStateException("my space did not open the local player's timeline");
+            }
+            feedEvidence.put("mySpaceInput", List.of(x, y));
+            drawerStep = 26;
+        } else if (drawerStep == 26) {
+            click(1, PhoneOverlay.getStatusBarHeight() + topBar(PhoneOverlay.getCurrentPage()) / 2.0,
+                    GLFW.GLFW_MOUSE_BUTTON_LEFT);
+            if (PhoneOverlay.getCurrentPage() != originalPage) throw new IllegalStateException("my space lost the feed");
+            drawerStep = 15;
+        } else if (drawerStep == 15) {
+            navClick(1, "contactsInput");
+            drawerStep = 16;
+        } else if (drawerStep == 16) {
+            if (!(PhoneOverlay.getCurrentPage() instanceof ContactListPage)) throw new IllegalStateException("contacts tab unavailable");
+            navClick(0, "messagesInput");
+            drawerStep = 17;
+        } else if (drawerStep == 17) {
+            if (!(PhoneOverlay.getCurrentPage() instanceof MessageListPage)) throw new IllegalStateException("messages tab unavailable");
+            navClick(2, "feedReturnInput");
+            drawerStep = 18;
+        } else if (drawerStep == 18) {
+            if (!(PhoneOverlay.getCurrentPage() instanceof FeedPage)) throw new IllegalStateException("feed return failed");
+            click(1, PhoneOverlay.getStatusBarHeight() + topBar(PhoneOverlay.getCurrentPage()) / 2.0, GLFW.GLFW_MOUSE_BUTTON_RIGHT);
+            frameBaseline = frames;
+            drawerStep = 19;
+        } else if (drawerStep == 19) {
+            if (frames <= frameBaseline) return;
+            if (!(PhoneOverlay.getCurrentPage() instanceof MainPage)) throw new IllegalStateException("desktop return from feed failed");
+            feedEvidence.put("desktopAfterFeed", observations());
+            feedEvidence.put("occlusion", "Screenshots record actual rendered visibility; visual review required");
+            record(held ? "feed-held" : "feed-floating", true, "", feedEvidence);
+            List<?> framebuffer = (List<?>) feedEvidence.get("framebuffer");
+            int width = (Integer) framebuffer.get(0);
+            int height = (Integer) framebuffer.get(1);
+            boolean sizeOk = width == 1920 && (height == 1080 || height == 1200);
+            boolean layoutOk = sizeOk && mc.getWindow().getGuiScale() == 2.0
+                    && Boolean.TRUE.equals(feedEvidence.get("drawerInterceptedNavigation"))
+                    && (!held || PhoneOverlay.isModelScreen() && PhoneOverlay.hasModelScreen()
+                        && PhoneOverlay.isScreenControl());
+            record(held ? "feed-held-layout" : "feed-floating-layout", layoutOk,
+                    "layout requires a supported framebuffer, GUI scale 2 and a rendered interactive phone", feedEvidence);
+            if (sizeOk) record(height == 1080 ? "feed-layout-16x9" : "feed-layout-16x10",
+                    layoutOk, "layout preconditions failed", feedEvidence);
             drawerStep = 0;
             if (held) {
-                record("settings-drawer-held", true, "", drawerEvidence);
-                if (CAMERA_SMOKE) {
-                    click(1, PhoneOverlay.getStatusBarHeight() + topBar(originalPage) / 2.0, GLFW.GLFW_MOUSE_BUTTON_RIGHT);
-                    frameBaseline = frames;
-                    phase = 8;
-                } else finish(mc);
-            }
-            else {
-                double x = 1;
-                double y = PhoneOverlay.getStatusBarHeight() + topBar(originalPage) / 2.0;
-                drawerEvidence.put("desktopReturnInput", List.of(x, y, "right click"));
-                click(x, y, GLFW.GLFW_MOUSE_BUTTON_RIGHT);
-                frameBaseline = frames;
-                phase = 7;
+                if (CAMERA_SMOKE) { frameBaseline = frames; phase = 8; }
+                else finish(mc);
+            } else {
+                drawerEvidence.put("desktopAfterTalkReturn", observations());
+                record("settings-drawer-floating", true, "", drawerEvidence);
+                KeyMapping.click(ClientModEvents.TOGGLE_PHONE.getKey());
+                phase = 3;
             }
         }
+    }
+
+    private static void navClick(int index, String evidenceKey) throws ReflectiveOperationException {
+        var navHeight = PhoneOverlay.class.getDeclaredMethod("bottomNavH");
+        var raise = PhoneOverlay.class.getDeclaredMethod("navRaise");
+        navHeight.setAccessible(true);
+        raise.setAccessible(true);
+        int width = PhoneOverlay.getPhoneWidth();
+        int slot = (width - 16) / 3;
+        double x = 8 + index * slot + slot / 2.0;
+        double y = PhoneOverlay.getPhoneHeight() + PhoneOverlay.getStatusBarHeight()
+                - (Integer) raise.invoke(null) - (Integer) navHeight.invoke(null) / 2.0;
+        feedEvidence.put(evidenceKey, List.of(x, y));
+        click(x, y, GLFW.GLFW_MOUSE_BUTTON_LEFT);
     }
 
     private static void sideButton(boolean primary) {
@@ -416,6 +619,10 @@ public final class NoMaidClientAcceptanceDriver {
 
     private static List<String> checkIds() {
         List<String> ids = new ArrayList<>(List.of(IDS));
+        ids.add("feed-floating-layout");
+        ids.add("feed-held-layout");
+        if (RESULTS.containsKey("feed-layout-16x9")) ids.add("feed-layout-16x9");
+        if (RESULTS.containsKey("feed-layout-16x10")) ids.add("feed-layout-16x10");
         if (CAMERA_SMOKE) ids.add("camera-framing");
         return ids;
     }
@@ -428,6 +635,7 @@ public final class NoMaidClientAcceptanceDriver {
                 mc.player.setItemInHand(InteractionHand.MAIN_HAND, mainHand);
                 mc.player.setItemInHand(InteractionHand.OFF_HAND, offHand);
                 mc.options.setCameraType(camera);
+                mc.player.setXRot(originalPitch);
                 PhoneOverlay.resetForNewWorld();
             }
             failPending("not reached");
@@ -440,8 +648,17 @@ public final class NoMaidClientAcceptanceDriver {
             for (String id : checkIds()) {
                 String name = id + ".json";
                 Files.writeString(dir.resolve(name), gson.toJson(RESULTS.get(id)));
+                List<String> evidence = new ArrayList<>();
+                evidence.add(name);
+                Object observations = RESULTS.get(id).get("observations");
+                if (id.startsWith("feed-") && observations instanceof Map<?, ?> values) {
+                    for (String state : List.of("empty", "drawer", "returned", "editor", "cancelled")) {
+                        Object screenshot = values.get(state + "Screenshot");
+                        if (screenshot instanceof String path) evidence.add(path);
+                    }
+                }
                 checks.put(id, Map.of("status", Boolean.TRUE.equals(RESULTS.get(id).get("ok")) ? "passed" : "failed",
-                        "evidence", List.of(name)));
+                        "evidence", evidence));
             }
             Files.writeString(dir.resolve("acceptance.json"), gson.toJson(Map.of("schema", 1,
                     "profile", "no-maid-client", "completed", true, "checks", checks)));

@@ -72,6 +72,9 @@ public final class PhoneMemorySmokeDriver {
         REQUIRED_CHECKS.add("corruptReturnsArchiveUnavailable");
         REQUIRED_CHECKS.add("corruptRestored");
         REQUIRED_CHECKS.add("authNonPhoneCallbackRejected");
+        REQUIRED_CHECKS.add("authPublicCompatibleRejected");
+        REQUIRED_CHECKS.add("authMutedCompatibleRejected");
+        REQUIRED_CHECKS.add("privateToolResultsStayOutOfSharedHistory");
         REQUIRED_CHECKS.add("authStableMismatchRejected");
         REQUIRED_CHECKS.add("authReplacedPlayerRejected");
         REQUIRED_CHECKS.add("authMaidOwnerChangedRejected");

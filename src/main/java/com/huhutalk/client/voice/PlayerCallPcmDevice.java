@@ -9,6 +9,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
 
 /** Independent PCM devices. Start, poll and stop on the owning client thread.
  * stop() invalidates both queues and failures; each start creates a new session. */
@@ -27,8 +28,9 @@ public final class PlayerCallPcmDevice {
         SourceDataLine output() throws LineUnavailableException;
     }
     private final Provider provider;
+    private final Supplier<VoiceDeviceSlots.Lease> acquireSlot;
     private volatile Session session;
-    private volatile boolean muted;
+    private volatile boolean muted, playbackMuted;
 
     public PlayerCallPcmDevice() {
         this(new Provider() {
@@ -36,7 +38,14 @@ public final class PlayerCallPcmDevice {
             public SourceDataLine output() throws LineUnavailableException { return AudioSystem.getSourceDataLine(FORMAT); }
         });
     }
-    PlayerCallPcmDevice(Provider provider) { this.provider = provider; }
+    PlayerCallPcmDevice(Provider provider) {
+        this(provider, VoiceDeviceSlots::tryAcquire);
+    }
+
+    PlayerCallPcmDevice(Provider provider, Supplier<VoiceDeviceSlots.Lease> acquireSlot) {
+        this.provider = provider;
+        this.acquireSlot = acquireSlot;
+    }
 
     /** Starts both directions asynchronously; failure of either does not stop the other. */
     public synchronized boolean start() {
@@ -62,6 +71,7 @@ public final class PlayerCallPcmDevice {
     }
     /** Mute sends zero-filled frames while keeping capture timing. */
     public void setMuted(boolean muted) { this.muted = muted; }
+    void setPlaybackMuted(boolean muted) { playbackMuted = muted; }
     /** Enqueue one frame without blocking; when full, discard the oldest frame. */
     public boolean play(byte[] pcm) {
         if (pcm == null || pcm.length != FRAME_BYTES) return false;
@@ -121,12 +131,20 @@ public final class PlayerCallPcmDevice {
         if (h == null) return;
         try {
             SourceDataLine line = (SourceDataLine) h.line;
+            byte[] silence = new byte[FRAME_BYTES];
+            boolean wasMuted = false;
             while (s.active) {
-                byte[] frame = s.playback.poll(100, TimeUnit.MILLISECONDS);
-                if (frame == null || !s.active) continue;
+                byte[] frame = s.playback.poll(20, TimeUnit.MILLISECONDS);
+                if (!s.active) break;
+                boolean mutedNow = playbackMuted;
+                if (mutedNow != wasMuted) {
+                    line.flush();
+                    wasMuted = mutedNow;
+                }
+                if (frame == null) continue;
                 int offset = 0;
                 while (s.active && offset < frame.length) {
-                    int n = line.write(frame, offset, frame.length - offset);
+                    int n = line.write(playbackMuted ? silence : frame, offset, frame.length - offset);
                     if (n <= 0) throw new IllegalStateException("speaker write returned no data");
                     offset += n;
                 }
@@ -136,7 +154,7 @@ public final class PlayerCallPcmDevice {
         finally { release(s, Direction.OUTPUT, h); }
     }
     private Handle open(Session s, Direction direction) {
-        VoiceDeviceSlots.Lease lease = VoiceDeviceSlots.tryAcquire();
+        VoiceDeviceSlots.Lease lease = acquireSlot.get();
         if (lease == null) { fail(s, direction, Failure.BUSY); return null; }
         DataLine line = null;
         try {

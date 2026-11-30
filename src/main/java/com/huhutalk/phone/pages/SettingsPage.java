@@ -67,9 +67,9 @@ public class SettingsPage extends PhonePage {
     // ==================== 常量（基准像素，随全局字体倍率缩放） ====================
 
     /** 卡片左右边距 */
-    private static final int CARD_PAD = 10;
+    static final int CARD_PAD = 10;
     /** 行内左右内边距（与 {@link PhoneRow} 的默认值一致，显式写出以免依赖默认值） */
-    private static final int ROW_PAD = 12;
+    static final int ROW_PAD = 12;
     /**
      * 统一行高（基准像素）。
      * <p>
@@ -81,25 +81,25 @@ public class SettingsPage extends PhonePage {
      * {@code 上留白 5 + 标签 9 + 滑块控件 13 = 27}（控件贴底），
      * 取 24 会让 3px 的轨道正好横穿标签文字。28 留了 1px 余量。
      */
-    private static final int ROW_H = 28;
+    static final int ROW_H = 28;
     /** 分组标题的左边距 */
-    private static final int TITLE_PAD = 12;
+    static final int TITLE_PAD = 12;
     /** 卡片圆角 */
-    private static final int CARD_R = 8;
+    static final int CARD_R = 8;
     /** 内容区顶部留白 */
-    private static final int TOP_PAD = 8;
+    static final int TOP_PAD = 8;
     /** SOS 胶囊高度 */
     private static final int SOS_H = 26;
     /** 分组标题 → 卡片顶 */
-    private static final int TITLE_GAP = 6;
+    static final int TITLE_GAP = 6;
     /** 卡片底 → 下一个分组标题 */
-    private static final int SECTION_GAP = 10;
+    static final int SECTION_GAP = 10;
     /** 卡片内分隔线距卡片左右边（与内容留白对齐） */
-    private static final int DIVIDER_PAD = 8;
+    static final int DIVIDER_PAD = 8;
     /** 分组标题缩放 */
-    private static final float GROUP_SCALE = 0.75f;
+    static final float GROUP_SCALE = 0.75f;
     /** 滚动速度：1 单位滚轮 = 多少逻辑像素（保持旧实现的值） */
-    private static final int SCROLL_SPEED = 20;
+    static final int SCROLL_SPEED = 20;
     /** 底部留白：让最后一行能滑出悬浮的底部导航胶囊 */
     private static final int BOTTOM_PAD = 30;
 
@@ -263,6 +263,10 @@ public class SettingsPage extends PhonePage {
 
     private List<Section> buildSections() {
         List<Section> out = new ArrayList<>();
+
+        out.add(new Section("gui.huhutalk.space.privacy.section", List.of(
+                row(SpacePrivacySettingsPage.TITLE_KEY, new CapsuleButton(
+                        "gui.huhutalk.space.privacy.open", SpacePrivacySettingsPage::open)))));
 
         out.add(new Section("gui.huhutalk.phone_settings.section.message", List.of(
                 row("gui.huhutalk.phone_settings.row.dnd", dndSwitch),

@@ -336,10 +336,10 @@ public final class PlayerConversationClient {
                 else s.historyError = "gui.huhutalk.player_chat.history_failed";
             } else if (event.kind() == S2CPlayerTextPacket.Kind.SEND) {
                 handleSendEvent(event.peer(), event.requestId(), event.status());
-            } else if (event.kind() == S2CPlayerTextPacket.Kind.DELIVERY) {
+            } else if (event.kind() == S2CPlayerTextPacket.Kind.DELIVERY || event.kind() == S2CPlayerTextPacket.Kind.FORWARDED) {
                 if (event.status() == S2CPlayerTextPacket.Status.OK && !event.messages().isEmpty()) recordInteraction(event.peer(), null);
-                if (event.status() == S2CPlayerTextPacket.Status.OK && !event.peer().equals(displayed) && !event.messages().isEmpty())
-                    NotificationManager.addPlayerUnread(event.peer(), event.messages().size(), event.messages().getLast().text());
+                if (event.kind() == S2CPlayerTextPacket.Kind.DELIVERY && !event.peer().equals(displayed) && !event.messages().isEmpty())
+                    NotificationManager.addPlayerUnread(event.peer(), event.messages().size(), PlayerTextMessageClient.displayText(event.messages().getLast()));
                 for (var listener : List.copyOf(listeners)) listener.accept(event);
             }
         }

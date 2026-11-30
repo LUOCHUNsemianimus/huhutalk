@@ -20,7 +20,11 @@ public enum MaidSelfieFraming {
     SCENIC("scenic", true, 30, 0, 0),
     SCENIC_CENTER("scenic_center", true, 30, 0, 0),
     SCENIC_LEFT("scenic_left", true, 30, 5, -16),
-    SCENIC_RIGHT("scenic_right", true, 30, -5, 16);
+    SCENIC_RIGHT("scenic_right", true, 30, -5, 16),
+    GROUP("group", false, 0, 0, 0);
+
+    /** 合影主体之间允许的最大距离，单位为格。 */
+    public static final double GROUP_MAX_DISTANCE = 8.0D;
 
     /** 每张自拍允许的相对滚转增量。 */
     public static final int ROLL_LIMIT = 10;
@@ -51,7 +55,7 @@ public enum MaidSelfieFraming {
     }
 
     public boolean isPortrait() {
-        return !scenic;
+        return this == PORTRAIT;
     }
 
     /** 仅背景模式返回校准 FOV；普通自拍返回 0，表示沿用原默认。 */

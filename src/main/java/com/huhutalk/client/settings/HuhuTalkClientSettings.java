@@ -151,6 +151,26 @@ public final class HuhuTalkClientSettings {
      * 缺失或空串 = 未填写。发图时按<b>聊天窗口所属的女仆</b>取用，这是"女仆认出自己"的落点。
      */
     private static final Map<String, String> maidAppearance = new HashMap<>();
+    private static final Map<String, ContactPreferences> contactPreferences = new HashMap<>();
+
+    public record ContactPreferences(boolean muted, boolean pinned) {
+        private static final ContactPreferences DEFAULT = new ContactPreferences(false, false);
+    }
+
+    public static ContactPreferences getContactPreferences(String owner, String type, String contact) {
+        return contactPreferences.getOrDefault(contactKey(owner, type, contact), ContactPreferences.DEFAULT);
+    }
+
+    public static void setContactPreferences(String owner, String type, String contact, ContactPreferences preferences) {
+        String key = contactKey(owner, type, contact);
+        if (preferences.equals(ContactPreferences.DEFAULT)) contactPreferences.remove(key);
+        else contactPreferences.put(key, preferences);
+        save();
+    }
+
+    private static String contactKey(String owner, String type, String contact) {
+        return owner + "/" + type + "/" + contact;
+    }
 
     /**
      * 桌面图标布局：<b>appKey → 槽位</b>。只记「玩家在「桌面图标管理」里动过的」那些图标。
@@ -797,6 +817,9 @@ public final class HuhuTalkClientSettings {
             // 外貌描述：老配置没有这两个字段 → 保持空（= 未填写），识图行为与改造前一致。
             // 这里同样走一遍 clean：设置文件是玩家可以手改的，超长/带换行的文本不该流进提示词。
             playerAppearance = VisionAppearance.clean(data.playerAppearance);
+            contactPreferences.clear();
+            if (data.contactPreferences != null) contactPreferences.putAll(data.contactPreferences);
+
             maidAppearance.clear();
             if (data.maidAppearance != null) {
                 data.maidAppearance.forEach((k, v) -> {
@@ -922,6 +945,7 @@ public final class HuhuTalkClientSettings {
             data.visionCustomModelSites = visionCustomModelSites;
             data.playerAppearance = playerAppearance;
             data.maidAppearance = maidAppearance;
+            data.contactPreferences = contactPreferences;
             data.desktopSlots = desktopSlots;
             data.desktopHidden = desktopHidden;
             Path file = settingsFile();
@@ -985,6 +1009,7 @@ public final class HuhuTalkClientSettings {
         String playerAppearance;
         /** 「女仆的样貌」：stableId -> 描述（可空：缺失 = 全部未填写） */
         Map<String, String> maidAppearance;
+        Map<String, ContactPreferences> contactPreferences;
         /**
          * 桌面图标布局覆盖：appKey -> 槽位（可空：缺失 = 出厂布局，老配置天然兼容）。
          * <p>稀疏覆盖：只记玩家在「桌面图标管理」里动过的图标。

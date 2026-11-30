@@ -80,7 +80,11 @@ public class SettingsAppPage extends PhonePage {
      * 全部分组。<b>扩展点</b>：要加条目就在这里加一行。
      */
     private static final List<Section> SECTIONS = List.of(
+            new Section("gui.huhutalk.space.privacy.section", List.of(
+                    new Entry(SpacePrivacySettingsPage.TITLE_KEY, () -> "", SpacePrivacySettingsPage::open))),
             new Section("gui.huhutalk.settings.section.ai", List.of(
+                    new Entry(SocialSettingsPage.TITLE_KEY, () -> "",
+                            () -> PhoneOverlay.pushPage(new SocialSettingsPage())),
                     new Entry("gui.huhutalk.settings.vision_model",
                             SettingsAppPage::visionSummary,
                             () -> {

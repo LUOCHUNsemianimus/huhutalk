@@ -1,5 +1,7 @@
 package com.huhutalk.phone.pages;
 
+import com.huhutalk.common.space.SpaceSubject;
+
 import com.huhutalk.api.phone.ui.PhoneImages;
 import com.huhutalk.api.phone.ui.PhoneList;
 import com.huhutalk.api.phone.ui.PhonePage;
@@ -149,7 +151,7 @@ public class ContactListPage extends PhonePage {
         @Override
         protected void onItemClick(int index, Row row) {
             if (row.player() != null) {
-                PhoneOverlay.pushPage(new ChatPage(row.player().id(), row.player().name()));
+                PhoneOverlay.pushPage(new ContactInfoPage(SpaceSubject.player(row.player().id()), row.player().name()));
                 return;
             }
             if (row.group() == null && row.maid() == null) return;
@@ -162,7 +164,7 @@ public class ContactListPage extends PhonePage {
                 return;
             }
             if (MaidModPresence.isLoaded()) {
-                PhoneOverlay.pushPage(new MaidInfoPage(row.maid().stableId(), row.maid().name()));
+                PhoneOverlay.pushPage(new ContactInfoPage(SpaceSubject.maid(row.maid().stableId()), row.maid().name()));
             }
         }
     };

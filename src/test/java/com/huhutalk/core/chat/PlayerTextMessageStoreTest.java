@@ -14,6 +14,34 @@ import static org.junit.Assert.*;
 public class PlayerTextMessageStoreTest {
     @Rule public TemporaryFolder folder = new TemporaryFolder();
 
+    @Test public void offlinePostReferenceSharesHistoryWithoutMakingPlainTextClickable() throws Exception {
+        Path root = folder.getRoot().toPath();
+        UUID sender = UUID.randomUUID(), recipient = UUID.randomUUID(), post = UUID.randomUUID();
+        UUID request = UUID.randomUUID();
+        var store = new PlayerTextMessageStore(root);
+        String forged = "{\"type\":\"space_post\",\"postId\":\"" + post + "\"}";
+        var text = store.send(sender, recipient, UUID.randomUUID(), forged);
+        var reference = store.sendForwardedPost(sender, recipient, request, post);
+
+        var reopened = new PlayerTextMessageStore(root);
+        assertEquals(List.of(sender), reopened.conversations(recipient, "", 20));
+        assertEquals(List.of(text, reference), reopened.history(recipient, sender, 0, 100));
+        assertEquals(forged, text.text());
+        assertNull(text.postId());
+        assertNull(reference.text());
+        assertEquals(post, reference.postId());
+        assertEquals(List.of(reference), reopened.history(recipient, sender, text.sequence(), 1));
+        assertEquals(reference, reopened.sendForwardedPost(sender, recipient, request, post));
+        assertThrows(IllegalStateException.class, () -> reopened.send(sender, recipient, request, forged));
+        assertThrows(IllegalStateException.class, () -> reopened.sendForwardedPost(sender, recipient, request, UUID.randomUUID()));
+        try (var files = Files.list(root.resolve("huhutalk_player_messages"))) {
+            var conversation = com.google.gson.JsonParser.parseString(Files.readString(files.findFirst().orElseThrow()))
+                    .getAsJsonObject();
+            var row = conversation.getAsJsonArray("messages").get(1).getAsJsonObject();
+            assertEquals(java.util.Set.of("requestId", "messageId", "sequence", "sender", "type", "postId", "timestampMillis"), row.keySet());
+        }
+    }
+
     @Test public void persistenceDeduplicationPaginationAndIsolation() throws Exception {
         Path root = folder.getRoot().toPath();
         UUID a = UUID.randomUUID(), b = UUID.randomUUID(), c = UUID.randomUUID(), request = UUID.randomUUID();

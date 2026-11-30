@@ -3,6 +3,7 @@ package com.huhutalk.integration.maid.mixin.targets;
 import com.github.tartaricacid.touhoulittlemaid.entity.ai.brain.task.MaidFollowOwnerTask;
 import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
 import com.huhutalk.core.agent.AgentGoalService;
+import com.huhutalk.integration.maid.MaidPicnicMovement;
 import net.minecraft.server.level.ServerLevel;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
@@ -32,7 +33,7 @@ public abstract class MaidFollowOwnerTaskMixin {
     )
     private void huhutalk$yieldFollowForFirstIron(ServerLevel level, EntityMaid maid,
                                                   long gameTime, CallbackInfo ci) {
-        if (AgentGoalService.shouldYieldFollowOwner(maid)) {
+        if (MaidPicnicMovement.ownsMovement(maid) || AgentGoalService.shouldYieldFollowOwner(maid)) {
             ci.cancel();
         }
     }

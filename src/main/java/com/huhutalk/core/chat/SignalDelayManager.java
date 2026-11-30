@@ -10,6 +10,7 @@ import net.neoforged.neoforge.network.PacketDistributor;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
+import java.util.function.BooleanSupplier;
 
 /**
  * 信号延迟调度器（服务端）。
@@ -36,6 +37,10 @@ public final class SignalDelayManager {
     private static final List<DelayedSend> QUEUE = new ArrayList<>();
 
     private SignalDelayManager() {
+    }
+
+    public static boolean hasPendingReply(ServerPlayer player, String stableId) {
+        return QUEUE.stream().anyMatch(send -> send.player() == player && stableId.equals(send.packet().stableId()));
     }
 
     /**
@@ -72,6 +77,12 @@ public final class SignalDelayManager {
      */
     public static void sendDelayedReply(ServerPlayer player, String stableId, String text, String emote,
                                         PhoneMessageQuote quote) {
+        sendDelayedReply(player, stableId, text, emote, quote, () -> true);
+    }
+
+    static void sendDelayedReply(ServerPlayer player, String stableId, String text, String emote,
+                                 PhoneMessageQuote quote, BooleanSupplier allowed) {
+        if (!allowed.getAsBoolean()) return;
         int delayTicks = delayTicksFor(player);
         S2CMaidChatResponsePacket packet = new S2CMaidChatResponsePacket(stableId, text, emote, quote);
         if (delayTicks <= 0) {
@@ -80,7 +91,7 @@ public final class SignalDelayManager {
         }
         MinecraftServer server = player.server;
         long dispatchTick = server.getTickCount() + delayTicks;
-        QUEUE.add(new DelayedSend(dispatchTick, player, packet));
+        QUEUE.add(new DelayedSend(dispatchTick, player, packet, allowed));
     }
 
     /** 服务端每 tick 处理到点的延迟消息（注册于 ServerTickEvent.Post） */
@@ -92,18 +103,19 @@ public final class SignalDelayManager {
         Iterator<DelayedSend> it = QUEUE.iterator();
         while (it.hasNext()) {
             DelayedSend send = it.next();
-            if (send.dispatchTick > now) {
+            if (send.player.server != server || send.dispatchTick > now) {
                 continue;
             }
             it.remove();
             // 玩家已离线则不发送
-            if (send.player.isAlive()) {
+            if (send.player.isAlive() && send.allowed.getAsBoolean()) {
                 PacketDistributor.sendToPlayer(send.player, send.packet);
             }
         }
     }
 
     /** 一条待投递的延迟消息 */
-    private record DelayedSend(long dispatchTick, ServerPlayer player, S2CMaidChatResponsePacket packet) {
+    private record DelayedSend(long dispatchTick, ServerPlayer player, S2CMaidChatResponsePacket packet,
+                               BooleanSupplier allowed) {
     }
 }

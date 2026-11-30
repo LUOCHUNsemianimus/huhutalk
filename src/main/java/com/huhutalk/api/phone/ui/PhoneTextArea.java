@@ -171,6 +171,11 @@ public final class PhoneTextArea extends PhoneWidget implements PhoneTextEditabl
 
     @Override
     public void render(GuiGraphics g, int originX, int originY) {
+        render(g, originX, originY, ThemeManager.getActive().cardBg(), 0);
+    }
+
+    /** Draws the editor with a custom surface and space for content at its leading edge. */
+    public void render(GuiGraphics g, int originX, int originY, int background, int leadingWidth) {
         int w = width();
         int h = height();
         if (w <= 0 || h <= 0) {
@@ -180,8 +185,7 @@ public final class PhoneTextArea extends PhoneWidget implements PhoneTextEditabl
         int x = originX + x();
         int y = originY + y();
 
-        int bg = ThemeManager.getActive().cardBg();
-        PhoneShapes.fillRoundedRect(g, x, y, w, h, Math.min(6, h / 2), bg);
+        PhoneShapes.fillRoundedRect(g, x, y, w, h, Math.min(6, h / 2), background);
         if (focused) {
             PhoneShapes.fillRoundedRect(g, x, y, w, 1, 0, ThemeManager.getActive().accent());
             PhoneShapes.fillRoundedRect(g, x, y + h - 1, w, 1, 0, ThemeManager.getActive().accent());
@@ -192,11 +196,13 @@ public final class PhoneTextArea extends PhoneWidget implements PhoneTextEditabl
         float ts = PhoneText.scale(1.0f);
         int lineH = Math.max(1, PhoneText.height(font, ts));
         int pad = PhoneText.px(PAD_PX);
-        int innerW = w - pad * 2;
+        int innerW = w - pad * 2 - leadingWidth;
         int maxRows = Math.max(1, (h - pad * 2) / lineH);
         if (innerW <= 0) {
             return;
         }
+        x += leadingWidth;
+        w -= leadingWidth;
 
         boolean empty = value.isEmpty();
         int color = empty ? ThemeManager.getActive().textMuted() : ThemeManager.getActive().textPrimary();

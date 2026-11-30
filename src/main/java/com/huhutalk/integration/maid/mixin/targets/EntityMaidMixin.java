@@ -1,8 +1,12 @@
 package com.huhutalk.integration.maid.mixin.targets;
 
 import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
+import com.github.tartaricacid.touhoulittlemaid.entity.passive.SchedulePos;
 import com.huhutalk.common.MaidStableIdHelper;
 import com.huhutalk.common.StableIdProvider;
+import com.huhutalk.integration.maid.MaidPicnicMovement;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.syncher.EntityDataAccessor;
 import net.minecraft.network.syncher.EntityDataSerializers;
@@ -14,6 +18,7 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
  * 给 EntityMaid 注入稳定 ID 的 NBT 读写能力，并通过 SynchedEntityData 同步给客户端。
@@ -31,6 +36,18 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 @Mixin(EntityMaid.class)
 @Implements(@Interface(iface = StableIdProvider.class, prefix = "huhutalk$"))
 public abstract class EntityMaidMixin {
+
+    @WrapOperation(method = "aiStep", at = @At(value = "INVOKE",
+            target = "Lcom/github/tartaricacid/touhoulittlemaid/entity/passive/SchedulePos;tick(Lcom/github/tartaricacid/touhoulittlemaid/entity/passive/EntityMaid;)V"))
+    private void huhutalkTickHomeSchedule(SchedulePos schedule, EntityMaid maid, Operation<Void> original) {
+        if (!MaidPicnicMovement.ownsMovement(maid)) original.call(schedule, maid);
+    }
+
+    @Inject(method = "canPickup(Lnet/minecraft/world/entity/Entity;Z)Z", at = @At("HEAD"), cancellable = true)
+    private void huhutalkPausePicnicPickup(Entity item, boolean checkInWater, CallbackInfoReturnable<Boolean> callback) {
+        EntityMaid maid = (EntityMaid) (Object) this;
+        if (MaidPicnicMovement.ownsMovement(maid)) callback.setReturnValue(false);
+    }
 
     private static final EntityDataAccessor<String> STABLE_ID =
             SynchedEntityData.defineId(EntityMaid.class, EntityDataSerializers.STRING);

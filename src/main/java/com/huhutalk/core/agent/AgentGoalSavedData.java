@@ -23,7 +23,7 @@ import java.util.UUID;
  * 每个存档一份的目标契约与有限验收状态（主世界 SavedData）。
  *
  * <p>只持久化目标、冻结契约、开始库存、已接受交付证据和终态原因；不保存进行中的
- * 导航、熔炉、LLM 请求或动作队列。读取不会刷新创建刻，期限仍按绝对游戏刻判断。</p>
+ * 导航对象、熔炉、LLM 请求或动作队列。首铁返程只保存已走脚格和状态。读取不会刷新创建刻。</p>
  *
  * <p>键是女仆实体 UUID；所有者、stableId、维度、当前 goal ID 由服务层按现有规则
  * 复验。跨存档不会共享实例，错误所有者也读不到该目标。</p>
@@ -32,8 +32,10 @@ public final class AgentGoalSavedData extends SavedData {
 
     private static final String DATA_NAME = "huhutalk_agent_goals";
     private static final String ROOT_GOALS = "goals";
+    private static final String PERCEPTION_MODE = "perception_mode";
 
     private final Map<UUID, AgentGoal> goals = new LinkedHashMap<>();
+    private final Map<UUID, AgentIronReturnState> ironReturns = new LinkedHashMap<>();
 
     public AgentGoalSavedData() {
     }
@@ -67,15 +69,30 @@ public final class AgentGoalSavedData extends SavedData {
     /** 目标被取消或实体彻底丢失时移除持久记录。 */
     void remove(UUID maidId) {
         if (maidId != null && goals.remove(maidId) != null) {
+            ironReturns.remove(maidId);
             setDirty();
         }
+    }
+
+    AgentIronReturnState ironReturn(UUID maidId) { return ironReturns.get(maidId); }
+
+    void putIronReturn(UUID maidId, AgentIronReturnState value) {
+        ironReturns.put(maidId, value);
+        setDirty();
+    }
+
+    void removeIronReturn(UUID maidId) {
+        if (ironReturns.remove(maidId) != null) setDirty();
     }
 
     @Override
     public CompoundTag save(CompoundTag tag, HolderLookup.Provider registries) {
         ListTag list = new ListTag();
         for (AgentGoal goal : goals.values()) {
-            list.add(saveGoal(goal));
+            CompoundTag entry = saveGoal(goal);
+            var iron = ironReturns.get(goal.maidUuid());
+            if (iron != null && iron.matches(goal)) entry.put("iron_return", iron.save());
+            list.add(entry);
         }
         tag.put(ROOT_GOALS, list);
         return tag;
@@ -85,9 +102,14 @@ public final class AgentGoalSavedData extends SavedData {
         AgentGoalSavedData data = new AgentGoalSavedData();
         ListTag list = tag.getList(ROOT_GOALS, Tag.TAG_COMPOUND);
         for (int index = 0; index < list.size(); index++) {
-            AgentGoal goal = loadGoal(list.getCompound(index));
+            CompoundTag entry = list.getCompound(index);
+            AgentGoal goal = loadGoal(entry);
             if (goal != null) {
                 data.goals.put(goal.maidUuid(), goal);
+                var iron = AgentIronReturnState.load(entry.getCompound("iron_return"));
+                if (goal.status() == AgentGoal.Status.COMPLETED && iron != null && iron.matches(goal)) {
+                    data.ironReturns.put(goal.maidUuid(), iron);
+                }
             }
         }
         return data;
@@ -102,6 +124,7 @@ public final class AgentGoalSavedData extends SavedData {
         tag.putString("dimension", goal.dimension() == null
                 ? "" : goal.dimension().location().toString());
         tag.putString("request", goal.requestText() == null ? "" : goal.requestText());
+        tag.putString(PERCEPTION_MODE, goal.perceptionMode().id());
         tag.putLong("created", goal.createdGameTime());
         tag.putString("status", goal.status().jsonName());
         tag.putString("status_reason", goal.statusReason());
@@ -199,7 +222,8 @@ public final class AgentGoalSavedData extends SavedData {
                 tag.getString("request"), tag.getLong("created"), contract, baseline,
                 deliveries, completion, status, tag.getString("status_reason"),
                 tag.getLong("ended"), AgentFirstIngotBudget.load(tag),
-                AgentProspectStair.load(tag, id), loadOrigin(tag), loadCaveRoute(tag));
+                AgentProspectStair.load(tag, id), loadOrigin(tag), loadCaveRoute(tag),
+                AgentGoal.PerceptionMode.fromSavedId(tag.getString(PERCEPTION_MODE)));
     }
 
     private static void saveCaveRoute(CompoundTag goal, AgentCaveRoute state) {

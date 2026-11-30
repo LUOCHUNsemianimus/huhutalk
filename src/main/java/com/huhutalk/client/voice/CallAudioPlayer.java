@@ -184,6 +184,11 @@ public final class CallAudioPlayer {
         listener.onFailure();
     }
 
+    private volatile boolean playbackMuted;
+
+    boolean isPlaybackMuted() { return playbackMuted; }
+    void setPlaybackMuted(boolean muted) { playbackMuted = muted; }
+
     private void startPlayback(byte[] audio) {
         String key = turn + ":" + part + ":" + ref.contentHash();
         session.toggle(key, ignored -> openBytes(audio));
@@ -193,7 +198,7 @@ public final class CallAudioPlayer {
         CompletableFuture<VoicePlaybackSession.AudioHandle> output = new CompletableFuture<>();
         float gain = ClipVoiceBackend.currentGain();
         try {
-            ClipVoiceBackend.openAsync(audio, gain, output);
+            ClipVoiceBackend.openAsync(audio, gain, output, this::isPlaybackMuted);
         } catch (RuntimeException exception) {
             output.completeExceptionally(exception);
         }

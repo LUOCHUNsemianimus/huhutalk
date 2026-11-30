@@ -305,7 +305,33 @@ public final class AgentProspectGuard {
     private record HazardProbe(boolean surroundingsKnown, Hazards hazards) {
     }
 
+    /** Unrestricted production can work in existing chunks, subject to the live protection checks. */
+    static boolean productionSiteClear(ServerLevel level, EntityMaid maid, BlockPos target, BlockPos ownTable) {
+        return productionSiteClear(level, maid, target, ownTable, null);
+    }
+
+    static boolean egressSiteClear(ServerLevel level, EntityMaid maid, BlockPos target, BlockPos ownFurnace) {
+        return productionSiteClear(level, maid, target, null, ownFurnace);
+    }
+
+    private static boolean productionSiteClear(ServerLevel level, EntityMaid maid, BlockPos target,
+                                               BlockPos ownTable, BlockPos ownFurnace) {
+        if (LEDGER.playerModifiedNear(level, new net.minecraft.world.level.ChunkPos(target).toLong(), 0)) {
+            return false;
+        }
+        HazardProbe probe = probeHazards(level, maid, target, ownTable, ownFurnace);
+        Hazards hazards = probe.hazards();
+        return probe.surroundingsKnown() && !hazards.supportsMaid() && !hazards.ceilingOverMaid()
+                && !hazards.liquidNearby() && !hazards.fallingBlockAbove() && !hazards.deepDropBelow()
+                && !hazards.entityNearby() && !hazards.facilityNearby();
+    }
+
     private static HazardProbe probeHazards(ServerLevel level, EntityMaid maid, BlockPos target) {
+        return probeHazards(level, maid, target, null, null);
+    }
+
+    private static HazardProbe probeHazards(ServerLevel level, EntityMaid maid, BlockPos target,
+                                            BlockPos ownTable, BlockPos ownFurnace) {
         boolean known = true;
         boolean liquid = false;
         boolean falling = false;
@@ -396,7 +422,8 @@ public final class AgentProspectGuard {
                         known = false;
                         continue;
                     }
-                    if (isFacility(state)) {
+                    if (isFacility(state) && !(pos.equals(ownTable) && state.is(Blocks.CRAFTING_TABLE))
+                            && !(pos.equals(ownFurnace) && state.is(Blocks.FURNACE))) {
                         facility = true;
                     }
                 }

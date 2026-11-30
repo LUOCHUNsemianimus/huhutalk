@@ -1,5 +1,6 @@
 package com.huhutalk.client.voice;
 
+import com.huhutalk.common.voice.VoiceDeviceSlots;
 import org.junit.Test;
 import javax.sound.sampled.LineUnavailableException;
 import javax.sound.sampled.TargetDataLine;
@@ -19,6 +20,7 @@ public class PlayerCallPcmDeviceTest {
         CountDownLatch nextRead = new CountDownLatch(1);
         CountDownLatch finishNext = new CountDownLatch(1);
         AtomicInteger opens = new AtomicInteger();
+        VoiceDeviceSlots slots = new VoiceDeviceSlots(VoiceDeviceSlots.MAX_DEVICES);
         PlayerCallPcmDevice device = new PlayerCallPcmDevice(new PlayerCallPcmDevice.Provider() {
             public TargetDataLine input() {
                 boolean first = opens.getAndIncrement() == 0;
@@ -42,7 +44,7 @@ public class PlayerCallPcmDeviceTest {
                 });
             }
             public javax.sound.sampled.SourceDataLine output() throws LineUnavailableException { throw new LineUnavailableException(); }
-        });
+        }, slots::tryAcquireLease);
         try {
             assertTrue(device.start());
             assertTrue(filled.await(5, TimeUnit.SECONDS));
@@ -58,9 +60,15 @@ public class PlayerCallPcmDeviceTest {
             assertNull(device.failure(PlayerCallPcmDevice.Direction.INPUT));
             device.stop();
             assertNull(device.pollCapturedFrame());
+
+            // Close returns the slot independently of the first read, which is still blocked.
+            long closeDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (slots.inUse() != 0 && System.nanoTime() < closeDeadline) Thread.sleep(1);
+            assertEquals("First session still holds device slots after stop", 0, slots.inUse());
+
             assertTrue(device.start());
             release.countDown();
-            assertTrue(nextRead.await(5, TimeUnit.SECONDS));
+            assertTrue("Second capture did not reach read", nextRead.await(5, TimeUnit.SECONDS));
             assertNull(device.pollCapturedFrame());
             assertNull(device.failure(PlayerCallPcmDevice.Direction.INPUT));
         } finally {

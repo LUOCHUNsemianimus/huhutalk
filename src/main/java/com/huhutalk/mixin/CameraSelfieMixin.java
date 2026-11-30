@@ -89,14 +89,20 @@ public abstract class CameraSelfieMixin {
      * 注入在 setup 返回前（TAIL），早于 GameRenderer/LevelRenderer 对本帧相机的使用。
      */
     @Inject(method = "setup", at = @At("TAIL"))
-    private void huhutalk$applyMaidVideoCamera(BlockGetter level, Entity entity, boolean detached,
-                                               boolean thirdPersonReverse, float partialTick,
-                                               CallbackInfo ci) {
-        if (!SelfieCameraTarget.isRendering() || SelfieCameraTarget.isRearCameraPass()) {
+    private void huhutalk$applyMaidCamera(BlockGetter level, Entity entity, boolean detached,
+                                         boolean thirdPersonReverse, float partialTick, CallbackInfo ci) {
+        if (!SelfieCameraTarget.isRendering() || SelfieCameraTarget.isRearCameraPass() || !MaidModPresence.isLoaded()) {
+            return;
+        }
+        var groupPose = VideoCallView.groupSnapshotPose();
+        if (groupPose != null) {
+            var position = groupPose.position();
+            this.setPosition(position.x, position.y, position.z);
+            this.setRotation(groupPose.yaw(), groupPose.pitch(), groupPose.roll());
             return;
         }
         Entity subject = SelfieCameraTarget.selfiePassSubject();
-        if (!MaidModPresence.isLoaded() || !VideoCallView.isMaidCamera(subject)) {
+        if (!VideoCallView.isMaidCamera(subject)) {
             return;
         }
         MaidVideoCamera.Pose pose = MaidVideoCamera.cameraPose(subject);

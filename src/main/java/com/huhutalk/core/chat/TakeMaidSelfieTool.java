@@ -38,11 +38,12 @@ public class TakeMaidSelfieTool implements ITool<TakeMaidSelfieTool.Result> {
     ).apply(instance, Result::new));
 
     private static final String TOOL_DESC = """
-            Take a real selfie of yourself and send it as a separate image message to your master's
+            Take a real selfie or a photo together and send it as a separate image message to your master's
             HuhuTalk phone chat.
             Use it when the master asks you to take/send a selfie or a photo of yourself, or when it
-            naturally fits the conversation. This is not the master's camera and you do not need the
-            master to hold a phone; the picture shows your real in-world model and the world behind you.
+            naturally fits the conversation. When the master asks to take a picture together, asks
+            for a group selfie, or says “一起拍照” or “合影”, use framing=group. This frames you and
+            the player in this chat in the actual world and requires both of you to be nearby.
             Optional framing: portrait (default, normal selfie), scenic (automatically pick the best
             direction behind you and show the environment), scenic_left, scenic_center or scenic_right
             (explicit portrait position in the picture). When the master asks to see what is behind you
@@ -69,7 +70,8 @@ public class TakeMaidSelfieTool implements ITool<TakeMaidSelfieTool.Result> {
         StringParameter framing = StringParameter.create().setDescription(
                 "Optional framing. portrait keeps the normal selfie. scenic picks the background "
                         + "direction behind you automatically; scenic_left/scenic_center/scenic_right also "
-                        + "fix where you appear in the picture.");
+                        + "fix where you appear in the picture. group puts both you and the current "
+                        + "chat player in the photo when the master asks to take a picture together.");
         framing.addEnumValues(Arrays.stream(MaidSelfieFraming.values())
                 .map(MaidSelfieFraming::id).toArray(String[]::new));
         root.addProperties(FRAMING, framing, false);

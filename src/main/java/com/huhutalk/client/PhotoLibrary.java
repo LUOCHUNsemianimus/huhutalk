@@ -176,6 +176,11 @@ public final class PhotoLibrary {
         return key;
     }
 
+    /** Release a page-owned transient image and its texture. */
+    public static void releaseCaptured(String key) {
+        if (CAPTURED.remove(key) != null) release(key);
+    }
+
     // ==================== 读取 / 纹理 ====================
 
     /** 读某张图的 PNG 字节（key 可为图库文件名 / 聊天图片文件名 / captured id）；失败返回 null */

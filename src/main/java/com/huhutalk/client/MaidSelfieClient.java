@@ -14,6 +14,7 @@ import com.huhutalk.phone.pages.ChatPage;
 import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.world.entity.Entity;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -76,7 +77,7 @@ public final class MaidSelfieClient {
         }
         Entity entity = mc.level.getEntity(entityId);
         if (!isExpected(entity, stableId, entityUuid)) {
-            notifyFailure(stableId, "gui.huhutalk.chat.selfie.entity_missing");
+            notifySubjectMissing(stableId, framing);
             return;
         }
         // 只登记一项请求：旧请求必须先兑现（明确失败），绝不静默丢弃后假装新请求成功。
@@ -88,7 +89,7 @@ public final class MaidSelfieClient {
                     : "gui.huhutalk.chat.selfie.camera_busy");
         }
         pending = new Request(stableId, entityId, entityUuid,
-                mc.level, System.currentTimeMillis() + REQUEST_TTL_MS, framing, roll);
+                mc.level, mc.player, System.currentTimeMillis() + REQUEST_TTL_MS, framing, roll);
         LOGGER.info("[HuhuTalk/Selfie] 收到女仆自拍请求 stableId={} entityId={} framing={} roll={}",
                 stableId, entityId, framing.id(), roll);
     }
@@ -105,7 +106,9 @@ public final class MaidSelfieClient {
             notifyFailure(request.stableId, "gui.huhutalk.chat.selfie.timeout");
             return;
         }
-        if (mc.level == null || mc.player == null || mc.level != request.level) {
+        boolean group = request.framing == MaidSelfieFraming.GROUP;
+        if (mc.level == null || mc.player == null || mc.level != request.level
+                || (group && mc.player != request.player)) {
             // 换世界/断线：请求绑定的是旧世界，绝不在新世界拍别的实体
             pending = null;
             notifyFailure(request.stableId, "gui.huhutalk.chat.selfie.world_changed");
@@ -119,7 +122,13 @@ public final class MaidSelfieClient {
         Entity entity = request.level.getEntity(request.entityId);
         if (!isExpected(entity, request.stableId, request.entityUuid)) {
             pending = null;
-            notifyFailure(request.stableId, "gui.huhutalk.chat.selfie.entity_missing");
+            notifySubjectMissing(request.stableId, request.framing);
+            return;
+        }
+        double maxDistance = MaidSelfieFraming.GROUP_MAX_DISTANCE;
+        if (group && mc.player.distanceToSqr(entity) > maxDistance * maxDistance) {
+            pending = null;
+            notifyFailure(request.stableId, "gui.huhutalk.chat.selfie.group_too_far", true);
             return;
         }
         // 相机忙（前摄取景/后摄取景/确认页）或玩家已有抓图请求时，女仆请求明确失败，
@@ -141,13 +150,16 @@ public final class MaidSelfieClient {
 
     private static void onCaptured(Request request, byte[] png) {
         if (png == null || png.length == 0) {
-            notifyFailure(request.stableId, "gui.huhutalk.chat.selfie.failed");
+            boolean group = request.framing == MaidSelfieFraming.GROUP;
+            notifyFailure(request.stableId, group ? "gui.huhutalk.chat.selfie.group_failed"
+                    : "gui.huhutalk.chat.selfie.failed", group);
             return;
         }
         String key = PhotoLibrary.persistChatImage(png);
         if (key == null) {
             // 写盘失败：不落历史、不显示假图/旧图，只给可翻译状态
-            notifyFailure(request.stableId, "gui.huhutalk.chat.selfie.failed");
+            notifyFailure(request.stableId, "gui.huhutalk.chat.selfie.failed",
+                    request.framing == MaidSelfieFraming.GROUP);
             return;
         }
         // 独立女仆图片消息：沿用玩家发图的 image 字段与 ChatPage 恢复/绘制路径。
@@ -157,7 +169,8 @@ public final class MaidSelfieClient {
                 && chatPage.matchesMaid(request.stableId)) {
             // 只追加图片气泡；不清输入、不清等待/断句状态，也不结束本轮聊天。
             chatPage.onReceiveSelfieImage(key);
-            if (!PhoneOverlay.isVisible()) {
+            if (!PhoneOverlay.isVisible()
+                    && !NotificationManager.preferences(NotificationManager.ContactType.MAID, request.stableId).muted()) {
                 HuhuTalkSounds.playMsgReceiveOuter();
             }
         } else {
@@ -182,10 +195,25 @@ public final class MaidSelfieClient {
     }
 
     private static void notifyFailure(String stableId, String translationKey) {
+        notifyFailure(stableId, translationKey, false);
+    }
+
+    private static void notifySubjectMissing(String stableId, MaidSelfieFraming framing) {
+        boolean group = framing == MaidSelfieFraming.GROUP;
+        notifyFailure(stableId, group ? "gui.huhutalk.chat.selfie.group_subject_missing"
+                : "gui.huhutalk.chat.selfie.entity_missing", group);
+    }
+
+    private static void notifyFailure(String stableId, String translationKey, boolean saveInChat) {
         String text = PhoneText.tr(translationKey);
+        if (saveInChat) {
+            ChatHistoryStorage.appendMessage(stableId, text, false, true);
+        }
         IPhonePage current = PhoneOverlay.getCurrentPage();
         if (current instanceof ChatPage chatPage && chatPage.matchesMaid(stableId)) {
             chatPage.onSelfieNotice(text);
+        } else if (saveInChat) {
+            NotificationManager.addUnread(stableId);
         }
         // 手机屏内短提示：即使当前不在聊天页或页面刚被盖住也能看到结果
         PhoneOverlay.showBubble(text);
@@ -204,17 +232,19 @@ public final class MaidSelfieClient {
         private final int entityId;
         private final UUID entityUuid;
         private final ClientLevel level;
+        private final LocalPlayer player;
         private final long expiresAt;
         private final MaidSelfieFraming framing;
         private final int roll;
 
         private Request(String stableId, int entityId, UUID entityUuid,
-                        ClientLevel level, long expiresAt,
+                        ClientLevel level, LocalPlayer player, long expiresAt,
                         MaidSelfieFraming framing, int roll) {
             this.stableId = stableId;
             this.entityId = entityId;
             this.entityUuid = entityUuid;
             this.level = level;
+            this.player = player;
             this.expiresAt = expiresAt;
             this.framing = framing;
             this.roll = roll;

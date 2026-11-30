@@ -23,6 +23,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
 /**
@@ -58,15 +59,20 @@ final class ClipVoiceBackend {
 
     static void openAsync(byte[] mp3, float gain,
                           CompletableFuture<VoicePlaybackSession.AudioHandle> output) {
+        openAsync(mp3, gain, output, () -> false);
+    }
+
+    static void openAsync(byte[] mp3, float gain,
+                          CompletableFuture<VoicePlaybackSession.AudioHandle> output, BooleanSupplier muted) {
         try {
-            DECODER.execute(() -> decode(mp3, gain, output));
+            DECODER.execute(() -> decode(mp3, gain, output, muted));
         } catch (RejectedExecutionException exception) {
             output.completeExceptionally(exception);
         }
     }
 
     private static void decode(byte[] mp3, float gain,
-                               CompletableFuture<VoicePlaybackSession.AudioHandle> output) {
+                               CompletableFuture<VoicePlaybackSession.AudioHandle> output, BooleanSupplier muted) {
         if (output.isDone()) {
             // 尚未开始就已取消：不打开流、不占解码时间。
             return;
@@ -80,7 +86,7 @@ final class ClipVoiceBackend {
         try {
             DecodedClip decoded = decodeToClip(mp3, gain, output);
             clip = decoded.clip();
-            ClipHandle handle = new ClipHandle(clip, decoded.envelope(), gain);
+            ClipHandle handle = new ClipHandle(clip, decoded.envelope(), gain, ClipVoiceBackend::currentGain, DEVICE_SLOTS::release, muted);
             transferred = true;
             if (!output.complete(handle)) {
                 handle.close();
@@ -290,17 +296,20 @@ final class ClipVoiceBackend {
         private volatile Sample readSample = sample;
         private final Supplier<Float> gainSupplier;
         private final Runnable release;
-
-        private ClipHandle(Clip clip, PcmEnvelope envelope, float gain) {
-            this(clip, envelope, gain, ClipVoiceBackend::currentGain, DEVICE_SLOTS::release);
-        }
+        private final BooleanSupplier muted;
 
         ClipHandle(Clip clip, PcmEnvelope envelope, float gain, Supplier<Float> gainSupplier, Runnable release) {
+            this(clip, envelope, gain, gainSupplier, release, () -> false);
+        }
+
+        private ClipHandle(Clip clip, PcmEnvelope envelope, float gain, Supplier<Float> gainSupplier,
+                           Runnable release, BooleanSupplier muted) {
             this.clip = clip;
             this.envelope = envelope;
             this.requestedGain = clampGain(gain);
             this.gainSupplier = gainSupplier;
             this.release = release;
+            this.muted = muted;
             Thread worker = new Thread(this::run, "huhutalk-voice-device-" + THREAD_SEQUENCE.incrementAndGet());
             worker.setDaemon(true);
             worker.start();
@@ -371,6 +380,7 @@ final class ClipVoiceBackend {
             boolean playing = false;
             long appliedRevision = -1L;
             float gain = requestedGain;
+            boolean wasMuted = false;
             try {
                 while (true) {
                     boolean nextPlaying;
@@ -381,9 +391,13 @@ final class ClipVoiceBackend {
                         nextRevision = revision;
                         gain = requestedGain;
                     }
+                    boolean mutedNow = muted.getAsBoolean();
+                    if (nextPlaying && (nextRevision != appliedRevision || mutedNow != wasMuted)) {
+                        applyGain(clip, mutedNow ? 0.0F : gain);
+                    }
+                    wasMuted = mutedNow;
                     if (nextRevision != appliedRevision) {
                         if (nextPlaying) {
-                            applyGain(clip, gain);
                             synchronized (commands) {
                                 if (closed || revision != nextRevision) continue;
                                 // Commit the start before releasing the lock; device calls never hold it.
@@ -398,7 +412,7 @@ final class ClipVoiceBackend {
                     long position = Math.max(0L, clip.getMicrosecondPosition() / 1000L);
                     long duration = Math.max(0L, clip.getMicrosecondLength() / 1000L);
                     float level = VoicePlaybackSession.SILENCE_DBFS;
-                    if (playing && gain > 0.0001F) {
+                    if (playing && !mutedNow && gain > 0.0001F) {
                         float dbfs = envelope.dbfsAtMillis(position);
                         if (dbfs > VoicePlaybackSession.SILENCE_DBFS) {
                             float corrected = dbfs + (float) (20.0d * Math.log10(gain));

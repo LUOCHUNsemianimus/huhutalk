@@ -74,27 +74,34 @@ public final class PlayerTextMessageClient {
     static void receiveForPlayer(S2CPlayerTextPacket packet, UUID playerId) {
         if (packet.peer().equals(playerId)) return;
         Pending request = pending.get(packet.requestId());
-        if (packet.kind() != S2CPlayerTextPacket.Kind.DELIVERY && (request == null || request.kind() != packet.kind() || !request.peer().equals(packet.peer()))) return;
+        boolean solicited = packet.kind() == S2CPlayerTextPacket.Kind.HISTORY || packet.kind() == S2CPlayerTextPacket.Kind.SEND;
+        if (solicited && (request == null || request.kind() != packet.kind() || !request.peer().equals(packet.peer()))) return;
         long sequence = packet.kind() == S2CPlayerTextPacket.Kind.HISTORY ? request.cursor() : 0;
         if (packet.kind() == S2CPlayerTextPacket.Kind.HISTORY && packet.messages().size() > request.limit()) return;
         for (var message : packet.messages()) {
             if (!message.sender().equals(playerId) && !message.sender().equals(packet.peer())) return;
-            if (packet.kind() == S2CPlayerTextPacket.Kind.SEND && !message.sender().equals(playerId)) return;
+            if ((packet.kind() == S2CPlayerTextPacket.Kind.SEND || packet.kind() == S2CPlayerTextPacket.Kind.FORWARDED)
+                    && !message.sender().equals(playerId)) return;
             if (packet.kind() == S2CPlayerTextPacket.Kind.DELIVERY && !message.sender().equals(packet.peer())) return;
             if (message.sequence() <= sequence) return;
             sequence = message.sequence();
         }
-        if (packet.kind() != S2CPlayerTextPacket.Kind.DELIVERY) pending.remove(packet.requestId());
+        if (solicited) pending.remove(packet.requestId());
         var conversation = messages.computeIfAbsent(packet.peer(), ignored -> new LinkedHashMap<>());
         List<PlayerTextMessage> added = new ArrayList<>();
         for (var message : packet.messages()) if (conversation.putIfAbsent(message.messageId(), message) == null) added.add(message);
-        if (packet.kind() != S2CPlayerTextPacket.Kind.DELIVERY || packet.status() != S2CPlayerTextPacket.Status.OK || !added.isEmpty())
+        if (solicited || !added.isEmpty())
             events.add(new Event(packet.kind(), packet.status(), packet.requestId(), packet.peer(), List.copyOf(added),
                     packet.kind() == S2CPlayerTextPacket.Kind.HISTORY && packet.status() == S2CPlayerTextPacket.Status.OK ? sequence : 0,
                     packet.kind() == S2CPlayerTextPacket.Kind.HISTORY && packet.status() == S2CPlayerTextPacket.Status.OK && packet.messages().size() == request.limit()));
     }
     public static List<PlayerTextMessage> messages(UUID peer) {
         var conversation = messages.get(peer); return conversation == null ? List.of() : conversation.values().stream().sorted(Comparator.comparingLong(PlayerTextMessage::sequence)).toList();
+    }
+
+    public static String displayText(PlayerTextMessage message) {
+        return message.postId() == null ? message.text()
+                : com.huhutalk.api.phone.ui.PhoneText.tr("gui.huhutalk.space.forwarded_post");
     }
     public static List<Event> drainEvents() { var result = List.copyOf(events); events.clear(); return result; }
 }

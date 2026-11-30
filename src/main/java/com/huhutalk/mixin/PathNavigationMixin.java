@@ -21,6 +21,7 @@ import org.objectweb.asm.Opcodes;
 @Mixin(PathNavigation.class)
 public abstract class PathNavigationMixin implements NativePathObservationAccess {
     @Shadow @Final protected Level level;
+    @Shadow protected boolean hasDelayedRecomputation;
     @Shadow public abstract Path getPath();
     @Unique private final NativePathObservation<Path> huhutalk$observation = new NativePathObservation<>();
 
@@ -81,5 +82,10 @@ public abstract class PathNavigationMixin implements NativePathObservationAccess
     @Override
     public long huhutalk$pathWriteCount() {
         return huhutalk$observation.writes();
+    }
+
+    @Override
+    public void huhutalk$clearDelayedRecomputation() {
+        hasDelayedRecomputation = false;
     }
 }

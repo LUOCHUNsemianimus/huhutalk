@@ -39,6 +39,7 @@ public final class ModCommands {
                         .then(comeCommand())
                         .then(stayCommand())
                         .then(claimGoalItemsCommand())
+                        .then(SocialCommands.create())
         );
     }
 

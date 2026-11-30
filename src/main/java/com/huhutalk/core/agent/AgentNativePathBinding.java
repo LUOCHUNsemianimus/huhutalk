@@ -24,6 +24,29 @@ record AgentNativePathBinding(EntityMaid maid, ServerLevel level, PathNavigation
                 ? new AgentNativePathBinding(maid, level, navigation, requested, after) : null;
     }
 
+    boolean owns() {
+        var current = before(navigation);
+        return maid.level() == level && maid.getNavigation() == navigation && current != null
+                && canClearInstallation(path, current.path(), writes, current.writes(), true);
+    }
+
+    void release() {
+        if (maid.level() != level || maid.getNavigation() != navigation
+                || !(navigation instanceof NativePathObservationAccess access)) return;
+        var current = navigation.getPath();
+        var change = access.huhutalk$currentPathObservation();
+        // Native recomputation may replace our path without another caller installing a path.
+        boolean sameDestination = path.getTarget().equals(navigation.getTargetPos());
+        boolean nativeReplacement = sameDestination && change != null && change.oldPath() == path
+                && change.newPath() == current && change.writesBefore() == writes
+                && access.huhutalk$pathWriteCount() == writes
+                        + (change.source() == NativePathObservation.Source.RECOMPUTE ? 0 : 1);
+        if (owns() || nativeReplacement) {
+            if (current != null) navigation.stop();
+            if (sameDestination) access.huhutalk$clearDelayedRecomputation();
+        }
+    }
+
     enum Installation { OWNED, FAILED, EXTERNAL }
 
     static Installation classifyInstallation(Object beforePath, long beforeWrites, Object candidate,

@@ -26,6 +26,9 @@ import java.util.regex.Pattern;
  * 生产中已核验交付列表始终为空；这里只定义对账边界，不创建任何转移入口。</p>
  */
 public final class AgentGoalProgress {
+    static boolean provesProducedIngot(int provenFurnaceOutput, int initialBackpackIngots, int currentBackpackIngots) {
+        return provenFurnaceOutput == 1 && currentBackpackIngots > initialBackpackIngots;
+    }
 
     /** 单目标最多冻结的要求数量，避免异常长文本放大状态和输出。 */
     public static final int MAX_REQUIREMENTS = 8;
