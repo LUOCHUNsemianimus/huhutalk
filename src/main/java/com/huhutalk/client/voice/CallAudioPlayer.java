@@ -2,6 +2,8 @@ package com.huhutalk.client.voice;
 
 import com.huhutalk.client.voice.MaidLipSyncManager;
 import com.huhutalk.common.voice.VoiceChunkAssembler;
+import com.huhutalk.common.voice.VoiceCueTimeline;
+import com.huhutalk.network.S2CVoiceCallCuesPacket;
 import com.huhutalk.common.voice.VoiceExpression;
 import com.huhutalk.common.voice.VoiceMessageRef;
 import com.huhutalk.common.voice.VoicePlaybackSession;
@@ -45,6 +47,8 @@ public final class CallAudioPlayer {
     private boolean activePiece;
     private boolean wasPlaying;
     private boolean playing;
+    private S2CVoiceCallCuesPacket.Data cues;
+    private VoiceCueTimeline timeline;
 
     public CallAudioPlayer(Listener listener) {
         this.listener = listener;
@@ -123,7 +127,7 @@ public final class CallAudioPlayer {
             wasPlaying = true;
             playing = true;
             MaidLipSyncManager.publish(this, maidId, session.levelDbfs(),
-                    session.positionMillis());
+                    session.positionMillis(), session.envelope());
             return;
         }
         playing = false;
@@ -163,6 +167,17 @@ public final class CallAudioPlayer {
         return activePiece && playing ? expression : null;
     }
 
+    public void setCues(S2CVoiceCallCuesPacket.Data data) {
+        if (cues == null) cues = data;
+    }
+    public long positionMillis() { return playing ? session.positionMillis() : -1L; }
+    public boolean hasCues() { return cues != null; }
+    public VoiceCueTimeline timeline() {
+        if (timeline == null && cues != null && session.envelope() != null)
+            timeline = new VoiceCueTimeline(cues.cues(), cues.textLength(), session.envelope());
+        return timeline;
+    }
+
     /** 中断/挂断/新 turn：立即释放音频并撤销口型，不发送 PLAYED。 */
     public void reset() {
         MaidLipSyncManager.clear(this);
@@ -177,6 +192,8 @@ public final class CallAudioPlayer {
         activePiece = false;
         wasPlaying = false;
         playing = false;
+        cues = null;
+        timeline = null;
     }
 
     private void failPiece() {

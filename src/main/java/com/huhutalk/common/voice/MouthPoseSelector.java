@@ -113,7 +113,7 @@ public final class MouthPoseSelector {
 
     /** 某个口型的全部可识别别名（小写、不可变）。 */
     public static List<String> aliases(MouthPose pose) {
-        return pose == null ? List.of() : ALIASES.get(pose);
+        return pose == null ? List.of() : ALIASES.get(normalizePose(pose));
     }
 
     /**
@@ -124,6 +124,7 @@ public final class MouthPoseSelector {
         if (bones == null || bones.isEmpty() || desired == null) {
             return null;
         }
+        desired = normalizePose(desired);
         Map<MouthPose, List<Entry<T>>> grouped = new EnumMap<>(MouthPose.class);
         for (Map.Entry<String, T> bone : bones.entrySet()) {
             if (bone.getValue() == null) {
@@ -165,6 +166,7 @@ public final class MouthPoseSelector {
         if (mapping == null || bones == null || bones.isEmpty() || desired == null) {
             return null;
         }
+        desired = normalizePose(desired);
         Map<String, Entry<T>> byName = new HashMap<>();
         List<Entry<T>> controlled = new ArrayList<>();
         for (Map.Entry<String, T> bone : bones.entrySet()) {
@@ -193,6 +195,10 @@ public final class MouthPoseSelector {
             fallback = true;
         }
         return new Selection<>(desired, desired, target, List.copyOf(controlled), fallback);
+    }
+
+    private static MouthPose normalizePose(MouthPose pose) {
+        return pose == MouthPose.OPEN_SMILE1_INVERTED ? MouthPose.OPEN_SMILE1 : pose;
     }
 
     private static MouthPose nearestPose(Set<MouthPose> available, MouthPose desired) {

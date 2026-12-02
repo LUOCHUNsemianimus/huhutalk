@@ -21,7 +21,8 @@ public final class LipSyncController {
         REST_CHILL,
         SOFT_SMILE2,
         OPEN_SMILE1,
-        WIDE_SURPRISE
+        WIDE_SURPRISE,
+        OPEN_SMILE1_INVERTED
     }
 
     public static final float SILENCE_DBFS = PcmEnvelope.SILENCE_DBFS;

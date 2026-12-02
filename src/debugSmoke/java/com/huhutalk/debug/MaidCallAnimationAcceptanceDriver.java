@@ -66,10 +66,16 @@ import net.minecraft.world.level.storage.LevelResource;
 import net.minecraft.world.phys.Vec3;
 import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.SubscribeEvent;
+import net.neoforged.bus.api.EventPriority;
 import net.neoforged.fml.common.EventBusSubscriber;
 import net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent;
 import net.neoforged.neoforge.client.event.ClientTickEvent;
+import net.neoforged.neoforge.client.event.RenderArmEvent;
 import net.neoforged.neoforge.client.event.RenderFrameEvent;
+import net.neoforged.neoforge.client.event.RenderHandEvent;
+import net.neoforged.neoforge.client.event.RenderLevelStageEvent;
+import net.neoforged.neoforge.client.event.RenderPlayerEvent;
+import net.neoforged.neoforge.client.event.ViewportEvent;
 import net.neoforged.neoforge.event.tick.ServerTickEvent;
 import net.neoforged.neoforge.event.server.ServerStoppingEvent;
 import net.neoforged.neoforge.network.PacketDistributor;
@@ -229,6 +235,8 @@ public final class MaidCallAnimationAcceptanceDriver {
     private static int ticks;
     private static MinecraftServer server;
     private static EntityMaid serverMaid;
+    private static HandheldVideoAcceptance handheldVideo;
+    private static Integer framingAvatarCaptureResult;
     private static EntityMaid clientMaid;
     private static int phoneSyncTicks;
     private static boolean phoneSyncFallbackRequested;
@@ -482,9 +490,28 @@ public final class MaidCallAnimationAcceptanceDriver {
 
     @SubscribeEvent
     public static void onRenderFrame(RenderFrameEvent.Post event) {
-        if (!enabled() || finished || !shotPending) {
+        if (!enabled() || finished) {
             return;
         }
+        if (dialogueRecording && (!dialogueLive || localTtsFixture.dialogueReady()))
+            captureDialogueFrame(Minecraft.getInstance());
+        if (phase == 24 && handheldVideo != null) {
+            Minecraft mc = Minecraft.getInstance();
+            try {
+                int previousStep = handheldVideo.step();
+                if (handheldVideo.afterFrame(mc, server, serverMaid, outputDirectory())) {
+                    handheldVideo.restore(server, serverMaid, mc.player.getUUID());
+                    startVideoIdleSampling();
+                } else if (handheldVideo.step() != previousStep) {
+                    ticks = 0;
+                }
+            } catch (Exception exception) {
+                error("handheldVideo", exception);
+                recordHandheldStop(mc, "error");
+                finish(mc);
+            }
+        }
+        if (!shotPending) return;
         shotPending = false;
         Minecraft mc = Minecraft.getInstance();
         Path out = outputDirectory().resolve(shotName + ".png");
@@ -519,11 +546,36 @@ public final class MaidCallAnimationAcceptanceDriver {
         shotDone = true;
     }
 
+    @SubscribeEvent(priority = EventPriority.LOWEST)
+    public static void onHandheldFov(ViewportEvent.ComputeFov event) {
+        if (phase == 24 && handheldVideo != null) handheldVideo.fov(event);
+    }
+
+    @SubscribeEvent
+    public static void onHandheldWorldRendered(RenderLevelStageEvent event) {
+        if (phase == 24 && handheldVideo != null) handheldVideo.rendered(event);
+    }
+
+    @SubscribeEvent
+    public static void onHandheldPlayerRendered(RenderPlayerEvent.Post event) {
+        if (phase == 24 && handheldVideo != null) handheldVideo.playerRendered(event);
+    }
+
+    @SubscribeEvent(priority = EventPriority.LOWEST, receiveCanceled = true)
+    public static void onHandheldHandRendered(RenderHandEvent event) {
+        if (phase == 24 && handheldVideo != null) handheldVideo.handRendered(event);
+    }
+
+    @SubscribeEvent(priority = EventPriority.LOWEST)
+    public static void onHandheldArmRendered(RenderArmEvent event) {
+        if (phase == 24 && handheldVideo != null) handheldVideo.armRendered(event);
+    }
+
     // ------------------------------------------------------------------
     // 主状态机
     // ------------------------------------------------------------------
 
-    private static void tickClient(Minecraft mc) {
+    private static void tickClient(Minecraft mc) throws Exception {
         switch (phase) {
             case 0 -> initialize(mc);
             case 1 -> waitReady(mc);
@@ -545,6 +597,14 @@ public final class MaidCallAnimationAcceptanceDriver {
             case 20 -> tickTtsRounds(mc);
             case 21 -> waitOffHandSyncAndRunThinking(mc);
             case 22 -> sampleVideoIdleLoop(mc);
+            case 23 -> tickDialogueRecording(mc);
+            case 24 -> {
+                if (++ticks > PHASE_TIMEOUT_TICKS) {
+                    errorNote("handheldVideo", "camera or input evidence did not settle");
+                    recordHandheldStop(mc, "timeout");
+                    finish(mc);
+                }
+            }
             default -> {
                 errorNote("phase", "unknown phase " + phase);
                 finish(mc);
@@ -949,8 +1009,14 @@ public final class MaidCallAnimationAcceptanceDriver {
             return;
         }
         stabilizeCamera(mc, clientMaid);
+        if (framingAvatarCaptureResult == null) {
+            framingAvatarCaptureResult = com.huhutalk.client.MaidAvatarManager.hasAvatar(stableId)
+                    ? 1 : com.huhutalk.client.MaidAvatarManager.captureIfLoaded(stableId);
+        }
         videoFramingProbe = captureVideoFraming(mc, page, feedsReady);
-        videoFramingProbe.put("contactPortrait", com.huhutalk.client.MaidAvatarManager.hasAvatar(stableId));
+        videoFramingProbe.put("contactPortraitCaptureResult", framingAvatarCaptureResult);
+        videoFramingProbe.put("contactPortrait",
+                com.huhutalk.client.MaidAvatarManager.getOrLoadTexture(stableId) != null);
         SCENE.put("videoFramingProbe", videoFramingProbe);
         SCENE.put("videoFramingCameraState", cameraState(mc, clientMaid));
         recordTransition("videoPageFraming");
@@ -959,7 +1025,7 @@ public final class MaidCallAnimationAcceptanceDriver {
         ticks = 0;
     }
 
-    private static void afterVideoPageFramingShot(Minecraft mc) {
+    private static void afterVideoPageFramingShot(Minecraft mc) throws Exception {
         if (!shotDone) {
             return;
         }
@@ -968,6 +1034,27 @@ public final class MaidCallAnimationAcceptanceDriver {
             return;
         }
         recordTransition("videoFramingCaptured");
+        if ("1".equals(System.getenv("HUHUTALK_HANDHELD_VIDEO_CHECK"))) {
+            handheldVideo = new HandheldVideoAcceptance();
+            handheldVideo.prepare(mc, server, serverMaid);
+            handheldVideo.recordProgress(mc, outputDirectory(), "setup-requested");
+            phase = 24;
+            ticks = 0;
+            return;
+        }
+        startVideoIdleSampling();
+    }
+
+    private static void recordHandheldStop(Minecraft mc, String branch) {
+        try {
+            handheldVideo.recordProgress(mc, outputDirectory(), branch);
+            if (mc.player != null) handheldVideo.restore(server, serverMaid, mc.player.getUUID());
+        } catch (Exception exception) {
+            error("handheldVideoStop", exception);
+        }
+    }
+
+    private static void startVideoIdleSampling() {
         // 视频页仍保持当前通话；先连续采样两个以上 hold 循环，确认没有聊天打字的周期推拉，
         // 再在同一可见视频页内验证 TTS 语义、口型和退场复位。
         VIDEO_IDLE_SAMPLES.clear();
@@ -1019,8 +1106,260 @@ public final class MaidCallAnimationAcceptanceDriver {
         writeVideoIdleLoopEvidence();
         recordTransition(Boolean.TRUE.equals(videoIdleLoopProbe.get("idleLoopStable"))
                 ? "videoIdleLoopStable" : "videoIdleLoopNotStable");
+        String dialogueSamplePath = System.getenv("HUHUTALK_DIALOGUE_SAMPLE_MP3");
+        if (holdDialogue() || (dialogueSamplePath != null && !dialogueSamplePath.isBlank())
+                || ("1".equals(System.getenv("HUHUTALK_DIALOGUE_NATURAL_WAVE"))
+                    && System.getenv("HUHUTALK_DIALOGUE_QWEN_KEY_FILE") != null
+                    && !System.getenv("HUHUTALK_DIALOGUE_QWEN_KEY_FILE").isBlank())) {
+            try {
+                String keyFile = System.getenv("HUHUTALK_DIALOGUE_QWEN_KEY_FILE");
+                dialogueLive = holdDialogue() ? "live".equals(System.getenv("HUHUTALK_DIALOGUE_HOLD_SAMPLE"))
+                        : !replayDialogue() && keyFile != null && !keyFile.isBlank();
+                if (dialogueLive) {
+                    localTtsFixture.beginLiveDialogue(outputDirectory().resolve("dialogue-qwen.mp3"));
+                } else {
+                    dialogueAudio = Files.readAllBytes(Path.of(dialogueSamplePath));
+                    if (dialogueAudio.length == 0) throw new IllegalStateException("empty dialogue MP3");
+                    localTtsFixture.beginDialogue(dialogueAudio);
+                }
+                phase = 23;
+            } catch (Exception exception) {
+                dialogueFailure = exception.toString();
+                writeDialogueRecording();
+                phase = 20;
+            }
+        } else {
+            phase = 20;
+        }
+        ticks = 0;
+    }
+
+    private static final String DIALOGUE_CLEAN =
+            "如果主人想的话，我现在去你那边也不是不行，需要我过去嘛。";
+    private static final String HOLD_CLEAN = "嗯——，我听得清，你继续说。";
+    private static boolean holdDialogue() {
+        String mode = System.getenv("HUHUTALK_DIALOGUE_HOLD_SAMPLE");
+        return "live".equals(mode) || "replay".equals(mode);
+    }
+    private static final List<Map<String, Object>> DIALOGUE_FRAMES = new ArrayList<>();
+    private static boolean replayDialogue() {
+        return "1".equals(System.getenv("HUHUTALK_DIALOGUE_REPLAY_WAVE"));
+    }
+    private static boolean naturalDialogue() {
+        return !holdDialogue() && dialogueLive && ("1".equals(System.getenv("HUHUTALK_DIALOGUE_NATURAL_WAVE"))
+                || "1".equals(System.getenv("HUHUTALK_DIALOGUE_MIXED")));
+    }
+    private static String naturalTranscript() {
+        return "1".equals(System.getenv("HUHUTALK_DIALOGUE_MIXED"))
+                ? "能听得见吗？先清一下嗓子，再用好奇的语气问我听清了吗，同时向我挥挥手。"
+                : "能听得见我的话吗？听得见的话挥挥手。";
+    }
+    private static volatile boolean naturalReady;
+    private static volatile String naturalError;
+    private static String previousSite, previousModel;
+    private static final List<Map<String, String>> NATURAL_EVENTS = new java.util.concurrent.CopyOnWriteArrayList<>();
+    private static volatile String naturalSite, naturalModel;
+    private static boolean naturalSetupRequested;
+
+    private static void prepareNaturalTurn(String callId, int turn) {
+        server.execute(() -> {
+            var manager = serverMaid.getAiChatManager();
+            previousSite = manager.llmSite;
+            previousModel = manager.llmModel;
+            manager.llmSite = "deepseek";
+            manager.llmModel = "deepseek-v4-flash";
+            var site = manager.getLLMSite();
+            if (site == null || !site.enabled() || !"deepseek-v4-flash".equals(manager.getLLMModel())) {
+                manager.llmSite = previousSite;
+                manager.llmModel = previousModel;
+                naturalError = "configured deepseek site or model unavailable";
+                return;
+            }
+            naturalSite = site.id();
+            naturalModel = manager.getLLMModel();
+            com.huhutalk.core.chat.VoiceCallChatCallback.observeTurn(
+                    new com.huhutalk.core.voice.VoiceCallService.CallToken(UUID.fromString(callId), turn + 1),
+                    NATURAL_EVENTS::add);
+            naturalReady = true;
+        });
+    }
+
+    private static void restoreNaturalTurn() {
+        if (!naturalSetupRequested || server == null) return;
+        server.execute(() -> {
+            com.huhutalk.core.chat.VoiceCallChatCallback.observeTurn(null, null);
+            if (previousSite != null && serverMaid != null) {
+                serverMaid.getAiChatManager().llmSite = previousSite;
+                serverMaid.getAiChatManager().llmModel = previousModel;
+            }
+        });
+    }
+
+    private static boolean dialogueRecording;
+    private static boolean dialogueLive;
+    private static boolean dialogueReadyObserved;
+    private static byte[] dialogueAudio;
+    private static long dialogueFirstNanos = -1L;
+    private static long dialogueLastNanos = -1L;
+    private static long dialogueAudioStartMs = -1L;
+    private static long dialogueQuietNanos = -1L;
+    private static int dialogueTurn = -1;
+    private static boolean dialogueSent;
+    private static boolean dialoguePlayed;
+    private static boolean dialogueCompleted;
+    private static boolean dialogueUnmuteRequested;
+    private static String dialogueFailure;
+
+    private static void tickDialogueRecording(Minecraft mc) {
+        ticks++;
+        suppressTtsDeviceNoise();
+        VoiceCallSmokeBackend.CallInfo info = serverCallInfo(mc);
+        if (!PhoneOverlay.isVisible() || !(PhoneOverlay.getCurrentPage() instanceof VideoCallPage)
+                || !VoiceCallClient.isActive()) {
+            endDialogue("video call page became unavailable");
+            return;
+        }
+        if (!dialogueRecording) {
+            if (VoiceCallClient.muted() || (info != null && info.muted())) {
+                if (!dialogueUnmuteRequested) { VoiceCallClient.mute(false); dialogueUnmuteRequested = true; }
+            } else if (info != null && info.phase() == VoiceCallState.Phase.LISTENING && uiSettled()) {
+                dialogueRecording = true;
+                ticks = 0;
+            }
+            if (ticks > 900) endDialogue("could not restore listening and unmuted state");
+            return;
+        }
+        if (VoiceCallClient.muted() || (info != null && info.muted())) {
+            endDialogue("video call became muted during recording");
+            return;
+        }
+        if (dialogueLive && localTtsFixture.dialogueFailure() != null) {
+            endDialogue(localTtsFixture.dialogueFailure());
+            return;
+        }
+        if (dialogueLive && localTtsFixture.dialogueReady() && !dialogueReadyObserved) {
+            dialogueReadyObserved = true;
+            ticks = 0;
+        }
+        if (naturalError != null) { endDialogue(naturalError); return; }
+        if (naturalDialogue() && !naturalSetupRequested && ticks >= 20 && info != null
+                && info.phase() == VoiceCallState.Phase.LISTENING && !info.muted()) {
+            naturalSetupRequested = true;
+            prepareNaturalTurn(info.callId(), info.turn());
+        }
+        if (!dialogueSent && (!naturalDialogue() || naturalReady) && ticks >= 20 && info != null
+                && info.phase() == VoiceCallState.Phase.LISTENING && !info.muted()) {
+            dialogueTurn = info.turn();
+            PacketDistributor.sendToServer(new C2SVoiceCallPacket(
+                    VoiceCallProtocol.Request.transcript(clientNonce(), info.callId(), stableId,
+                            dialogueTurn, naturalDialogue() ? naturalTranscript()
+                                    : "MAIDCALL-DIALOGUE:" + UUID.randomUUID()).toJson()));
+            dialogueSent = true;
+        }
+        long position = VoiceCallClient.playbackPositionMillis();
+        if (position > 0) dialoguePlayed = true;
+        if (dialogueSent && info != null && info.completedTurn() >= dialogueTurn + 1) dialogueCompleted = true;
+        if (dialoguePlayed && dialogueCompleted && position < 0 && !audioActivePiece()
+                && MaidCallExpression.activeGestureWire() == null
+                && VoiceCallClient.currentExpression() == null) {
+            if (dialogueQuietNanos < 0) dialogueQuietNanos = System.nanoTime();
+            if (System.nanoTime() - dialogueQuietNanos >= 1_000_000_000L) {
+                endDialogue(null);
+            }
+        } else dialogueQuietNanos = -1L;
+        if (ticks > (dialogueLive && dialogueSent && !dialogueReadyObserved ? 2400 : 900))
+            endDialogue("recording timed out");
+    }
+
+    private static void endDialogue(String failure) {
+        dialogueFailure = failure;
+        dialogueRecording = false;
+        if (dialogueLive) dialogueAudio = localTtsFixture.dialogueAudio();
+        localTtsFixture.endDialogue();
+        restoreNaturalTurn();
+        writeDialogueRecording();
         phase = 20;
         ticks = 0;
+    }
+
+    private static void captureDialogueFrame(Minecraft mc) {
+        long now = System.nanoTime();
+        if (dialogueLastNanos >= 0 && now - dialogueLastNanos < 45_000_000L) return;
+        try (NativeImage image = Screenshot.takeScreenshot(mc.getMainRenderTarget())) {
+            if (image == null) throw new IllegalStateException("screenshot unavailable");
+            if (dialogueFirstNanos < 0) dialogueFirstNanos = now;
+            long timeMs = (now - dialogueFirstNanos) / 1_000_000L;
+            long positionMs = VoiceCallClient.playbackPositionMillis();
+            if (positionMs > 0 && dialogueAudioStartMs < 0) dialogueAudioStartMs = timeMs - positionMs;
+            int width = image.getWidth(), height = image.getHeight();
+            double scale = Math.min(1.0, 960.0 / Math.max(width, height));
+            int w = Math.max(1, (int) (width * scale)), h = Math.max(1, (int) (height * scale));
+            java.awt.image.BufferedImage frame = new java.awt.image.BufferedImage(w, h,
+                    java.awt.image.BufferedImage.TYPE_INT_RGB);
+            for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+                int pixel = image.getPixelRGBA(x * width / w, y * height / h);
+                frame.setRGB(x, y, ((pixel & 255) << 16) | (pixel & 0xff00) | ((pixel >>> 16) & 255));
+            }
+            String file = String.format(java.util.Locale.ROOT, "dialogue-frames/%06d.jpg", DIALOGUE_FRAMES.size());
+            Path path = outputDirectory().resolve(file);
+            Files.createDirectories(path.getParent());
+            if (!javax.imageio.ImageIO.write(frame, "jpg", path.toFile()))
+                throw new IllegalStateException("JPEG writer unavailable");
+            Map<String, Object> observed = new LinkedHashMap<>();
+            observed.put("expression", VoiceCallClient.currentExpression() == null ? null
+                    : VoiceCallClient.currentExpression().wireName());
+            observed.put("cue", VoiceCallClient.currentPlaybackCueId());
+            observed.put("gesture", MaidCallExpression.activeGestureWire());
+            observed.put("mouth", mouthPoseName());
+            Map<String, Object> entry = new LinkedHashMap<>();
+            entry.put("file", file); entry.put("timeMs", timeMs); entry.put("positionMs", positionMs);
+            entry.put("observed", observed);
+            DIALOGUE_FRAMES.add(entry);
+            dialogueLastNanos = now;
+        } catch (Exception exception) {
+            endDialogue("frame capture failed: " + exception);
+        }
+    }
+
+    private static void writeDialogueRecording() {
+        Map<String, Object> result = new LinkedHashMap<>();
+        List<String> requests = localTtsFixture == null ? List.of() : localTtsFixture.dialogueRequests();
+        int downloads = localTtsFixture == null ? 0 : localTtsFixture.dialogueDownloads();
+        result.put("frames", DIALOGUE_FRAMES);
+        result.put("audioStartMs", dialogueAudioStartMs);
+        result.put("audioFile", dialogueLive ? outputDirectory().resolve("dialogue-qwen.mp3").toString()
+                : System.getenv("HUHUTALK_DIALOGUE_SAMPLE_MP3"));
+        result.put("audioSha256", dialogueAudio == null ? null : VoiceUploadProtocol.sha256Hex(dialogueAudio));
+        String mouthTrial = System.getenv("HUHUTALK_MOUTH_TRIAL");
+        result.put("mouthTrial", "A".equals(mouthTrial) || "B".equals(mouthTrial) ? mouthTrial : "H");
+        if (holdDialogue()) result.put("holdSample", System.getenv("HUHUTALK_DIALOGUE_HOLD_SAMPLE"));
+        if (dialogueLive) {
+            result.put("model", com.huhutalk.common.voice.VoiceIds.PLUS_MODEL);
+            result.put("voice", com.huhutalk.core.voice.DialogueQwenBridge.VOICE);
+            result.put("qwenRequests", localTtsFixture == null ? 0 : localTtsFixture.qwenRequests());
+        }
+        if (holdDialogue() && !dialogueLive) result.put("qwenRequests", localTtsFixture == null ? 0 : localTtsFixture.qwenRequests());
+        if (replayDialogue()) result.put("replayWave", true);
+        result.put("ttsRequests", requests);
+        result.put("ttsInstructions", localTtsFixture == null ? List.of() : localTtsFixture.dialogueInstructions());
+        if (naturalDialogue()) {
+            result.put("natural", true);
+            result.put("site", naturalSite);
+            result.put("llmModel", naturalModel);
+            result.put("transcript", naturalTranscript());
+            result.put("callTurnEvents", NATURAL_EVENTS);
+        }
+        result.put("cleanSingleRequest", requests.size() == 1 && (naturalDialogue() || (holdDialogue() ? HOLD_CLEAN : replayDialogue() ? "Hear you loud and clear, Master! Look, I'm waving right here!" : "1".equals(System.getenv("HUHUTALK_DIALOGUE_SOUND_TAGS"))
+                ? "[clears throat]如果主人想的话，[cough]我现在去你那边也不是不行，[curious]需要我过去嘛。" : DIALOGUE_CLEAN).equals(requests.get(0))));
+        result.put("audioDownloads", downloads);
+        result.put("singleAudio", downloads == 1);
+        result.put("playbackObserved", dialoguePlayed);
+        result.put("playedAcknowledged", dialogueCompleted);
+        result.put("transcriptSent", dialogueSent);
+        result.put("failure", dialogueFailure);
+        result.put("targetFps", 15);
+        try { writeJson(outputDirectory().resolve("dialogue-recording.json"), result); }
+        catch (Exception exception) { error("dialogueRecording", exception); }
     }
 
     private static long firstSampleAtMs() {
@@ -4417,6 +4756,13 @@ public final class MaidCallAnimationAcceptanceDriver {
             return;
         }
         finished = true;
+        if (dialogueRecording) {
+            dialogueFailure = "fixture stopped before recording completed";
+            dialogueRecording = false;
+            if (localTtsFixture != null) localTtsFixture.endDialogue();
+            restoreNaturalTurn();
+            writeDialogueRecording();
+        }
         try {
             cleanup();
             writeAcceptance();
@@ -4470,6 +4816,57 @@ public final class MaidCallAnimationAcceptanceDriver {
         }
     }
 
+    private static Map<String, Object> dialogueRecordingCheck(Path output) {
+        List<String> evidence = new ArrayList<>();
+        boolean ok = false;
+        try {
+            Path result = output.resolve("dialogue-recording.json");
+            var json = com.google.gson.JsonParser.parseString(Files.readString(result)).getAsJsonObject();
+            evidence.add("dialogue-recording.json");
+            var frames = json.getAsJsonArray("frames");
+            java.util.Set<String> files = new java.util.HashSet<>();
+            long previous = -1, first = -1, last = -1;
+            int stage = 0, thinkingRuns = 0, nodRuns = 0, smileRuns = 0;
+            String lastExpression = "", lastGesture = "";
+            boolean continuous = frames.size() > 1;
+            for (var element : frames) {
+                var frame = element.getAsJsonObject();
+                String file = frame.get("file").getAsString();
+                long time = frame.get("timeMs").getAsLong();
+                if (!files.add(file) || !nonEmpty(output.resolve(file)) || time <= previous
+                        || (previous >= 0 && time - previous > 200)) continuous = false;
+                if (first < 0) first = time;
+                previous = last = time;
+                var observed = frame.getAsJsonObject("observed");
+                String expression = !observed.has("expression") || observed.get("expression").isJsonNull() ? "" : observed.get("expression").getAsString();
+                String gesture = !observed.has("gesture") || observed.get("gesture").isJsonNull() ? "" : observed.get("gesture").getAsString();
+                if ("thinking".equals(expression) && !expression.equals(lastExpression)) thinkingRuns++;
+                if ("nod".equals(gesture) && !gesture.equals(lastGesture)) nodRuns++;
+                if ("smile2".equals(expression) && !expression.equals(lastExpression)) smileRuns++;
+                lastExpression = expression; lastGesture = gesture;
+                if (stage == 0 && "thinking".equals(expression)) { stage++; evidence.add(file); }
+                else if (stage == 1 && "nod".equals(gesture)) { stage++; evidence.add(file); }
+                else if (stage == 2 && "smile2".equals(expression)) { stage++; evidence.add(file); }
+            }
+            boolean rate = last > first && (frames.size() - 1) * 1000.0 / (last - first) >= 15.0;
+            ok = (!json.has("failure") || json.get("failure").isJsonNull()) && json.get("cleanSingleRequest").getAsBoolean()
+                    && json.get("singleAudio").getAsBoolean() && json.get("transcriptSent").getAsBoolean()
+                    && json.get("playbackObserved").getAsBoolean() && json.get("playedAcknowledged").getAsBoolean()
+                    && json.get("audioStartMs").getAsLong() > first && json.get("audioStartMs").getAsLong() < last
+                    && (json.has("natural") && json.get("natural").getAsBoolean()
+                        ? json.has("callTurnEvents") && json.getAsJsonArray("callTurnEvents").size() > 0
+                            && json.get("qwenRequests").getAsInt() == 1
+                        : holdDialogue() ? json.get("qwenRequests").getAsInt() == (dialogueLive ? 1 : 0)
+                            && smileRuns >= 1 && thinkingRuns == 0 && nodRuns == 0
+                        : replayDialogue() ? json.has("replayWave") && json.get("replayWave").getAsBoolean() && smileRuns >= 1
+                        : stage == 3 && thinkingRuns == 1 && nodRuns == 1 && smileRuns == 1)
+                    && continuous && rate;
+        } catch (Exception exception) {
+            errorNote("dialogueRecordingCheck", exception.toString());
+        }
+        return check(ok ? "passed" : "failed", evidence);
+    }
+
     private static void writeAcceptance() throws Exception {
         Path output = outputDirectory();
         Files.createDirectories(output);
@@ -4501,6 +4898,11 @@ public final class MaidCallAnimationAcceptanceDriver {
         checks.put("conflict-recovery", conflictRecoveryCheck());
         checks.put("real-video-framing", realVideoFramingCheck());
         checks.put("video-idle-loop-stability", videoIdleLoopCheck());
+        if (handheldVideo != null) checks.put(HandheldVideoAcceptance.CHECK, handheldVideo.result(output));
+        if (holdDialogue() || (System.getenv("HUHUTALK_DIALOGUE_SAMPLE_MP3") != null
+                && !System.getenv("HUHUTALK_DIALOGUE_SAMPLE_MP3").isBlank())) {
+            checks.put("dialogue-recording", dialogueRecordingCheck(output));
+        }
         for (String id : BLOCKED) {
             Map<String, Object> check = new LinkedHashMap<>();
             check.put("status", "blocked");
@@ -4977,6 +5379,8 @@ public final class MaidCallAnimationAcceptanceDriver {
         scenario.put("showsPlayerVideo", videoFramingProbe == null
                 ? null : videoFramingProbe.get("showsPlayerVideo"));
         scenario.put("contactPortrait", videoFramingProbe != null && Boolean.TRUE.equals(videoFramingProbe.get("contactPortrait")));
+        scenario.put("contactPortraitCaptureResult", videoFramingProbe == null
+                ? null : videoFramingProbe.get("contactPortraitCaptureResult"));
         scenario.put("mainPicture", videoFramingProbe == null
                 ? null : videoFramingProbe.get("mainPicture"));
         scenario.put("playerSmallWindow", videoFramingProbe == null

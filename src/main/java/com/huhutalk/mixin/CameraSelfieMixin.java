@@ -1,13 +1,16 @@
 package com.huhutalk.mixin;
 
 import com.huhutalk.client.render.MaidVideoCamera;
+import com.huhutalk.client.render.PlayerVideoCamera;
 import com.huhutalk.client.render.SelfieCameraTarget;
 import com.huhutalk.client.render.VideoCallView;
 import com.huhutalk.integration.maid.MaidModPresence;
 import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import net.minecraft.client.Camera;
+import net.minecraft.client.player.AbstractClientPlayer;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.BlockGetter;
+import net.minecraft.world.phys.Vec3;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
@@ -43,6 +46,11 @@ public abstract class CameraSelfieMixin {
 
     @Shadow
     protected abstract void setPosition(double x, double y, double z);
+
+    @Shadow public abstract Vec3 getPosition();
+    @Shadow public abstract float getYRot();
+    @Shadow public abstract float getXRot();
+    @Shadow public abstract float getRoll();
 
     /** {@code setup} 的实体实参：只在女仆 pass 内换成女仆，玩家 pass 仍用本地玩家 */
     @ModifyVariable(method = "setup", at = @At("HEAD"), argsOnly = true, ordinal = 0)
@@ -82,16 +90,27 @@ public abstract class CameraSelfieMixin {
         return SelfieCameraTarget.isRendering() ? !SelfieCameraTarget.isRearCameraPass() : thirdPersonReverse;
     }
 
-    /**
-     * 女仆视频支路：在原版 setup 完成第三人称 detached 取景后，把相机改到本帧探针
-     * 读到的右手世界原点并看向脸。只认 {@link VideoCallView#isMaidCamera(Entity)}，
-     * 玩家自拍、女仆普通拍照和主相机都不会匹配；探针无效时保持 setup 的安全镜头。
-     * 注入在 setup 返回前（TAIL），早于 GameRenderer/LevelRenderer 对本帧相机的使用。
-     */
+    /** Apply the video lens before the renderers read the camera from this pass. */
     @Inject(method = "setup", at = @At("TAIL"))
-    private void huhutalk$applyMaidCamera(BlockGetter level, Entity entity, boolean detached,
-                                         boolean thirdPersonReverse, float partialTick, CallbackInfo ci) {
-        if (!SelfieCameraTarget.isRendering() || SelfieCameraTarget.isRearCameraPass() || !MaidModPresence.isLoaded()) {
+    private void huhutalk$applyVideoCamera(BlockGetter level, Entity entity, boolean detached,
+                                          boolean thirdPersonReverse, float partialTick, CallbackInfo ci) {
+        if (!SelfieCameraTarget.isRendering()) return;
+        if (SelfieCameraTarget.isPlayerVideoFrontPass() && entity instanceof AbstractClientPlayer player) {
+            var pose = PlayerVideoCamera.pose(level, player, partialTick);
+            if (pose != null) {
+                var position = pose.position();
+                setPosition(position.x, position.y, position.z);
+                setRotation(pose.yaw(), pose.pitch(), 0.0F);
+            }
+            return;
+        }
+        if (!MaidModPresence.isLoaded()) return;
+        Entity subject = SelfieCameraTarget.selfiePassSubject();
+        if (SelfieCameraTarget.isRearCameraPass()) {
+            if (VideoCallView.isMaidRearCamera(subject)) {
+                var look = MaidVideoCamera.rearLook(level, subject, getPosition(), getYRot(), getXRot());
+                setRotation(look.yaw(), look.pitch(), getRoll());
+            }
             return;
         }
         var groupPose = VideoCallView.groupSnapshotPose();
@@ -101,7 +120,6 @@ public abstract class CameraSelfieMixin {
             this.setRotation(groupPose.yaw(), groupPose.pitch(), groupPose.roll());
             return;
         }
-        Entity subject = SelfieCameraTarget.selfiePassSubject();
         if (!VideoCallView.isMaidCamera(subject)) {
             return;
         }

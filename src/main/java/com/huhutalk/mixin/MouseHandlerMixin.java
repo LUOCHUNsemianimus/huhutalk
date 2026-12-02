@@ -3,6 +3,7 @@ package com.huhutalk.mixin;
 import com.huhutalk.event.ClientModEvents;
 import com.huhutalk.phone.PhoneOverlay;
 import net.minecraft.client.MouseHandler;
+import org.lwjgl.glfw.GLFW;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
@@ -48,7 +49,7 @@ public abstract class MouseHandlerMixin {
     /**
      * 鼠标按键：只有玩家绑定的手机侧键额外转发给手机；<b>前摄取景</b>时再额外把
      * 本机<b>普通右键</b>（button=1）当快门并取消原版行为。<b>其余情况一律不 cancel</b>，
-     * 因此左右键的攻击/放置、滚轮切快捷栏全部保持原版。
+     * 因此左右键的攻击/放置保持原版。
      * <p>
      * 刻意的分工：{@code PhoneOverlay.onMouseDelta} 负责"光标动"，这里负责"点下去"，
      * 两者都只在 {@link PhoneOverlay#isScreenControl()} 成立时才真正生效（内部各自把关）。
@@ -65,9 +66,18 @@ public abstract class MouseHandlerMixin {
         if (ClientModEvents.isPhoneClickButton(button)) {
             PhoneOverlay.onPhoneSideButton(true, action);
         } else if (ClientModEvents.isPhoneBackButton(button)) {
-            PhoneOverlay.onPhoneSideButton(false, action);
+            if (button != GLFW.GLFW_MOUSE_BUTTON_4 || !PhoneOverlay.deferVideoFovBackButton(window, action)) {
+                PhoneOverlay.onPhoneSideButton(false, action);
+            }
         }
         if (selfieHandled) {
+            ci.cancel();
+        }
+    }
+
+    @Inject(method = "onScroll", at = @At("HEAD"), cancellable = true)
+    private void huhutalk$scrollVideoFov(long window, double horizontal, double vertical, CallbackInfo ci) {
+        if (PhoneOverlay.handleVideoFovScroll(window, vertical)) {
             ci.cancel();
         }
     }

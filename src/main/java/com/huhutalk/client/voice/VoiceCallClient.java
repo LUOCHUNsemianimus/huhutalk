@@ -2,6 +2,7 @@ package com.huhutalk.client.voice;
 
 import com.huhutalk.HuhuTalk;
 import com.huhutalk.client.render.MaidCallExpression;
+import com.huhutalk.network.S2CVoiceCallCuesPacket;
 import com.huhutalk.common.voice.VoiceCallCanceledDials;
 import com.huhutalk.common.voice.VideoCameraAngles;
 import com.huhutalk.network.C2SVideoCameraModePacket;
@@ -225,6 +226,8 @@ public final class VoiceCallClient {
 
         SPEECH.cancel();
         AUDIO.reset();
+        stagedCues = null;
+        cueRef = null;
         AUDIO.setPlaybackMuted(false);
         // 新通话不复用上一次通话已消费的动作 cue 身份。
         MaidCallExpression.resetGestureState();
@@ -300,6 +303,13 @@ public final class VoiceCallClient {
         if (!isPlayingState()) {
             return null;
         }
+        if (AUDIO.hasCues()) {
+            var timeline = AUDIO.timeline();
+            long position = AUDIO.positionMillis();
+            if (timeline != null && position >= 0) for (var cue : timeline.cues())
+                if (!cue.action().isGesture() && position >= cue.startMillis() && position < cue.endMillis()) return cue.action();
+            return null;
+        }
         return AUDIO.currentExpression();
     }
 
@@ -315,6 +325,19 @@ public final class VoiceCallClient {
             return null;
         }
         return STATE.callId() + "#" + STATE.turn() + "#" + STATE.part();
+    }
+
+    public record GesturePlayback(VoiceExpression.Visual action, String id, long elapsedMillis) {}
+    public static synchronized long playbackPositionMillis() { return isPlayingState() ? AUDIO.positionMillis() : -1L; }
+    public static synchronized boolean hasPlaybackCues() { return isPlayingState() && AUDIO.hasCues(); }
+    public static synchronized GesturePlayback currentGesturePlayback() {
+        if (!hasPlaybackCues()) return null;
+        var timeline = AUDIO.timeline();
+        long position = AUDIO.positionMillis();
+        var cue = timeline != null && position >= 0 ? timeline.gestureAt(position) : null;
+        if (cue != null)
+            return new GesturePlayback(cue.action(), currentPlaybackCueId() + "#" + cue.index(), position - cue.startMillis());
+        return null;
     }
 
     private static boolean isPlayingState() {
@@ -427,6 +450,8 @@ public final class VoiceCallClient {
                 STATE.maidId(), STATE.turn()));
         SPEECH.cancel();
         AUDIO.reset();
+        stagedCues = null;
+        cueRef = null;
         // 主动打断立即停止正在播放/待播的手势，不等待下一次渲染帧。
         MaidCallExpression.resetGestureState();
         waitingForState = true;
@@ -468,6 +493,9 @@ public final class VoiceCallClient {
                 // 暂停立即取消整段采集/识别，避免旧识别或计时器在恢复后累计失败。
                 SPEECH.cancel();
                 AUDIO.reset();
+                stagedCues = null;
+                cueRef = null;
+                MaidCallExpression.resetGestureState();
             }
             return;
         }
@@ -509,6 +537,19 @@ public final class VoiceCallClient {
     }
 
     /** S2C 包入口；解析错误由 ClientPayloadSetup 固定处理，不在这里重试。 */
+    private static S2CVoiceCallCuesPacket.Data stagedCues;
+    private static com.huhutalk.common.voice.VoiceMessageRef cueRef;
+
+    /** One bounded current-piece slot for the later playback scheduler. */
+    public static synchronized void onCues(S2CVoiceCallCuesPacket packet) {
+        var data = packet.data();
+        if (STATE.status() == VoiceCallClientState.Status.ACTIVE && data.callId().toString().equals(STATE.callId())
+                && data.turn() == STATE.turn() && data.part() == STATE.part() && cueRef != null
+                && cueRef.messageId().equals(data.messageId()) && cueRef.contentHash().equals(data.hash()) && stagedCues == null) { stagedCues = data; AUDIO.setCues(data); }
+    }
+
+    public static synchronized S2CVoiceCallCuesPacket.Data stagedCues() { return stagedCues; }
+
     public static synchronized void onResponse(VoiceCallProtocol.Response response) {
         if (response == null) {
             return;
@@ -549,9 +590,13 @@ public final class VoiceCallClient {
     /** 登录/登出/换世界：先作废 epoch 与定时，再释放 mic/播放/focus。 */
     public static synchronized void onConnectionReset() {
         connectionEpoch++;
+        stagedCues = null;
+        cueRef = null;
         CANCELED_DIALS.clear();
         SPEECH.cancel();
         AUDIO.reset();
+        stagedCues = null;
+        cueRef = null;
         AUDIO.setPlaybackMuted(false);
         MaidCallExpression.resetGestureState();
         VoiceAudioFocus.release();
@@ -591,9 +636,11 @@ public final class VoiceCallClient {
         }
         lastServerPacketNanos = effectiveNow();
         timeoutWaitDeadlineNanos = 0L;
-        if (accepted == VoiceCallClientState.Accept.DUPLICATE && !waitingForState) {
+        if (accepted == VoiceCallClientState.Accept.DUPLICATE) {
             return;
         }
+        stagedCues = null;
+        cueRef = response.ref();
         boolean first = before == VoiceCallClientState.Status.DIALING;
         waitingForState = false;
         errorKey = null;
@@ -664,6 +711,8 @@ public final class VoiceCallClient {
             // 可能是 turn 超时（随后 STATE）或心跳断开：短暂等待 STATE，期间不采集。
             SPEECH.cancel();
             AUDIO.reset();
+            stagedCues = null;
+            cueRef = null;
             MaidCallExpression.resetGestureState();
             waitingForState = true;
             timeoutWaitDeadlineNanos = effectiveNow() + millis(TIMEOUT_STATE_WAIT_MILLIS);
@@ -674,6 +723,8 @@ public final class VoiceCallClient {
         if (isRecoverable(code)) {
             SPEECH.cancel();
             AUDIO.reset();
+            stagedCues = null;
+            cueRef = null;
             MaidCallExpression.resetGestureState();
             waitingForState = true;
             substatus = Substatus.WAITING_STATE;
@@ -808,6 +859,8 @@ public final class VoiceCallClient {
         }
         SPEECH.cancel();
         AUDIO.reset();
+        stagedCues = null;
+        cueRef = null;
         AUDIO.setPlaybackMuted(false);
         // 显式手势是渲染层短寿命状态；挂断/断线/错误结束时立即清掉，不等下一帧。
         MaidCallExpression.resetGestureState();

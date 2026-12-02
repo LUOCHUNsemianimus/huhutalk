@@ -258,9 +258,8 @@ public final class VoiceCallSmokeBackend {
                 .connectTimeout(java.time.Duration.ofSeconds(2))
                 .followRedirects(HttpClient.Redirect.NEVER)
                 .build();
-        return new QwenTtsClient(http,
-                URI.create(fixture.baseUrl() + "/api/v1/services/audio/tts/SpeechSynthesizer"),
-                new QwenTtsClient.VoiceDownloadPolicy() {
+        URI endpoint = URI.create(fixture.baseUrl() + "/api/v1/services/audio/tts/SpeechSynthesizer");
+        QwenTtsClient.VoiceDownloadPolicy policy = new QwenTtsClient.VoiceDownloadPolicy() {
                     @Override
                     public void check(URI uri) {
                         if (uri == null || !"127.0.0.1".equals(uri.getHost())) {
@@ -268,7 +267,12 @@ public final class VoiceCallSmokeBackend {
                                     "maid call acceptance only allows 127.0.0.1 audio downloads");
                         }
                     }
-                }, BailianVoiceCredentials::load);
+                };
+        String keyFile = System.getenv("HUHUTALK_DIALOGUE_QWEN_KEY_FILE");
+        if (keyFile != null && !keyFile.isBlank()) {
+            return com.huhutalk.core.voice.DialogueQwenBridge.loopback(http, endpoint, policy);
+        }
+        return new QwenTtsClient(http, endpoint, policy, BailianVoiceCredentials::load);
     }
 
     public static final class LocalTtsFixture {
@@ -278,6 +282,30 @@ public final class VoiceCallSmokeBackend {
         private final String baseUrl;
         private volatile int synthesisRequests;
         private volatile int audioDownloads;
+        private volatile byte[] dialogueMp3;
+        private final java.util.List<String> dialogueRequests = new java.util.concurrent.CopyOnWriteArrayList<>();
+        private volatile int dialogueDownloads;
+        private final java.util.List<String> dialogueInstructions = new java.util.concurrent.CopyOnWriteArrayList<>();
+        private volatile boolean dialogueLive;
+        private volatile boolean dialogueReady;
+        private volatile String dialogueFailure;
+        private final java.util.concurrent.atomic.AtomicInteger qwenRequests = new java.util.concurrent.atomic.AtomicInteger();
+        private final java.util.concurrent.atomic.AtomicBoolean liveClaimed = new java.util.concurrent.atomic.AtomicBoolean();
+        private java.nio.file.Path dialogueOutput;
+
+        public void beginDialogue(byte[] audio) { dialogueMp3 = audio; }
+        public void beginLiveDialogue(java.nio.file.Path output) {
+            dialogueOutput = output;
+            dialogueLive = true;
+        }
+        public void endDialogue() { dialogueLive = false; dialogueMp3 = null; }
+        public boolean dialogueReady() { return dialogueReady; }
+        public String dialogueFailure() { return dialogueFailure; }
+        public int qwenRequests() { return qwenRequests.get(); }
+        public byte[] dialogueAudio() { return dialogueMp3; }
+        public java.util.List<String> dialogueRequests() { return java.util.List.copyOf(dialogueRequests); }
+        public int dialogueDownloads() { return dialogueDownloads; }
+        public java.util.List<String> dialogueInstructions() { return java.util.List.copyOf(dialogueInstructions); }
 
         private LocalTtsFixture(HttpServer server, ExecutorService executor, byte[] mp3) {
             this.server = server;
@@ -325,14 +353,49 @@ public final class VoiceCallSmokeBackend {
 
         private void handleSynthesis(HttpExchange exchange) throws IOException {
             synthesisRequests++;
-            exchange.getRequestBody().readAllBytes();
+            byte[] body = exchange.getRequestBody().readAllBytes();
+            if (dialogueMp3 != null || dialogueLive) {
+                com.google.gson.JsonObject request = com.google.gson.JsonParser.parseString(
+                        new String(body, StandardCharsets.UTF_8)).getAsJsonObject();
+                String text = request.getAsJsonObject("input").get("text").getAsString();
+                dialogueRequests.add(text);
+                String instruction = request.getAsJsonObject("input").has("instruction")
+                        ? request.getAsJsonObject("input").get("instruction").getAsString() : "";
+                dialogueInstructions.add(instruction);
+                if (dialogueLive) {
+                    if (!liveClaimed.compareAndSet(false, true)) {
+                        dialogueFailure = "multiple dialogue synthesis requests";
+                        respond(exchange, 503, new byte[0], "application/json");
+                        return;
+                    }
+                    try {
+                        byte[] audio = com.huhutalk.core.voice.DialogueQwenBridge.synthesize(
+                                System.getenv("HUHUTALK_DIALOGUE_QWEN_KEY_FILE"), text, instruction,
+                                qwenRequests::incrementAndGet);
+                        if (!dialogueLive) {
+                            respond(exchange, 503, new byte[0], "application/json");
+                            return;
+                        }
+                        java.nio.file.Files.write(dialogueOutput, audio);
+                        dialogueMp3 = audio;
+                        dialogueReady = true;
+                    } catch (Exception exception) {
+                        dialogueFailure = "Qwen synthesis or credential/output preparation failed ("
+                                + exception.getClass().getSimpleName() + ")";
+                        respond(exchange, 503, new byte[0], "application/json");
+                        return;
+                    }
+                }
+            }
             String json = "{\"output\":{\"audio\":{\"url\":\"" + baseUrl + "/audio\"}}}";
             respond(exchange, 200, json.getBytes(StandardCharsets.UTF_8), "application/json");
         }
 
         private void handleAudio(HttpExchange exchange) throws IOException {
             audioDownloads++;
-            respond(exchange, 200, mp3, "audio/mpeg");
+            byte[] dialogue = dialogueMp3;
+            if (dialogue != null) dialogueDownloads++;
+            respond(exchange, 200, dialogue != null ? dialogue : mp3, "audio/mpeg");
         }
 
         private static void respond(HttpExchange exchange, int status, byte[] body,

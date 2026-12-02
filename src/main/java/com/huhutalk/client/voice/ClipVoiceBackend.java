@@ -339,6 +339,9 @@ final class ClipVoiceBackend {
         }
 
         @Override
+        public PcmEnvelope envelope() { return envelope; }
+
+        @Override
         public long positionMillis() {
             RuntimeException error = failure;
             if (error != null) throw error;

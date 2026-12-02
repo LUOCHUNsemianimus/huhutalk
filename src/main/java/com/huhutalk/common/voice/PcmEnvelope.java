@@ -1,5 +1,8 @@
 package com.huhutalk.common.voice;
 
+import com.huhutalk.common.voice.LipSyncController.MouthPose;
+import java.util.Arrays;
+
 /**
  * 有界 16-bit PCM 的 20ms 窗口 RMS 响度包络（dBFS，相对满幅，不是物理声压）。
  *
@@ -27,15 +30,17 @@ public final class PcmEnvelope {
     private final long durationMillis;
     private final int framesPerWindow;
     private final float[] windowDbfs;
+    private final MouthPose[] mouthPoses;
 
     private PcmEnvelope(int sampleRate, int channels, boolean bigEndian,
-                        long durationMillis, int framesPerWindow, float[] windowDbfs) {
+                        long durationMillis, int framesPerWindow, float[] windowDbfs, float[] tone) {
         this.sampleRate = sampleRate;
         this.channels = channels;
         this.bigEndian = bigEndian;
         this.durationMillis = durationMillis;
         this.framesPerWindow = framesPerWindow;
         this.windowDbfs = windowDbfs;
+        this.mouthPoses = calculateMouthPoses(windowDbfs, tone, System.getenv("HUHUTALK_MOUTH_TRIAL"));
     }
 
     /**
@@ -75,10 +80,13 @@ public final class PcmEnvelope {
         }
 
         float[] windowDbfs = new float[windows];
+        float[] tone = new float[windows];
         for (int window = 0; window < windows; window++) {
             long startFrame = (long) window * framesPerWindow;
             long endFrame = Math.min(frames, startFrame + framesPerWindow);
             double sumSquares = 0.0d;
+            double differenceSquares = 0.0d;
+            int[] previousSamples = new int[channels];
             long sampleCount = 0L;
             for (long frame = startFrame; frame < endFrame; frame++) {
                 int frameOffset = offset + (int) (frame * frameSize);
@@ -86,13 +94,19 @@ public final class PcmEnvelope {
                     int sampleOffset = frameOffset + channel * 2;
                     int sample = readSample(pcm, sampleOffset, bigEndian);
                     sumSquares += (double) sample * (double) sample;
+                    if (frame > startFrame) {
+                        double difference = sample - previousSamples[channel];
+                        differenceSquares += difference * difference;
+                    }
+                    previousSamples[channel] = sample;
                     sampleCount++;
                 }
             }
             windowDbfs[window] = toDbfs(sumSquares, sampleCount);
+            tone[window] = sumSquares > 0.0d ? (float) (differenceSquares / sumSquares) : 0.0F;
         }
         return new PcmEnvelope(sampleRate, channels, bigEndian, durationMillis,
-                framesPerWindow, windowDbfs);
+                framesPerWindow, windowDbfs, tone);
     }
 
     /** 窗口数（含最后不足 20ms 的窗口）。 */
@@ -131,6 +145,110 @@ public final class PcmEnvelope {
             window = windowDbfs.length - 1L;
         }
         return windowDbfs[(int) window];
+    }
+
+    /** 按播放位置查询构造时预计算的相对响度口型，边界与包络查询一致。 */
+    public MouthPose mouthPoseAtMillis(long positionMillis) {
+        long window = Math.max(0L, positionMillis) / WINDOW_MILLIS;
+        return mouthPoses[(int) Math.min(window, mouthPoses.length - 1L)];
+    }
+
+    static MouthPose[] calculateMouthPoses(float[] levels, String trial) {
+        return calculateMouthPoses(levels, new float[levels.length], trial);
+    }
+
+    private static MouthPose[] calculateMouthPoses(float[] levels, float[] tone, String trial) {
+        boolean optionA = "A".equals(trial);
+        boolean optionB = "B".equals(trial);
+        final float gate = -60.0F;
+        float[] active = new float[levels.length];
+        int count = 0;
+        for (float level : levels) {
+            if (level > gate) active[count++] = level;
+        }
+        MouthPose[] result = new MouthPose[levels.length];
+        if (count == 0) {
+            Arrays.fill(result, MouthPose.REST_CHILL);
+            return result;
+        }
+        Arrays.sort(active, 0, count);
+        float reference = active[(int) Math.floor((count - 1) * 0.9d)];
+        float previous = gate;
+        boolean falling = false;
+        int fallingWindows = 0;
+        boolean upperMiddle = false;
+        float stableTone = 0.0F;
+        int toneWindows = 0;
+        for (int i = 0; i < levels.length; i++) {
+            if (levels[i] <= gate) {
+                result[i] = MouthPose.REST_CHILL;
+                previous = gate;
+                falling = false;
+                fallingWindows = 0;
+                upperMiddle = false;
+                stableTone = 0.0F;
+                toneWindows = 0;
+                continue;
+            }
+            // 三窗中值抑制单窗尖峰；静音仍按原始窗立即闭嘴。
+            float before = i > 0 && levels[i - 1] > gate ? levels[i - 1] : levels[i];
+            float after = i + 1 < levels.length && levels[i + 1] > gate ? levels[i + 1] : levels[i];
+            float filtered = Math.max(Math.min(before, levels[i]),
+                    Math.min(Math.max(before, levels[i]), after));
+            float delta = filtered - previous;
+            if (delta > 0.75F) {
+                falling = false;
+                fallingWindows = 0;
+            } else if (delta < -0.75F) {
+                if (++fallingWindows >= 2) falling = true;
+            } else {
+                fallingWindows = 0;
+            }
+            float relative = filtered - reference;
+            if (optionA || optionB) {
+                result[i] = relative < -12.0F ? MouthPose.SOFT_SMILE2
+                        : relative >= 0.0F ? MouthPose.WIDE_SURPRISE
+                        : optionB ? (relative < -5.0F ? MouthPose.OPEN_SMILE1 : MouthPose.OPEN_SMILE1_INVERTED)
+                        : (falling ? MouthPose.OPEN_SMILE1_INVERTED : MouthPose.OPEN_SMILE1);
+            } else {
+                // Tone changes must persist for two windows; they only release middle-band hysteresis.
+                boolean toneChanged = false;
+                if (stableTone == 0.0F) stableTone = tone[i];
+                if (stableTone > 0.0F && tone[i] > 0.0F
+                        && (tone[i] > stableTone * 1.8F || tone[i] < stableTone / 1.8F)
+                        && Math.abs(delta) < 1.0F) {
+                    if (++toneWindows >= 2) {
+                        stableTone = tone[i];
+                        toneWindows = 0;
+                        toneChanged = true;
+                    }
+                } else {
+                    toneWindows = 0;
+                }
+                if (relative < -12.0F) {
+                    result[i] = MouthPose.SOFT_SMILE2;
+                    upperMiddle = false;
+                } else if (relative >= 0.0F) {
+                    result[i] = MouthPose.WIDE_SURPRISE;
+                    upperMiddle = true;
+                } else {
+                    if (toneChanged) upperMiddle = relative >= -5.0F;
+                    else if (relative >= -4.0F) upperMiddle = true;
+                    else if (relative < -6.0F || falling) upperMiddle = false;
+                    result[i] = upperMiddle ? MouthPose.OPEN_SMILE1_INVERTED : MouthPose.OPEN_SMILE1;
+                }
+            }
+            previous = filtered;
+        }
+        // Remove isolated voiced pose pulses without extending or filling silence.
+        MouthPose[] cleaned = result.clone();
+        for (int i = 1; i + 1 < result.length; i++) {
+            if (result[i] != MouthPose.REST_CHILL && result[i - 1] != MouthPose.REST_CHILL
+                    && result[i - 1] == result[i + 1] && result[i] != result[i - 1]) {
+                cleaned[i] = result[i - 1];
+            }
+        }
+        return cleaned;
     }
 
     /** 直接按窗口索引取值；越界索引会抛 {@link IndexOutOfBoundsException}。 */

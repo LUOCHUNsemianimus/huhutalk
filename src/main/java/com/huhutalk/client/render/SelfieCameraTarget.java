@@ -192,6 +192,7 @@ public final class SelfieCameraTarget {
     /** 重入守卫：自拍 pass 期间为 true，Mixin 全部据此判断（渲染线程写/读） */
     private static volatile boolean rendering;
     private static boolean rearVideoPass;
+    private static boolean playerVideoFrontPass;
     private static volatile Consumer<byte[]> pendingCapture;
     /** 本次女仆 pass 的取景实体；只在 {@link #renderSelfie} 内非空，结束前务必清空。 */
     private static volatile Entity passSubject;
@@ -211,6 +212,10 @@ public final class SelfieCameraTarget {
 
     public static boolean isRearVideoPass() {
         return rendering && rearVideoPass;
+    }
+
+    public static boolean isPlayerVideoFrontPass() {
+        return rendering && playerVideoFrontPass;
     }
 
     /**
@@ -515,6 +520,18 @@ public final class SelfieCameraTarget {
 
     static boolean renderVideoFrame(TextureTarget output, Entity subject, DeltaTracker deltaTracker,
                                     String metricsSegment, boolean playerPreview, String feedName, boolean rear) {
+        return renderVideoFrame(output, subject, deltaTracker, metricsSegment, playerPreview, feedName, rear, false);
+    }
+
+    static boolean renderPlayerVideoFrame(TextureTarget output, DeltaTracker deltaTracker,
+                                          String metricsSegment, String feedName, boolean rear) {
+        return renderVideoFrame(output, Minecraft.getInstance().player, deltaTracker,
+                metricsSegment, true, feedName, rear, !rear);
+    }
+
+    private static boolean renderVideoFrame(TextureTarget output, Entity subject, DeltaTracker deltaTracker,
+                                            String metricsSegment, boolean playerPreview, String feedName,
+                                            boolean rear, boolean playerFront) {
         Minecraft mc = Minecraft.getInstance();
         configureShaderCrop(mc, IMAGE_WIDTH, IMAGE_HEIGHT);
         // 女仆自拍快照传 feedName=null：不是视频 Feed，完全跳过 video 诊断窗口与逐路记账。
@@ -557,6 +574,7 @@ public final class SelfieCameraTarget {
         }
         try {
             rearVideoPass = rear;
+            playerVideoFrontPass = playerFront;
             renderSelfie(mc, deltaTracker, subject == mc.player ? null : subject, output);
             if (metrics) {
                 // 只有离屏 pass 正常完成才记该路实际尺寸；异常/未出图的窗口不被当成有效出图。
@@ -567,6 +585,7 @@ public final class SelfieCameraTarget {
             return true;
         } finally {
             rearVideoPass = false;
+            playerVideoFrontPass = false;
             shaderPathActive = false;
             shaderProjectionScaleX = 1.0F;
             shaderProjectionScaleY = 1.0F;
@@ -636,10 +655,14 @@ public final class SelfieCameraTarget {
 
     // ==================== 事件钩子（只在自拍 pass 内生效） ====================
 
-    /** 自拍固定 70° FOV，避免玩家设置的广角/长焦把构图拉变形 */
+    /** 前摄使用各取景模式的 FOV，和玩家的游戏设置独立。 */
     @SubscribeEvent
     public static void onComputeFov(ViewportEvent.ComputeFov event) {
         if (rendering && !isRearCameraPass()) {
+            if (isPlayerVideoFrontPass()) {
+                event.setFOV(PlayerVideoFov.FRONT.degrees());
+                return;
+            }
             if (MaidModPresence.isLoaded() && VideoCallView.groupSnapshotPose() != null) {
                 event.setFOV(MaidGroupSelfieCamera.FOV);
                 return;
@@ -785,10 +808,11 @@ public final class SelfieCameraTarget {
      * 普通路径不缩放。
      */
     public static Matrix4f buildProjection(float fovDegrees, float depthFar) {
-        // 仅活跃女仆视频且手部位姿有效时使用手部镜头近裁剪面；玩家自拍、普通拍照和
-        // 探针回退都保持 0.05F，不改变原有安全镜头的裁剪行为。
+        // 女仆后摄的近裁剪面贴近固定眼位，避免近墙时裁掉眼前的墙面。
         float nearPlane = 0.05F;
-        if (!rearVideoPass && MaidModPresence.isLoaded() && VideoCallView.isMaidCamera(passSubject)) {
+        if (MaidModPresence.isLoaded() && VideoCallView.isMaidRearCamera(passSubject)) {
+            nearPlane = 0.01F;
+        } else if (!rearVideoPass && MaidModPresence.isLoaded() && VideoCallView.isMaidCamera(passSubject)) {
             MaidVideoCamera.Pose cameraPose = MaidVideoCamera.cameraPose(passSubject);
             if (cameraPose != null) {
                 nearPlane = cameraPose.nearPlane();

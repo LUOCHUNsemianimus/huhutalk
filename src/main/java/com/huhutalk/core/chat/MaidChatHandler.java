@@ -341,6 +341,8 @@ public class MaidChatHandler {
             prependSourceContext(messages, player, maid);
             ChatRequestContext.appendSystemBeforeLastUser(messages,
                     VoiceCallChatCallback.callSystemPrompt()
+                            + (VoiceCallService.isVideoCall(token, player)
+                            ? "\n" + VoiceCallChatCallback.videoPerformancePrompt() : "")
                             + (VoiceCallService.hasVideoCamera(token, player)
                             ? "\n当前视频镜头工具可用；仅在主人请求调整镜头时使用 huhutalk_adjust_video_camera。"
                             : "")

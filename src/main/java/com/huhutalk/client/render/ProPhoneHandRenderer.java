@@ -188,21 +188,29 @@ public final class ProPhoneHandRenderer {
     public static void onRenderHand(RenderHandEvent event) {
         Minecraft mc = Minecraft.getInstance();
         AbstractClientPlayer player = mc.player;
-        ItemStack stack = event.getItemStack();
-        if (event.getHand() != activeHand(mc) || !isPhone(stack)) {
+        InteractionHand phoneHand = activeHand(mc);
+        if (phoneHand == null) {
             return;
         }
-
-        PoseStack poseStack = event.getPoseStack();
-        MultiBufferSource buffer = event.getMultiBufferSource();
-        int packedLight = event.getPackedLight();
-
+        ItemStack stack = event.getItemStack();
         boolean camera = PhoneOverlay.isCameraMode();
         PlayerCallState call = PlayerCallClient.snapshot();
         boolean videoHold = !camera && ((call != null
                 && call.phase() == PlayerCallState.Phase.CONNECTED
                 && call.kind() == PlayerCallState.Kind.VIDEO)
                 || MaidCallClientHooks.isConnectedVideoPage());
+        // NeoForge dispatches the vanilla offhand separately from the custom phone pose.
+        if (videoHold && phoneHand == InteractionHand.MAIN_HAND && event.getHand() == InteractionHand.OFF_HAND) {
+            event.setCanceled(true);
+            return;
+        }
+        if (event.getHand() != phoneHand || !isPhone(stack)) {
+            return;
+        }
+
+        PoseStack poseStack = event.getPoseStack();
+        MultiBufferSource buffer = event.getMultiBufferSource();
+        int packedLight = event.getPackedLight();
         boolean singleHand = videoHold || PhoneOverlay.isSelfieMode();
         boolean raisedPose = videoHold || (camera && !PhoneOverlay.cameraUseDefaultHoldPose());
 
@@ -214,7 +222,7 @@ public final class ProPhoneHandRenderer {
             } else {
                 renderTwoHandedPhone(mc, player, poseStack, buffer, packedLight,
                         event.getInterpolatedPitch(), event.getEquipProgress(), event.getSwingProgress(), stack,
-                        raisedPose, singleHand);
+                        phoneHand, raisedPose, singleHand);
             }
         } finally {
             poseStack.popPose();
@@ -276,7 +284,7 @@ public final class ProPhoneHandRenderer {
     private static void renderTwoHandedPhone(Minecraft mc, AbstractClientPlayer player, PoseStack poseStack,
                                              MultiBufferSource buffer, int packedLight, float pitch,
                                              float equippedProgress, float swingProgress, ItemStack stack,
-                                             boolean raisedPose, boolean singleHand) {
+                                             InteractionHand phoneHand, boolean raisedPose, boolean singleHand) {
         // 静止参考矩阵：复刻 base 位移 / tilt / 相机姿态，但不参与 equip/swing 动画。
         // 投影对齐只用它求局部 Y 补偿，实际绘制仍保留原动画。
         PoseStack referencePose = new PoseStack();
@@ -310,7 +318,7 @@ public final class ProPhoneHandRenderer {
             poseStack.pushPose();
             poseStack.mulPose(Axis.YP.rotationDegrees(90.0F));
             // 自拍与视频持机都只画出手机所在一侧的手臂。
-            HumanoidArm phoneArm = heldPhoneHand(player) == InteractionHand.MAIN_HAND
+            HumanoidArm phoneArm = phoneHand == InteractionHand.MAIN_HAND
                     ? player.getMainArm() : player.getMainArm().getOpposite();
             if (!singleHand || phoneArm == HumanoidArm.RIGHT) {
                 renderPhoneHand(mc, player, poseStack, buffer, packedLight, HumanoidArm.RIGHT);

@@ -8,6 +8,7 @@ import com.github.tartaricacid.touhoulittlemaid.ai.service.llm.LLMMessage;
 import com.github.tartaricacid.touhoulittlemaid.ai.service.llm.openai.response.Message;
 import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
 import com.huhutalk.common.voice.VoiceCallProtocol;
+import com.huhutalk.common.voice.VoiceCallCues;
 import com.huhutalk.common.voice.VoiceExpression;
 import com.huhutalk.core.archive.ArchiveException;
 import com.huhutalk.core.archive.ArchiveService;
@@ -49,10 +50,43 @@ public class VoiceCallChatCallback extends HuhuTalkChatCallback {
             - 不要要求主人点击气泡、查看消息或“点开语音”。
             - 本轮普通回复已经会自动发声，不要发送独立语音消息。若当前台词确实需要，可调用
               send_voice 为本轮设置可选的说话风格和视觉表情；它不会生成第二条消息。
-            - 视觉表情只可选 curious（疑惑歪头）、look_around（东张西望）、smile2（眯眼笑）、
-              thinking（思考）；只在台词确实符合时选择，不确定或没有需要就留空。
-            - 不要输出舞台说明、括号旁白或大段书面排版。
-            """.trim() + "\n" + VoiceExpression.TOOL_TAG_GUIDE;
+            - send_voice 的 expression 是可选视觉表情，instruction 是不朗读的说话风格；
+              只在台词确实符合时选择，不确定或没有需要就留空。
+            - 可自然选择少量视觉动作标记（思考）、（点头）、（眯眼笑），或不使用动作；标记不会读出。
+            - 除这些动作标记外不要输出舞台说明、括号旁白或大段书面排版。
+            """.trim() + "\n" + VoiceExpression.VISUAL_GUIDE + "\n" + VoiceExpression.TOOL_TAG_GUIDE;
+
+    public static String videoPerformancePrompt() {
+        return """
+                视频中接受明确动作请求时，在表达意图的短句前或中间输出合法行内动作标记，例如（wave）或（挥手）；
+                instruction 和口述不会执行动作。只说交流台词，不要声称动作已执行或客户端已成功执行。
+                Qwen 语气标签和非语言声音标签可与视觉动作同句混用，声音标签必须写在实际 TTS 文本中；
+                明确要求发出声音时，使用允许的精确标签，例如 [giggles]、[laughing]、[cough]、[sighing]；
+                不要口述声音动作。instruction 可选。声音或控制标签不是视觉动作。普通对话不必强制使用标签。
+                例如：[giggles]真有趣（点头），[curious]接下来呢？
+                """.trim();
+    }
+
+    // Optional debug observer, scoped to one immutable call/turn token.
+    private static volatile VoiceCallService.CallToken observedToken;
+    private static volatile java.util.function.Consumer<Map<String, String>> observer;
+
+    public static void observeTurn(VoiceCallService.CallToken token,
+                                   java.util.function.Consumer<Map<String, String>> sink) {
+        observedToken = token;
+        observer = sink;
+    }
+
+    private void observe(String kind, String first, String second) {
+        var sink = observer;
+        if (sink != null && token.equals(observedToken)) {
+            Map<String, String> event = new HashMap<>();
+            event.put("kind", kind);
+            event.put("first", first);
+            event.put("second", second);
+            sink.accept(event);
+        }
+    }
 
     private final Map<String, String> cameraToolResults = new HashMap<>();
     private final VoiceCallService.CallToken token;
@@ -122,6 +156,7 @@ public class VoiceCallChatCallback extends HuhuTalkChatCallback {
      */
     public synchronized VoiceSendIntent.AttachResult attachCallInstruction(
             String requestedInstruction, String requestedExpression) {
+        observe("send_voice", requestedInstruction, requestedExpression);
         String normalized;
         try {
             normalized = VoiceExpression.normalizeInstruction(requestedInstruction);
@@ -172,6 +207,8 @@ public class VoiceCallChatCallback extends HuhuTalkChatCallback {
         if (!isCurrent(server) || !VoiceCallService.isActive(token)) {
             return;
         }
+        observe("response", response == null ? null : response.getChatText(),
+                response == null ? null : response.getTtsText());
         String chatText = response == null ? null : response.getChatText();
         String ttsText = response == null ? null : response.getTtsText();
         if (ttsText == null || ttsText.isBlank()) {
@@ -184,10 +221,20 @@ public class VoiceCallChatCallback extends HuhuTalkChatCallback {
             VoiceCallService.failReply(token, VoiceCallProtocol.ErrorCode.CHAT_FAILED);
             return;
         }
-        getChatManager().addAssistantHistory(response.toString());
-        archive(server, chatText);
+        VoiceCallCues.Parsed parsed = VoiceCallCues.select(chatText, ttsText);
         CallOptions options = consumeCallOptions();
-        VoiceCallService.deliverReply(token, ttsText, options.instruction(),
+        if (VoiceCallCues.unsupportedWaveClaim(chatText, VoiceCallService.isVideoCall(token, getSender()),
+                parsed, options.expression()) || VoiceCallCues.unsupportedWaveClaim(ttsText,
+                VoiceCallService.isVideoCall(token, getSender()), parsed, options.expression())) {
+            LOGGER.warn("[HuhuTalk] Video reply rejected: unsupported wave claim");
+            observe("rejected_unsupported_wave_claim", chatText, ttsText);
+            VoiceCallService.failReply(token, VoiceCallProtocol.ErrorCode.CHAT_FAILED);
+            return;
+        }
+        String cleanChat = VoiceCallCues.parse(chatText).text();
+        getChatManager().addAssistantHistory(new ResponseChat(cleanChat, parsed.text()).toString());
+        archive(server, cleanChat);
+        VoiceCallService.deliverReply(token, parsed, options.instruction(),
                 options.expression());
     }
 

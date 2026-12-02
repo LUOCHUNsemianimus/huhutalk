@@ -11,6 +11,8 @@ import com.huhutalk.api.phone.camera.PhoneCameraHost;
 import com.huhutalk.api.phone.ui.PhoneDropdownAnimation;
 import com.huhutalk.api.phone.ui.PhoneText;
 import com.huhutalk.client.render.PhoneScreenTarget;
+import com.huhutalk.client.render.PlayerCallVideoCapture;
+import com.huhutalk.client.render.PlayerVideoFov;
 import com.huhutalk.client.render.ProPhoneHandRenderer;
 import com.huhutalk.client.render.SelfieCameraTarget;
 import com.huhutalk.client.settings.HuhuTalkClientSettings;
@@ -18,6 +20,8 @@ import com.huhutalk.client.theme.ColorScheme;
 import com.huhutalk.client.theme.PhoneCaseRenderer;
 import com.huhutalk.client.theme.ThemeManager;
 import com.huhutalk.client.voice.PhoneVoicePlayer;
+import com.huhutalk.client.voice.PlayerCallMediaClient;
+import com.huhutalk.event.ClientModEvents;
 import com.huhutalk.phone.anim.AnimEasing;
 import com.huhutalk.phone.anim.AnimTween;
 import com.huhutalk.phone.pages.ChatPage;
@@ -264,6 +268,8 @@ public class PhoneOverlay {
     private static boolean cursorResetPending = false;
     /** 侧键按住中 */
     private static boolean cursorPressing = false;
+    private static boolean videoFovBackPending;
+    private static boolean videoFovBackUsed;
 
     /**
      * 相机模式长按「保存到相册」的阈值（毫秒）。
@@ -1059,6 +1065,54 @@ public class PhoneOverlay {
 
     public static boolean isOperatingPhone() {
         return isPhoneEntered() && Minecraft.getInstance().screen == null && isScreenControl();
+    }
+
+    /** The video viewfinder gets first refusal on this wheel gesture. */
+    public static boolean handleVideoFovScroll(long window, double vertical) {
+        Minecraft mc = Minecraft.getInstance();
+        if (window != mc.getWindow().getWindow() || !mc.isWindowActive()) return false;
+        boolean held = GLFW.glfwGetMouseButton(window, GLFW.GLFW_MOUSE_BUTTON_4) == GLFW.GLFW_PRESS;
+        return handleVideoFovScroll(held, vertical);
+    }
+
+    private static boolean handleVideoFovScroll(boolean held, double vertical) {
+        if (!PlayerVideoFov.scrollFrontPreview(isPlayerFrontPreviewOperable(), held, vertical)) return false;
+        videoFovBackUsed = videoFovBackPending;
+        // The default phone confirmation key would otherwise send a click on release.
+        if (ClientModEvents.isPhoneClickButton(GLFW.GLFW_MOUSE_BUTTON_4)) cursorPressing = false;
+        return true;
+    }
+
+    /** A rebound Back button must wait for release to distinguish a tap from FOV adjustment. */
+    public static boolean deferVideoFovBackButton(long window, int action) {
+        Minecraft mc = Minecraft.getInstance();
+        if (window != mc.getWindow().getWindow()) return false;
+        if (action == GLFW.GLFW_PRESS) {
+            videoFovBackPending = mc.isWindowActive() && isPlayerFrontPreviewOperable();
+            videoFovBackUsed = false;
+            return videoFovBackPending;
+        }
+        if (action != GLFW.GLFW_RELEASE || !videoFovBackPending) return false;
+        videoFovBackPending = false;
+        if (!videoFovBackUsed && mc.isWindowActive() && isPlayerFrontPreviewOperable()) {
+            onPhoneSideButton(false, GLFW.GLFW_PRESS);
+        }
+        return true;
+    }
+
+    private static boolean isPlayerFrontPreviewOperable() {
+        Minecraft mc = Minecraft.getInstance();
+        if (!isOperatingPhone() || mc.level == null || mc.player == null
+                || mc.getCameraEntity() != mc.player || mc.noRender
+                || (isModelScreen() && !hasModelScreen()) || hasFullscreenIncoming()
+                || transTween != null || launchActive || dragging || reorderOwner != null || primaryHoldOwner != null
+                || !(getCurrentPage() instanceof VideoCallPage page)
+                || !page.hasActiveVideo() || !page.showsPlayerVideo()) {
+            return false;
+        }
+        return page.isPlayerCall()
+                ? PlayerCallMediaClient.available() && !PlayerCallVideoCapture.isRear()
+                : !page.playerRearCamera();
     }
 
     private static boolean hasFullscreenIncoming() {

@@ -12,7 +12,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
  * 自拍 pass 里给玩家（且只给本地玩家）摆一个「举手机」的姿态：
- * <b>只抬真正持机的那条物理手臂</b>，前抬、略向身体中线，并叠加头部角度跟随镜头。
+ * <b>只抬真正持机的那条物理手臂</b>，前抬并叠加头部角度跟随镜头。
  *
  * <h2>为什么注入 {@code HumanoidModel.setupAnim} 的 TAIL</h2>
  * {@code PlayerModel.setupAnim} 先 {@code super.setupAnim(...)}，<b>之后</b>才
@@ -33,8 +33,9 @@ public abstract class HumanoidModelSelfieMixin {
 
     /** 持机臂前抬 ≈ -1.3 rad（负 xRot = 向身前抬起）。镜头俯仰会在此基础上叠加 */
     private static final float SELFIE_ARM_FORWARD = -1.3F;
-    /** 右臂保留的轻微横向偏置（-0.15 rad）；左臂取相反符号，保证左右对称 */
     private static final float SELFIE_ARM_INWARD = -0.15F;
+    // The raised arm points toward model -Z. Positive yaw moves its tip toward -X (the right arm's side).
+    private static final float VIDEO_ARM_OUTWARD = 0.16F;
 
     @Inject(method = "setupAnim(Lnet/minecraft/world/entity/LivingEntity;FFFFF)V", at = @At("TAIL"))
     private void huhutalk$selfieArmPose(LivingEntity entity, float limbSwing, float limbSwingAmount,
@@ -48,20 +49,21 @@ public abstract class HumanoidModelSelfieMixin {
         }
         HumanoidArm arm = SelfieCameraTarget.selfieArm(mc.player);
         if (arm == null) {
-            // 空手不摆自拍姿态，第一人称/普通第三人称保持原动作。
-            return;
+            if (!SelfieCameraTarget.isPlayerVideoFrontPass()) return;
+            arm = mc.player.getMainArm();
         }
         HumanoidModel<?> self = (HumanoidModel<?>) (Object) this;
+        float rightArmYaw = SelfieCameraTarget.isPlayerVideoFrontPass() ? VIDEO_ARM_OUTWARD : SELFIE_ARM_INWARD;
         // 仿原版弓/准星姿态：在固定偏置上叠加头部（= 镜头）角度，让手臂指向跟着镜头转。
         // head.xRot / head.yRot 在 setupAnim 里已经算好（含玩家真实俯仰与偏航），此处直接复用，
         // 不引入任何额外 clamp 或开关，也完全不碰玩家服务器状态。
         if (arm == HumanoidArm.RIGHT) {
             self.rightArm.xRot = SELFIE_ARM_FORWARD + self.head.xRot;
-            self.rightArm.yRot = SELFIE_ARM_INWARD + self.head.yRot;
+            self.rightArm.yRot = rightArmYaw + self.head.yRot;
             self.rightArm.zRot = 0.0F;
         } else {
             self.leftArm.xRot = SELFIE_ARM_FORWARD + self.head.xRot;
-            self.leftArm.yRot = -SELFIE_ARM_INWARD + self.head.yRot;
+            self.leftArm.yRot = -rightArmYaw + self.head.yRot;
             self.leftArm.zRot = 0.0F;
         }
     }

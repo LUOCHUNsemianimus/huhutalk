@@ -1,6 +1,7 @@
 package com.huhutalk.common.voice;
 
 import org.junit.Test;
+import com.huhutalk.common.voice.LipSyncController.MouthPose;
 
 import java.util.Arrays;
 
@@ -140,6 +141,108 @@ public class PcmEnvelopeTest {
         byte[] tooLong = new byte[RATE * 2 * 121];
         assertThrows(IllegalArgumentException.class,
                 () -> PcmEnvelope.fromPcm(tooLong, RATE, 1, false));
+    }
+
+    @Test
+    public void relativeMouthTracksSpeechAndIgnoresWholeClipGain() {
+        int[] levels = {0, 1000, 2000, 4000, 8000, 8000, 6000, 4000, 2000, 0,
+                1000, 1000, 8000, 1000, 1000};
+        PcmEnvelope normal = envelopeForWindows(levels, 1);
+        PcmEnvelope quieter = envelopeForWindows(levels, 2);
+        for (int i = 0; i < levels.length; i++) {
+            assertEquals(normal.mouthPoseAtMillis(i * 20L), quieter.mouthPoseAtMillis(i * 20L));
+        }
+        assertEquals(MouthPose.REST_CHILL, normal.mouthPoseAtMillis(0));
+        assertEquals(MouthPose.WIDE_SURPRISE, normal.mouthPoseAtMillis(80));
+        assertEquals(MouthPose.WIDE_SURPRISE, normal.mouthPoseAtMillis(100));
+        assertEquals(MouthPose.OPEN_SMILE1, normal.mouthPoseAtMillis(140));
+        assertEquals(MouthPose.REST_CHILL, normal.mouthPoseAtMillis(180));
+        assertEquals(normal.mouthPoseAtMillis(220), normal.mouthPoseAtMillis(240));
+        assertEquals(normal.mouthPoseAtMillis(220), normal.mouthPoseAtMillis(260));
+        assertEquals(normal.mouthPoseAtMillis(0), normal.mouthPoseAtMillis(-1));
+        assertEquals(normal.mouthPoseAtMillis(280), normal.mouthPoseAtMillis(Long.MAX_VALUE));
+    }
+
+    @Test
+    public void trialModesUseSameSurpriseThresholdAndDifferentDirectionRules() {
+        float[] levels = {-40, -40, -35, -35, -30, -30, -25, -25,
+                -20, -20, -20, -20, -22, -25, -25, -30, -30, -35, -35, -40, -40, -100};
+        MouthPose[] original = PcmEnvelope.calculateMouthPoses(levels, null);
+        MouthPose[] a = PcmEnvelope.calculateMouthPoses(levels, "A");
+        MouthPose[] b = PcmEnvelope.calculateMouthPoses(levels, "B");
+        assertEquals(MouthPose.OPEN_SMILE1, original[6]);
+        assertEquals(MouthPose.OPEN_SMILE1, a[6]);
+        assertEquals(MouthPose.OPEN_SMILE1_INVERTED, a[13]);
+        assertEquals(MouthPose.OPEN_SMILE1_INVERTED, b[6]);
+        assertEquals(b[6], b[13]);
+        assertEquals(MouthPose.SOFT_SMILE2, b[0]);
+        assertEquals(MouthPose.OPEN_SMILE1, b[4]);
+        assertEquals(MouthPose.WIDE_SURPRISE, b[8]);
+        assertEquals(MouthPose.REST_CHILL, b[21]);
+        for (int i = 0; i < levels.length; i++) {
+            assertEquals(a[i] == MouthPose.WIDE_SURPRISE, b[i] == MouthPose.WIDE_SURPRISE);
+        }
+        assertEquals(Arrays.asList(original), Arrays.asList(PcmEnvelope.calculateMouthPoses(levels, "H")));
+        assertEquals(Arrays.asList(original), Arrays.asList(PcmEnvelope.calculateMouthPoses(levels, "invalid")));
+    }
+
+    @Test
+    public void sustainedSoundDoesNotCycleAndSilenceStaysClosed() {
+        PcmEnvelope steady = envelopeForWindows(new int[] {4000, 4000, 4000, 4000, 4000}, 1);
+        for (int i = 0; i < 5; i++) {
+            assertEquals(MouthPose.WIDE_SURPRISE, steady.mouthPoseAtMillis(i * 20L));
+        }
+        PcmEnvelope silent = envelopeForWindows(new int[] {0, 0, 0}, 1);
+        assertEquals(MouthPose.REST_CHILL, silent.mouthPoseAtMillis(20));
+    }
+
+    @Test
+    public void isolatedVoicedPoseIsCleanedWithoutFillingSilence() {
+        int[] levels = {1000, 1000, 8000, 8000, 1000, 1000, 0, 1000, 1000};
+        PcmEnvelope envelope = envelopeForWindows(levels, 1);
+        assertEquals(MouthPose.REST_CHILL, envelope.mouthPoseAtMillis(120));
+        for (int i = 1; i < 8; i++) {
+            MouthPose before = envelope.mouthPoseAtMillis((i - 1) * 20L);
+            MouthPose current = envelope.mouthPoseAtMillis(i * 20L);
+            MouthPose after = envelope.mouthPoseAtMillis((i + 1) * 20L);
+            if (levels[i - 1] != 0 && levels[i] != 0 && levels[i + 1] != 0
+                    && before != MouthPose.REST_CHILL && after == before) assertEquals(before, current);
+        }
+    }
+
+    @Test
+    public void equalRmsToneChangeReevaluatesMiddleAfterDebounceInStereo() {
+        // Establish the upper middle pose, then enter its hysteresis region at -5.5 dB.
+        // 200 and 1600 Hz both complete whole cycles per window and have equal RMS.
+        int windows = 24, frames = RATE / 50;
+        byte[] pcm = new byte[windows * frames * 4];
+        for (int w = 0; w < windows; w++) {
+            double amplitude = w < 4 ? 10000 : w < 8 ? 7000 : 5309;
+            double frequency = w == 13 || w >= 17 ? 1600 : 200;
+            for (int f = 0; f < frames; f++) {
+                short sample = (short) Math.round(amplitude * Math.sin(2 * Math.PI * frequency * f / RATE));
+                writeSample(pcm, (w * frames + f) * 4, sample, false);
+                writeSample(pcm, (w * frames + f) * 4 + 2, (short) -sample, false);
+            }
+        }
+        PcmEnvelope envelope = PcmEnvelope.fromPcm(pcm, RATE, 2, false);
+        assertEquals(envelope.dbfsAtWindow(12), envelope.dbfsAtWindow(18), 0.01F);
+        assertEquals(MouthPose.OPEN_SMILE1_INVERTED, envelope.mouthPoseAtMillis(12 * 20L));
+        assertEquals(MouthPose.OPEN_SMILE1_INVERTED, envelope.mouthPoseAtMillis(14 * 20L));
+        assertEquals(MouthPose.OPEN_SMILE1, envelope.mouthPoseAtMillis(19 * 20L));
+        assertEquals(envelope.mouthPoseAtMillis(19 * 20L), envelope.mouthPoseAtMillis(23 * 20L));
+    }
+
+    private static PcmEnvelope envelopeForWindows(int[] levels, int divisor) {
+        int frames = RATE / 50;
+        byte[] pcm = new byte[levels.length * frames * 2];
+        for (int window = 0; window < levels.length; window++) {
+            for (int frame = 0; frame < frames; frame++) {
+                writeSample(pcm, (window * frames + frame) * 2,
+                        (short) (levels[window] / divisor), false);
+            }
+        }
+        return PcmEnvelope.fromPcm(pcm, RATE, 1, false);
     }
 
     private static byte[] mono(double frequency, double amplitude, int millis,

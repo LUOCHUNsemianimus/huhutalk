@@ -126,7 +126,7 @@ public final class PlayerCallVideoCapture {
                 source = mc.getMainRenderTarget();
             } else {
                 if (selfieTarget == null) selfieTarget = new TextureTarget(WIDTH, HEIGHT, true, Minecraft.ON_OSX);
-                if (!SelfieCameraTarget.renderVideoFrame(selfieTarget, mc.player, deltaTracker, null, false, null)) return;
+                if (!SelfieCameraTarget.renderPlayerVideoFrame(selfieTarget, deltaTracker, null, null, false)) return;
                 source = selfieTarget;
             }
             int width = source.viewWidth, height = source.viewHeight;

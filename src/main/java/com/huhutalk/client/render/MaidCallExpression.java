@@ -208,6 +208,12 @@ public final class MaidCallExpression {
         long elapsedNanos = animationElapsed(token, callMaidId);
         GestureFrame gesture = frameGesture;
         if (gesture != null && gesture.active()) {
+            if (token == VoiceExpression.Visual.THINKING) {
+                addBrows(bones, THINKING_TOKEN_BROW_Z * easeIn(elapsedNanos));
+                if (!gesture.visual().usesFreeLeftHand()) applyFreeHand(maid, model, bones, easeIn(elapsedNanos));
+            } else if (token != null && !token.isGesture()) {
+                applyVisual(maid, model, bones, token, elapsedNanos);
+            }
             applyGesture(maid, model, bones, gesture);
             return;
         }
@@ -238,8 +244,25 @@ public final class MaidCallExpression {
             resetGestureState();
         }
         frameMaidId = maidId;
-        frameGesture = advanceGesture(maidId, VoiceCallClient.currentExpression(),
-                VoiceCallClient.currentPlaybackCueId(), videoActive, System.nanoTime());
+        if (VoiceCallClient.hasPlaybackCues()) {
+            var current = videoActive ? VoiceCallClient.currentGesturePlayback() : null;
+            if (current == null || current.elapsedMillis() * 1_000_000L >= gestureDurationNanos(current.action()) + GESTURE_FADE_NANOS
+                    || (current.action().isQuietGesture() && quietWindowBusy(maidId))) {
+                if (gestureVisual != null) completeGestureCue();
+                frameGesture = null;
+            } else {
+                if (!current.id().equals(gestureCueId) && !current.id().equals(lastConsumedGestureCue)) {
+                    if (gestureVisual != null) completeGestureCue();
+                    startGesture(maidId, current.action(), current.id(), System.nanoTime() - current.elapsedMillis() * 1_000_000L);
+                    gestureAwaitingQuiet = false;
+                }
+                frameGesture = current.id().equals(gestureCueId)
+                        ? new GestureFrame(current.action(), true, current.elapsedMillis() * 1_000_000L) : null;
+            }
+        } else {
+            frameGesture = advanceGesture(maidId, VoiceCallClient.currentExpression(),
+                    VoiceCallClient.currentPlaybackCueId(), videoActive, System.nanoTime());
+        }
     }
 
     private static GestureFrame frameFor(EntityMaid maid) {
@@ -691,7 +714,7 @@ public final class MaidCallExpression {
             blendRotation(bones.get("LeftArm"), WAVE_ARM_X, WAVE_ARM_Y, WAVE_ARM_Z, envelope);
             blendRotation(bones.get("LeftForeArm"), WAVE_FOREARM_X, 0.0F, 0.0F, envelope);
         }
-        if (elapsed >= WINK_SMILE_START_NANOS && elapsed <= WINK_SMILE_END_NANOS) {
+        if (!MaidLipSyncManager.hasSource(gestureMaidId) && elapsed >= WINK_SMILE_START_NANOS && elapsed <= WINK_SMILE_END_NANOS) {
             MaidMouthRenderer.applyModelMouth(maid, model, MouthPose.OPEN_SMILE1);
         }
     }

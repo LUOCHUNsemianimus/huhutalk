@@ -73,6 +73,21 @@ public final class MaidMouthRenderer {
             return;
         }
         String modelId = VideoCallView.isMaidCamera(maid) ? maid.getModelId() : null;
+        if (pose.get() == MouthPose.OPEN_SMILE1_INVERTED && WINE_FOX.equals(modelId)) {
+            for (Map.Entry<String, AnimatedGeoBone> entry : model.bones().entrySet()) {
+                if ("xiao".equalsIgnoreCase(entry.getKey())) {
+                    AnimatedGeoBone bone = entry.getValue();
+                    float rotation = bone.getRotationZ();
+                    float y = bone.getPositionY();
+                    if (restoreAfterRender(() -> { bone.setRotationZ(rotation); bone.setPositionY(y); })) {
+                        bone.setRotationZ(rotation + (float) Math.PI);
+                        // Geometry Y is opposite the Gecko position Y axis.
+                        bone.setPositionY(y - 0.075F);
+                    }
+                    break;
+                }
+            }
+        }
         frame.applyCubesForModel(mouthBones(modelId, model, VideoCallView.isMaidCamera(maid)), pose.get(), modelId);
     }
 

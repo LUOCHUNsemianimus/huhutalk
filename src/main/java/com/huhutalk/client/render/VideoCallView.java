@@ -243,7 +243,10 @@ public final class VideoCallView {
         boolean maidRear = VoiceCallClient.maidRearCamera();
         boolean playerRear = page.playerRearCamera();
         boolean maidFacingChanged = MAID.setFacing(maidRear);
-        if (maidFacingChanged) MaidVideoCamera.reset();
+        if (maidFacingChanged) {
+            MaidVideoCamera.reset();
+            MaidVideoCamera.resetRear();
+        }
         if (maidFacingChanged | PLAYER.setFacing(playerRear)) {
             nextFrame = 0L;
             PhoneOverlay.requestRedraw();
@@ -284,6 +287,7 @@ public final class VideoCallView {
             }
             if (subject == null) {
                 MaidVideoCamera.reset();
+                MaidVideoCamera.resetRear();
                 // 女仆未加载/不在本维度时释放旧画面，页面显示既有“画面不可用”占位；
                 // 绝不用玩家画面冒充女仆主画面。返回后下一帧重新查找并恢复出图。
                 MAID.close(mc);
@@ -364,6 +368,11 @@ public final class VideoCallView {
                 || (maidSnapshot && entity == snapshotSubject);
     }
 
+    public static boolean isMaidRearCamera(Entity entity) {
+        return renderingMaid && SelfieCameraTarget.isRearVideoPass()
+                && entity != null && entity == subject && entity == SelfieCameraTarget.selfiePassSubject();
+    }
+
     public static boolean drawMaid(VideoCallPage page, GuiGraphics graphics, int x, int y, int w, int h) {
         return page == currentPage && MAID.rear == VoiceCallClient.maidRearCamera() && MAID.draw(graphics, x, y, w, h, false, true);
     }
@@ -383,6 +392,7 @@ public final class VideoCallView {
     private static void reset(Minecraft mc) {
         VideoCallMetrics.reset("window-reset");
         MaidVideoCamera.reset();
+        MaidVideoCamera.resetRear();
         MAID.close(mc);
         PLAYER.close(mc);
         currentPage = null;
@@ -429,8 +439,10 @@ public final class VideoCallView {
                     @Override public void close() {}
                 });
             }
-            boolean rendered = SelfieCameraTarget.renderVideoFrame(
-                    target, entity, deltaTracker, metricsSegment, playerPreview, name, rear);
+            boolean rendered = this == PLAYER
+                    ? SelfieCameraTarget.renderPlayerVideoFrame(target, deltaTracker, metricsSegment, name, rear)
+                    : SelfieCameraTarget.renderVideoFrame(
+                            target, entity, deltaTracker, metricsSegment, playerPreview, name, rear);
             if (rendered) {
                 ready = true;
             }

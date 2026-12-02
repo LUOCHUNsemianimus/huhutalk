@@ -6,10 +6,15 @@ import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.huhutalk.common.voice.VoiceMessageRef;
+import com.huhutalk.common.voice.VoiceExpression;
 import com.huhutalk.common.voice.VoiceProtocol;
 import com.huhutalk.network.S2CPhoneVoiceMessagePacket;
 import com.mojang.serialization.JsonOps;
 import org.junit.Test;
+
+import java.util.Arrays;
+import java.util.List;
+import java.util.stream.StreamSupport;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
@@ -23,6 +28,25 @@ import static org.junit.Assert.assertTrue;
 public class SendVoiceToolSchemaTest {
 
     private static final Gson GSON = new GsonBuilder().create();
+
+    @Test
+    public void expressionSchemaContainsEveryVisualValue() {
+        SendVoiceTool tool = new SendVoiceTool();
+        JsonObject schema = GSON.toJsonTree(tool.parameters(ObjectParameter.create(), null)).getAsJsonObject();
+        JsonObject expression = schema.getAsJsonObject("properties").getAsJsonObject("expression");
+        JsonArray values = expression.getAsJsonArray("enum");
+        assertNotNull(values);
+        List<String> actual = StreamSupport.stream(values.spliterator(), false)
+                .map(value -> value.getAsString()).toList();
+        List<String> expected = Arrays.stream(VoiceExpression.Visual.values())
+                .map(VoiceExpression.Visual::wireName).toList();
+        assertEquals(expected, actual);
+        assertTrue(actual.contains("wave"));
+        for (String value : expected) {
+            assertTrue(value, expression.get("description").getAsString().contains(value));
+            assertTrue(value, tool.summary(null).contains(value));
+        }
+    }
 
     @Test
     public void toolExposesRequiredBoundedTextParameter() {

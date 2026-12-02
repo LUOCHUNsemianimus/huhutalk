@@ -896,7 +896,9 @@ public final class VoiceConversationSmokeBackend {
             String arguments = visual == VoiceExpression.Visual.SMILE2 ? "{\"yaw\":-10}"
                     : visual == VoiceExpression.Visual.CURIOUS ? "{\"pitch\":30,\"yaw\":-30,\"roll\":30}"
                     : visual == VoiceExpression.Visual.LOOK_AROUND ? "{\"reset\":true}" : null;
-            if (arguments != null && !VoiceConversationSmokeBackend.manualMode()
+            if (arguments != null && !((holdDialogue() || "1".equals(System.getenv("HUHUTALK_DIALOGUE_REPLAY_WAVE")))
+                    && lastUser != null && lastUser.startsWith("MAIDCALL-DIALOGUE:"))
+                    && !VoiceConversationSmokeBackend.manualMode()
                     && callback instanceof VoiceCallChatCallback && cameraTranscripts.add(lastUser)) {
                 JsonObject function = new JsonObject();
                 function.addProperty("name", AdjustVideoCameraTool.TOOL_ID);
@@ -918,6 +920,27 @@ public final class VoiceConversationSmokeBackend {
                     if ("TOOL".equals(message.role().name())) CAMERA_RESULTS.put(lastUser, message.message());
                 }
             }
+            if ("maid-call-animation".equals(System.getProperty(ACCEPTANCE_PROFILE_PROP))
+                    && (holdDialogue() || System.getenv("HUHUTALK_DIALOGUE_SAMPLE_MP3") != null)
+                    && lastUser != null && lastUser.startsWith("MAIDCALL-DIALOGUE:")) {
+                if (holdDialogue()) {
+                    attachMaidCallVisual(callback, lastUser);
+                    String reply = "（眯眼笑）嗯——，我听得清，你继续说。";
+                    callback.onSuccess(new ResponseChat(reply, reply));
+                    return;
+                }
+                if ("1".equals(System.getenv("HUHUTALK_DIALOGUE_REPLAY_WAVE"))) {
+                    attachMaidCallVisual(callback, lastUser);
+                    String replay = "（眯眼笑）Hear you loud and clear, Master! Look, I'm waving right here!";
+                    callback.onSuccess(new ResponseChat(replay, replay));
+                    return;
+                }
+                String reply = "1".equals(System.getenv("HUHUTALK_DIALOGUE_SOUND_TAGS"))
+                        ? "（思考）[clears throat]如果主人想的话，[cough]我现在去你那边也不是不行（点头），[curious]需要我过去嘛（眯眼笑）。"
+                        : "（思考）如果主人想的话，我现在去你那边也不是不行（点头），需要我过去嘛（眯眼笑）。";
+                callback.onSuccess(new ResponseChat(reply, reply));
+                return;
+            }
             String reply = "Mock phone reply " + chatCalls + ".";
             attachMaidCallVisual(callback, lastUser);
             callback.onSuccess(new ResponseChat(reply, reply));
@@ -938,7 +961,8 @@ public final class VoiceConversationSmokeBackend {
             visualAttachAttempts++;
             try {
                 VoiceSendIntent.AttachResult result =
-                        voiceCall.attachCallInstruction("", visual.wireName());
+                        voiceCall.attachCallInstruction(holdDialogue() && userText.startsWith("MAIDCALL-DIALOGUE:")
+                                ? "温和自然地把开头的嗯拖长约0.8秒，然后正常讲话。" : "", visual.wireName());
                 if (result == VoiceSendIntent.AttachResult.ATTACHED) {
                     visualAttachApplied++;
                     lastVisualExpression = visual.wireName();
@@ -953,7 +977,18 @@ public final class VoiceConversationSmokeBackend {
             }
         }
 
+        private static boolean holdDialogue() {
+            String mode = System.getenv("HUHUTALK_DIALOGUE_HOLD_SAMPLE");
+            return "live".equals(mode) || "replay".equals(mode);
+        }
+
         private static VoiceExpression.Visual maidCallVisual(String userText) {
+            if (MAID_CALL_PROFILE.equals(System.getProperty(ACCEPTANCE_PROFILE_PROP))
+                    && (holdDialogue() || ("1".equals(System.getenv("HUHUTALK_DIALOGUE_REPLAY_WAVE"))
+                    && System.getenv("HUHUTALK_DIALOGUE_SAMPLE_MP3") != null))
+                    && userText != null && userText.startsWith("MAIDCALL-DIALOGUE:")) {
+                return VoiceExpression.Visual.SMILE2;
+            }
             if (!MAID_CALL_PROFILE.equals(System.getProperty(ACCEPTANCE_PROFILE_PROP))
                     || userText == null
                     || !userText.startsWith(VISUAL_TRANSCRIPT_PREFIX)) {

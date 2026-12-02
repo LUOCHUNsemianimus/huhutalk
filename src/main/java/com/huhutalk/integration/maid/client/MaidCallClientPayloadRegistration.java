@@ -5,6 +5,7 @@ import com.huhutalk.client.voice.VoiceCallClient;
 import com.huhutalk.client.voice.PlayerIncomingCallUi;
 import com.huhutalk.common.voice.VoiceCallProtocol;
 import com.huhutalk.network.S2CVoiceCallPacket;
+import com.huhutalk.network.S2CVoiceCallCuesPacket;
 import com.huhutalk.network.S2CMaidCallInvitationPacket;
 import com.huhutalk.network.S2CVideoCameraAnglesPacket;
 import com.huhutalk.network.S2CMaidVideoCameraFacingPacket;
@@ -35,6 +36,12 @@ public final class MaidCallClientPayloadRegistration {
                 S2CVoiceCallPacket.STREAM_CODEC,
                 (packet, context) -> {
                     if (FMLEnvironment.dist == Dist.CLIENT) handleVoiceCall(packet, context);
+                });
+        registrar.optional().playToClient(S2CVoiceCallCuesPacket.TYPE, S2CVoiceCallCuesPacket.STREAM_CODEC,
+                (packet, context) -> {
+                    if (FMLEnvironment.dist == Dist.CLIENT) context.enqueueWork(() -> {
+                        if (context.player() instanceof LocalPlayer) VoiceCallClient.onCues(packet);
+                    });
                 });
         registrar.optional().playToClient(S2CVideoCameraAnglesPacket.TYPE, S2CVideoCameraAnglesPacket.STREAM_CODEC,
                 (packet, context) -> {

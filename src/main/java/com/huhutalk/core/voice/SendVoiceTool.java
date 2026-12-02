@@ -60,7 +60,6 @@ public class SendVoiceTool implements ITool<SendVoiceTool.Result> {
 
     /** 通话可选的视觉表情；普通语音消息不使用该字段。 */
     private static final String EXPRESSION_GUIDE = VoiceExpression.VISUAL_GUIDE
-            + " Allowed values: curious / look_around / smile2 / thinking. "
             + "This option applies only to the current voice-call reply; leave it empty otherwise.";
 
     private static final String TOOL_DESC = ("""
@@ -108,10 +107,8 @@ public class SendVoiceTool implements ITool<SendVoiceTool.Result> {
         StringParameter expression = StringParameter.create()
                 .setDescription(EXPRESSION_GUIDE)
                 .setRange(0, 32);
-        expression.addEnumValues(VoiceExpression.Visual.CURIOUS.wireName(),
-                VoiceExpression.Visual.LOOK_AROUND.wireName(),
-                VoiceExpression.Visual.SMILE2.wireName(),
-                VoiceExpression.Visual.THINKING.wireName());
+        expression.addEnumValues(java.util.Arrays.stream(VoiceExpression.Visual.values())
+                .map(VoiceExpression.Visual::wireName).toArray(String[]::new));
         root.addProperties(EXPRESSION, expression, false);
         return root;
     }

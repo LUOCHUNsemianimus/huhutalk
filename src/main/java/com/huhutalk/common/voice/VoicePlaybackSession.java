@@ -39,6 +39,8 @@ public final class VoicePlaybackSession {
 
         void close();
 
+        default PcmEnvelope envelope() { return null; }
+
         /** 生产适配器可覆盖；默认空实现供不需要音量控制的测试/旧实现使用。 */
         default void setVolume(float volume) {
         }
@@ -135,6 +137,10 @@ public final class VoicePlaybackSession {
 
     public synchronized String currentKey() {
         return currentKey;
+    }
+
+    public synchronized PcmEnvelope envelope() {
+        return state == State.PLAYING && handle != null ? handle.envelope() : null;
     }
 
     public synchronized long positionMillis() {

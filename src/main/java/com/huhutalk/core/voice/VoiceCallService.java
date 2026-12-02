@@ -25,6 +25,8 @@ import com.huhutalk.core.chat.HuhuTalkChatCallback;
 import com.huhutalk.core.chat.MaidChatHandler;
 import com.huhutalk.core.chat.PhoneChatSourceController;
 import com.huhutalk.network.S2CVoiceCallPacket;
+import com.huhutalk.network.S2CVoiceCallCuesPacket;
+import com.huhutalk.common.voice.VoiceCallCues;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import net.neoforged.neoforge.network.PacketDistributor;
@@ -152,6 +154,10 @@ public final class VoiceCallService {
         EntityMaid maid = MaidChatHandler.findMaidByStableId(server, call.maidStableId);
         if (maid == null || !maid.isAlive() || !maid.isOwnedBy(player) || !PhoneHelper.hasPhone(maid)) return null;
         return call;
+    }
+
+    public static boolean isVideoCall(CallToken token, ServerPlayer player) {
+        return videoCameraCall(token, player) != null;
     }
 
     public static boolean hasVideoCamera(CallToken token, ServerPlayer player) {
@@ -325,6 +331,11 @@ public final class VoiceCallService {
      */
     public static void deliverReply(CallToken token, String ttsText, String instruction,
                                     VoiceExpression.Visual expression) {
+        deliverReply(token, VoiceCallCues.parse(ttsText), instruction, expression);
+    }
+
+    public static void deliverReply(CallToken token, VoiceCallCues.Parsed parsed, String instruction,
+                                    VoiceExpression.Visual expression) {
         Call call = findCall(token);
         if (call == null || call.turn != token.turn()
                 || call.phase != VoiceCallState.Phase.THINKING) {
@@ -332,7 +343,7 @@ public final class VoiceCallService {
         }
         List<String> pieces;
         try {
-            pieces = VoiceCallText.split(ttsText);
+            pieces = VoiceCallText.split(parsed.text());
         } catch (IllegalArgumentException exception) {
             failTurn(call, VoiceCallProtocol.ErrorCode.TEXT_TOO_LONG);
             return;
@@ -346,6 +357,7 @@ public final class VoiceCallService {
         call.turnInstruction = normalizedInstruction;
         call.visualExpression = expression;
         call.pieces = pieces;
+        call.cues = VoiceCallCues.project(VoiceCallCues.mergeExpression(parsed, expression), pieces);
         call.part = 0;
         call.completedTurn = -1;
         call.completedPart = -1;
@@ -720,6 +732,16 @@ public final class VoiceCallService {
                     (info.durationMillis() * 20L + 999L) / 1000L + SPEAKING_GRACE_TICKS);
             call.deadlineTick = state.server.getTickCount() + durationTicks;
             sendState(call);
+            try {
+            if (!call.cues.get(call.part).isEmpty() && NetworkRegistry.hasChannel(player.connection, S2CVoiceCallCuesPacket.TYPE.id())) {
+                var weighted = VoiceCallCues.weight(call.pieces.get(call.part), call.cues.get(call.part));
+                PacketDistributor.sendToPlayer(player, S2CVoiceCallCuesPacket.create(new S2CVoiceCallCuesPacket.Data(
+                        call.callId, call.turn, call.part, ref.messageId(), ref.contentHash(),
+                        weighted.length(), weighted.cues())));
+            }
+            } catch (RuntimeException exception) {
+                HuhuTalk.LOGGER.warn("Optional voice call cues could not be sent", exception);
+            }
             sendChunks(call);
         } catch (RuntimeException exception) {
             failTurn(call, VoiceCallProtocol.ErrorCode.SYNTHESIS_FAILED);
@@ -833,6 +855,7 @@ public final class VoiceCallService {
 
     private static void clearSpeech(Call call) {
         call.pieces = List.of();
+        call.cues = List.of();
         call.currentRef = null;
         call.currentAudio = null;
         call.turnInstruction = "";
@@ -964,6 +987,7 @@ public final class VoiceCallService {
         private int completedPart = -1;
         private CompletableFuture<?> synthFuture;
         private List<String> pieces = List.of();
+        private List<List<VoiceCallCues.Cue>> cues = List.of();
         private String turnInstruction = "";
         private VoiceExpression.Visual visualExpression;
         private VoiceMessageRef currentRef;

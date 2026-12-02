@@ -2,6 +2,7 @@ package com.huhutalk.client.voice;
 
 import com.huhutalk.common.voice.LipSyncController;
 import com.huhutalk.common.voice.VoicePlaybackSession;
+import com.huhutalk.common.voice.PcmEnvelope;
 
 import java.util.HashMap;
 import java.util.Iterator;
@@ -53,6 +54,24 @@ public final class MaidLipSyncManager {
         source.update(dbfs, positionMillis, nowNanos);
     }
 
+    /** 通话使用解码包络预计算口型；无包络时兼容原有响度控制器。 */
+    public static synchronized void publish(Object owner, String maidId, float dbfs,
+                                            long positionMillis, PcmEnvelope envelope) {
+        if (envelope == null) {
+            publish(owner, maidId, dbfs, positionMillis);
+            return;
+        }
+        Objects.requireNonNull(owner, "owner");
+        if (maidId == null || maidId.isBlank()) return;
+        long nowNanos = System.nanoTime();
+        expire(nowNanos);
+        SourceKey key = new SourceKey(owner, maidId);
+        Source source = SOURCES.computeIfAbsent(key, ignored -> new Source(maidId, new LipSyncController()));
+        source.lastUpdateNanos = nowNanos;
+        source.currentPose = !Float.isFinite(dbfs) || dbfs <= VoicePlaybackSession.SILENCE_DBFS
+                ? LipSyncController.MouthPose.REST_CHILL : envelope.mouthPoseAtMillis(positionMillis);
+    }
+
     /** 撤销某个页面/播放器的全部口型源（reset、离页、暂停、关闭）。 */
     public static synchronized void clear(Object owner) {
         Objects.requireNonNull(owner, "owner");
@@ -70,7 +89,7 @@ public final class MaidLipSyncManager {
      */
     public static synchronized LipSyncController.MouthPose poseFor(String maidId) {
         return bestSource(maidId)
-                .map(source -> source.controller.pose())
+                .map(source -> source.currentPose)
                 .orElse(LipSyncController.MouthPose.REST_CHILL);
     }
 
@@ -80,7 +99,7 @@ public final class MaidLipSyncManager {
      */
     public static synchronized Optional<LipSyncController.MouthPose> poseIfPresent(
             String maidId) {
-        return bestSource(maidId).map(source -> source.controller.pose());
+        return bestSource(maidId).map(source -> source.currentPose);
     }
 
     /** 是否仍有未过期的播放源；无源时渲染层不得改任何骨骼。 */
@@ -123,6 +142,7 @@ public final class MaidLipSyncManager {
         private final String maidId;
         private final LipSyncController controller;
         private long lastUpdateNanos;
+        private LipSyncController.MouthPose currentPose = LipSyncController.MouthPose.REST_CHILL;
 
         private Source(String maidId, LipSyncController controller) {
             this.maidId = maidId;
@@ -131,7 +151,7 @@ public final class MaidLipSyncManager {
 
         private void update(float dbfs, long positionMillis, long nowNanos) {
             lastUpdateNanos = nowNanos;
-            controller.update(VoicePlaybackSession.State.PLAYING,
+            currentPose = controller.update(VoicePlaybackSession.State.PLAYING,
                     dbfs, positionMillis, TimeUnit.NANOSECONDS.toMillis(nowNanos));
         }
     }

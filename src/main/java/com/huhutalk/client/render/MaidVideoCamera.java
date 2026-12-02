@@ -25,6 +25,7 @@ import net.minecraft.world.entity.Mob;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.ClipContext;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
@@ -62,6 +63,7 @@ public final class MaidVideoCamera {
     private static final long LIVE_POSE_HOLD_NANOS = 250_000_000L;
 
     private static final Logger LOGGER = LogUtils.getLogger();
+    private static final MaidRearCameraAvoidance REAR = new MaidRearCameraAvoidance();
 
     private static boolean probeActive;
     private static EntityMaid probeSubject;
@@ -333,6 +335,25 @@ public final class MaidVideoCamera {
         }
         return current;
     }
+
+    public static RearLook rearLook(BlockGetter level, Entity maid, Vec3 eye, float yaw, float pitch) {
+        var offset = REAR.update(level, maid, VoiceCallClient.connectedCallId(), System.nanoTime(), candidate -> {
+            float probePitch = Mth.clamp(pitch + candidate.pitch(), -90.0F, 90.0F);
+            Vec3 end = eye.add(Vec3.directionFromRotation(probePitch, yaw + candidate.yaw())
+                    .scale(MaidRearCameraAvoidance.PROBE_DISTANCE));
+            BlockHitResult hit = level.clip(new ClipContext(eye, end, ClipContext.Block.VISUAL,
+                    ClipContext.Fluid.NONE, maid));
+            return hit.getType() == HitResult.Type.MISS
+                    ? MaidRearCameraAvoidance.PROBE_DISTANCE : hit.getLocation().distanceTo(eye);
+        });
+        return new RearLook(yaw + offset.yaw(), Mth.clamp(pitch + offset.pitch(), -90.0F, 90.0F));
+    }
+
+    static void resetRear() {
+        REAR.reset();
+    }
+
+    public record RearLook(float yaw, float pitch) {}
 
     /** 页面/世界/视频关闭时清空，避免下一段通话读到旧手部坐标。 */
     public static void reset() {
