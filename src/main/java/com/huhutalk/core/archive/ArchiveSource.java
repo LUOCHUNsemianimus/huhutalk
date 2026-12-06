@@ -11,7 +11,9 @@ public enum ArchiveSource {
     OBSERVATION,
     MAID_INITIATED_OUTING,
     MAID_INITIATED_LIFE,
-    GROUP_PRIVATE_REPLY;
+    GROUP_PRIVATE_REPLY,
+    VIDEO_CALL_TRANSCRIPT,
+    VIDEO_CALL_SUMMARY;
 
     public static ArchiveSource fromJson(String value) {
         if (value == null) {

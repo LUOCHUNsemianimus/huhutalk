@@ -7,6 +7,7 @@ import com.huhutalk.client.space.DemoConversationSource;
 import com.huhutalk.client.space.DemoSpaceSource;
 import com.huhutalk.client.voice.DemoCallSource;
 import com.huhutalk.phone.PhoneOverlay;
+import com.huhutalk.phone.IPhonePage;
 import com.huhutalk.phone.pages.ChatPage;
 import com.huhutalk.phone.pages.DemoCallPages;
 import com.huhutalk.phone.pages.DemoGroupPages;
@@ -90,7 +91,11 @@ public final class DemoPhoneHost {
 
     public record IncomingCall(UUID id, UUID callerId, CallDisplay display, UUID groupId) {}
 
-    public record GroupMessage(UUID id, UUID groupId, UUID authorId, long createdAtMillis, String text) {}
+    public record GroupMessage(UUID id, UUID groupId, UUID authorId, long createdAtMillis, String text, Media media) {
+        public GroupMessage(UUID id, UUID groupId, UUID authorId, long createdAtMillis, String text) {
+            this(id, groupId, authorId, createdAtMillis, text, null);
+        }
+    }
 
     public static Session open() {
         Minecraft mc = client();
@@ -129,6 +134,11 @@ public final class DemoPhoneHost {
     /** Internal hook to explicitly discard the pending callback. */
     public static void cancelPreparedPhone() {
         if (active != null) active.onPhoneOpen = null;
+    }
+
+    /** The active local demo feed, if the script has opened one. */
+    public static IPhonePage spaceFeedPage() {
+        return active == null ? null : active.pages.spaceFeedPage();
     }
 
     private static Minecraft client() {
@@ -227,6 +237,16 @@ public final class DemoPhoneHost {
         public void openSpace(UUID ownerId) {
             requireActive();
             pages.open(source.subject(ownerId));
+        }
+
+        public void openSpaceFeed(UUID viewerId) {
+            requireActive();
+            pages.openFeed(source.subject(viewerId));
+        }
+
+        public void setSpaceViewer(UUID viewerId) {
+            requireActive();
+            pages.setFeedViewer(source.subject(viewerId));
         }
 
         public void defineGroup(Group group) {

@@ -23,6 +23,7 @@ import java.util.LinkedHashMap;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 
 /** Page-owned previews and original bytes, read through group history permissions. */
 final class GroupChatMedia {
@@ -36,6 +37,7 @@ final class GroupChatMedia {
     private final GroupChatPage page;
     private final UUID group;
     private final PhoneVoicePlayer voice;
+    private final Function<UUID, byte[]> localImage;
     private final LinkedHashMap<UUID, Preview> images = new LinkedHashMap<>(MAX_PREVIEWS, 0.75f, true);
     private final LinkedHashMap<Long, Message> visible = new LinkedHashMap<>();
     private final LinkedHashMap<Long, Long> retryAt = new LinkedHashMap<>();
@@ -48,8 +50,13 @@ final class GroupChatMedia {
     private String originalKey;
 
     GroupChatMedia(GroupChatPage page, UUID group) {
+        this(page, group, null);
+    }
+
+    GroupChatMedia(GroupChatPage page, UUID group, Function<UUID, byte[]> localImage) {
         this.page = page;
         this.group = group;
+        this.localImage = localImage;
         this.voice = new PhoneVoicePlayer(page, ref -> GroupMediaClient.read(group, playing));
     }
 
@@ -77,6 +84,13 @@ final class GroupChatMedia {
               int clipTop, int clipBottom) {
         if (isImage(message)) {
             if (y >= clipBottom || y + height(message) <= clipTop) return;
+            if (localImage != null && !images.containsKey(message.attachment())
+                    && !retryAt.containsKey(message.sequence())) {
+                byte[] png = localImage.apply(message.attachment());
+                if (png == null || !addImage(message.attachment(), png, PhotoLibrary.downscalePng(png, 256))) {
+                    retryAt.put(message.sequence(), Long.MAX_VALUE);
+                }
+            }
             var preview = images.get(message.attachment());
             var box = imageLayout(message, x, y, width, own);
             if (preview != null) {
@@ -98,6 +112,7 @@ final class GroupChatMedia {
     }
 
     void tick() {
+        if (localImage != null) return;
         long now = System.nanoTime();
         if (read != null || viewing() || now < nextReadAt || !GroupMediaClient.available()) return;
         if (queuedVoice != null) {
@@ -128,6 +143,8 @@ final class GroupChatMedia {
                     page.groupMediaFailed();
                 }
             }
+        } else if (localImage != null) {
+            return;
         } else if (message.equals(playing)) {
             voice.togglePreview(voiceRef, voiceBytes);
         } else {

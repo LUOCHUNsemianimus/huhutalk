@@ -113,6 +113,9 @@ public interface IPhonePage {
     /** Returns whether the captured target is still under the pointer. The threshold remains true until release. */
     default boolean updatePrimaryHold(double relX, double relY, boolean reachedThreshold) { return true; }
 
+    /** True while a captured control must keep receiving the button release when the pointer moves. */
+    default boolean primaryHoldTracksRelease() { return false; }
+
     /** Resolves a captured press once. A cancelled press only clears feedback. */
     default void endPrimaryHold(boolean cancelled, boolean longPress) {}
 

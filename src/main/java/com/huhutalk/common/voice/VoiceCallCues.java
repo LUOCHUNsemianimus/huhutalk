@@ -73,6 +73,17 @@ public final class VoiceCallCues {
         }
         return new Parsed(clean, cues);
     }
+    /** Keep the spoken words consistent with the archived video dialogue. */
+    public static Parsed selectVideoReply(String chat, String tts) {
+        Parsed canonical = parse(chat);
+        Parsed spoken = parse(tts);
+        String words = VoiceExpression.stripQwenTags(canonical.text()).strip();
+        if (!words.isEmpty() && !words.equals(VoiceExpression.stripQwenTags(spoken.text()).strip())) {
+            return canonical;
+        }
+        return select(chat, tts);
+    }
+
     public static Parsed select(String chat, String tts) {
         Parsed c = parse(chat), t = parse(tts);
         if (!t.cues().isEmpty() || c.cues().isEmpty()

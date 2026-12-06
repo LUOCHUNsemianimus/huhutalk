@@ -283,7 +283,7 @@ public class ChatPage implements PhoneCameraHost {
 
     // ==================== 语音（按住说话） ====================
     /** 语音输入来源：鼠标按住按钮 / F 快捷键 */
-    public enum VoiceSource { MOUSE, KEY }
+    public enum VoiceSource { MOUSE, KEY, SIDE_BUTTON }
     /** 是否正在录音（按住说话进行中） */
     private boolean voiceActive = false;
     /** 当前录音来源 */
@@ -344,6 +344,7 @@ public class ChatPage implements PhoneCameraHost {
     private GroupChatPage groupTools;
     private PlayerVoiceRecorder groupRecorder;
     private boolean groupRecording;
+    private boolean sideVoiceHold;
     private boolean groupFinishing;
     private String groupCameraKey;
 
@@ -625,6 +626,7 @@ public class ChatPage implements PhoneCameraHost {
 
     @Override
     public void onClose() {
+        endSideVoiceHold(true);
         forwardBubbles.close();
         dismissMaidDialing();
         goalControls.reset();
@@ -1057,6 +1059,10 @@ public class ChatPage implements PhoneCameraHost {
     /** 右键取消：停止录音并丢弃结果 */
     public void cancelVoice() {
         stopVoice(true);
+    }
+
+    public void releaseQuickVoice() {
+        if (voiceActive && voiceSource == VoiceSource.KEY) stopVoice(false);
     }
 
     /** 是否正在录音（供 PhoneOverlay 在右键时拦截为取消） */
@@ -2186,7 +2192,9 @@ public class ChatPage implements PhoneCameraHost {
         int bubbleW = metrics.bubbleWidth();
         int bubbleH = metrics.bubbleHeight();
         int yTop = yBottom - bubbleH;
-        int bubbleLeft = textBubbleLeft(baseX, phoneW, bubbleW, isPlayer);
+        boolean unknownInitiator = isVideoCallSummary(m) && originals.get(m).author().isBlank();
+        int bubbleLeft = unknownInitiator ? baseX + (phoneW - bubbleW) / 2
+                : textBubbleLeft(baseX, phoneW, bubbleW, isPlayer);
         drawTextBubbleBackground(g, bubbleLeft, yTop, metrics, bgColor);
         int ty = yTop + PhoneText.px(2);
         var playerText = playerTextRows.get(m);
@@ -2196,7 +2204,7 @@ public class ChatPage implements PhoneCameraHost {
         if (sentQuotes.containsKey(m)) ty = drawConversationQuote(g, font, sentQuotes.get(m), bubbleLeft, bubbleW, ty);
         if (!isPlayer && m.quote() != null) ty = drawQuoteHeader(g, font, m.quote(), bubbleLeft, bubbleW, ty);
         drawTextBubbleLines(g, font, bubbleLeft, ty, metrics, textColor);
-        if (isPlayer || showAvatar) {
+        if (!unknownInitiator && (isPlayer || showAvatar)) {
             int avatarX = textAvatarLeft(baseX, phoneW, isPlayer);
             GroupAvatar.drawRound(g, avatarX, yTop, AVATAR, () -> drawAvatarPlaceholder(g, avatarX, yTop, isPlayer));
         }
@@ -2938,9 +2946,12 @@ public class ChatPage implements PhoneCameraHost {
                 continue;
             }
             CallIcon icon = extraToolIcon(tools[i]);
-            int background = icon == CallIcon.HANGUP ? 0xFFFFBAC6 : 0xFFFFE7EF;
-            PhoneShapes.fillRoundedRect(g, x, y, tileS, tileS, Math.max(3, tileS / 5), background);
-            icon.drawCentered(g, x, y, tileS, tileS, Math.max(1, tileS * 4 / 5));
+            int background = switch (icon) {
+                case HANGUP -> CallIcon.HANGUP_BACKGROUND;
+                case ANSWER -> CallIcon.ANSWER_BACKGROUND;
+                default -> 0xFFFFE7EF;
+            };
+            icon.drawButton(g, x, y, tileS, background);
             // 名称按单格实际宽度截断，绝不超过磁贴边界。
             String toolName = PhoneText.truncate(font, extraToolLabel(tools[i]), tileS,
                     PhoneText.scale(0.8f));
@@ -3038,8 +3049,9 @@ public class ChatPage implements PhoneCameraHost {
         openExtraTool(tool);
     }
 
-    private void recordGroupVoice() {
+    private void recordGroupVoice(VoiceSource source) {
         if (groupRecording || groupFinishing || !groupTools.canSendGroupMedia()) return;
+        voiceSource = source;
         voiceFeedbackKey = null;
         groupRecording = groupRecorder.start(new PlayerVoiceRecorder.Listener() {
             @Override public void onAudio(byte[] wav) {
@@ -4517,6 +4529,13 @@ public class ChatPage implements PhoneCameraHost {
         timeline.receive(result);
     }
 
+    public void refreshVideoCallHistory(String maidId) {
+        if (!demoIsolated && matchesMaid(maidId) && !historicalMaid && scrollOffset == 0
+                && ConversationTimeline.available()) {
+            requestTimeline(Direction.LATEST);
+        }
+    }
+
     private void requestTimeline(Direction direction) {
         var rows = playerId == null ? maidWindow : playerWindow;
         if (direction != Direction.LATEST && rows.isEmpty()) return;
@@ -4606,6 +4625,12 @@ public class ChatPage implements PhoneCameraHost {
         var original = Quote.from(row);
         long time = entry.time() == 0 ? 0
                 : currentGameTime() - Math.max(0, (System.currentTimeMillis() - entry.time()) / 50);
+        if (row.id().startsWith(ConversationArchive.VIDEO_CALL_SUMMARY_PREFIX)) {
+            var summary = new ChatMessage(PhoneText.tr("gui.huhutalk.call.history.duration", row.text()),
+                    entry.own(), false, false, time, null, null);
+            addOriginal(summary, original);
+            return;
+        }
         var lines = entry.own() ? List.of(row.text()) : messageSegments(row.text());
         for (int index = 0; index < lines.size(); index++) {
             var bubble = new ChatMessage(lines.get(index), entry.own(), false, false, time, null, null);
@@ -4625,6 +4650,11 @@ public class ChatPage implements PhoneCameraHost {
     private void addOriginal(ChatMessage message, Quote original) {
         messages.add(message);
         if (original != null) originals.put(message, original);
+    }
+
+    private boolean isVideoCallSummary(ChatMessage message) {
+        var original = originals.get(message);
+        return original != null && original.id().startsWith(ConversationArchive.VIDEO_CALL_SUMMARY_PREFIX);
     }
 
     public static void receiveMaidSent(ConversationTimelinePayloads.MaidSent packet) {
@@ -4653,17 +4683,19 @@ public class ChatPage implements PhoneCameraHost {
 
     @Override
     public boolean beginPrimaryHold(double x, double y) {
+        if (!cameraActive && beginSideVoiceHold(x, y)) return true;
         heldMessage = messageAt(x, y);
         return heldMessage != null;
     }
 
     @Override
     public boolean updatePrimaryHold(double x, double y, boolean reachedThreshold) {
-        return heldMessage != null && heldMessage == messageAt(x, y);
+        return sideVoiceHold || heldMessage != null && heldMessage == messageAt(x, y);
     }
 
     @Override
     public void endPrimaryHold(boolean cancelled, boolean longPress) {
+        if (endSideVoiceHold(cancelled)) return;
         var message = heldMessage;
         heldMessage = null;
         if (cancelled || !longPress || message == null) return;
@@ -4740,7 +4772,7 @@ public class ChatPage implements PhoneCameraHost {
         int top = bottom - 4 + scrollOffset;
         for (int index = messages.size() - 1; index >= 0 && top > navH(); index--) {
             var message = messages.get(index);
-            if (!message.isError() && (playerId == null || originals.containsKey(message))) {
+            if (!isVideoCallSummary(message) && !message.isError() && (playerId == null || originals.containsKey(message))) {
                 var box = bubbleBounds(font, 0, phoneW(), top, message);
                 if (hit(x, y, box.left(), box.top(), box.width(), box.height())) return message;
             }
@@ -4813,7 +4845,6 @@ public class ChatPage implements PhoneCameraHost {
         // 语音面板（左一图标）里的圆形"按住说话"按钮：左键按住开始录音（松手检测在 render）
         if (panelAcceptsInput(0) && relY >= panelTop(0) && relY < extBarTop(0)) {
             int d = voiceBtnD();
-            int cx = w / 2;
             int cy = voiceBtnCy();
             if (playerId != null && PlayerConversationClient.voiceState(playerId) == PlayerConversationClient.VoiceState.FAILED
                     && PlayerConversationClient.voiceRetryable(playerId) && relY >= cy + d / 2 + PhoneText.px(4)
@@ -4822,11 +4853,9 @@ public class ChatPage implements PhoneCameraHost {
                 PhoneOverlay.requestRedraw();
                 return true;
             }
-            double dx = relX - cx, dy = relY - cy;
-            double rr = d / 2.0;
-            if (dx * dx + dy * dy <= rr * rr) {
+            if (hitVoiceButton(relX, relY, w)) {
                 if (groupTools == null) startVoice(VoiceSource.MOUSE);
-                else recordGroupVoice();
+                else recordGroupVoice(VoiceSource.MOUSE);
                 return true;
             }
         }
@@ -4919,21 +4948,63 @@ public class ChatPage implements PhoneCameraHost {
         return clickExtensions(x, phoneH() + fromBottom, phoneW());
     }
 
+    private boolean hitVoiceButton(double x, double y, int width) {
+        double dx = x - width / 2, dy = y - voiceBtnCy();
+        double radius = voiceBtnD() / 2.0;
+        return dx * dx + dy * dy <= radius * radius;
+    }
+
+    private boolean beginSideVoiceHold(double x, double y) {
+        if (!panelAcceptsInput(0) || y < panelTop(0) || y >= extBarTop(0) || !hitVoiceButton(x, y, phoneW())) {
+            return false;
+        }
+        sideVoiceHold = true;
+        if (groupTools == null) startVoice(VoiceSource.SIDE_BUTTON);
+        else recordGroupVoice(VoiceSource.SIDE_BUTTON);
+        return true;
+    }
+
+    boolean beginGroupVoiceHold(double x, double fromBottom) {
+        return beginSideVoiceHold(x, phoneH() + fromBottom);
+    }
+
+    @Override
+    public boolean primaryHoldTracksRelease() {
+        return sideVoiceHold;
+    }
+
+    boolean endSideVoiceHold(boolean cancelled) {
+        if (!sideVoiceHold) return false;
+        sideVoiceHold = false;
+        if (voiceSource == VoiceSource.SIDE_BUTTON) {
+            if (groupTools == null) {
+                if (voiceActive) stopVoice(cancelled);
+            } else if (groupRecording) {
+                finishGroupVoice(cancelled);
+            }
+        }
+        return true;
+    }
+
     boolean scrollGroupExtensions(double x, double fromBottom, double delta) {
         double y = phoneH() + fromBottom;
         return y >= panelTop(0) && y < extBarTop(0) && mouseScrolled(x, y, delta);
     }
 
     void tickGroupExtensions() {
-        if (groupRecording && !isLeftMouseDown()) {
-            groupRecording = false;
-            groupFinishing = true;
-            groupRecorder.finish();
-            PhoneOverlay.requestRedraw();
-        }
+        if (groupRecording && voiceSource == VoiceSource.MOUSE && !isLeftMouseDown()) finishGroupVoice(false);
+    }
+
+    private void finishGroupVoice(boolean cancelled) {
+        groupRecording = false;
+        groupFinishing = !cancelled;
+        if (cancelled) groupRecorder.cancel();
+        else groupRecorder.finish();
+        PhoneOverlay.requestRedraw();
     }
 
     void closeGroupExtensions() {
+        sideVoiceHold = false;
         groupRecorder.cancel();
         groupRecording = false;
         groupFinishing = false;

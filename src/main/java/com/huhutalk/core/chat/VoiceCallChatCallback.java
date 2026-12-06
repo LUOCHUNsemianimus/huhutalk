@@ -58,13 +58,12 @@ public class VoiceCallChatCallback extends HuhuTalkChatCallback {
 
     public static String videoPerformancePrompt() {
         return """
-                视频中接受明确动作请求时，在表达意图的短句前或中间输出合法行内动作标记，例如（wave）或（挥手）；
+                聊天文本与 TTS 文本使用同一种语言、同一段台词；即使角色配置另指定 TTS 语言，也不要翻译。
+                %s
+                视觉动作保持少量自然出现。有明确动作请求时，在台词前或中间输出合法行内动作标记，例如（wave）或（挥手）；
                 instruction 和口述不会执行动作。只说交流台词，不要声称动作已执行或客户端已成功执行。
-                Qwen 语气标签和非语言声音标签可与视觉动作同句混用，声音标签必须写在实际 TTS 文本中；
-                明确要求发出声音时，使用允许的精确标签，例如 [giggles]、[laughing]、[cough]、[sighing]；
-                不要口述声音动作。instruction 可选。声音或控制标签不是视觉动作。普通对话不必强制使用标签。
-                例如：[giggles]真有趣（点头），[curious]接下来呢？
-                """.trim();
+                语气和声音标签写入实际 TTS 文本，聊天文本保留台词。两类标签可与视觉动作同句混用。
+                """.formatted(VoiceExpression.VIDEO_VOICE_GUIDE).trim();
     }
 
     // Optional debug observer, scoped to one immutable call/turn token.
@@ -221,10 +220,12 @@ public class VoiceCallChatCallback extends HuhuTalkChatCallback {
             VoiceCallService.failReply(token, VoiceCallProtocol.ErrorCode.CHAT_FAILED);
             return;
         }
-        VoiceCallCues.Parsed parsed = VoiceCallCues.select(chatText, ttsText);
+        boolean video = VoiceCallService.isCurrentVideoTurn(token, getSender(), getStableId());
+        VoiceCallCues.Parsed parsed = video ? VoiceCallCues.selectVideoReply(chatText, ttsText)
+                : VoiceCallCues.select(chatText, ttsText);
         CallOptions options = consumeCallOptions();
         if (VoiceCallCues.unsupportedWaveClaim(chatText, VoiceCallService.isVideoCall(token, getSender()),
-                parsed, options.expression()) || VoiceCallCues.unsupportedWaveClaim(ttsText,
+                parsed, options.expression()) || VoiceCallCues.unsupportedWaveClaim(video ? parsed.text() : ttsText,
                 VoiceCallService.isVideoCall(token, getSender()), parsed, options.expression())) {
             LOGGER.warn("[HuhuTalk] Video reply rejected: unsupported wave claim");
             observe("rejected_unsupported_wave_claim", chatText, ttsText);
@@ -232,8 +233,14 @@ public class VoiceCallChatCallback extends HuhuTalkChatCallback {
             return;
         }
         String cleanChat = VoiceCallCues.parse(chatText).text();
-        getChatManager().addAssistantHistory(new ResponseChat(cleanChat, parsed.text()).toString());
-        archive(server, cleanChat);
+        if (video) {
+            cleanChat = VoiceExpression.stripQwenTags(cleanChat).strip();
+            if (cleanChat.isEmpty()) cleanChat = VoiceExpression.stripQwenTags(parsed.text()).strip();
+        }
+        if (!video || !cleanChat.isBlank()) {
+            getChatManager().addAssistantHistory(new ResponseChat(cleanChat, parsed.text()).toString());
+            archive(server, cleanChat);
+        }
         VoiceCallService.deliverReply(token, parsed, options.instruction(),
                 options.expression());
     }

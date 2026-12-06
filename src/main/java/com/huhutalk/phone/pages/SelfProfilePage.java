@@ -11,7 +11,11 @@ import com.huhutalk.phone.PhoneOverlay;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.screens.inventory.InventoryScreen;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.client.player.RemotePlayer;
+import net.minecraft.client.resources.PlayerSkin;
+import net.minecraft.world.entity.player.PlayerModelPart;
 import org.joml.Quaternionf;
 import org.joml.Vector3f;
 
@@ -21,7 +25,7 @@ final class SelfProfilePage extends ProfileOverviewPage {
     private final PhoneTextArea signature = new PhoneTextArea().visibleLines(2).maxLength(ProfileAlbum.MAX_SIGNATURE)
             .placeholder(tr("profile.signature"));
     private final ImageActionDrawer coverDrawer = new ImageActionDrawer("cover");
-    private RemotePlayer model;
+    private PreviewPlayer model;
     private boolean editing;
     private float yaw = 195;
     private float pitch;
@@ -175,7 +179,7 @@ final class SelfProfilePage extends ProfileOverviewPage {
     private void drawModel(GuiGraphics g, int x, int y) {
         var mc = Minecraft.getInstance();
         if (mc.player == null || mc.level == null) return;
-        if (model == null) model = new RemotePlayer(mc.level, mc.player.getGameProfile());
+        if (model == null || model.source != mc.player) model = new PreviewPlayer(mc.level, mc.player);
         long now = System.nanoTime();
         float elapsed = rotationAt == 0 ? 0 : Math.min(0.1f, (now - rotationAt) / 1_000_000_000f);
         rotationAt = now;
@@ -194,6 +198,23 @@ final class SelfProfilePage extends ProfileOverviewPage {
                             .rotateX((float) Math.toRadians(pitch)).rotateY((float) Math.toRadians(yaw)), null, model);
         } finally {
             g.disableScissor();
+        }
+    }
+
+    private static final class PreviewPlayer extends RemotePlayer {
+        private final LocalPlayer source;
+
+        private PreviewPlayer(ClientLevel level, LocalPlayer source) {
+            super(level, source.getGameProfile());
+            this.source = source;
+        }
+
+        @Override public PlayerSkin getSkin() {
+            return source.getSkin();
+        }
+
+        @Override public boolean isModelPartShown(PlayerModelPart part) {
+            return source.isModelPartShown(part);
         }
     }
 

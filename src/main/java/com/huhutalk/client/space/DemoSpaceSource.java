@@ -112,6 +112,17 @@ public final class DemoSpaceSource {
     }
 
     private static SpaceModels.Image prepareMedia(Media media, Map<String, byte[]> assets) {
+        byte[] png = validatedPng(media);
+        try {
+            String hash = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(png));
+            assets.put(hash, png);
+            return new SpaceModels.Image(hash, png.length, media.sticker());
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
+    }
+
+    static byte[] validatedPng(Media media) {
         byte[] png = media.png();
         if (png.length > PlayerImageMessageProtocol.MAX_IMAGE_BYTES) throw new IllegalArgumentException("Image too large");
         ArchiveAssetStore.validatePngBytes(png);
@@ -120,13 +131,7 @@ public final class DemoSpaceSource {
         } catch (IOException e) {
             throw new IllegalArgumentException("Invalid PNG", e);
         }
-        try {
-            String hash = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(png));
-            assets.put(hash, png);
-            return new SpaceModels.Image(hash, png.length, media.sticker());
-        } catch (NoSuchAlgorithmException e) {
-            throw new IllegalStateException("SHA-256 unavailable", e);
-        }
+        return png;
     }
 
     public String commentText(UUID commentId) {
@@ -183,7 +188,8 @@ public final class DemoSpaceSource {
 
     public List<SpaceModels.PostView> posts(SpaceSubject author) {
         checkOpen();
-        return rows.values().stream().filter(row -> row.author().equals(author)).map(this::view).toList().reversed();
+        return rows.values().stream().filter(row -> author == null || row.author().equals(author))
+                .map(this::view).toList().reversed();
     }
 
     public SpaceModels.PostView detail(UUID id) {

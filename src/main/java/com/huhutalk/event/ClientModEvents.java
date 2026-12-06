@@ -231,7 +231,7 @@ public class ClientModEvents {
                 }
             }
         } else if (!down && quickVoicePage != null) {
-            quickVoicePage.stopVoice(false);
+            quickVoicePage.releaseQuickVoice();
             quickVoicePage = null;
         }
     }

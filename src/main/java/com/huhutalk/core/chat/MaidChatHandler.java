@@ -158,6 +158,8 @@ public class MaidChatHandler {
                                    @Nullable ArchiveTurnContext archiveTurn,
                                    @Nullable String requestSystemContext,
                                    boolean agentGoalEnabled, @Nullable String quoteId, @Nullable UUID requestId) {
+        boolean requestVideo = agentGoalEnabled && archiveTurn == null && quoteId == null
+                && MaidVideoCallRequest.matches(message);
         if (agentGoalEnabled && archiveTurn == null && quoteId == null && message != null) {
             var command = GoalChatCommand.parse(message, false);
             if (command != null) {
@@ -184,7 +186,8 @@ public class MaidChatHandler {
         }
         EntityMaid maid = findMaidByStableId(player.getServer(), stableId);
         if (maid == null) {
-            handleOfflineMessage(player, stableId, message, quoteId, requestId);
+            if (requestVideo) sendVideoCallRequestResult(player, stableId, false);
+            else handleOfflineMessage(player, stableId, message, quoteId, requestId);
             return;
         }
         if (!maid.isOwnedBy(player)) {
@@ -228,7 +231,7 @@ public class MaidChatHandler {
         UUID outingReply = null;
         if (turn == null) {
             try {
-                outingReply = SpaceService.pendingOutingReply(player, maid, stableId).orElse(null);
+                if (!requestVideo) outingReply = SpaceService.pendingOutingReply(player, maid, stableId).orElse(null);
                 turn = ArchiveService.recordPlayerText(player.getServer(), player, maid, stableId, message, outingReply, quoteId);
             } catch (ArchiveException exception) {
                 LOGGER.error("[HuhuTalk] 在线手机纯文本原话归档失败，已继续聊天但不归档本轮回复 stableId={}",
@@ -236,6 +239,10 @@ public class MaidChatHandler {
             }
         }
         if (turn != null) acknowledgeArchivedText(player, stableId, requestId, turn.playerMessageId());
+        if (requestVideo) {
+            sendVideoCallRequestResult(player, stableId, VoiceCallService.invite(player, stableId, UUID.randomUUID()));
+            return;
+        }
         final ArchiveTurnContext archiveTurnIn = turn;
         final String verifiedQuoteContext = quoteContext;
         boolean repliesToPrivateOuting = outingReply != null && archiveTurnIn != null;
@@ -394,9 +401,11 @@ public class MaidChatHandler {
             return false;
         }
 
+        boolean video = VoiceCallService.isCurrentVideoTurn(token, player, stableId);
         ArchiveTurnContext archiveTurn = null;
         try {
-            archiveTurn = ArchiveService.recordPlayerText(server, player, maid, stableId, message);
+            archiveTurn = video ? ArchiveService.recordVideoCallTranscript(server, player, maid, stableId, message)
+                    : ArchiveService.recordPlayerText(server, player, maid, stableId, message);
         } catch (ArchiveException exception) {
             LOGGER.error("[HuhuTalk] 通话原话归档失败，继续通话但不归档本轮 stableId={}",
                     stableId, exception);
@@ -414,8 +423,9 @@ public class MaidChatHandler {
             prependSourceContext(messages, player, maid);
             ChatRequestContext.appendSystemBeforeLastUser(messages,
                     VoiceCallChatCallback.callSystemPrompt()
-                            + (VoiceCallService.isVideoCall(token, player)
-                            ? "\n" + VoiceCallChatCallback.videoPerformancePrompt() : "")
+                            + (video
+                            ? "\n" + ReplyLanguage.effective(message, manager.getChatLanguage()).instruction()
+                                    + VoiceCallChatCallback.videoPerformancePrompt() : "")
                             + (VoiceCallService.hasVideoCamera(token, player)
                             ? "\n当前视频镜头工具可用；仅在主人请求调整镜头时使用 huhutalk_adjust_video_camera。"
                             : "")
@@ -789,6 +799,12 @@ public class MaidChatHandler {
         }
     }
 
+    private static void sendVideoCallRequestResult(ServerPlayer player, String stableId, boolean sent) {
+        String key = sent ? "message.huhutalk.voice_call.video_request_sent"
+                : "message.huhutalk.voice_call.video_request_unavailable";
+        PacketDistributor.sendToPlayer(player, new S2CMaidChatInfoPacket(stableId, SystemText.of(key), false));
+    }
+
     private static void handleOfflineMessage(ServerPlayer player, String stableId, String message, String quoteId, UUID requestId) {
         MaidContactBook book = MaidContactBook.get(player.getServer());
         MaidContactEntry entry = book.getEntry(stableId);
@@ -830,6 +846,7 @@ public class MaidChatHandler {
                 if (archive.isPresent()) {
                     var recent = archive.get().records().reversed().stream()
                             .filter(record -> (record.source() == ArchiveSource.ONLINE_PHONE_TEXT
+                                    || record.source() == ArchiveSource.VIDEO_CALL_TRANSCRIPT
                                     || record.source() == ArchiveSource.GROUP_PRIVATE_REPLY)
                                     && !record.turnId().equals(turn.turnId()) && !record.text().isBlank()
                                     && (record.role() == ArchiveRole.PLAYER || record.role() == ArchiveRole.MAID))

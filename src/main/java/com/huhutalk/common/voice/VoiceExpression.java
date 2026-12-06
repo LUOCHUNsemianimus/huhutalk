@@ -169,6 +169,12 @@ public final class VoiceExpression {
     /** 官方 nonverbal 标签。 */
     public static final List<String> NONVERBAL_TAGS = tagsOf(NONVERBAL_TAG_INFO);
 
+    public static final String VIDEO_VOICE_GUIDE = """
+            视频通话通常在首句用一个贴合台词的语气标签，语气明显变化时才换标签。
+            对话中自然出现好笑、惊讶或松一口气时，可加入 [giggles]、[gasp]、[sighing] 等实际声音。
+            主人明确要求发出声音时，用对应的合法声音标签。不要口述声音，也无需每句都加标签。
+            """.strip();
+
     /**
      * 工具说明可展示的标签列表：只陈述模型可自然选用的官方标签与简短情境，
      * 不要求每句都加；无标签的自然台词始终有效。
@@ -279,7 +285,7 @@ public final class VoiceExpression {
      *
      * <p>删除已禁用标签，以及 {@link #CONTROL_TAGS} 与 {@link #NONVERBAL_TAGS} 的精确方括号文本，
      * 未知的 {@code [物品]}、普通中文括号和其余台词原样保留；不 trim、不改写。返回的
-     * 文本仅用于本次 HTTP 请求，不写回存档。</p>
+     * 文本可用于不支持这些标签的合成服务，也可作为供人阅读的通话原文。</p>
      */
     public static String stripQwenTags(String text) {
         if (text == null || text.isEmpty()) {

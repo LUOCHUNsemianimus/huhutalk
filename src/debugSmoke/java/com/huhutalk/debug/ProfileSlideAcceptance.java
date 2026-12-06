@@ -9,14 +9,24 @@ import com.huhutalk.phone.pages.MainPage;
 import com.huhutalk.phone.pages.MessageListPage;
 import com.huhutalk.phone.pages.SettingsAppPage;
 import com.huhutalk.init.HuhuTalkItems;
+import com.mojang.blaze3d.platform.NativeImage;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
+import net.minecraft.client.multiplayer.PlayerInfo;
+import net.minecraft.client.player.RemotePlayer;
+import net.minecraft.client.renderer.texture.DynamicTexture;
+import net.minecraft.client.resources.PlayerSkin;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.world.entity.player.PlayerModelPart;
 import net.minecraft.world.item.ItemStack;
 import org.lwjgl.glfw.GLFW;
 
 import java.lang.reflect.Field;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 
 import static com.huhutalk.debug.ChatCallUiAcceptanceDriver.*;
 
@@ -24,6 +34,9 @@ final class ProfileSlideAcceptance {
     static final String FLOATING = "profile-slide-floating";
     static final String HELD = "profile-slide-held";
     static final String INPUT = "profile-slide-input";
+    static final String SKIN_LAYERS = "self-profile-skin-layers";
+    private static final String ALEX_SKIN = System.getenv("HUHUTALK_FIXTURE_PROFILE_SKIN");
+    private static final ResourceLocation FIXTURE_SKIN = ResourceLocation.fromNamespaceAndPath("huhutalk", "fixture/profile_skin");
 
     private enum Stage {
         PREPARE, WAIT_MODE, WAIT_APP, ENTER, EXIT, INSTANT_OPEN, INSTANT_CLOSE, DESKTOP_ENTER, DESKTOP_EXIT, RELEASED
@@ -53,6 +66,11 @@ final class ProfileSlideAcceptance {
     private int reversedDx;
     private boolean firstExitDraw;
     private boolean floatingFailed;
+    private PlayerInfo skinOwner;
+    private Field skinLookup;
+    private Object oldSkinLookup;
+
+    static boolean customSkinRequested() { return ALEX_SKIN != null && !ALEX_SKIN.isBlank(); }
 
     ProfileSlideAcceptance(String contactId, String contactName) {
         this.contactId = contactId;
@@ -165,13 +183,25 @@ final class ProfileSlideAcceptance {
         }
     }
 
-    private void prepare(Minecraft mc) {
+    private void prepare(Minecraft mc) throws Exception {
         if (originalMode == null) {
             originalMode = PhoneOverlay.getRenderMode();
             originalAnimation = HuhuTalkClientSettings.isUiAnimationEnabled();
             originalPitch = mc.player.getXRot();
             slot = mc.player.getInventory().selected;
             originalStack = mc.player.getInventory().getItem(slot).copy();
+        }
+        if (run == 0 && customSkinRequested()) {
+            skinOwner = mc.player.connection.getPlayerInfo(mc.player.getUUID());
+            require(skinOwner != null, "fixture player skin lookup unavailable");
+            skinLookup = PlayerInfo.class.getDeclaredField("skinLookup");
+            skinLookup.setAccessible(true);
+            oldSkinLookup = skinLookup.get(skinOwner);
+            try (var input = Files.newInputStream(Path.of(ALEX_SKIN))) {
+                mc.getTextureManager().register(FIXTURE_SKIN, new DynamicTexture(NativeImage.read(input)));
+            }
+            Supplier<PlayerSkin> replacement = () -> new PlayerSkin(FIXTURE_SKIN, null, null, null, PlayerSkin.Model.SLIM, true);
+            skinLookup.set(skinOwner, replacement);
         }
         HuhuTalkClientSettings.setUiAnimation(true);
         if (run == 2) {
@@ -225,8 +255,38 @@ final class ProfileSlideAcceptance {
             require(middle && drawn.dx == 0 && PhoneOverlay.getCurrentPage() == moving,
                     "entry missing intermediate frame or settled endpoint");
             shot("enter-end");
+            if (run == 0) verifySkinLayers(Minecraft.getInstance());
             beginExit(true);
         }
+    }
+
+    private void verifySkinLayers(Minecraft mc) throws Exception {
+        var preview = (RemotePlayer) fieldValue(moving, "model");
+        require(preview != null && preview.getSkin().equals(mc.player.getSkin()), "preview used a different player skin");
+        var outerParts = List.of(PlayerModelPart.HAT, PlayerModelPart.JACKET, PlayerModelPart.LEFT_SLEEVE,
+                PlayerModelPart.RIGHT_SLEEVE, PlayerModelPart.LEFT_PANTS_LEG, PlayerModelPart.RIGHT_PANTS_LEG);
+        int visibleParts = 0;
+        for (var part : outerParts) {
+            boolean enabled = mc.player.isModelPartShown(part);
+            require(preview.isModelPartShown(part) == enabled, "preview ignored skin setting for " + part);
+            if (enabled) visibleParts++;
+        }
+        require(visibleParts > 0, "fixture did not enable any outer skin part");
+        put(FLOATING, "visibleOuterSkinParts", visibleParts);
+        if (customSkinRequested()) {
+            require(preview.getSkin().texture().equals(FIXTURE_SKIN)
+                    && preview.getSkin().model() == PlayerSkin.Model.SLIM, "supplied Alex skin was not selected");
+            require(captureAnimationShot(SKIN_LAYERS, SKIN_LAYERS, null, null), "Alex screenshot failed");
+            put(SKIN_LAYERS, "visibleOuterSkinParts", visibleParts);
+            mark(SKIN_LAYERS, true, "Alex preview used the supplied texture and matched all six skin settings");
+        }
+    }
+
+    private void restoreSkin(Minecraft mc) throws ReflectiveOperationException {
+        if (skinLookup == null || oldSkinLookup == null) return;
+        skinLookup.set(skinOwner, oldSkinLookup);
+        mc.getTextureManager().release(FIXTURE_SKIN);
+        oldSkinLookup = null;
     }
 
     private void beginExit(boolean settledEntry) throws Exception {
@@ -338,6 +398,7 @@ final class ProfileSlideAcceptance {
 
     private void advance(Minecraft mc) {
         try {
+            restoreSkin(mc);
             clearProbe();
             HuhuTalkClientSettings.setUiAnimation(false);
             if (run == 2) {
@@ -361,6 +422,7 @@ final class ProfileSlideAcceptance {
         if (originalMode == null) return;
         if (!done()) put(id(), "interruptedAt", stage.name());
         try {
+            restoreSkin(mc);
             clearProbe();
             HuhuTalkClientSettings.setUiAnimation(false);
             if (mc.player != null) {

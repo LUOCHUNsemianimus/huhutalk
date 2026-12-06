@@ -21,6 +21,8 @@ import com.huhutalk.common.voice.VoiceCallText;
 import com.huhutalk.common.voice.VoiceExpression;
 import com.huhutalk.common.voice.VoiceMessageRef;
 import com.huhutalk.common.voice.VoiceProtocol;
+import com.huhutalk.core.archive.ArchiveException;
+import com.huhutalk.core.archive.ArchiveService;
 import com.huhutalk.core.chat.HuhuTalkChatCallback;
 import com.huhutalk.core.chat.MaidChatHandler;
 import com.huhutalk.core.chat.PhoneChatSourceController;
@@ -42,6 +44,7 @@ import java.util.Objects;
 import java.util.function.BooleanSupplier;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 服务端主线程的实时语音通话状态机。
@@ -308,7 +311,7 @@ public final class VoiceCallService {
                 sendError(player, nonce, null, maidId, error);
                 return;
             }
-            startCall(state, player, maid, maidId, nonce, invitation.mode() == MaidCallInvitation.Mode.VIDEO);
+            startCall(state, player, maid, maidId, nonce, invitation.mode() == MaidCallInvitation.Mode.VIDEO, true);
         } finally {
             closeInvitation(player, invitation.id());
         }
@@ -419,6 +422,7 @@ public final class VoiceCallService {
         }
         for (Call call : new ArrayList<>(state.byCallId.values())) {
             cancelSynthesis(call);
+            archiveVideoSummary(state, call);
             closePhoneSource(call);
         }
         state.byCallId.clear();
@@ -500,7 +504,7 @@ public final class VoiceCallService {
             sendError(player, request.dialNonce(), null, request.maidStableId(), error);
             return;
         }
-        startCall(state, player, maid, request.maidStableId(), request.dialNonce(), false);
+        startCall(state, player, maid, request.maidStableId(), request.dialNonce(), false, false);
     }
 
     private static boolean busy(State state, UUID playerId, String maidId) {
@@ -528,10 +532,10 @@ public final class VoiceCallService {
     }
 
     private static void startCall(State state, ServerPlayer player, EntityMaid maid, String maidId, String nonce,
-                                  boolean videoSession) {
+                                  boolean videoSession, boolean maidInitiated) {
         MinecraftServer server = state.server;
         UUID callId = UUID.randomUUID();
-        Call call = new Call(callId, player.getUUID(), nonce, maidId, maid, server.getTickCount());
+        Call call = new Call(callId, player.getUUID(), nonce, maidId, maid, server.getTickCount(), maidInitiated);
         call.videoSession = videoSession;
         state.byCallId.put(call.callId, call);
         state.byPlayer.put(call.playerId, call);
@@ -859,13 +863,25 @@ public final class VoiceCallService {
     private static void release(State state, Call call) {
         cancelSynthesis(call);
         clearSpeech(call);
-        state.byCallId.remove(call.callId);
+        boolean removed = state.byCallId.remove(call.callId, call);
         state.byPlayer.remove(call.playerId);
         state.byMaid.remove(call.maidStableId);
         state.byDial.entrySet().removeIf(entry -> entry.getValue() == call);
         SpaceService.recordMaidLifeEvent(state.server, call.maidAtDial, call.playerId, call.maidStableId,
                 Kind.CALL_ENDED, call.callId.toString());
         closePhoneSource(call);
+        if (removed) archiveVideoSummary(state, call);
+    }
+
+    private static void archiveVideoSummary(State state, Call call) {
+        if (!call.videoSession) return;
+        try {
+            long duration = TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - call.connectedAtNanos);
+            ArchiveService.recordVideoCallSummary(state.server, call.playerId, call.maidStableId, call.callId,
+                    duration, call.maidInitiated);
+        } catch (ArchiveException failure) {
+            HuhuTalk.LOGGER.warn("Could not archive video call duration {}", call.callId, failure);
+        }
     }
 
     private static void cancelSynthesis(Call call) {
@@ -995,6 +1011,8 @@ public final class VoiceCallService {
         private final String dialNonce;
         private final String maidStableId;
         private final EntityMaid maidAtDial;
+        private final boolean maidInitiated;
+        private final long connectedAtNanos = System.nanoTime();
         private VoiceCallState.Phase phase = VoiceCallState.Phase.LISTENING;
         private int turn;
         private int part;
@@ -1018,12 +1036,13 @@ public final class VoiceCallService {
         private byte[] currentAudio;
 
         private Call(UUID callId, UUID playerId, String dialNonce, String maidStableId,
-                     EntityMaid maidAtDial, long nowTick) {
+                     EntityMaid maidAtDial, long nowTick, boolean maidInitiated) {
             this.callId = callId;
             this.playerId = playerId;
             this.dialNonce = dialNonce;
             this.maidStableId = maidStableId;
             this.maidAtDial = maidAtDial;
+            this.maidInitiated = maidInitiated;
             this.lastHeartbeatTick = nowTick;
             this.nextValidationTick = nowTick + VALIDATION_INTERVAL_TICKS;
         }

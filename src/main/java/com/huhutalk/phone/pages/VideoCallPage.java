@@ -379,9 +379,14 @@ public final class VideoCallPage extends PhonePage {
             Button button = controlButton(hovered, width, height);
             int labelY = hovered == Icon.MINIMIZE || hovered == Icon.FLIP
                     ? button.y() + button.size() + px(2) : button.y() - px(17);
-            PhoneShapes.fillRoundedRect(graphics, x + margin, y + labelY, width - 2 * margin,
-                    px(15), px(4), VideoCallControls.NEUTRAL);
-            centerText(graphics, controlLabel(hovered), x + margin, y + labelY, width - 2 * margin, px(15), 0.8F);
+            int labelWidth = width - 2 * margin;
+            int labelHeight = px(15);
+            CallIcon.drawBackground(graphics, x + margin, y + labelY, labelWidth,
+                    labelHeight, VideoCallControls.NEUTRAL);
+            float scale = textScale(0.8F);
+            String label = PhoneText.truncate(font(), controlLabel(hovered), Math.max(1, labelWidth - 4), scale);
+            PhoneText.drawCenteredIn(graphics, font(), label, x + margin, y + labelY,
+                    labelWidth, labelHeight, 0xFF282127, scale);
         }
     }
 
@@ -524,7 +529,7 @@ public final class VideoCallPage extends PhonePage {
     private void drawLabeledControl(GuiGraphics graphics, CallIcon icon, String label, int x, int y,
                                     int w, int h, int background, float scale) {
         if (w <= 0 || h <= 0) return;
-        PhoneShapes.fillRoundedRect(graphics, x, y, w, h, Math.min(h / 2, px(6)), background);
+        CallIcon.drawBackground(graphics, x, y, w, h, background);
         icon.drawWithLabel(graphics, Minecraft.getInstance().font, label, x, y, w, h,
                 0xFF282127, PhoneText.scale(scale));
     }

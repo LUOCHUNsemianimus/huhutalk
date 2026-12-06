@@ -237,7 +237,7 @@ public final class VoiceCallPage extends PhonePage {
                 case UNMUTE -> VideoCallControls.MUTED;
                 default -> VideoCallControls.NEUTRAL;
             };
-            PhoneShapes.fillRoundedRect(g, x, y, button.w(), button.h(), PhoneText.px(CARD_R), color);
+            CallIcon.drawBackground(g, x, y, button.w(), button.h(), color);
             CallIcon icon = switch (button.action()) {
                 case DIAL, REDIAL, RETURN -> CallIcon.ANSWER;
                 case HANGUP -> CallIcon.HANGUP;

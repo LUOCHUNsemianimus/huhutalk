@@ -300,7 +300,8 @@ public final class AgentTaskReports extends SavedData {
         long earliest = System.currentTimeMillis() - HISTORY_WINDOW_MS;
         ArchiveService.snapshot(owner.server, owner.getUUID(), event.maid()).flatMap(snapshot -> snapshot.records()
                 .reversed().stream().filter(record -> record.role() == ArchiveRole.PLAYER
-                        && record.source() == ArchiveSource.ONLINE_PHONE_TEXT
+                        && (record.source() == ArchiveSource.ONLINE_PHONE_TEXT
+                            || record.source() == ArchiveSource.VIDEO_CALL_TRANSCRIPT)
                         && record.recordedAtEpochMillis() >= earliest && !record.text().isBlank()).findFirst())
                 .ifPresent(record -> input.put("recent_owner_message", Map.of("source", record.source(),
                         "message_id", record.messageId(), "text", bounded(record.text(), 240))));

@@ -2,6 +2,7 @@ package com.huhutalk.core.archive;
 
 import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
 import com.huhutalk.common.StableIdProvider;
+import com.huhutalk.common.chat.ConversationArchive;
 import com.huhutalk.core.chat.PhoneMessageQuote;
 import com.huhutalk.core.social.MaidLifeProfile.Kind;
 import com.huhutalk.core.space.SpaceService;
@@ -18,6 +19,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.logging.Level;
@@ -37,6 +39,8 @@ public final class ArchiveService {
     private static final int MAX_OBSERVATION_LENGTH = 8_000;
     private static final ArchiveCoverage ONLINE_PHONE_IMAGE_PARTIAL =
             new ArchiveCoverage(true, List.of("online_phone_text", "online_phone_image"));
+    private static final ArchiveCoverage VIDEO_CALL_COVERAGE =
+            new ArchiveCoverage(true, List.of("video_call"));
 
     private ArchiveService() {
     }
@@ -161,6 +165,19 @@ public final class ArchiveService {
 
     public static ArchiveTurnContext recordPlayerText(MinecraftServer server, ServerPlayer player,
             EntityMaid maid, String maidStableId, String text, UUID outingReply, String quoteId) {
+        return recordPlayerText(server, player, maid, maidStableId, text, outingReply, quoteId,
+                ArchiveSource.ONLINE_PHONE_TEXT, ArchiveCoverage.ONLINE_PHONE_TEXT_PARTIAL);
+    }
+
+    public static ArchiveTurnContext recordVideoCallTranscript(MinecraftServer server, ServerPlayer player,
+            EntityMaid maid, String maidStableId, String text) {
+        return recordPlayerText(server, player, maid, maidStableId, text, null, null,
+                ArchiveSource.VIDEO_CALL_TRANSCRIPT, VIDEO_CALL_COVERAGE);
+    }
+
+    private static ArchiveTurnContext recordPlayerText(MinecraftServer server, ServerPlayer player,
+            EntityMaid maid, String maidStableId, String text, UUID outingReply, String quoteId,
+            ArchiveSource source, ArchiveCoverage coverage) {
         requireServerThread(server);
         requirePlayerMaidScope(server, player, maid, maidStableId);
 
@@ -168,13 +185,26 @@ public final class ArchiveService {
         String turnId = UUID.randomUUID().toString();
         String playerMessageId = UUID.randomUUID().toString();
         ArchiveRecord draft = new ArchiveRecord(playerMessageId, turnId, outingReply == null ? null : outingReply.toString(),
-                ArchiveSource.ONLINE_PHONE_TEXT, ArchiveRole.PLAYER, text,
+                source, ArchiveRole.PLAYER, text,
                 System.currentTimeMillis(), worldId, player.serverLevel().getGameTime(),
                 0L, List.of(), null, null, quoteId);
         store(server).appendOrCreate(player.getUUID(), maidStableId, worldId,
-                ArchiveCoverage.ONLINE_PHONE_TEXT_PARTIAL, draft);
+                coverage, draft);
         return new ArchiveTurnContext(player.getUUID(), maidStableId, turnId, playerMessageId,
-                worldId, ArchiveSource.ONLINE_PHONE_TEXT);
+                worldId, source);
+    }
+
+    /** The call service supplies the owner and maid scope authenticated at connection time. */
+    public static void recordVideoCallSummary(MinecraftServer server, UUID owner, String maidStableId,
+            UUID callId, long durationSeconds, boolean maidInitiated) {
+        requireServerThread(server);
+        String id = ConversationArchive.VIDEO_CALL_SUMMARY_PREFIX + callId;
+        String duration = String.format(Locale.ROOT, "%d:%02d", durationSeconds / 60, durationSeconds % 60);
+        String worldId = originWorldId(server);
+        ArchiveRole initiator = maidInitiated ? ArchiveRole.MAID : ArchiveRole.PLAYER;
+        var draft = new ArchiveRecord(id, id, null, ArchiveSource.VIDEO_CALL_SUMMARY, initiator,
+                duration, System.currentTimeMillis(), worldId, server.overworld().getGameTime(), 0L, List.of(), null);
+        store(server).appendOrCreate(owner, maidStableId, worldId, VIDEO_CALL_COVERAGE, draft);
     }
 
     public static ArchiveRecord recordQueuedPlayerText(MinecraftServer server, ServerPlayer player,

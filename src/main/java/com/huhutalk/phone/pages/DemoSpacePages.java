@@ -26,8 +26,10 @@ public final class DemoSpacePages {
     final DemoSpaceSource source;
     private final Set<ChatPage> privateChats = Collections.newSetFromMap(new IdentityHashMap<>());
     private final Set<MessageListPage> inboxes = Collections.newSetFromMap(new IdentityHashMap<>());
+    private final Set<GroupChatMedia> groupMedia = Collections.newSetFromMap(new IdentityHashMap<>());
     private final Map<UUID, SpaceDisplay.Texture> avatars = new HashMap<>();
     private final Map<String, SpaceDisplay.Texture> media = new HashMap<>();
+    private DemoRoleFeedPage feed;
 
     public DemoSpacePages(DemoSpaceSource source) {
         this.source = source;
@@ -35,6 +37,25 @@ public final class DemoSpacePages {
 
     public void open(SpaceSubject owner) {
         PhoneOverlay.openDemoPage(new AuthorSpacePage(owner, this));
+    }
+
+    public void openFeed(SpaceSubject viewer) {
+        if (feed == null) feed = new DemoRoleFeedPage(viewer, this);
+        else feed.setViewer(viewer);
+        PhoneOverlay.openDemoPage(feed);
+    }
+
+    public IPhonePage spaceFeedPage() { return feed; }
+
+    public void setFeedViewer(SpaceSubject viewer) {
+        if (feed != null) feed.setViewer(viewer);
+    }
+
+    void ownGroupMedia(GroupChatMedia pageMedia) { groupMedia.add(pageMedia); }
+
+    void releaseGroupMedia(GroupChatMedia pageMedia) {
+        groupMedia.remove(pageMedia);
+        pageMedia.clear();
     }
 
     public void openPrivateChat(ChatPage page) {
@@ -109,6 +130,9 @@ public final class DemoSpacePages {
         PhoneOverlay.removeDemoPages(this);
         privateChats.clear();
         inboxes.clear();
+        feed = null;
+        groupMedia.forEach(GroupChatMedia::clear);
+        groupMedia.clear();
         avatars.values().forEach(SpaceDisplay.Texture::release);
         avatars.clear();
         media.values().forEach(SpaceDisplay.Texture::release);

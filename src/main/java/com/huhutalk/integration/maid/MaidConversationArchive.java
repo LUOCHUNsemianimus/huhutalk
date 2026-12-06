@@ -11,6 +11,7 @@ import com.huhutalk.core.archive.ArchiveAccess;
 import com.huhutalk.core.archive.ArchiveRecord;
 import com.huhutalk.core.archive.ArchiveRole;
 import com.huhutalk.core.archive.ArchiveService;
+import com.huhutalk.core.archive.ArchiveSource;
 import com.huhutalk.core.chat.PhoneMessageQuote;
 import com.huhutalk.core.contact.MaidContactBook;
 import java.util.Comparator;
@@ -34,7 +35,7 @@ public final class MaidConversationArchive {
         var records = records(owner, stableId);
         if (direction == ConversationArchive.Direction.AROUND && sequence == 0) {
             String localId = target;
-            var matches = records.stream().filter(MaidConversationArchive::visible)
+            var matches = records.stream().filter(MaidConversationArchive::chatVisible)
                     .filter(record -> matchesLocalIdentity(record, localId)).limit(2).toList();
             if (matches.size() != 1) throw new IllegalArgumentException("Maid message identity unavailable");
             var match = matches.getFirst();
@@ -43,7 +44,7 @@ public final class MaidConversationArchive {
         }
         String messageId = target;
         return ConversationArchive.window(records, direction, sequence, ArchiveRecord::sequence,
-                MaidConversationArchive::visible, record -> record.messageId().equals(messageId), record -> {
+                MaidConversationArchive::chatVisible, record -> record.messageId().equals(messageId), record -> {
                     var identity = row(owner, maidName, record);
                     var event = record.event();
                     String emote = event == null ? null : event.emoteResource();
@@ -77,6 +78,7 @@ public final class MaidConversationArchive {
     }
 
     private static boolean visible(ArchiveRecord record) {
+        if (record.source() == ArchiveSource.VIDEO_CALL_SUMMARY) return false;
         var event = record.event();
         if (event != null && event.kind().isItemEvent()) {
             return event.kind() == ArchiveEventKind.ITEMS_SENT && event.outcome() != ArchiveTransferOutcome.FAILED
@@ -85,6 +87,11 @@ public final class MaidConversationArchive {
         }
         return (record.role() == ArchiveRole.PLAYER || record.role() == ArchiveRole.MAID)
                 && (!record.text().isBlank() || !record.attachmentRefs().isEmpty() || event != null);
+    }
+
+    private static boolean chatVisible(ArchiveRecord record) {
+        return record.source() == ArchiveSource.VIDEO_CALL_SUMMARY
+                || record.source() != ArchiveSource.VIDEO_CALL_TRANSCRIPT && visible(record);
     }
 
     private static boolean matchesLocalIdentity(ArchiveRecord record, String target) {
@@ -117,6 +124,10 @@ public final class MaidConversationArchive {
 
     private static Row row(ServerPlayer owner, String maidName, ArchiveRecord record) {
         String author = own(record) ? owner.getGameProfile().getName() : maidName;
+        if (record.source() == ArchiveSource.VIDEO_CALL_SUMMARY) {
+            return new Row(record.messageId(), record.sequence(),
+                    record.role() == ArchiveRole.SYSTEM ? "" : author, record.text());
+        }
         var event = record.event();
         String text = record.text();
         if (event != null && event.kind() == ArchiveEventKind.SPACE_POST_FORWARDED) {

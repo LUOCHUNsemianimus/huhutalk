@@ -228,6 +228,9 @@ public final class MaidMouthRenderer {
         if (stableId == null || stableId.isBlank()) {
             return Optional.empty();
         }
+        if (VideoCallView.isRenderingMaidFeed() && VideoCallView.isMaidCamera(maid)) {
+            return Optional.of(MaidLipSyncManager.poseFor(stableId));
+        }
         return MaidLipSyncManager.poseIfPresent(stableId);
     }
 

@@ -9,6 +9,7 @@ import com.huhutalk.network.C2SVideoCameraModePacket;
 import com.huhutalk.network.S2CVideoCameraAnglesPacket;
 import com.huhutalk.network.S2CMaidVideoCameraFacingPacket;
 import com.huhutalk.phone.PhoneOverlay;
+import com.huhutalk.phone.pages.ChatPage;
 import com.huhutalk.phone.pages.VideoCallPage;
 import net.neoforged.neoforge.network.registration.NetworkRegistry;
 import com.huhutalk.common.voice.VoiceCallClientState;
@@ -871,6 +872,8 @@ public final class VoiceCallClient {
 
     private static void finish(String reasonKey, boolean notifyServer) {
         long terminalNanos = System.nanoTime();
+        String videoMaid = cameraCallId != null && cameraRevision > 0
+                && cameraCallId.toString().equals(STATE.callId()) ? STATE.maidId() : null;
         if (isActive()) {
             lastEnd = new CallEndSnapshot(endSession(STATE.maidId()), STATE.callId(), terminalNanos,
                     reasonKey == null ? "message.huhutalk.voice_call.ended" : reasonKey);
@@ -903,6 +906,9 @@ public final class VoiceCallClient {
         waitingForState = false;
         timeoutWaitDeadlineNanos = 0L;
         paused = false;
+        if (videoMaid != null && PhoneOverlay.getCurrentPage() instanceof ChatPage chat) {
+            chat.refreshVideoCallHistory(videoMaid);
+        }
     }
 
     private static void addTranscript(String text) {

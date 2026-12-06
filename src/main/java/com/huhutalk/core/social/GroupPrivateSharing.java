@@ -159,7 +159,8 @@ public final class GroupPrivateSharing extends SavedData {
     }
 
     private static boolean isPrivateText(ArchiveRecord record) {
-        return (record.source() == ArchiveSource.ONLINE_PHONE_TEXT || record.source() == ArchiveSource.GROUP_PRIVATE_REPLY)
+        return (record.source() == ArchiveSource.ONLINE_PHONE_TEXT || record.source() == ArchiveSource.VIDEO_CALL_TRANSCRIPT
+                || record.source() == ArchiveSource.GROUP_PRIVATE_REPLY)
                 && (record.role() == ArchiveRole.PLAYER || record.role() == ArchiveRole.MAID)
                 && !record.text().isBlank() && record.text().length() <= GroupChat.MAX_TEXT;
     }

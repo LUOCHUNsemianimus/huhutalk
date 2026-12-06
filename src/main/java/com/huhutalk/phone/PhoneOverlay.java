@@ -677,6 +677,10 @@ public class PhoneOverlay {
             dragTotalX += dx;
             dragTotalY += dy;
             updatePrimaryHold(reachedLongPress());
+            if (primaryHoldOwner != null && !primaryHoldCancelled && primaryHoldOwner.primaryHoldTracksRelease()) {
+                PhoneScreenTarget.markDirty();
+                return;
+            }
             // 主轴由页面决定：图库是横向画廊，其余（消息列表、表情网格）都是纵向列表。
             // 坐标与 mouseClicked/mouseScrolled 一致：内容区相对坐标（扣掉顶部状态栏）。
             //
@@ -857,7 +861,8 @@ public class PhoneOverlay {
     private static void updatePrimaryHold(boolean reachedThreshold) {
         if (primaryHoldOwner == null || primaryHoldCancelled) return;
         if (!canTrackPrimaryHold(primaryHoldOwner)
-                || Math.hypot(dragTotalX, dragTotalY) > DRAG_SCROLL_THRESHOLD
+                || (!primaryHoldOwner.primaryHoldTracksRelease()
+                        && Math.hypot(dragTotalX, dragTotalY) > DRAG_SCROLL_THRESHOLD)
                 || !primaryHoldOwner.updatePrimaryHold(cursorLocalX(), cursorLocalY() - PhoneText.px(STATUSBAR_H),
                         reachedThreshold)) {
             primaryHoldCancelled = true;
@@ -2092,7 +2097,10 @@ public class PhoneOverlay {
         return switch (tab) {
             case MESSAGE -> new MessageListPage();
             case CONTACT -> new ContactListPage();
-            case FEED -> new FeedPage();
+            case FEED -> {
+                IPhonePage demo = DemoPhoneHost.spaceFeedPage();
+                yield demo == null ? new FeedPage() : demo;
+            }
         };
     }
 

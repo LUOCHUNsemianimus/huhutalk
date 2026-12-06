@@ -14,14 +14,19 @@ import com.huhutalk.client.settings.HuhuTalkClientSettings;
 import com.huhutalk.client.voice.VoiceCallClient;
 import com.huhutalk.common.MaidStableIdHelper;
 import com.huhutalk.common.PhoneHelper;
+import com.huhutalk.common.chat.ConversationArchive;
 import com.huhutalk.common.voice.VideoCameraAngles;
 import com.huhutalk.common.voice.VoiceCallProtocol;
 import com.huhutalk.common.voice.VoiceCallState;
 import com.huhutalk.common.voice.VoiceDeviceSlots;
 import com.huhutalk.core.chat.ImmersiveBubbleController;
+import com.huhutalk.core.archive.ArchiveRole;
+import com.huhutalk.core.archive.ArchiveService;
+import com.huhutalk.core.archive.ArchiveSource;
 import com.huhutalk.core.contact.MaidContactBook;
 import com.huhutalk.core.contact.MaidContactEntry;
 import com.huhutalk.init.HuhuTalkItems;
+import com.huhutalk.integration.maid.MaidConversationArchive;
 import com.huhutalk.network.C2SVideoCameraModePacket;
 import com.huhutalk.network.S2CVideoCameraAnglesPacket;
 import com.huhutalk.network.C2SVoiceCallPacket;
@@ -105,7 +110,8 @@ public final class ChatCallUiAcceptanceDriver {
     private static List<String> requiredChecks() {
         List<String> checks = List.of(
             "bauble-sync", "attachment-audio", "attachment-video", "camera-payloads", "single-request", "narrow-layout",
-            "back-cancel", "failure-retry", "repeat-click", "contact-names", "dialing-cancel",
+            "back-cancel", "failure-retry", "repeat-click", "contact-names", "dialing-cancel", "desktop-illustrated-icons",
+            "maid-video-call-history",
             PhoneDropdownAcceptance.SETTINGS_CHECK, PhoneDropdownAcceptance.NARROW_CHECK,
             PhoneDropdownAcceptance.GROUPS_CHECK, PhoneDropdownAcceptance.SOS_CHECK,
             GroupSelfieAcceptance.GROUP, GroupSelfieAcceptance.SOLO, GroupSelfieAcceptance.FAR,
@@ -119,9 +125,10 @@ public final class ChatCallUiAcceptanceDriver {
             DemoHostAcceptance.SPACE, DemoHostAcceptance.ISOLATION,
             DemoGroupCallAcceptance.GROUP, DemoGroupCallAcceptance.CALL, DemoPhoneOwnershipAcceptance.CHECK
         );
-        if (!DEMO_ADDON) return checks;
+        if (!DEMO_ADDON && !ProfileSlideAcceptance.customSkinRequested()) return checks;
         List<String> jointChecks = new ArrayList<>(checks);
-        jointChecks.addAll(List.of(DemoAddonAcceptance.CHECK, DemoAddonEntryAcceptance.CHECK,
+        if (ProfileSlideAcceptance.customSkinRequested()) jointChecks.add(ProfileSlideAcceptance.SKIN_LAYERS);
+        if (DEMO_ADDON) jointChecks.addAll(List.of(DemoAddonAcceptance.CHECK, DemoAddonEntryAcceptance.CHECK,
                 DemoAddonCallAcceptance.CHECK, DemoAddonStoryAcceptance.CHECK, DemoAddonHistoryMediaAcceptance.CHECK));
         return List.copyOf(jointChecks);
     }
@@ -816,6 +823,7 @@ public final class ChatCallUiAcceptanceDriver {
     private static VideoCallPage witnessedVideoPage;
     private static SurfaceFrame videoEntrance;
     private static SurfaceFrame videoSteady;
+    private static boolean desktopIconsShotRequested;
 
     private record SurfaceFrame(VideoCallPage page, String callId, Object session,
                                 long nanos, long order, int[] bounds) {}
@@ -995,6 +1003,8 @@ public final class ChatCallUiAcceptanceDriver {
             }
             case 47 -> finalizeScenarios(mc);
             case 48 -> waitCameraApplied(mc);
+            case 71 -> hoverVideoControl();
+            case 72 -> finishVideoHoverCapture();
             case 49 -> {
                 if (groupSelfie != null && groupSelfie.tick(mc, uiSettled())) {
                     groupSelfie.finish(mc);
@@ -1348,6 +1358,21 @@ public final class ChatCallUiAcceptanceDriver {
         if (ticks < 15 || !uiSettled()) {
             return;
         }
+        if (!desktopIconsShotRequested) {
+            desktopIconsShotRequested = true;
+            requestShot("desktop-illustrated-icons", "desktop-illustrated-icons");
+            return;
+        }
+        if (!shotDone) return;
+        var textures = mc.getTextureManager();
+        boolean filteredDesktopIcons = java.util.stream.Stream.of("huhutalk_app", "manual_app")
+                .map(name -> net.minecraft.resources.ResourceLocation.fromNamespaceAndPath(
+                        "huhutalk", "desktop_filtered/textures/icon/" + name + ".png"))
+                .allMatch(id -> textures.getTexture(id, null) instanceof
+                        com.huhutalk.client.render.DesktopIconTexture);
+        mark("desktop-illustrated-icons", filteredDesktopIcons
+                        && hasScreenshot("desktop-illustrated-icons", "desktop-illustrated-icons.png"),
+                "both desktop illustrations use the filtered textures on the rendered phone");
         chatA = new ChatPage(stableA, NAME_A);
         PhoneOverlay.pushPage(chatA);
         phase = 2;
@@ -2090,8 +2115,37 @@ public final class ChatCallUiAcceptanceDriver {
             mark("attachment-video", false, geometryOk ? "verified video page left before screenshot"
                     : videoSurfaceMismatch());
         }
-        if (cameraReady && steadyVisible) requestShot("08-video-narrow", "attachment-video");
+        if (cameraReady && steadyVisible) {
+            requestShot("08-video-narrow", "attachment-video");
+            phase = 71;
+        } else {
+            phase = 21;
+        }
+    }
+
+    private static void hoverVideoControl() throws ReflectiveOperationException {
+        if (!shotDone) return;
+        int[] bounds = videoSteady.bounds();
+        int margin = PhoneText.px(8);
+        int size = Math.max(1, Math.min(PhoneText.px(26), bounds[3] / 5));
+        setPhoneCursor(1f - (margin + size * 0.5f) / bounds[3], (margin + size * 0.5f) / bounds[4]);
+        requestShot("video-control-hover-text", "attachment-video");
+        phase = 72;
+    }
+
+    private static void finishVideoHoverCapture() throws ReflectiveOperationException {
+        if (!shotDone) return;
+        setPhoneCursor(0.5f, 0.5f);
         phase = 21;
+    }
+
+    private static void setPhoneCursor(float x, float y) throws ReflectiveOperationException {
+        var horizontal = PhoneOverlay.class.getDeclaredField("cursorNX");
+        var vertical = PhoneOverlay.class.getDeclaredField("cursorNY");
+        horizontal.setAccessible(true);
+        vertical.setAccessible(true);
+        horizontal.setFloat(null, x);
+        vertical.setFloat(null, y);
     }
 
     private static void verifyNarrowBack(Minecraft mc) {
@@ -2167,8 +2221,11 @@ public final class ChatCallUiAcceptanceDriver {
         put("narrow-layout", "clientInactiveAfterHangup", inactive);
         recordState("narrow-layout", "narrowHangup");
         phoneRemovedByServer = false;
+        UUID owner = mc.player.getUUID();
         VoiceCallSmokeBackend.requestServer(ignored -> {
             EntityMaid maid = MaidStableIdHelper.findMaid(ignored, stableA);
+            ServerPlayer player = ignored.getPlayerList().getPlayer(owner);
+            if (maid != null && player != null) verifyVideoCallHistory(ignored, player, maid);
             if (maid != null) {
                 maid.getMaidBauble().setStackInSlot(0, ItemStack.EMPTY);
             }
@@ -2176,6 +2233,32 @@ public final class ChatCallUiAcceptanceDriver {
         });
         ticks = 0;
         phase = 24;
+    }
+
+    private static void verifyVideoCallHistory(MinecraftServer server, ServerPlayer owner, EntityMaid maid) {
+        String check = "maid-video-call-history";
+        String summaryId = ConversationArchive.VIDEO_CALL_SUMMARY_PREFIX + videoCallId;
+        var written = ArchiveService.store(server).findByMessageId(owner.getUUID(), stableA, summaryId);
+        var user = ArchiveService.recordVideoCallTranscript(server, owner, maid, stableA, "fixture video user words");
+        String replyId = UUID.randomUUID().toString();
+        ArchiveService.recordMaidReply(server, maid, user, replyId, "fixture video maid words");
+        var latest = MaidConversationArchive.timeline(owner, stableA, ConversationArchive.Direction.LATEST, 0, "");
+        var raw = MaidConversationArchive.rows(owner, stableA);
+        var summaries = latest.rows().stream().filter(row -> row.row().id().equals(summaryId)).toList();
+        boolean oneSummary = summaries.size() == 1 && summaries.getFirst().own();
+        boolean collapsed = latest.rows().stream().noneMatch(row -> row.row().id().equals(user.playerMessageId())
+                || row.row().id().equals(replyId));
+        boolean retained = raw.stream().filter(row -> row.id().equals(user.playerMessageId())
+                || row.id().equals(replyId)).count() == 2;
+        boolean duration = written.filter(record -> record.source() == ArchiveSource.VIDEO_CALL_SUMMARY
+                && record.role() == ArchiveRole.PLAYER && record.text().matches("[0-9]+:[0-5][0-9]")).isPresent();
+        Minecraft.getInstance().execute(() -> {
+            put(check, "summary", written.map(record -> record.text()).orElse(""));
+            put(check, "transcriptRetained", retained);
+            put(check, "transcriptCollapsed", collapsed);
+            mark(check, oneSummary && collapsed && retained && duration,
+                    "duration row unique; verified that both recorded turns were available in the archive");
+        });
     }
 
     private static void openFaultPanel(Minecraft mc) {

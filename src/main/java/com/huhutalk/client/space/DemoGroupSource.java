@@ -64,21 +64,34 @@ public final class DemoGroupSource {
         if (!group.definition.memberIds().contains(event.authorId())) {
             throw new IllegalArgumentException("Invalid author " + event.authorId() + " for group message " + id);
         }
-        if (event.createdAtMillis() <= 0 || event.text() == null || event.text().isBlank()
+        var media = event.media();
+        if (event.createdAtMillis() <= 0 || event.text() == null || media == null && event.text().isBlank()
                 || event.text().length() > GroupChat.MAX_TEXT) {
             throw new IllegalArgumentException("Invalid timestamp or body for group message " + id);
         }
         var author = actors.actor(event.authorId());
         var sender = author.kind() == ActorKind.PLAYER ? GroupChat.Actor.player(author.id())
                 : GroupChat.Actor.maid(author.id());
-        group.rows.add(new GroupChat.Message(group.rows.size() + 1L, sender, event.text(), event.createdAtMillis()));
+        long sequence = group.rows.size() + 1L;
+        if (media == null) {
+            group.rows.add(new GroupChat.Message(sequence, sender, event.text(), event.createdAtMillis()));
+        } else {
+            byte[] png = DemoSpaceSource.validatedPng(media);
+            var type = media.sticker() ? GroupChat.MessageType.STICKER : GroupChat.MessageType.IMAGE;
+            var message = new GroupChat.Message(sequence, sender, event.text(), event.createdAtMillis(), type, id);
+            group.images.put(id, png);
+            group.rows.add(message);
+        }
         events.put(id, event);
         return true;
     }
 
     public void close() {
         closed = true;
-        groups.values().forEach(group -> group.rows.clear());
+        groups.values().forEach(group -> {
+            group.rows.clear();
+            group.images.clear();
+        });
         groups.clear();
         events.clear();
     }
@@ -92,6 +105,7 @@ public final class DemoGroupSource {
         private final UUID self;
         private final List<GroupChat.Message> rows = new ArrayList<>();
         private final List<GroupChat.Message> messages = Collections.unmodifiableList(rows);
+        private final Map<UUID, byte[]> images = new HashMap<>();
 
         private View(Group definition, UUID self) {
             this.definition = definition;
@@ -101,5 +115,9 @@ public final class DemoGroupSource {
         public Group definition() { return definition; }
         public UUID self() { return self; }
         public List<GroupChat.Message> messages() { return messages; }
+        public byte[] image(UUID id) {
+            byte[] png = images.get(id);
+            return png == null ? null : png.clone();
+        }
     }
 }

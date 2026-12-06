@@ -1,6 +1,5 @@
 package com.huhutalk.phone.pages;
 
-import com.huhutalk.api.phone.ui.PhoneShapes;
 import com.huhutalk.client.render.CallIcon;
 import net.minecraft.client.gui.GuiGraphics;
 
@@ -30,8 +29,7 @@ final class VideoCallControls {
         void draw(GuiGraphics graphics, int originX, int originY, Icon icon, int color, boolean muted) {
             int left = originX + x;
             int top = originY + y;
-            PhoneShapes.fillRoundedRect(graphics, left, top, size, size, size / 2, color);
-            icon.glyph(muted).drawCentered(graphics, left, top, size, size, Math.max(1, size * 4 / 5));
+            icon.glyph(muted).drawButton(graphics, left, top, size, color);
         }
     }
 

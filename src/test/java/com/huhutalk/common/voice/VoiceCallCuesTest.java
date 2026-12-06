@@ -53,6 +53,16 @@ public class VoiceCallCuesTest {
         assertTrue(VoiceCallCues.select("（思考）你好。", "Hello.").cues().isEmpty());
         assertEquals(VoiceExpression.Visual.NOD, VoiceCallCues.select("（思考）你好。", "你好(nod)。").cues().get(0).action());
     }
+    @Test public void videoKeepsChatLanguageAndAcceptsMatchingSpeechTags() {
+        var translation = VoiceCallCues.selectVideoReply("（点头）你好。", "[curious]Hello.");
+        assertEquals("你好。", translation.text());
+        assertEquals(VoiceExpression.Visual.NOD, translation.cues().getFirst().action());
+
+        var sameWords = VoiceCallCues.selectVideoReply("（点头）你好。", "[curious]你好。");
+        assertEquals("[curious]你好。", sameWords.text());
+        assertEquals(VoiceExpression.Visual.NOD, sameWords.cues().getFirst().action());
+        assertEquals("[giggles]你好。", VoiceCallCues.selectVideoReply("", "[giggles]你好。").text());
+    }
     @Test public void mixedTagsTransferAndToolMerge() {
         var parsed = VoiceCallCues.select("你好（挥手），听清了吗？", "[clears throat]你好，[curious]听清了吗？");
         assertEquals(VoiceExpression.Visual.WAVE, parsed.cues().get(0).action());

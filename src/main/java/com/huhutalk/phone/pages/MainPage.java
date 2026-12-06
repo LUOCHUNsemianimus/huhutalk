@@ -4,6 +4,7 @@ import com.huhutalk.HuhuTalk;
 import com.huhutalk.api.phone.PhoneApp;
 import com.huhutalk.api.phone.PhoneAppRegistry;
 import com.huhutalk.client.NotificationManager;
+import com.huhutalk.client.render.DesktopIconTexture;
 import com.huhutalk.client.settings.HuhuTalkClientSettings;
 import com.huhutalk.phone.IPhonePage;
 import com.huhutalk.phone.PhoneOverlay;
@@ -105,7 +106,6 @@ public class MainPage implements IPhonePage {
             ResourceLocation.fromNamespaceAndPath("huhutalk", "textures/icon/huhutalk_app.png");
     private static final ResourceLocation ICON_MANUAL =
             ResourceLocation.fromNamespaceAndPath("huhutalk", "textures/icon/manual_app.png");
-    private static final int ILLUSTRATED_ICON_SIZE = 1254;
     /** 旧版高清标记和低清标记。 */
     private static final ResourceLocation ICON_SYMBOL2 =
             ResourceLocation.fromNamespaceAndPath("huhutalk", "textures/huhutalk_symbol.png");
@@ -380,7 +380,7 @@ public class MainPage implements IPhonePage {
         // 2 手册：手机内置手册（拆分前，「设置」图标指向的就是这个页面）
         list.add(new AppInfo(2, KEY_MANUAL, AppBehavior.MANUAL, false,
                 "手册", 0xFFEFEBE9, "📖", true, 2.0f, 0xFF5D4037, true, false, false,
-                ManualPage::new, ICON_MANUAL, ILLUSTRATED_ICON_SIZE, ILLUSTRATED_ICON_SIZE, 0.94f));
+                ManualPage::new, ICON_MANUAL, DesktopIconTexture.SIZE, DesktopIconTexture.SIZE, 0.94f));
         // 5 设置：设置 App 主页（用公开骨架 PhonePage 画，配色跟主题）。
         //   目前只有「识图模型」一栏（见 SettingsAppPage）；底部导航那个老设置页不受影响。
         //   图标用 256×256 贴图（assets/huhutalk/textures/icon/settings.png）；
@@ -606,7 +606,9 @@ public class MainPage implements IPhonePage {
                 }
                 int dx = x + (iconW - drawW) / 2;
                 int dy = y + (iconH - drawH) / 2;
-                graphics.blit(app.iconTexture, dx, dy, drawW, drawH,
+                ResourceLocation texture = app.behavior == AppBehavior.MANUAL
+                        ? DesktopIconTexture.get(app.iconTexture) : app.iconTexture;
+                graphics.blit(texture, dx, dy, drawW, drawH,
                         0.0f, 0.0f, app.iconTexWidth, app.iconTexHeight,
                         app.iconTexWidth, app.iconTexHeight);
             } else {
@@ -911,7 +913,8 @@ public class MainPage implements IPhonePage {
         }
 
         static DesktopSlot of(AppInfo a) {
-            ResourceLocation tex = a.iconTexture;
+            ResourceLocation tex = a.behavior == AppBehavior.MANUAL
+                    ? DesktopIconTexture.get(a.iconTexture) : a.iconTexture;
             int tw = a.iconTexWidth;
             int th = a.iconTexHeight;
             if (a.behavior == AppBehavior.TALK) {
@@ -935,7 +938,7 @@ public class MainPage implements IPhonePage {
         return switch (style) {
             case "symbol" -> new TalkIcon(ICON_SYMBOL, ICON_SYMBOL_SIZE);
             case "classic_hd" -> new TalkIcon(ICON_SYMBOL2, ICON_SYMBOL2_SIZE);
-            default -> new TalkIcon(ICON_TALK, ILLUSTRATED_ICON_SIZE);
+            default -> new TalkIcon(DesktopIconTexture.get(ICON_TALK), DesktopIconTexture.SIZE);
         };
     }
 

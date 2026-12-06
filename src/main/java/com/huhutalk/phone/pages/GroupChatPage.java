@@ -435,7 +435,7 @@ public final class GroupChatPage extends PhonePage {
         view = View.CHAT;
         input = null;
         extensions = null;
-        media = null;
+        media = new GroupChatMedia(this, demo.definition().id(), demo::image);
     }
 
     public boolean isDemo() {
@@ -499,7 +499,10 @@ public final class GroupChatPage extends PhonePage {
     }
 
     @Override public void onOpen() {
-        if (demo != null) return;
+        if (demo != null) {
+            demoOwner.ownGroupMedia(media);
+            return;
+        }
         resetItems();
         memberMenuMotion.reset();
         memberMenu = null;
@@ -585,7 +588,10 @@ public final class GroupChatPage extends PhonePage {
         openingHistory = null;
         historyRetryGroup = null;
         resetItems();
-        if (demo != null) return;
+        if (demo != null) {
+            demoOwner.releaseGroupMedia(media);
+            return;
+        }
         groupDial = null;
         groupDialFirstFrame = 0L;
         goalControls.reset();
@@ -2455,8 +2461,8 @@ public final class GroupChatPage extends PhonePage {
     }
 
     private boolean dismissOverlay() {
-        if (demo != null) return false;
         if (media != null && media.closeViewer()) return true;
+        if (demo != null) return false;
         if (avatarSources || groupAvatarDrawer.active()) {
             if (avatarSources) avatarSources = false;
             else groupAvatarDrawer.back();
@@ -2792,8 +2798,10 @@ public final class GroupChatPage extends PhonePage {
             wraps = new ArrayList<>();
             if (demo != null) {
                 for (Message message : demo.messages().subList(0, demoRows)) {
-                    wraps.add(new MessageBubble(message,
-                            ChatPage.measureTextBubble(font(), message.text(), width, false), 0, true));
+                    var metrics = GroupChatMedia.isImage(message) && message.text().isBlank()
+                            ? new ChatPage.TextBubbleMetrics(List.of(), 0, 0, 0)
+                            : ChatPage.measureTextBubble(font(), message.text(), width, false);
+                    wraps.add(new MessageBubble(message, metrics, 0, true));
                 }
                 return wraps;
             }
@@ -2837,8 +2845,7 @@ public final class GroupChatPage extends PhonePage {
         return authorHeight() + Math.max(ChatPage.AVATAR,
                 bubble.message().type() == MessageType.SPACE_POST ? SpaceForwardBubble.height()
                         : fileRow(bubble) ? fileHeight(bubble)
-                        : demo == null ? imageOffset(bubble) + GroupChatMedia.height(bubble.message())
-                        : bubble.metrics().bubbleHeight()) + 4;
+                        : imageOffset(bubble) + GroupChatMedia.height(bubble.message())) + 4;
     }
 
     private int imageOffset(MessageBubble row) {
@@ -2999,11 +3006,11 @@ public final class GroupChatPage extends PhonePage {
             ChatPage.drawTextBubbleLines(g, font(), left, textY, bubble, 0xFFFFFFFF);
         }
         int avatarX = ChatPage.textAvatarLeft(x, w, own);
+        media.draw(g, font(), message, x, bodyY + imageOffset(row), w, own, clipTop, clipBottom);
         if (demo != null) {
             demoOwner.avatar(g, subject, avatarX, bodyY, ChatPage.AVATAR, 0xFFB0BEC5);
             return;
         }
-        media.draw(g, font(), message, x, bodyY + imageOffset(row), w, own, clipTop, clipBottom);
         if (author != null) {
             avatarX += avatarShake(new MemberTarget(author, message.sequence(), row.part()));
             GroupAvatar.drawMember(g, author, avatarX, bodyY, ChatPage.AVATAR);
@@ -3859,6 +3866,10 @@ public final class GroupChatPage extends PhonePage {
     @Override public boolean beginPrimaryHold(double x, double y) {
         if (demo != null) return false;
         if (media != null && media.viewing()) return false;
+        if (view == View.CHAT && extensions != null && GroupMediaClient.available() && !mediaSending
+                && mentionStart < 0 && extensions.beginGroupVoiceHold(x, y - contentTop() - contentViewHeight())) {
+            return true;
+        }
         heldMember = callOrigin == null ? memberTargetAt(x, y - contentTop()) : null;
         heldMemberDuringMenuExit = heldMember != null && view == View.MEMBERS && memberMenuMotion.active();
         heldQuote = heldMember == null ? quoteAt(x, y - contentTop()) : null;
@@ -3870,6 +3881,7 @@ public final class GroupChatPage extends PhonePage {
 
     @Override public boolean updatePrimaryHold(double x, double y, boolean reachedThreshold) {
         if (demo != null) return false;
+        if (primaryHoldTracksRelease()) return true;
         if (heldQuote != null) return heldQuote.equals(quoteAt(x, y - contentTop()));
         if (heldMember == null || !heldMember.equals(memberTargetAt(x, y - contentTop()))) return false;
         if (view == View.MEMBERS) {
@@ -3883,8 +3895,13 @@ public final class GroupChatPage extends PhonePage {
         return true;
     }
 
+    @Override public boolean primaryHoldTracksRelease() {
+        return extensions != null && extensions.primaryHoldTracksRelease();
+    }
+
     @Override public void endPrimaryHold(boolean cancelled, boolean longPress) {
         if (demo != null) return;
+        if (extensions != null && extensions.endSideVoiceHold(cancelled)) return;
         var target = heldMember;
         var quote = heldQuote;
         boolean startedDuringMenuExit = heldMemberDuringMenuExit;
@@ -4105,11 +4122,11 @@ public final class GroupChatPage extends PhonePage {
     }
 
     @Override public boolean mouseScrolled(double x, double y, double delta) {
+        if (media != null && media.viewing()) return true;
         if (demo != null) {
             refreshDemoRows();
             return super.mouseScrolled(x, y, delta);
         }
-        if (media != null && media.viewing()) return true;
         if (avatarSources || groupAvatarDrawer.active() || memberMenuMotion.active() || confirmation != null || editingName != null) return true;
         if (mentionStart >= 0) {
             int composer = composerY(contentViewHeight());
@@ -4159,7 +4176,7 @@ public final class GroupChatPage extends PhonePage {
     }
 
     @Override protected boolean onContentClick(double x, double y, int button, int action) {
-        if (demo != null) return false;
+        if (demo != null) return clickDemoMedia(x, y, button, action);
         if (groupDial != null) {
             if (IncomingVideoCallScreen.cancelClicked(width(), contentViewHeight(), x, y, button, action)) {
                 groupDial = null;
@@ -4297,6 +4314,27 @@ public final class GroupChatPage extends PhonePage {
             dirty();
         }
         return true;
+    }
+
+    private boolean clickDemoMedia(double x, double y, int button, int action) {
+        if (button != GLFW.GLFW_MOUSE_BUTTON_LEFT || action != GLFW.GLFW_PRESS) return false;
+        if (media.viewing()) {
+            if (y >= contentViewHeight() - rowHeight()) media.closeViewer();
+            return true;
+        }
+        if (!inHistory(y)) return false;
+        int top = firstBubbleY(contentViewHeight());
+        for (var row : bubbles()) {
+            var message = row.message();
+            int imageY = top + authorHeight() + imageOffset(row);
+            if (media.hitImage(message, x, y - imageY, width(), message.sender().id().equals(demo.self()))) {
+                media.open(message);
+                return true;
+            }
+            top += bubbleRowHeight(row);
+            if (top > y) break;
+        }
+        return false;
     }
 
     private void clickControls(double x) {

@@ -279,6 +279,12 @@ final class ChatBottomPanelsAcceptance {
         shot("raised-composer", frame, INPUT);
         click(INPUT, "isolated-voice-control", PhoneOverlay.getPhoneWidth() / 2, geometry(page, "voiceBtnCy"));
         require(Boolean.FALSE.equals(fieldValue(page, "voiceActive")), "isolated voice activated");
+        require(page.beginPrimaryHold(PhoneOverlay.getPhoneWidth() / 2, geometry(page, "voiceBtnCy"))
+                && page.primaryHoldTracksRelease(), "side button did not capture the voice control on press");
+        require(page.updatePrimaryHold(0, 0, true), "moving off the control interrupted the voice hold");
+        page.endPrimaryHold(false, true);
+        require(!page.primaryHoldTracksRelease(), "side button release left the voice control captured");
+        put(INPUT, "sideButtonVoiceHold", true);
         int inputX = (at("inputLeft") + at("inputRight")) / 2;
         int inputY = (at("inputTop") + at("inputBottom")) / 2;
         click(INPUT, "raised-input", inputX, inputY);

@@ -10,6 +10,10 @@
   Group chats now have avatar-based invitations and native attachment bubbles. Group calls can be minimized and resumed, with improvements to fullscreen layout, remote video stability, cameras and handheld rendering.
 - 新增自定义表情管理，移除无女仆资源时的旧占位图标。改进聊天历史、资料页、相册和手机内通知。
   Manage custom stickers, with a clearer empty state when maid assets are unavailable. Chat history, profile pages, albums and phone notifications have also been improved.
+- 更新通话按钮、操作提示和桌面图标。修复鼠标侧键按住录音、个人资料 3D 模型缺少皮肤外层，以及女仆视频静默时的默认口型。
+  Updated call controls, tooltips and app icons. Fixed hold-to-record with a mouse side button, missing outer skin layers in the profile preview, and the maid's idle mouth pose in video calls.
+- 给自己的女仆发「给我打个视频电话」可请求视频来电。女仆视频的合成台词与存档文字保持一致，挂断后在发起方一侧显示通话时长。通话原文继续供归档和对话上下文使用。
+  Ask your maid to “Please video call me” in private chat. Video speech uses the same wording as the transcript, and the duration appears on the caller's side after hangup. The transcript remains available to the archive and conversation context.
 
 ### 自主模型和动态 / Autonomous models and posts
 
@@ -28,6 +32,8 @@
   **Minecraft 1.21.1 · NeoForge 21.1.243 or later for 1.21.1 · Java 21.** Update both client and server for multiplayer and back up worlds and configuration first.
 - 车万女仆 1.5.0+ 是女仆相关功能的可选依赖。玩家联机通信可在未安装车万女仆时使用。模型功能需要配置可用的服务，实际费用由配置的服务提供方计收。
   Touhou Little Maid 1.5.0+ is optional and enables maid features. Player communication works without it. Model features require a configured provider, whose pricing applies to actual requests.
+- 游戏内双语手册补齐了服务器安装、玩家社交、语音和视频、资料和动态、女仆群聊、预算及任务的用法。
+  The bilingual in-game manual now covers server setup, player social features, calls, profiles and posts, maid participation in groups, budgets and tasks.
 
 ## 1.1.1 — 2026-10-29
 

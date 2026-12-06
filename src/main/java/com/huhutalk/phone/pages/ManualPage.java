@@ -291,6 +291,7 @@ public class ManualPage extends PhonePage {
         sections = new ArrayList<>();
         sections.add(sec("gui.huhutalk.manual.sec.huhutalk",
                 entry("gui.huhutalk.manual.huhutalk.what.title", "gui.huhutalk.manual.huhutalk.what.body"),
+                entry("gui.huhutalk.manual.server.setup.title", "gui.huhutalk.manual.server.setup.body"),
                 entry("gui.huhutalk.manual.huhutalk.loading.title", "gui.huhutalk.manual.huhutalk.loading.body"),
                 entry("gui.huhutalk.manual.huhutalk.extra_cmd.title", "gui.huhutalk.manual.huhutalk.extra_cmd.body")));
         sections.add(sec("gui.huhutalk.manual.sec.phone",
@@ -322,6 +323,18 @@ public class ManualPage extends PhonePage {
                         fig(13)),
                 entry("gui.huhutalk.manual.contacts.settings.title", "gui.huhutalk.manual.contacts.settings.body",
                         fig(12))));
+        sections.add(sec("gui.huhutalk.manual.sec.social",
+                entry("gui.huhutalk.manual.social.players.title", "gui.huhutalk.manual.social.players.body"),
+                entry("gui.huhutalk.manual.social.groups.title", "gui.huhutalk.manual.social.groups.body"),
+                entry("gui.huhutalk.manual.social.profile.title", "gui.huhutalk.manual.social.profile.body")));
+        sections.add(sec("gui.huhutalk.manual.sec.calls",
+                entry("gui.huhutalk.manual.calls.controls.title", "gui.huhutalk.manual.calls.controls.body"),
+                entry("gui.huhutalk.manual.calls.maid.title", "gui.huhutalk.manual.calls.maid.body"),
+                entry("gui.huhutalk.manual.calls.history.title", "gui.huhutalk.manual.calls.history.body")));
+        sections.add(sec("gui.huhutalk.manual.sec.maid_social",
+                entry("gui.huhutalk.manual.maid_social.budget.title", "gui.huhutalk.manual.maid_social.budget.body"),
+                entry("gui.huhutalk.manual.maid_social.groups.title", "gui.huhutalk.manual.maid_social.groups.body"),
+                entry("gui.huhutalk.manual.maid_social.tasks.title", "gui.huhutalk.manual.maid_social.tasks.body")));
         sections.add(sec("gui.huhutalk.manual.sec.navbar",
                 entry("gui.huhutalk.manual.navbar.signal.title", "gui.huhutalk.manual.navbar.signal.body"),
                 entry("gui.huhutalk.manual.navbar.battery.title", "gui.huhutalk.manual.navbar.battery.body", fig(14))));

@@ -250,11 +250,9 @@ public final class VoiceCallHud {
         int button = PhoneStatusBanner.button(), gap = PhoneStatusBanner.gap(), right = x + w - inset;
         int bx = right - button, by = y + (h - button) / 2;
         float scale = PhoneStatusBanner.textScale(0.70f);
-        PhoneShapes.fillRoundedRect(g, bx, by, button, button, button / 2, CallIcon.HANGUP_BACKGROUND);
-        CallIcon.HANGUP.drawCentered(g, bx, by, button, button, Math.max(1, button * 4 / 5));
+        CallIcon.HANGUP.drawButton(g, bx, by, button, CallIcon.HANGUP_BACKGROUND);
         bx -= button + gap;
-        PhoneShapes.fillRoundedRect(g, bx, by, button, button, button / 2, CallIcon.ANSWER_BACKGROUND);
-        CallIcon.ANSWER.drawCentered(g, bx, by, button, button, Math.max(1, button * 4 / 5));
+        CallIcon.ANSWER.drawButton(g, bx, by, button, CallIcon.ANSWER_BACKGROUND);
         int tx = ax + avatar + inset, tw = Math.max(1, bx - gap - tx), line = Math.max(1, PhoneText.height(mc.font, scale));
         PhoneText.draw(g, mc.font, PhoneText.truncate(mc.font, name == null ? "" : name, tw, scale), tx, y + PhoneStatusBanner.margin(), colors.textPrimary(), scale);
         PhoneText.draw(g, mc.font, PhoneText.truncate(mc.font, status, tw, scale), tx, y + PhoneStatusBanner.px(5) + line, colors.textSecondary(), scale);
