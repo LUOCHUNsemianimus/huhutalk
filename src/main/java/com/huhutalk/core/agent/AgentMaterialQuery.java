@@ -12,6 +12,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.function.Predicate;
+import java.util.function.ToIntFunction;
 
 /** Reads physical block states a section at a time. Each goal owns at most one query ticket. */
 final class AgentMaterialQuery {
@@ -22,8 +23,12 @@ final class AgentMaterialQuery {
     private final String goalId;
     private final ServerLevel level;
     private final List<ChunkPos> pages;
+    private final ChunkPos center;
+    private final int radius;
     private final Predicate<BlockState> matches;
+    private final Predicate<BlockPos> inArea;
     private final List<Integer> nearbySections;
+    private final boolean loadedOnly;
     private final ArrayDeque<BlockPos> candidates = new ArrayDeque<>();
     private ChunkPos ticket;
     private long requestTime;
@@ -42,10 +47,24 @@ final class AgentMaterialQuery {
 
     private AgentMaterialQuery(String goalId, ServerLevel level, BlockPos origin,
                                Predicate<BlockState> matches, boolean nearbyFirst) {
+        this(goalId, level, origin, matches, nearbyFirst, pos -> true, new ChunkPos(origin), MAX_CHUNK_RADIUS, false);
+    }
+
+    AgentMaterialQuery(String goalId, ServerLevel level, BlockPos origin, Predicate<BlockState> matches,
+                       Predicate<BlockPos> inArea, ChunkPos center, int radius) {
+        this(goalId, level, origin, matches, true, inArea, center, radius, false);
+    }
+
+    AgentMaterialQuery(String goalId, ServerLevel level, BlockPos origin, Predicate<BlockState> matches,
+                       boolean nearbyFirst, Predicate<BlockPos> inArea, ChunkPos center, int radius, boolean loadedOnly) {
         this.goalId = goalId;
         this.level = level;
-        this.pages = pages(new ChunkPos(origin), MAX_CHUNK_RADIUS);
+        this.pages = pages(center, radius);
+        this.center = center;
+        this.radius = radius;
         this.matches = matches;
+        this.inArea = inArea;
+        this.loadedOnly = loadedOnly;
         this.nearbySections = nearbyFirst
                 ? sectionsNear(level.getSectionsCount(), level.getSectionIndex(origin.getY())) : List.of();
     }
@@ -83,7 +102,9 @@ final class AgentMaterialQuery {
         var chunks = level.getChunkSource();
         var chunk = chunks.getChunkNow(pos.x, pos.z);
         if (chunk == null) {
-            if (ticket == null) {
+            if (loadedOnly) {
+                finishPage(false);
+            } else if (ticket == null) {
                 ticket = pos;
                 requestTime = now;
                 chunks.addRegionTicket(TICKET, ticket, 0, goalId);
@@ -101,10 +122,11 @@ final class AgentMaterialQuery {
             int baseY = level.getSectionYFromSectionIndex(index) << 4;
             List<BlockPos> found = new ArrayList<>();
             for (int x = 0; x < 16; x++) for (int z = 0; z < 16; z++) for (int y = 0; y < 16; y++) {
-                if (matches.test(data.getBlockState(x, y, z))) {
-                    found.add(new BlockPos(pos.getMinBlockX() + x, baseY + y, pos.getMinBlockZ() + z));
-                }
+                if (!matches.test(data.getBlockState(x, y, z))) continue;
+                var candidate = new BlockPos(pos.getMinBlockX() + x, baseY + y, pos.getMinBlockZ() + z);
+                if (inArea.test(candidate)) found.add(candidate);
             }
+            if (found.isEmpty()) continue;
             found.sort(Comparator.comparingDouble(feet::distSqr));
             candidates.addAll(found);
             break;
@@ -113,6 +135,24 @@ final class AgentMaterialQuery {
         // A selected coordinate is only a snapshot. Movement keeps its own local lease.
         release();
         return candidates.pollFirst();
+    }
+
+    BlockPos next(BlockPos feet, long now, ToIntFunction<BlockPos> approachCost) {
+        BlockPos first = next(feet, now);
+        if (first == null) return null;
+        BlockPos selected = first;
+        int cost = approachCost.applyAsInt(selected);
+        for (var candidate : candidates.stream().limit(3).toList()) {
+            int alternative = approachCost.applyAsInt(candidate);
+            if (alternative >= cost) continue;
+            selected = candidate;
+            cost = alternative;
+        }
+        if (candidates.remove(selected)) {
+            // Keep the original candidate available if this approach later fails.
+            candidates.addFirst(first);
+        }
+        return selected;
     }
 
     private void finishPage(boolean loaded) {
@@ -130,6 +170,8 @@ final class AgentMaterialQuery {
     }
 
     boolean exhausted() { return page == pages.size() && candidates.isEmpty(); }
+    ChunkPos center() { return center; }
+    int radius() { return radius; }
     int scanned() { return scanned; }
     int skipped() { return skipped; }
     int tickets() { return ticket == null ? 0 : 1; }

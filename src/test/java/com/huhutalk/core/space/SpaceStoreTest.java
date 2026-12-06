@@ -7,7 +7,15 @@ import com.huhutalk.common.space.SpaceSubject;
 import com.huhutalk.core.archive.ArchiveAssetStore;
 import com.huhutalk.core.chat.PlayerTextMessageStore;
 import com.huhutalk.core.contact.PlayerContactBook;
+import com.huhutalk.core.social.SocialPolicyStore;
+import com.huhutalk.network.C2SSpacePacket;
+import com.huhutalk.network.S2CSpacePacket;
+import com.huhutalk.network.S2CSpacePacket.ReminderOutcome;
+import io.netty.buffer.Unpooled;
+import net.minecraft.core.RegistryAccess;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.network.RegistryFriendlyByteBuf;
+import net.minecraft.resources.ResourceLocation;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -25,6 +33,8 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -35,6 +45,145 @@ import static org.junit.Assert.*;
 
 public class SpaceStoreTest {
     @Rule public TemporaryFolder folder = new TemporaryFolder();
+
+    @Test public void randomLikePlanSurvivesReopenAndReplaysWithoutAddingAnotherLike() throws Exception {
+        Path world = folder.getRoot().toPath();
+        UUID owner = UUID.randomUUID();
+        UUID draft = UUID.randomUUID();
+        var maid = SpaceSubject.maid("reader");
+        var player = SpaceSubject.player(owner);
+        var store = new SpaceStore(world, id -> owner);
+        var config = new SpaceParticipationSettings.RandomLike(true, 100, 2);
+        var media = List.of(png());
+        var post = store.publishParticipatingPost(owner, draft, PlayerVisibility.PUBLIC, "", MediaKind.IMAGE,
+                media, List.of(), () -> 100L, List::of, SpaceParticipationSettings.DEFAULT_TIMING,
+                () -> List.of(maid.id(), maid.id()), config);
+        assertTrue(store.dueRandomLikes(2099).isEmpty());
+
+        var reopened = new SpaceStore(world, id -> owner);
+        var due = reopened.dueRandomLikes(2100);
+        assertEquals(1, due.size());
+        assertFalse(reopened.completeRandomLike(due.getFirst(), 2099, true));
+        reopened.addComment(maid, post.id(), UUID.randomUUID(), "Nice photo").orElseThrow();
+        assertFalse(reopened.completeRandomLike(due.getFirst(), 2100, true));
+        assertEquals(1, reopened.detail(player, post.id()).orElseThrow().likeCount());
+        assertEquals(post, reopened.publishParticipatingPost(owner, draft, PlayerVisibility.PUBLIC, "",
+                MediaKind.IMAGE, media, List.of(), () -> 9000L, List::of, SpaceParticipationSettings.DEFAULT_TIMING,
+                () -> { throw new AssertionError("Replay selected candidates"); }, config));
+        assertTrue(new SpaceStore(world, id -> owner).dueRandomLikes(Long.MAX_VALUE).isEmpty());
+    }
+
+    @Test public void smartCommentAndRandomPlansCoexistAndSettleInOneBatch() throws Exception {
+        Path world = folder.getRoot().toPath();
+        UUID owner = UUID.randomUUID();
+        var maid = SpaceSubject.maid("reader");
+        var store = new SpaceStore(world, id -> owner);
+        var config = new SpaceParticipationSettings.RandomLike(true, 100, 3);
+        var post = store.publishParticipatingPost(owner, UUID.randomUUID(), PlayerVisibility.PUBLIC,
+                "New post", MediaKind.IMAGE, List.of(), List.of(), () -> 100L, List::of,
+                SpaceParticipationSettings.DEFAULT_TIMING, () -> List.of(maid.id(), "other"), config, true, () -> {});
+        assertTrue(store.claimAutomaticComment(owner, post.id(), List.of(maid)).isPresent());
+
+        var reopened = new SpaceStore(world, id -> owner);
+        var plans = reopened.dueRandomLikes(Long.MAX_VALUE);
+        assertEquals(2, plans.size());
+        assertTrue(plans.stream().allMatch(plan -> plan.dueAtMillis() == 3100L));
+        var settlements = plans.stream().map(plan -> new SpaceStore.LikeSettlement(plan, plan.maidId().equals(maid.id())))
+                .toList();
+        assertFalse(reopened.completeRandomLikes(settlements, 3099L));
+        assertTrue(reopened.completeRandomLikes(settlements, 3100L));
+        assertFalse(reopened.completeRandomLikes(settlements, 3100L));
+        assertTrue(reopened.dueRandomLikes(Long.MAX_VALUE).isEmpty());
+        assertEquals(1, reopened.detail(SpaceSubject.player(owner), post.id()).orElseThrow().likeCount());
+    }
+
+    @Test public void randomLikeChecksCurrentOwnershipReadAccessAndAuthorization() throws Exception {
+        Path world = folder.getRoot().toPath();
+        UUID owner = UUID.randomUUID();
+        UUID newOwner = UUID.randomUUID();
+        var currentOwner = new AtomicReference<>(owner);
+        var store = new SpaceStore(world, id -> currentOwner.get());
+        var player = SpaceSubject.player(owner);
+        var config = new SpaceParticipationSettings.RandomLike(true, 100, 0);
+        for (int scenario = 0; scenario < 4; scenario++) {
+            var post = store.publishParticipatingPost(owner, UUID.randomUUID(), PlayerVisibility.PUBLIC,
+                    "post", MediaKind.IMAGE, List.of(), List.of(), () -> 100L, List::of,
+                    SpaceParticipationSettings.DEFAULT_TIMING, () -> List.of("reader"), config);
+            var plan = store.dueRandomLikes(100).getFirst();
+            if (scenario == 0) currentOwner.set(newOwner);
+            Path metadata = world.resolve("huhutalk_space/space.json");
+            if (scenario == 1) {
+                var json = JsonParser.parseString(Files.readString(metadata)).getAsJsonObject();
+                var rules = new com.google.gson.JsonObject();
+                rules.add(owner.toString(), new Gson().toJsonTree(new ContactPrivacy(false, true)));
+                json.getAsJsonObject("contactRules").add(owner.toString(), rules);
+                Files.writeString(metadata, json.toString());
+            }
+            assertEquals(scenario == 3, store.completeRandomLike(plan, 100, scenario != 2));
+            assertEquals(scenario == 3 ? 1 : 0, store.detail(player, post.id()).orElseThrow().likeCount());
+            assertFalse(store.completeRandomLike(plan, 100, true));
+            assertTrue(store.dueRandomLikes(100).isEmpty());
+            assertFalse(store.completeRandomLike(new SpaceStore.ScheduledLike(owner, UUID.randomUUID(),
+                    plan.maidId(), plan.dueAtMillis()), 100, true));
+            currentOwner.set(owner);
+            if (scenario == 1) {
+                var json = JsonParser.parseString(Files.readString(metadata)).getAsJsonObject();
+                json.getAsJsonObject("contactRules").remove(owner.toString());
+                Files.writeString(metadata, json.toString());
+            }
+        }
+    }
+
+    @Test public void randomLikeDoesNotSelectCandidatesForZeroOrLegacyReplay() throws Exception {
+        UUID owner = UUID.randomUUID();
+        var store = new SpaceStore(folder.getRoot().toPath(), id -> owner);
+        UUID draft = UUID.randomUUID();
+        var legacy = store.publishPlayer(owner, draft, "legacy", null);
+        SpaceStore.AutomaticTargets unexpected = () -> { throw new AssertionError("Selected candidates"); };
+        assertEquals(legacy, store.publishParticipatingPost(owner, draft, PlayerVisibility.PUBLIC, "legacy",
+                MediaKind.IMAGE, List.of(), List.of(), () -> 0L, List::of, SpaceParticipationSettings.DEFAULT_TIMING,
+                unexpected, new SpaceParticipationSettings.RandomLike(true, 100, 0)));
+        store.publishParticipatingPost(owner, UUID.randomUUID(), PlayerVisibility.PUBLIC, "zero",
+                MediaKind.IMAGE, List.of(), List.of(), () -> 0L, List::of, SpaceParticipationSettings.DEFAULT_TIMING,
+                unexpected, new SpaceParticipationSettings.RandomLike(true, 0, 0));
+        UUID failedDraft = UUID.randomUUID();
+        var enabled = new SpaceParticipationSettings.RandomLike(true, 100, 0);
+        assertThrows(IOException.class, () -> store.publishParticipatingPost(owner, failedDraft,
+                PlayerVisibility.PUBLIC, "failed", MediaKind.IMAGE, List.of(), List.of(), () -> 0L, List::of,
+                SpaceParticipationSettings.DEFAULT_TIMING, () -> { throw new IOException("Eligibility unavailable"); },
+                enabled));
+        assertTrue(store.dueRandomLikes(Long.MAX_VALUE).isEmpty());
+    }
+
+    @Test public void sharedSpaceLookupKeepsRealOrderAndWritesOnlyTheSelectedVisiblePost() throws Exception {
+        UUID owner = UUID.randomUUID();
+        UUID other = UUID.randomUUID();
+        SpaceSubject maid = SpaceSubject.maid("reader");
+        SpaceStore store = new SpaceStore(folder.getRoot().toPath(), id -> "reader".equals(id) ? owner : other);
+        var previous = store.publishPlayer(owner, UUID.randomUUID(), "上次邀请去村庄", null);
+        var hidden = store.publishPlayer(other, UUID.randomUUID(), PlayerVisibility.PRIVATE, "邀请", null);
+        var invitation = store.publishPlayer(owner, UUID.randomUUID(), "去末地打龙、有谁要来", null);
+        var rows = store.sharedMaidPosts(owner, maid, "", false, 2);
+        assertEquals(List.of(invitation, previous), rows);
+        assertTrue(invitation.sequence() > hidden.sequence());
+        assertTrue(hidden.sequence() > previous.sequence());
+        assertEquals(List.of(invitation), store.sharedMaidPosts(owner, maid, "末地打龙", true, 2));
+        assertEquals(List.of(previous), store.sharedMaidPosts(owner, maid, "邀请", false, 2));
+        assertTrue(store.sharedMaidPosts(other, maid, "", false, 2).isEmpty());
+        assertTrue(store.sharedMaidPosts(owner, SpaceSubject.maid("other"), "", false, 2).isEmpty());
+        assertTrue(store.requestedMaidCommentTarget(owner, maid, hidden.id()).isEmpty());
+        assertEquals(SpaceStore.MaidCommentResult.UNAVAILABLE,
+                store.addRequestedMaidComment(other, maid, invitation.id(), "我也来", ignored -> {}));
+        assertEquals(SpaceStore.MaidCommentResult.PUBLISHED,
+                store.addRequestedMaidComment(owner, maid, invitation.id(), "我也来", ignored -> {}));
+        assertEquals(SpaceStore.MaidCommentResult.ALREADY_PUBLISHED,
+                store.addRequestedMaidComment(owner, maid, invitation.id(), "再试一次", ignored -> {}));
+        assertEquals("我也来", store.comments(SpaceSubject.player(owner), invitation.id(), 0, 2)
+                .orElseThrow().entries().getFirst().text());
+        assertTrue(store.comments(SpaceSubject.player(owner), previous.id(), 0, 2).orElseThrow().entries().isEmpty());
+        var secondMatch = store.publishPlayer(owner, UUID.randomUUID(), "又要去末地打龙", null);
+        assertEquals(List.of(secondMatch, invitation), store.sharedMaidPosts(owner, maid, "末地打龙", true, 2));
+    }
 
     @Test public void forwardRequiresBothPrincipalsAndDoesNotGrantReadAfterRevocation() throws Exception {
         var publisher = UUID.randomUUID();
@@ -58,6 +207,24 @@ public class SpaceStoreTest {
         store.setContactPrivacy(publisher, sender, new ContactPrivacy(false, true));
         assertTrue(store.forwardablePost(senderSubject, recipientSubject, post.id()).isEmpty());
         assertTrue(store.detail(recipientSubject, post.id()).isPresent());
+    }
+
+    @Test public void publicGroupForwardUsesEachMembersSpacePrincipal() throws Exception {
+        UUID author = UUID.randomUUID();
+        UUID host = UUID.randomUUID();
+        var hostSubject = SpaceSubject.player(host);
+        var authorSubject = SpaceSubject.player(author);
+        var maidSubject = SpaceSubject.maid(UUID.randomUUID().toString());
+        var store = new SpaceStore(folder.getRoot().toPath(), id -> host);
+        var post = store.publishPlayer(author, UUID.randomUUID(), "Public group reference", null);
+
+        assertEquals(Optional.of(post), store.forwardablePost(hostSubject, hostSubject, post.id()));
+        assertEquals(Optional.of(post), store.forwardablePost(hostSubject, authorSubject, post.id()));
+        assertEquals(Optional.of(post), store.forwardablePost(hostSubject, maidSubject, post.id()));
+
+        store.setContactPrivacy(author, host, new ContactPrivacy(false, true));
+        assertTrue(store.forwardablePost(authorSubject, maidSubject, post.id()).isEmpty());
+        assertTrue(store.forwardablePost(hostSubject, authorSubject, post.id()).isEmpty());
     }
 
     @Test public void contactFeedFiltersBeforePaginationWithoutChangingDirectAccess() throws Exception {
@@ -256,6 +423,81 @@ public class SpaceStoreTest {
         assertTrue(post.images().isEmpty());
         assertEquals(List.of(post), posts(reopened.authorSpace(owner, maid, 0, 10)));
         assertHidden(reopened, friend, post);
+    }
+
+    @Test public void groupTextPersistsOnceWithOwnerBoundSource() throws Exception {
+        Path world = folder.getRoot().toPath();
+        UUID ownerId = UUID.randomUUID();
+        UUID strangerId = UUID.randomUUID();
+        var currentOwner = new java.util.concurrent.atomic.AtomicReference<>(ownerId);
+        var owner = SpaceSubject.player(ownerId);
+        var stranger = SpaceSubject.player(strangerId);
+        var maid = SpaceSubject.maid("group-maid");
+        UUID request = UUID.randomUUID();
+        var store = new SpaceStore(world, id -> currentOwner.get());
+        Post post = store.publishGroupText(maid, ownerId, request, "收成不错");
+        var reopened = new SpaceStore(world, id -> currentOwner.get());
+        assertEquals(post, reopened.publishGroupText(maid, ownerId, request, "收成不错"));
+        assertTrue(post.images().isEmpty());
+        assertEquals(List.of(post), posts(reopened.authorSpace(owner, maid, 0, 10)));
+        var json = JsonParser.parseString(Files.readString(world.resolve("huhutalk_space/space.json"))).getAsJsonObject();
+        assertEquals("GROUP_CHAT", json.getAsJsonArray("posts").get(0).getAsJsonObject().get("maidSourceId").getAsString());
+        assertHidden(reopened, stranger, post);
+        currentOwner.set(strangerId);
+        assertHidden(reopened, stranger, post);
+        assertHidden(reopened, owner, post);
+    }
+
+    @Test public void autonomousGroupNoteStaysWithOriginalCurrentOwner() throws Exception {
+        Path world = folder.getRoot().toPath();
+        UUID ownerId = UUID.randomUUID();
+        UUID friendId = UUID.randomUUID();
+        UUID newOwnerId = UUID.randomUUID();
+        var currentOwner = new java.util.concurrent.atomic.AtomicReference<>(ownerId);
+        var owner = SpaceSubject.player(ownerId);
+        var friend = SpaceSubject.player(friendId);
+        var newOwner = SpaceSubject.player(newOwnerId);
+        var maid = SpaceSubject.maid("autonomous-maid");
+        var otherMaid = SpaceSubject.maid("other-maid");
+        new PlayerTextMessageStore(world).recordConnectedCall(ownerId, friendId);
+        var store = new SpaceStore(world, id -> currentOwner.get());
+        var template = SpaceService.AutonomousGroupNote.GROUP_ACTIVITY_UPDATE;
+        UUID event = UUID.randomUUID();
+        var creations = new java.util.ArrayList<Post>();
+        assertThrows(IllegalArgumentException.class, () -> store.publishMaid(maid, event,
+                MaidSource.AUTONOMOUS_GROUP_NOTE, "arbitrary content", null));
+
+        var legacy = store.publishGroupText(maid, ownerId, UUID.randomUUID(), "Existing group note");
+        assertTrue(store.detail(friend, legacy.id()).isPresent());
+        assertTrue(store.forwardablePost(owner, friend, legacy.id()).isPresent());
+        assertTrue(store.setMaidVisibility(owner, maid, MaidVisibilityChange.PUBLIC_NEW_POSTS));
+        var post = store.publishAutonomousGroupNote(maid, ownerId, event, template, creations::add).orElseThrow();
+        assertEquals(template.body(), post.text());
+        assertTrue(post.images().isEmpty());
+        assertNull(post.voice());
+        assertTrue(store.detail(owner, post.id()).isPresent());
+        assertTrue(store.forwardablePost(owner, owner, post.id()).isPresent());
+
+        for (var viewer : List.of(friend, maid, otherMaid, newOwner)) {
+            assertHidden(store, viewer, post);
+            assertTrue(store.forwardablePost(owner, viewer, post.id()).isEmpty());
+            assertTrue(store.forwardablePost(viewer, owner, post.id()).isEmpty());
+        }
+        assertTrue(store.setMaidVisibility(owner, maid, MaidVisibilityChange.PUBLIC_INCLUDE_HISTORY));
+        var reopened = new SpaceStore(world, id -> currentOwner.get());
+        assertEquals(post, reopened.publishAutonomousGroupNote(maid, ownerId, event, template,
+                creations::add).orElseThrow());
+        assertEquals(List.of(post), creations);
+        assertEquals(2, posts(reopened.authorSpace(owner, maid, 0, 10)).size());
+        assertHidden(reopened, friend, post);
+        assertHidden(reopened, maid, post);
+
+        currentOwner.set(newOwnerId);
+        assertHidden(reopened, owner, post);
+        assertHidden(reopened, newOwner, post);
+        assertTrue(reopened.publishAutonomousGroupNote(maid, ownerId, event, template, creations::add).isEmpty());
+        assertTrue(reopened.publishAutonomousGroupNote(maid, newOwnerId, event, template, creations::add).isEmpty());
+        assertEquals(List.of(post), creations);
     }
 
     @Test public void newsUsesStableReaderSamplingOnlyInFeed() throws Exception {
@@ -466,6 +708,294 @@ public class SpaceStoreTest {
         assertEquals("caption", claim.text());
     }
 
+    @Test public void reminderScheduleSurvivesReplayAndReopenAtOriginalDueTimes() throws Exception {
+        var world = folder.getRoot().toPath();
+        UUID owner = UUID.randomUUID();
+        UUID draft = UUID.randomUUID();
+        var store = new SpaceStore(world, ignored -> owner);
+        var maids = List.of("first", "second");
+        assertTrue(store.scheduledReminders().isEmpty());
+
+        var post = store.publishRemindedPost(owner, draft, PlayerVisibility.PUBLIC, "caption",
+                MediaKind.IMAGE, List.of(), maids, () -> 10_000L);
+        var reopened = new SpaceStore(world, ignored -> owner);
+        assertEquals(post.id(), reopened.publishRemindedPost(owner, draft, PlayerVisibility.PUBLIC,
+                "caption", MediaKind.IMAGE, List.of(), maids, () -> 30_000L).id());
+
+        var scheduled = reopened.scheduledReminders();
+        var first = new SpaceStore.ScheduledReminder(owner, post.id(), "first", 14_000L);
+        var second = new SpaceStore.ScheduledReminder(owner, post.id(), "second", 16_000L);
+        assertEquals(java.util.Set.of(first, second), java.util.Set.copyOf(scheduled));
+        assertFalse(first.isDue(13_999L));
+        assertTrue(first.isDue(14_000L));
+        assertFalse(second.isDue(15_999L));
+        assertTrue(second.isDue(16_000L));
+        assertEquals(ReminderOutcome.PENDING, reopened.reminderOutcomes(owner, post.id()).get("first"));
+
+        reopened.recordReminderOutcome(owner, post.id(), "first", ReminderOutcome.BUDGET);
+        assertEquals(List.of(second), new SpaceStore(world, ignored -> owner).scheduledReminders());
+
+        var metadata = world.resolve("huhutalk_space/space.json");
+        var legacy = JsonParser.parseString(Files.readString(metadata)).getAsJsonObject();
+        legacy.getAsJsonArray("posts").get(0).getAsJsonObject().remove("reminderDueTimes");
+        Files.writeString(metadata, legacy.toString());
+        var legacyStore = new SpaceStore(world, ignored -> owner);
+        assertTrue(legacyStore.scheduledReminders().isEmpty());
+        assertEquals(ReminderOutcome.BUDGET, legacyStore.reminderOutcomes(owner, post.id()).get("first"));
+        assertEquals(ReminderOutcome.FAILED, legacyStore.reminderOutcomes(owner, post.id()).get("second"));
+        assertEquals(legacyStore.reminderOutcomes(owner, post.id()),
+                legacyStore.participationOutcomes(owner, post.id(), 0, 128).orElseThrow().outcomes());
+    }
+
+    @Test public void customTimingIsPersistedAndReplayDoesNotReschedule() throws Exception {
+        var world = folder.getRoot().toPath();
+        var owner = UUID.randomUUID();
+        var draft = UUID.randomUUID();
+        var store = new SpaceStore(world, ignored -> owner);
+        var timing = new SpaceParticipationSettings.Timing(0, 3);
+        var post = store.publishParticipatingPost(owner, draft, PlayerVisibility.PUBLIC, "caption",
+                MediaKind.IMAGE, List.of(), List.of("first"), () -> 10_000L,
+                () -> List.of("second"), timing);
+        var reopened = new SpaceStore(world, ignored -> owner);
+        reopened.publishParticipatingPost(owner, draft, PlayerVisibility.PUBLIC, "caption",
+                MediaKind.IMAGE, List.of(), List.of("first"), () -> 90_000L,
+                List::of, new SpaceParticipationSettings.Timing(8, 9));
+        assertEquals(Set.of(new SpaceStore.ScheduledReminder(owner, post.id(), "first", 10_000L),
+                new SpaceStore.ScheduledReminder(owner, post.id(), "second", 13_000L)),
+                Set.copyOf(reopened.scheduledReminders()));
+        var explicit = store.publishRemindedPost(owner, UUID.randomUUID(), PlayerVisibility.PUBLIC, "explicit",
+                MediaKind.IMAGE, List.of(), List.of("first"), () -> 20_000L,
+                new SpaceParticipationSettings.Timing(7, 0));
+        assertTrue(new SpaceStore(world, ignored -> owner).scheduledReminders().contains(
+                new SpaceStore.ScheduledReminder(owner, explicit.id(), "first", 27_000L)));
+    }
+
+    @Test public void participationSurvivesReplayAndContinuesAfterSuccessAndIneligibility() throws Exception {
+        var world = folder.getRoot().toPath();
+        UUID owner = UUID.randomUUID();
+        UUID draft = UUID.randomUUID();
+        var owners = new java.util.HashMap<String, UUID>();
+        for (String maid : List.of("first", "second", "third", "fourth")) owners.put(maid, owner);
+        var store = new SpaceStore(world, owners::get);
+        var post = store.publishParticipatingPost(owner, draft, PlayerVisibility.PUBLIC, "caption",
+                MediaKind.IMAGE, List.of(), List.of("first"), () -> 10_000L,
+                () -> List.of("first", "second", "third", "fourth", "stranger"));
+        var reopened = new SpaceStore(world, owners::get);
+        assertEquals(post.id(), reopened.publishParticipatingPost(owner, draft, PlayerVisibility.PUBLIC,
+                "caption", MediaKind.IMAGE, List.of(), List.of("first"), () -> 30_000L,
+                () -> { throw new AssertionError("Replayed draft selected targets again"); }).id());
+        assertEquals(4, reopened.scheduledReminders().size());
+        assertEquals(Map.of("first", ReminderOutcome.PENDING, "second", ReminderOutcome.PENDING,
+                        "third", ReminderOutcome.PENDING, "fourth", ReminderOutcome.PENDING),
+                reopened.participationOutcomes(owner, post.id(), 0, 128).orElseThrow().outcomes());
+        assertEquals(java.util.Set.of("first"), reopened.reminderOutcomes(owner, post.id()).keySet());
+        assertFalse(reopened.isAutomaticReminder(owner, post.id(), "first"));
+        assertTrue(reopened.isAutomaticReminder(owner, post.id(), "second"));
+        assertTrue(reopened.claimAutomaticComment(owner, post.id(), List.of(SpaceSubject.maid("second"))).isEmpty());
+
+        var first = SpaceSubject.maid("first");
+        assertEquals(SpaceStore.MaidCommentResult.PUBLISHED, reopened.addRequestedMaidComment(owner, first, post.id(), "manual", ignored -> {}));
+        assertTrue(reopened.reminderTarget(owner, post.id(), first).orElseThrow().alreadyCommented());
+        owners.remove("second");
+        assertTrue(reopened.reminderTarget(owner, post.id(), SpaceSubject.maid("second")).isEmpty());
+        reopened.recordReminderOutcome(owner, post.id(), "second", ReminderOutcome.NOT_ELIGIBLE);
+        var third = SpaceSubject.maid("third");
+        assertEquals("caption", reopened.reminderTarget(owner, post.id(), third).orElseThrow().text());
+        assertEquals(SpaceStore.MaidCommentResult.PUBLISHED, reopened.finishReminder(owner, post.id(), third, "third"));
+        assertEquals(Map.of("first", ReminderOutcome.REPLIED, "second", ReminderOutcome.NOT_ELIGIBLE,
+                        "third", ReminderOutcome.REPLIED, "fourth", ReminderOutcome.PENDING),
+                new SpaceStore(world, owners::get).participationOutcomes(owner, post.id(), 0, 128)
+                        .orElseThrow().outcomes());
+        assertEquals(List.of(new SpaceStore.ScheduledReminder(owner, post.id(), "fourth", 20_000L)),
+                new SpaceStore(world, owners::get).scheduledReminders());
+    }
+
+    @Test public void participationResultsPageThroughPersistedPlans() throws Exception {
+        var world = folder.getRoot().toPath();
+        UUID owner = UUID.randomUUID();
+        var store = new SpaceStore(world, ignored -> owner);
+        var ids = java.util.stream.IntStream.range(1000, 1257).mapToObj(Integer::toString).toList();
+        for (int count : List.of(256, 257)) {
+            var targets = ids.subList(0, count);
+            var post = store.publishParticipatingPost(owner, UUID.randomUUID(), PlayerVisibility.PUBLIC, "caption",
+                    MediaKind.IMAGE, List.of(), List.of(ids.getFirst()), () -> 10_000L, () -> targets);
+            var reopened = new SpaceStore(world, ignored -> owner);
+            var first = reopened.participationOutcomes(owner, post.id(), 0, 128).orElseThrow();
+            assertEquals(128, first.nextCursor());
+            assertEquals(targets.subList(0, 128), List.copyOf(first.outcomes().keySet()));
+            var second = reopened.participationOutcomes(owner, post.id(), first.nextCursor(), 128).orElseThrow();
+            assertEquals(targets.subList(128, 256), List.copyOf(second.outcomes().keySet()));
+            assertEquals(count == 256 ? 0 : 256, second.nextCursor());
+            if (second.nextCursor() != 0) {
+                var last = reopened.participationOutcomes(owner, post.id(), second.nextCursor(), 128).orElseThrow();
+                assertEquals(List.of(ids.getLast()), List.copyOf(last.outcomes().keySet()));
+                assertEquals(0, last.nextCursor());
+            }
+            assertTrue(reopened.participationOutcomes(owner, post.id(), -1, 128).isEmpty());
+            assertTrue(reopened.participationOutcomes(owner, post.id(), Integer.MAX_VALUE, 128).isEmpty());
+            assertTrue(reopened.participationOutcomes(UUID.randomUUID(), post.id(), 0, 128).isEmpty());
+        }
+        var legacy = store.publishPlayer(owner, UUID.randomUUID(), "Legacy post", null);
+        var empty = store.participationOutcomes(owner, legacy.id(), 0, 128).orElseThrow();
+        assertTrue(empty.outcomes().isEmpty());
+        assertEquals(0, empty.nextCursor());
+        assertTrue(store.participationOutcomes(owner, UUID.randomUUID(), 0, 128).isEmpty());
+    }
+
+    @Test public void savedSelectionPlansOnlyEligibleContactsAndDeduplicatesExplicitReminders() throws Exception {
+        var world = folder.getRoot().toPath();
+        UUID owner = UUID.randomUUID();
+        var store = new SpaceStore(world, ignored -> owner);
+        var mode = com.huhutalk.common.space.SpaceModels.ParticipationMode.SELECTED;
+        SpaceParticipationSettings.write(world, owner, new com.huhutalk.common.space.SpaceModels.Participation(
+                mode, List.of("first", "second", "ineligible")));
+        var eligible = List.of("first", "second", "unselected");
+        var post = store.publishParticipatingPost(owner, UUID.randomUUID(), PlayerVisibility.PUBLIC, "caption",
+                MediaKind.IMAGE, List.of(), List.of("first"), () -> 10_000L,
+                () -> SpaceParticipationSettings.automaticTargets(SpaceParticipationSettings.read(world, owner), eligible));
+        assertEquals(Set.of("first", "second"), store.scheduledReminders().stream()
+                .map(SpaceStore.ScheduledReminder::maidId).collect(java.util.stream.Collectors.toSet()));
+        assertEquals(2, store.scheduledReminders().size());
+        assertEquals(Set.of("first"), store.reminderOutcomes(owner, post.id()).keySet());
+        assertEquals(Set.of("first", "second"),
+                store.participationOutcomes(owner, post.id(), 0, 128).orElseThrow().outcomes().keySet());
+        assertFalse(store.hasSmartCommentPlan(owner, post.id()));
+
+        SpaceParticipationSettings.write(world, owner, new com.huhutalk.common.space.SpaceModels.Participation(mode, List.of()));
+        var empty = store.publishParticipatingPost(owner, UUID.randomUUID(), PlayerVisibility.PUBLIC, "caption",
+                MediaKind.IMAGE, List.of(), List.of(), () -> 10_000L,
+                () -> SpaceParticipationSettings.automaticTargets(SpaceParticipationSettings.read(world, owner), eligible));
+        assertFalse(store.hasSmartCommentPlan(owner, empty.id()));
+        assertEquals(2, store.scheduledReminders().size());
+    }
+
+    @Test public void participationKeepsExplicitRemindersAndDoesNotInferImageContent() throws Exception {
+        UUID owner = UUID.randomUUID();
+        var store = new SpaceStore(folder.getRoot().toPath(), ignored -> owner);
+        var explicit = SpaceSubject.maid("explicit");
+        var automatic = SpaceSubject.maid("automatic");
+        var off = store.publishParticipatingPost(owner, UUID.randomUUID(), PlayerVisibility.PUBLIC, "caption",
+                MediaKind.IMAGE, List.of(), List.of(explicit.id()), () -> 10_000L, List::of);
+        assertFalse(store.hasSmartCommentPlan(owner, off.id()));
+        assertEquals(List.of(explicit.id()), store.scheduledReminders().stream()
+                .map(SpaceStore.ScheduledReminder::maidId).toList());
+        var photo = store.publishParticipatingPost(owner, UUID.randomUUID(), PlayerVisibility.PUBLIC, "",
+                MediaKind.IMAGE, List.of(png()), List.of(explicit.id()), () -> 10_000L,
+                () -> List.of(automatic.id()));
+        assertTrue(store.reminderTarget(owner, photo.id(), automatic).orElseThrow().text().isBlank());
+        assertFalse(store.reminderTarget(owner, photo.id(), explicit).orElseThrow().text().isBlank());
+    }
+
+    @Test public void remindersUsePersistedPostIdentityAndKeepUnselectedAutoCandidate() throws Exception {
+        Path world = folder.getRoot().toPath();
+        UUID owner = UUID.randomUUID();
+        UUID draft = UUID.randomUUID();
+        var selected = SpaceSubject.maid("selected");
+        var other = SpaceSubject.maid("other");
+        var store = new SpaceStore(world, ignored -> owner);
+        var post = store.publishRemindedPost(owner, draft, PlayerVisibility.PUBLIC, "caption", MediaKind.IMAGE,
+                List.of(), List.of(selected.id()));
+        var reopened = new SpaceStore(world, ignored -> owner);
+        assertNotEquals(draft, post.id());
+        assertEquals(post.id(), reopened.publishRemindedPost(owner, draft, PlayerVisibility.PUBLIC, "caption",
+                MediaKind.IMAGE, List.of(), List.of(selected.id())).id());
+        assertTrue(reopened.reminderTarget(owner, draft, selected).isEmpty());
+        assertTrue(reopened.reminderTarget(owner, post.id(), other).isEmpty());
+        assertTrue(reopened.reminderOutcomes(UUID.randomUUID(), post.id()).isEmpty());
+        assertEquals(ReminderOutcome.PENDING, reopened.reminderOutcomes(owner, post.id()).get(selected.id()));
+        assertEquals(SpaceStore.MaidCommentResult.PUBLISHED, reopened.finishReminder(owner, post.id(), selected, "Reply"));
+        assertEquals(SpaceStore.MaidCommentResult.ALREADY_PUBLISHED,
+                reopened.finishReminder(owner, post.id(), selected, "Replayed"));
+        assertEquals(SpaceStore.MaidCommentResult.ALREADY_PUBLISHED,
+                reopened.addRequestedMaidComment(owner, selected, post.id(), "Private chat", ignored -> {}));
+        var claim = reopened.claimAutomaticComment(owner, post.id(), List.of(selected, other)).orElseThrow();
+        assertEquals(other, claim.maid());
+        assertTrue(reopened.finishAutomaticComment(owner, post.id(), claim, Optional.of("Automatic")));
+        assertEquals(ReminderOutcome.REPLIED, store.reminderOutcomes(owner, post.id()).get(selected.id()));
+        assertEquals(2, store.comments(SpaceSubject.player(owner), post.id(), 0, 10).orElseThrow().entries().size());
+    }
+
+    @Test public void imageReminderUsesMetadataAndRejectsLateWriteAfterOwnershipChange() throws Exception {
+        Path world = folder.getRoot().toPath();
+        UUID owner = UUID.randomUUID();
+        var currentOwner = new AtomicReference<>(owner);
+        var selected = SpaceSubject.maid("selected");
+        var store = new SpaceStore(world, ignored -> currentOwner.get());
+        var post = store.publishRemindedPost(owner, UUID.randomUUID(), PlayerVisibility.PUBLIC, "", MediaKind.IMAGE,
+                List.of(png(), png()), List.of(selected.id()));
+        assertTrue(store.reminderTarget(owner, post.id(), selected).orElseThrow().text().contains("Only the image count is known"));
+        assertTrue(store.requestedMaidCommentTarget(owner, selected, post.id()).isEmpty());
+        var privatePost = store.publishRemindedPost(owner, UUID.randomUUID(), PlayerVisibility.PRIVATE, "private",
+                MediaKind.IMAGE, List.of(), List.of(selected.id()));
+        assertTrue(store.reminderTarget(owner, privatePost.id(), selected).isEmpty());
+        assertEquals(SpaceStore.MaidCommentResult.UNAVAILABLE,
+                store.finishReminder(owner, privatePost.id(), selected, "Denied"));
+        currentOwner.set(UUID.randomUUID());
+        assertEquals(SpaceStore.MaidCommentResult.UNAVAILABLE, store.finishReminder(owner, post.id(), selected, "Late"));
+        store.recordReminderOutcome(owner, post.id(), selected.id(), ReminderOutcome.NOT_ELIGIBLE);
+        var reopened = new SpaceStore(world, ignored -> currentOwner.get());
+        assertEquals(ReminderOutcome.NOT_ELIGIBLE, reopened.reminderOutcomes(owner, post.id()).get(selected.id()));
+        assertTrue(reopened.comments(SpaceSubject.player(owner), post.id(), 0, 10).orElseThrow().entries().isEmpty());
+    }
+
+    @Test public void reminderUsesExistingPostAndMaidBudgetAcrossReplay() throws Exception {
+        Path world = folder.getRoot().toPath();
+        UUID owner = UUID.randomUUID();
+        var maid = SpaceSubject.maid("selected");
+        var store = new SpaceStore(world, ignored -> owner);
+        var post = store.publishRemindedPost(owner, UUID.randomUUID(), PlayerVisibility.PUBLIC, "caption",
+                MediaKind.IMAGE, List.of(), List.of(maid.id()));
+        var policy = new SocialPolicyStore(world);
+        policy.setWorld(policy.world().withDailyLimit(1));
+        var scope = new SocialPolicyStore.Scope(owner, maid.id());
+        var stage = SocialPolicyStore.Stage.SPACE_COMMENT;
+        long now = System.currentTimeMillis();
+        var request = policy.reserveSpaceInteraction(scope, stage, post.id(), 1, now).request();
+        assertNotNull(request);
+        var reopened = new SocialPolicyStore(world);
+        assertEquals(SocialPolicyStore.Admission.DUPLICATE,
+                reopened.reserveSpaceInteraction(scope, stage, post.id(), 1, now).admission());
+        assertEquals(SocialPolicyStore.Admission.LIMIT, reopened.reserveSpaceInteraction(
+                new SocialPolicyStore.Scope(owner, "second"), stage, post.id(), 1, now).admission());
+        assertEquals(1, reopened.usedToday(now));
+        reopened.setWorld(reopened.world().withDailyLimit(0));
+        assertFalse(reopened.canDeliverRequest(request, now));
+    }
+
+    @Test public void reminderWireRoundTripsAllPublishFormsAndLegacyEmptyDrafts() {
+        var dimension = ResourceLocation.withDefaultNamespace("overworld");
+        var part = new C2SSpacePacket.UploadPart(16, "a".repeat(64));
+        UUID postId = UUID.randomUUID();
+        for (var ids : List.of(List.<String>of(), List.of("second", "first", "first"))) {
+            var draft = new C2SSpacePacket.Publish(UUID.randomUUID(), PlayerVisibility.PUBLIC, "caption", ids);
+            assertEquals(ids.isEmpty() ? List.of() : List.of("first", "second"), draft.reminders());
+            for (var operation : List.of(draft, new C2SSpacePacket.Begin(draft, part.size(), part.hash()),
+                    new C2SSpacePacket.BeginGallery(draft, List.of(part, part)), new C2SSpacePacket.ReminderQuery(postId),
+                    new C2SSpacePacket.ReminderQuery(null))) {
+                var packet = new C2SSpacePacket(UUID.randomUUID(), dimension, operation);
+                var buffer = new RegistryFriendlyByteBuf(Unpooled.buffer(), RegistryAccess.EMPTY);
+                try {
+                    C2SSpacePacket.STREAM_CODEC.encode(buffer, packet);
+                    assertEquals(packet, C2SSpacePacket.STREAM_CODEC.decode(buffer));
+                    assertFalse(buffer.isReadable());
+                } finally {
+                    buffer.release();
+                }
+            }
+        }
+        var rows = new S2CSpacePacket.ReminderRows(List.of(
+                new S2CSpacePacket.ReminderRow("first", "First", ReminderOutcome.NOT_ELIGIBLE)));
+        var response = new S2CSpacePacket(UUID.randomUUID(), rows);
+        var buffer = new RegistryFriendlyByteBuf(Unpooled.buffer(), RegistryAccess.EMPTY);
+        try {
+            S2CSpacePacket.STREAM_CODEC.encode(buffer, response);
+            assertEquals(response, S2CSpacePacket.STREAM_CODEC.decode(buffer));
+            assertFalse(buffer.isReadable());
+        } finally {
+            buffer.release();
+        }
+    }
+
     @Test public void automaticReplyTargetsTheExactIncomingCommentOnAnyReadableThread() throws Exception {
         Path world = folder.getRoot().toPath();
         UUID owner = UUID.randomUUID();
@@ -539,7 +1069,7 @@ public class SpaceStoreTest {
         assertFalse(store.finishAutomaticReply(owner, UUID.randomUUID(), incoming.id(), maid, "Missing post"));
     }
 
-    @Test public void autoCommentSkipSurvivesReplayAndDoesNotConsumeAnInvitation() throws Exception {
+    @Test public void autoCommentSkipSurvivesReplayAndAdvancesOnce() throws Exception {
         Path world = folder.getRoot().toPath();
         UUID owner = UUID.randomUUID();
         UUID draft = UUID.randomUUID();
@@ -553,9 +1083,31 @@ public class SpaceStoreTest {
 
         SpaceStore reopened = new SpaceStore(world, ignored -> owner);
         assertEquals(post, reopened.publishPhonePost(owner, draft, PlayerVisibility.PUBLIC, "hello", MediaKind.IMAGE, null));
-        assertTrue(reopened.claimAutomaticComment(owner, post.id(), List.of(second, maid)).isEmpty());
         assertEquals(0, reopened.detail(SpaceSubject.player(owner), post.id()).orElseThrow().commentCount());
-        assertEquals(SpaceStore.MaidCommentResult.PUBLISHED, reopened.addMaidComment(maid, post.id(), "Invited reply"));
+        assertTrue(reopened.claimAutomaticComment(owner, post.id(), List.of(maid, second), next -> false).isEmpty());
+        var next = reopened.claimAutomaticComment(owner, post.id(), List.of(maid, second)).orElseThrow();
+        assertEquals(second, next.maid());
+        assertEquals(2, next.attempt());
+        assertFalse(reopened.finishAutomaticComment(owner, post.id(), claim, Optional.of("Old callback")));
+        assertTrue(reopened.finishAutomaticComment(owner, post.id(), next, Optional.of("Second reply")));
+        assertTrue(reopened.claimAutomaticComment(owner, post.id(), List.of(second, maid)).isEmpty());
+        assertEquals(SpaceStore.MaidCommentResult.ALREADY_PUBLISHED,
+                reopened.addMaidComment(second, post.id(), "Invited reply"));
+    }
+
+    @Test public void allCandidatesCanSkipWithinTheExistingAttemptLimit() throws Exception {
+        UUID owner = UUID.randomUUID();
+        SpaceStore store = new SpaceStore(folder.getRoot().toPath(), ignored -> owner);
+        var candidates = List.of(SpaceSubject.maid("first"), SpaceSubject.maid("second"), SpaceSubject.maid("third"));
+        Post post = store.publishPhonePost(owner, UUID.randomUUID(), PlayerVisibility.PUBLIC, "hello", MediaKind.IMAGE, null);
+        for (var maid : candidates.subList(0, 2)) {
+            var claim = store.claimAutomaticComment(owner, post.id(), candidates).orElseThrow();
+            assertEquals(maid, claim.maid());
+            assertEquals(SpaceStore.AutomaticCommentResult.SILENT,
+                    store.settleAutomaticComment(owner, post.id(), claim, Optional.empty()));
+        }
+        assertTrue(store.claimAutomaticComment(owner, post.id(), candidates).isEmpty());
+        assertEquals(0, store.detail(SpaceSubject.player(owner), post.id()).orElseThrow().commentCount());
     }
 
     @Test public void autoCommentAndInvitationShareOneCommentAcrossRestarts() throws Exception {
@@ -585,6 +1137,13 @@ public class SpaceStoreTest {
         assertEquals(SpaceStore.MaidCommentResult.PUBLISHED, store.addMaidComment(maid, alreadyInvited.id(), "Invited"));
         assertTrue(store.claimAutomaticComment(owner, alreadyInvited.id(), List.of(maid)).isEmpty());
         assertTrue(store.claimAutomaticComment(owner, alreadyInvited.id(), List.of(SpaceSubject.maid("second"))).isEmpty());
+        for (var other : List.of(SpaceSubject.maid("second"), SpaceSubject.maid("third"))) {
+            assertEquals(SpaceStore.MaidCommentResult.PUBLISHED,
+                    store.addMaidComment(other, alreadyInvited.id(), "Another invited reply"));
+            assertEquals(SpaceStore.MaidCommentResult.ALREADY_PUBLISHED,
+                    store.addMaidComment(other, alreadyInvited.id(), "Duplicate"));
+        }
+        assertEquals(3, store.detail(SpaceSubject.player(owner), alreadyInvited.id()).orElseThrow().commentCount());
     }
 
     @Test public void autoCommentRetryKeepsMaidAndRejectsOldClaimsOrChangedOwnership() throws Exception {
@@ -597,6 +1156,12 @@ public class SpaceStoreTest {
         Post post = store.publishPhonePost(owner, UUID.randomUUID(), PlayerVisibility.PUBLIC, "hello", MediaKind.IMAGE, null);
         var first = store.claimAutomaticComment(owner, post.id(), List.of(maid, second)).orElseThrow();
         assertEquals(1, first.attempt());
+
+        Path file = world.resolve("huhutalk_space/space.json");
+        var legacy = JsonParser.parseString(Files.readString(file)).getAsJsonObject();
+        legacy.getAsJsonArray("posts").get(0).getAsJsonObject()
+                .getAsJsonObject("automaticComment").remove("skipped");
+        Files.writeString(file, legacy.toString());
 
         SpaceStore reopened = new SpaceStore(world, ignored -> currentOwner.get());
         assertTrue(reopened.claimAutomaticComment(owner, post.id(), List.of(second)).isEmpty());
@@ -731,6 +1296,28 @@ public class SpaceStoreTest {
         SpaceStore historyOpened = new SpaceStore(world, ignored -> ownerId);
         assertEquals(List.of(newest, firstPublic, original), posts(historyOpened.authorSpace(visitor, maid, 0, 10)));
         assertEquals(comment, historyOpened.addComment(visitor, firstPublic.id(), commentRequest, "public comment").orElseThrow());
+    }
+
+    @Test public void maidCommentLikesCurrentOwnerPostOnceAndPersists() throws Exception {
+        Path world = folder.getRoot().toPath();
+        UUID owner = UUID.randomUUID();
+        UUID other = UUID.randomUUID();
+        SpaceSubject maid = SpaceSubject.maid("maid-like");
+        SpaceStore store = new SpaceStore(world, ignored -> owner);
+        Post post = store.publishPlayer(owner, UUID.randomUUID(), "owner post", null);
+        Post otherPost = store.publishPlayer(other, UUID.randomUUID(), "other post", null);
+        UUID request = UUID.randomUUID();
+        Comment comment = store.addComment(maid, post.id(), request, "hello").orElseThrow();
+        assertEquals(1, store.detail(maid, post.id()).orElseThrow().likeCount());
+        store.setLiked(maid, post.id(), false);
+        assertEquals(comment, store.addComment(maid, post.id(), request, "hello").orElseThrow());
+        assertEquals(0, store.detail(maid, post.id()).orElseThrow().likeCount());
+        store.addComment(maid, post.id(), UUID.randomUUID(), "reply", comment.id()).orElseThrow();
+        store.addComment(maid, otherPost.id(), UUID.randomUUID(), "other").orElseThrow();
+        SpaceStore reopened = new SpaceStore(world, ignored -> owner);
+        assertEquals(1, reopened.detail(maid, post.id()).orElseThrow().likeCount());
+        assertEquals(0, reopened.detail(maid, otherPost.id()).orElseThrow().likeCount());
+        assertEquals(2, reopened.detail(maid, post.id()).orElseThrow().commentCount());
     }
 
     @Test public void ownershipChangesRevokeOldOwnerAndUnknownOwnershipFailsClosed() throws Exception {

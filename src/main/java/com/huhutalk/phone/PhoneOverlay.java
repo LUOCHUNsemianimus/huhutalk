@@ -1,8 +1,11 @@
 package com.huhutalk.phone;
 
 import com.huhutalk.client.render.PhoneMessageNotificationHud;
+import com.huhutalk.api.phone.demo.DemoPhoneHost.CallDisplay;
+import com.huhutalk.client.voice.DemoCallOverlay;
 import com.huhutalk.client.voice.PlayerIncomingCallUi;
 import com.huhutalk.client.voice.VoiceCallHud;
+import com.huhutalk.phone.pages.GroupChatPage;
 import com.huhutalk.phone.pages.IncomingVideoCallScreen;
 import com.huhutalk.phone.pages.VideoCallPage;
 
@@ -10,7 +13,15 @@ import com.huhutalk.HuhuTalk;
 import com.huhutalk.api.phone.camera.PhoneCameraHost;
 import com.huhutalk.api.phone.ui.PhoneDropdownAnimation;
 import com.huhutalk.api.phone.ui.PhoneText;
+import com.huhutalk.api.phone.demo.DemoPhoneHost;
 import com.huhutalk.client.render.PhoneScreenTarget;
+import com.huhutalk.client.voice.CallEndSnapshot;
+import com.huhutalk.client.voice.GroupVideoClient;
+import com.huhutalk.client.voice.PlayerCallClient;
+import com.huhutalk.client.voice.VoiceCallClient;
+import com.huhutalk.common.voice.PlayerCallState;
+import com.huhutalk.phone.pages.DemoSpacePages;
+import com.huhutalk.phone.pages.SpacePhonePage;
 import com.huhutalk.client.render.PlayerCallVideoCapture;
 import com.huhutalk.client.render.PlayerVideoFov;
 import com.huhutalk.client.render.ProPhoneHandRenderer;
@@ -107,9 +118,123 @@ public class PhoneOverlay {
 
     /** 顶层 tab 页 + 内部页共用一个栈；栈底为当前 tab 的顶层页 */
     private static final Stack<IPhonePage> pageStack = new Stack<>();
+    private static final long CALL_END_NANOS = 500_000_000L;
+    private static final org.slf4j.Logger CALL_END_LOG = com.mojang.logging.LogUtils.getLogger();
+    private record CallPath(IPhonePage owner, IPhonePage origin, CallEndSnapshot.Session session) {}
+    private static CallPath callPath;
+    private static CallPath suspendedVideoPath;
+    private static CallEndSnapshot visibleCallEnd;
+    private static boolean callEndDrawn;
+    private static boolean returningFromCallEnd;
+
+    private static CallEndSnapshot.Session liveCall(IPhonePage page) {
+        if (page instanceof VideoCallPage video && !video.isDemoCall()) {
+            if (video.isGroupCall()) return VoiceCallHud.matchingGroupSession(video);
+            if (!video.isPlayerCall()) return VoiceCallClient.endSession(video.callMaidId());
+        } else if (!(page instanceof ChatPage chat) || chat.isDemoIsolated()) {
+            return null;
+        }
+        var player = PlayerCallClient.snapshot();
+        var self = Minecraft.getInstance().player;
+        if (player != null && self != null && player.phase() != PlayerCallState.Phase.ENDED) {
+            var peer = player.caller().uuid().equals(self.getUUID())
+                    ? player.recipient().uuid() : player.caller().uuid();
+            if (page instanceof VideoCallPage video && video.matchesPlayer(peer)
+                    || page instanceof ChatPage chat && chat.matchesPlayer(peer)) {
+                return CallEndSnapshot.Session.player(player.callId());
+            }
+        }
+        if (page instanceof ChatPage chat && VoiceCallClient.maidId() != null
+                && chat.matchesMaid(VoiceCallClient.maidId())) {
+            return VoiceCallClient.endSession(VoiceCallClient.maidId());
+        }
+        return null;
+    }
+
+    private static CallEndSnapshot terminalCall(CallPath path) {
+        var end = switch (path.session().kind()) {
+            case GROUP -> GroupVideoClient.lastEnd();
+            case MAID -> VoiceCallClient.lastEnd();
+            case PLAYER -> PlayerCallClient.lastEnd();
+        };
+        return end != null && path.session().equals(end.session()) ? end : null;
+    }
+
+    private static void clearCallPath() {
+        callPath = null;
+        visibleCallEnd = null;
+        callEndDrawn = false;
+    }
+
+    private static void updateCallEnd(boolean rendering) {
+        IPhonePage page = getCurrentPage();
+        if (suspendedVideoPath != null
+                && !suspendedVideoPath.session().equals(liveCall(suspendedVideoPath.owner()))) {
+            suspendedVideoPath = null;
+        }
+        if (!isVisible() || containerAnim == ContainerAnim.EXIT || hasFullscreenIncoming()
+                || VoiceCallHud.hasIncomingCall()) {
+            if (callPath != null) requestRedraw();
+            clearCallPath();
+            suspendedVideoPath = null;
+            return;
+        }
+        if (callPath != null && callPath.owner() != page) clearCallPath();
+        var live = liveCall(page);
+        if (live != null) {
+            if (callPath == null || !live.equals(callPath.session())) {
+                IPhonePage origin = page instanceof VideoCallPage && pageStack.size() > 1
+                        ? pageStack.get(pageStack.size() - 2) : page;
+                clearCallPath();
+                callPath = new CallPath(page, origin, live);
+            }
+            return;
+        }
+        if (callPath == null) return;
+        var end = terminalCall(callPath);
+        if (end == null) {
+            clearCallPath();
+            return;
+        }
+        requestRedraw();
+        long now = System.nanoTime();
+        if (rendering && callEndRenderObserver != null) callEndRenderObserver.accept(end, now);
+        if (now - end.endedAtNanos() < CALL_END_NANOS) {
+            visibleCallEnd = end;
+            return;
+        }
+        if (!rendering) return;
+        var origin = callPath.origin();
+        boolean drawn = callEndDrawn;
+        clearCallPath();
+        if (origin != page) {
+            returningFromCallEnd = true;
+            try {
+                // A resumed call can be above a different navigation stack.
+                // Reattach its saved origin below the owner so popPage opens it normally.
+                if (!pageStack.contains(origin)) pageStack.insertElementAt(origin, pageStack.size() - 1);
+                while (pageStack.contains(origin) && getCurrentPage() != origin) {
+                    int depth = pageStack.size();
+                    popPage();
+                    if (pageStack.size() >= depth) break;
+                }
+                forceFinishTransition();
+            } finally {
+                returningFromCallEnd = false;
+            }
+        }
+        CALL_END_LOG.info("Call end return session={} call={} terminal={} return={} owner={} origin={} originMatched={} depth={} drewEnd={}",
+                end.session(), end.callId(), end.endedAtNanos(), now, page.getClass().getSimpleName(),
+                origin.getClass().getSimpleName(), getCurrentPage() == origin, pageStack.size(), drawn);
+    }
     private static Tab activeTab = Tab.MESSAGE;
     private static SettingsPage settingsDrawer = null;
     private static boolean transFromLeft = false;
+    private static boolean transSettingsDrawer;
+    private static float transExitStartOffset;
+    private static float transRenderedEnterEase;
+    private static float transRenderedProgress;
+    private static int transRenderedMoveX;
 
     private static int phoneWidth;
     private static int phoneHeight;
@@ -635,7 +760,7 @@ public class PhoneOverlay {
         PhoneScreenTarget.markDirty();
         // 相机模式：整条绕开光标，直接用侧键驱动 (见 cameraSideButton)。
         // 于是"抬头取景"和"按下拍照"不再抢同一个鼠标：视角照常自由转，动作交给侧键。
-        if (isCameraSideKeysActive()) {
+        if (isCameraSideKeysActive() && !hasRenderedDemoCall()) {
             cameraSideButton(clickButton, action);
             return;
         }
@@ -643,7 +768,7 @@ public class PhoneOverlay {
             if (clickButton) {
                 // 悬浮窗顶栏：确认侧键按下即转发 handleMouseClicked 开始整窗拖动。
                 // 关闭 X 区域由它自己处理；MODEL 没有窗口拖动语义，不转发（见 handleMouseClicked）。
-                if (isFloatingScreen() && !hasFullscreenCall() && !isCameraInputExclusive() && isCursorInTopBar()) {
+                if (isFloatingScreen() && !hasFullscreenCall() && !hasRenderedDemoCall() && !isCameraInputExclusive() && isCursorInTopBar()) {
                     handleMouseClicked(cursorLocalX() + phoneX, cursorLocalY() + renderedPhoneY,
                             GLFW.GLFW_MOUSE_BUTTON_LEFT, GLFW.GLFW_PRESS);
                     return;
@@ -659,7 +784,7 @@ public class PhoneOverlay {
                 // 只有"桌面图标管理"这种要拖放的页会答应；答应了就整段手势归它，
                 // 于是它不会在移动 4 像素后被劫持成滚动（见 IPhonePage#beginDragReorder）。
                 IPhonePage cur = getCurrentPage();
-                if (cur != null && !hasFullscreenCall()
+                if (cur != null && !hasFullscreenCall() && !hasRenderedDemoCall()
                         && cur.beginDragReorder(cursorLocalX(), cursorLocalY() - PhoneText.px(STATUSBAR_H))) {
                     reorderOwner = cur;
                 } else if (canTrackPrimaryHold(cur)
@@ -707,7 +832,7 @@ public class PhoneOverlay {
                 // 长按先给页面一次机会：按住够久 → 页面按"长按语义"处理，
                 // 消费掉了就不再补普通点击（见 IPhonePage#onLongPress 的说明）。
                 IPhonePage cur = getCurrentPage();
-                boolean longPressed = cur != null
+                boolean longPressed = cur != null && !hasRenderedDemoCall()
                         && reachedLongPress()
                         && cur.onLongPress(relX, relY - PhoneText.px(STATUSBAR_H));
                 if (!longPressed) {
@@ -725,7 +850,7 @@ public class PhoneOverlay {
 
     private static boolean canTrackPrimaryHold(IPhonePage page) {
         return page != null && page == getCurrentPage() && isOperatingPhone() && !hasFullscreenCall()
-                && !VoiceCallHud.hasIncomingCall()
+                && !VoiceCallHud.hasIncomingCall() && !hasRenderedDemoCall()
                 && (!uiAnimEnabled() || (containerAnim == ContainerAnim.IDLE && transTween == null && !launchActive));
     }
 
@@ -842,6 +967,7 @@ public class PhoneOverlay {
      * 否则玩家按住超过 350ms 就会「长按没动作、轻点也被吞」——按了没反应。
      */
     public static void tickCameraHold() {
+        updateCallEnd(false);
         if (!isCameraSideKeysActive() || cameraHoldButton != 1 || cameraHoldFired) {
             return;
         }
@@ -993,6 +1119,7 @@ public class PhoneOverlay {
      * 所以必须查当前 renderMode 与持有状态，而不是查边沿。
      */
     public static void onHolderTick() {
+        DemoPhoneHost.checkContext();
         // 打开任何 Screen（含打字输入屏）或窗口失焦（鼠标不再被抓取）时，侧键事件与鼠标增量都会
         // 中断：必须清掉拖窗/按住态，否则回到游戏时会残留一个"还在按住"的卡住手势。
         Minecraft mc = Minecraft.getInstance();
@@ -1009,12 +1136,15 @@ public class PhoneOverlay {
         holderWasActive = active;
         if (rising && !phoneOpen) {
             // 掏出即渲染：走与 show() 同一套页面初始化规则（保留上次关闭时的页面）
-            if (pageStack.isEmpty()) {
+            if (enterPreparedPhone(RenderMode.MODEL) && !phoneOpen) return;
+            if (pageStack.isEmpty() && !phoneOpen) {
                 inChatApp = false;
                 activeTab = Tab.MESSAGE;
                 pushTop(new MainPage());
             }
             phoneOpen = true;
+            demoOpenedPhone = false;
+            clearRenderedCallTargets();
             renderMode = RenderMode.MODEL;
             containerAnim = ContainerAnim.IDLE;
             containerTween = null;
@@ -1029,7 +1159,7 @@ public class PhoneOverlay {
             // 用 doHideNow 而不是 hide()：退场动画是给"手里那台手机"看的，手机都没了没人看它。
             doHideNow();
         }
-        if (isOperatingPhone()) PlayerIncomingCallUi.revealVideoOnPhoneEntry();
+        if (!demoOpenedPhone && isOperatingPhone()) PlayerIncomingCallUi.revealVideoOnPhoneEntry();
         if (primaryHoldOwner != null) updatePrimaryHold(reachedLongPress());
     }
 
@@ -1107,7 +1237,7 @@ public class PhoneOverlay {
                 || (isModelScreen() && !hasModelScreen()) || hasFullscreenIncoming()
                 || transTween != null || launchActive || dragging || reorderOwner != null || primaryHoldOwner != null
                 || !(getCurrentPage() instanceof VideoCallPage page)
-                || !page.hasActiveVideo() || !page.showsPlayerVideo()) {
+                || page.isGroupCall() || !page.hasActiveVideo() || !page.showsPlayerVideo()) {
             return false;
         }
         return page.isPlayerCall()
@@ -1115,12 +1245,79 @@ public class PhoneOverlay {
                 : !page.playerRearCamera();
     }
 
+    // Keep this until the current phone opening ends, even after a demo call is dismissed.
+    private static boolean demoOpenedPhone;
+    private static DemoSpacePages coldDemoOwner;
+    private static boolean mayRestoreColdDemo;
+    private static RenderMode preparedEntryMode;
+    private static DemoCallOverlay demoIncoming;
+    private static DemoCallOverlay renderedDemoFullscreen;
+    private static java.util.UUID renderedRealFullscreen;
+    private static VideoCallPage renderedDemoVideo;
+    private static java.util.function.BiConsumer<CallEndSnapshot, Long> callEndRenderObserver;
+    private static java.util.function.BiConsumer<IPhonePage, int[]> callSurfaceObserver;
+
+    private static void clearRenderedCallTargets() {
+        renderedRealFullscreen = null;
+        renderedDemoFullscreen = null;
+        renderedDemoVideo = null;
+        VoiceCallHud.startBannerFrame();
+    }
+
+    private static DemoCallOverlay demoIncoming(CallDisplay display) {
+        return demoIncoming != null && demoIncoming.display() == display
+                && PlayerIncomingCallUi.fullscreen() == null && PlayerIncomingCallUi.bubble() == null
+                ? demoIncoming : null;
+    }
+
+    public static DemoCallOverlay demoIncomingBanner() {
+        return demoIncoming(CallDisplay.OVERLAY);
+    }
+
+    private static boolean hasRenderedDemoCall() {
+        return isVisible() && (renderedDemoFullscreen != null
+                && renderedDemoFullscreen == demoIncoming(CallDisplay.PHONE_FULLSCREEN)
+                || VoiceCallHud.hasRenderedDemoBanner()
+                || renderedDemoVideo != null && renderedDemoVideo == getCurrentPage());
+    }
+
+    public static boolean isDemoFullscreenIncoming() {
+        return demoIncoming(CallDisplay.PHONE_FULLSCREEN) != null;
+    }
+
     private static boolean hasFullscreenIncoming() {
-        return PlayerIncomingCallUi.fullscreen() != null;
+        return PlayerIncomingCallUi.fullscreen() != null || demoIncoming(CallDisplay.PHONE_FULLSCREEN) != null;
+    }
+
+    public static void showDemoCall(DemoCallOverlay call) {
+        if (!isPhoneEntered() && coldDemoOwner == null) {
+            coldDemoOwner = call.owner();
+            mayRestoreColdDemo = true;
+        }
+        demoIncoming = call;
+        if (!phoneOpen) show(false);
+        else if (containerAnim == ContainerAnim.EXIT) {
+            containerAnim = ContainerAnim.IDLE;
+            containerTween = null;
+        }
+        PhoneScreenTarget.markDirty();
+    }
+
+    public static void clearDemoCall(DemoSpacePages owner) {
+        if (demoIncoming == null || demoIncoming.owner() != owner) return;
+        demoIncoming = null;
+        renderedDemoFullscreen = null;
+        VoiceCallHud.clearDemoBanner();
+        restoreAfterColdDemo(owner);
+        PhoneScreenTarget.markDirty();
+    }
+
+    private static boolean displaysVideo(VideoCallPage page) {
+        return page.isDemoCall() || page.hasActiveCall();
     }
 
     private static boolean hasFullscreenCall() {
-        return hasFullscreenIncoming() || getCurrentPage() instanceof VideoCallPage video && video.hasActiveVideo();
+        return hasFullscreenIncoming() || getCurrentPage() instanceof VideoCallPage video && displaysVideo(video);
     }
 
     /** 是否正在把 UI 贴到主手那台 3D 手机上 */
@@ -1165,7 +1362,8 @@ public class PhoneOverlay {
 
     /** 相机此刻是否独占输入（不画独立光标 + 吞掉鼠标点击），把鼠标完整留给"转视角取景"。 */
     public static boolean isCameraInputExclusive() {
-        return phoneOpen && !hasFullscreenIncoming() && getCurrentPage() instanceof PhoneCameraHost host && host.cameraInputExclusive();
+        return phoneOpen && !hasFullscreenIncoming() && !VoiceCallHud.hasRenderedDemoBanner()
+                && getCurrentPage() instanceof PhoneCameraHost host && host.cameraInputExclusive();
     }
 
     /**
@@ -1201,6 +1399,11 @@ public class PhoneOverlay {
             return host.cameraOrientation();
         }
         return com.huhutalk.api.phone.camera.PhotoOrientation.PORTRAIT;
+    }
+
+    public static boolean isLandscapeCameraPreview() {
+        return isCameraMode() && !cameraUseDefaultHoldPose()
+                && selfieOrientation() == com.huhutalk.api.phone.camera.PhotoOrientation.LANDSCAPE;
     }
 
     public static void toggleCameraOrientation() {
@@ -1308,11 +1511,18 @@ public class PhoneOverlay {
      * 手持 Pro 的「掏出即渲染」直接进 MODEL，走 {@link #onHolderTick()} 的上升沿，与本通道分离。
      */
     public static void toggle() {
-        if (!phoneOpen) {
-            show();
+        if (!phoneOpen || containerAnim == ContainerAnim.EXIT) {
+            boolean openedDemo = enterPreparedPhone(RenderMode.FLOATING);
+            if (!openedDemo && !phoneOpen) show();
+            else if (phoneOpen && containerAnim != ContainerAnim.EXIT) {
+                demoOpenedPhone = false;
+                PlayerIncomingCallUi.revealVideoOnPhoneEntry();
+            }
             return;
         }
         if (renderMode == RenderMode.MODEL) {
+            enterPreparedPhone(RenderMode.FLOATING);
+            demoOpenedPhone = false;
             PlayerIncomingCallUi.revealVideoOnPhoneEntry();
             // 模型屏优先，但 O 是玩家按下的显式意图 —— 让位给悬浮窗，手机仍拿在手里
             renderMode = RenderMode.FLOATING;
@@ -1324,7 +1534,19 @@ public class PhoneOverlay {
         hide();
     }
 
+    private static boolean enterPreparedPhone(RenderMode mode) {
+        RenderMode previous = preparedEntryMode;
+        preparedEntryMode = mode;
+        try {
+            return DemoPhoneHost.enterPreparedPhone();
+        } finally {
+            preparedEntryMode = previous;
+        }
+    }
+
     private static void hide() {
+        clearCallPath();
+        suspendedVideoPath = null;
         // 开始收起就立即停语音：隐藏与下一次 toggle 可能落在同一个客户端 tick，
         // tickActive 来不及观察隐藏窗口；resetAll 幂等，重复调用安全。
         PhoneVoicePlayer.resetAll();
@@ -1335,6 +1557,7 @@ public class PhoneOverlay {
         }
         // 关闭即中断整窗拖动：位置不落盘（玩家没松手，按的是关闭）
         endWindowDrag(false);
+        forceFinishTransition();
         // 切屏动画开启：走整机下滑退场（EXIT），播完才真正隐藏
         if (uiAnimEnabled()) {
             containerAnim = ContainerAnim.EXIT;
@@ -1346,14 +1569,18 @@ public class PhoneOverlay {
 
     /** 立即隐藏手机（无动画）：清空拖动与容器动画状态，关闭输入屏 */
     private static void doHideNow() {
+        coldDemoOwner = null;
+        mayRestoreColdDemo = false;
+        if (getCurrentPage() instanceof VideoCallPage video && video.isDemoCall()) endDemoVideo(video);
         // 直接隐藏路径（模型手机离手等）不走 hide()，同样立即停语音；resetAll 幂等。
         PhoneVoicePlayer.resetAll();
         com.huhutalk.client.chat.PlayerConversationClient.cancelVoiceCapture();
-        phoneOpen = false;
-        renderMode = RenderMode.NONE;
+        hidePhoneState();
         if (settingsDrawer != null) {
             while (!pageStack.isEmpty() && pageStack.peek() != settingsDrawer) {
-                pageStack.pop().onClose();
+                var removed = pageStack.pop();
+                if (removed instanceof VideoCallPage video && video.isDemoCall()) video.endDemoCall();
+                removed.onClose();
             }
             if (!pageStack.isEmpty()) {
                 pageStack.pop().onClose();
@@ -1361,6 +1588,20 @@ public class PhoneOverlay {
             }
             settingsDrawer = null;
         }
+    }
+
+    private static void hidePhoneState() {
+        for (IPhonePage page : pageStack) {
+            if (page instanceof GroupChatPage group) group.discardCoveredPlayback();
+        }
+        if (getCurrentPage() instanceof ChatPage chat) chat.dismissMaidDialing();
+        clearCallPath();
+        suspendedVideoPath = null;
+        demoOpenedPhone = false;
+        clearRenderedCallTargets();
+        phoneOpen = false;
+        renderMode = RenderMode.NONE;
+        closeCoveredFeed();
         endWindowDrag(false);
         // 收屏时清掉侧键按住状态，避免下次打开残留「按住中」
         cursorPressing = false;
@@ -1392,9 +1633,15 @@ public class PhoneOverlay {
      * 走整机位移动画会连模型一起推走，没有意义。
      */
     private static void show() {
+        show(true);
+    }
+
+    private static void show(boolean revealIncomingCall) {
         phoneOpen = true;
+        demoOpenedPhone = !revealIncomingCall;
+        clearRenderedCallTargets();
         renderMode = RenderMode.FLOATING;
-        PlayerIncomingCallUi.revealVideoOnPhoneEntry();
+        if (revealIncomingCall) PlayerIncomingCallUi.revealVideoOnPhoneEntry();
         // 掏出手机 = 光标重新出生：回到顶栏正中（见 defaultCursorNY 的取舍说明）
         resetCursorToSpawn();
         if (uiAnimEnabled()) {
@@ -1469,7 +1716,7 @@ public class PhoneOverlay {
         if (enterContentArea) {
             inChatApp = true;
             activeTab = Tab.MESSAGE;
-            pageStack.clear();
+            clearPageStack();
             pushTop(target);
         } else {
             // 桌面 App：不进内容区（无底部导航），但栈底压回桌面 ——
@@ -1477,7 +1724,7 @@ public class PhoneOverlay {
             // 而不是回到桌面（那是内置「设置/手册」一直以来的行为）。
             inChatApp = false;
             activeTab = Tab.MESSAGE;
-            pageStack.clear();
+            clearPageStack();
             pushTop(new MainPage());
             pushTop(target);
         }
@@ -1522,7 +1769,7 @@ public class PhoneOverlay {
             return;
         }
         activeTab = tab;
-        pageStack.clear();
+        clearPageStack();
         pushTop(createTopPage(tab));
     }
 
@@ -1557,25 +1804,176 @@ public class PhoneOverlay {
 
     public static boolean isSettingsDrawer(IPhonePage page) {
         return page != null && (page == settingsDrawer
-                || (transTween != null && transFromLeft && !transIsPush && page == transFrom));
+                || (uiAnimEnabled() && transTween != null && transSettingsDrawer && !transIsPush && page == transFrom));
     }
 
     public static void pushPage(IPhonePage page) {
+        pushPage(page, false);
+    }
+
+    private static GroupChatPage groupBeingCovered;
+    private static IPhonePage groupCoverTarget;
+
+    public static boolean isGroupChatCover(GroupChatPage chat) {
+        return chat == groupBeingCovered && (groupCoverTarget != null && groupCoverTarget == settingsDrawer
+                || groupCoverTarget instanceof GroupChatPage target && target.isCoverFor(chat));
+    }
+
+    private static void pushPage(IPhonePage page, boolean demoCover) {
         if (!isVisible()) return;
+        clearCallPath();
         IPhonePage from = null;
         if (!pageStack.isEmpty()) {
             from = pageStack.peek();
-            from.onClose();
+            if (demoCover && from instanceof FeedPage feed) feed.coverForDemo();
+            else {
+                GroupChatPage previousGroup = groupBeingCovered;
+                IPhonePage previousTarget = groupCoverTarget;
+                groupBeingCovered = !demoCover && from instanceof GroupChatPage chat ? chat : null;
+                groupCoverTarget = groupBeingCovered == null ? null : page;
+                try {
+                    from.onClose();
+                } finally {
+                    groupBeingCovered = previousGroup;
+                    groupCoverTarget = previousTarget;
+                }
+            }
         }
         pageStack.push(page);
         if (page != null) {
             page.onOpen();
         }
         beginTransition(from, page, true);
+        updateCallEnd(false);
+        if (suspendedVideoPath != null && suspendedVideoPath.owner() == page) {
+            if (callPath != null && callPath.session().equals(suspendedVideoPath.session())) {
+                callPath = suspendedVideoPath;
+            }
+            suspendedVideoPath = null;
+        }
+    }
+
+    /** Internal setup shared by player and scripted entry. */
+    public static void beginPreparedDemo(DemoSpacePages owner) {
+        boolean cold = !isPhoneEntered();
+        RenderMode entryMode = preparedEntryMode;
+        preparedEntryMode = null;
+        if (cold) {
+            coldDemoOwner = owner;
+            mayRestoreColdDemo = true;
+        }
+        if (!phoneOpen) show(false);
+        else if (containerAnim == ContainerAnim.EXIT) {
+            containerAnim = ContainerAnim.IDLE;
+            containerTween = null;
+        }
+        if (entryMode != null) {
+            renderMode = entryMode;
+            if (entryMode == RenderMode.MODEL) {
+                containerAnim = ContainerAnim.IDLE;
+                containerTween = null;
+            }
+        }
+        forceFinishLaunch();
+        if (cold) forceFinishTransition();
+    }
+
+    private static boolean restoreColdDemoPhone() {
+        boolean restore = mayRestoreColdDemo;
+        coldDemoOwner = null;
+        mayRestoreColdDemo = false;
+        if (!restore || !phoneOpen || PlayerIncomingCallUi.fullscreen() != null || PlayerIncomingCallUi.bubble() != null
+                || getCurrentPage() instanceof VideoCallPage video && !video.isDemoCall()) return false;
+        hidePhoneState();
+        return true;
+    }
+
+    private static boolean restoreAfterColdDemo(DemoSpacePages owner) {
+        return coldDemoOwner == owner && demoIncoming == null
+                && pageStack.stream().noneMatch(page -> belongsToDemo(page, owner))
+                && restoreColdDemoPhone();
+    }
+
+    public static boolean defersDemoBackground(IPhonePage page) {
+        return page instanceof FeedPage && (coldDemoOwner != null || demoIncomingBanner() != null);
+    }
+
+    public static void openDemoPage(IPhonePage page) {
+        if (!phoneOpen) show(false);
+        else if (containerAnim == ContainerAnim.EXIT) {
+            containerAnim = ContainerAnim.IDLE;
+            containerTween = null;
+        }
+        forceFinishLaunch();
+        if (getCurrentPage() != page) {
+            // A cold Feed has not been activated and should never be drawn as a transition background.
+            boolean coldFeed = coldDemoOwner != null && getCurrentPage() instanceof FeedPage;
+            pushPage(page, true);
+            if (coldFeed) forceFinishTransition();
+        }
+        PhoneScreenTarget.markDirty();
+    }
+
+    public static void openDemoGroupPage(GroupChatPage page, DemoSpacePages owner) {
+        openDemoPage(page);
+        if (getCurrentPage() != page) return;
+        if ((transFrom != page && isOwnedDemoGroup(transFrom, owner))
+                || (transTo != page && isOwnedDemoGroup(transTo, owner))) forceFinishTransition();
+        if (primaryHoldOwner != page && isOwnedDemoGroup(primaryHoldOwner, owner)) clearPrimaryHold();
+        pageStack.removeIf(entry -> entry != page && isOwnedDemoGroup(entry, owner));
+    }
+
+    private static void closeCoveredFeed() {
+        for (IPhonePage page : pageStack) {
+            if (page instanceof FeedPage feed) feed.closeIfDemoCovered();
+        }
+    }
+
+    private static void clearPageStack() {
+        clearCallPath();
+        closeCoveredFeed();
+        for (IPhonePage page : pageStack) {
+            if (page instanceof VideoCallPage video && video.isDemoCall()) video.endDemoCall();
+        }
+        pageStack.clear();
+    }
+
+    private static boolean isDemoGroup(IPhonePage page) {
+        return page instanceof GroupChatPage group && group.isDemo();
+    }
+
+    private static boolean isOwnedDemoGroup(IPhonePage page, DemoSpacePages demo) {
+        return page instanceof GroupChatPage group && group.belongsTo(demo);
+    }
+
+    private static boolean belongsToDemo(IPhonePage page, DemoSpacePages demo) {
+        return demo.ownsPrivateChat(page) || demo.ownsInbox(page) || isOwnedDemoGroup(page, demo) || page instanceof SpacePhonePage space && space.belongsTo(demo)
+                || page instanceof VideoCallPage video && video.belongsTo(demo);
+    }
+
+    public static void removeDemoPages(DemoSpacePages demo) {
+        clearDemoCall(demo);
+        var top = getCurrentPage();
+        boolean removingTop = belongsToDemo(top, demo);
+        if (belongsToDemo(transFrom, demo) || belongsToDemo(transTo, demo)) forceFinishTransition();
+        if (belongsToDemo(primaryHoldOwner, demo)) clearPrimaryHold();
+        if (belongsToDemo(renderedDemoVideo, demo)) renderedDemoVideo = null;
+        if (removingTop) top.onClose();
+        pageStack.removeIf(page -> belongsToDemo(page, demo));
+        if (coldDemoOwner == demo) restoreColdDemoPhone();
+        if (removingTop && !(top instanceof VideoCallPage) && isVisible()) {
+            var below = getCurrentPage();
+            // The normal tick resumes Feed if it is still the visible page.
+            if (below == null) pushTop(inChatApp ? createTopPage(activeTab) : new MainPage());
+            else if (!(below instanceof FeedPage)) below.onOpen();
+        }
+        PhoneScreenTarget.markDirty();
     }
 
     /** Present an authoritative incoming call without changing an already visible render mode. */
     public static void openIncomingCallPage(IPhonePage page) {
+        mayRestoreColdDemo = false;
+        demoOpenedPhone = false;
         if (!phoneOpen) show();
         else if (containerAnim == ContainerAnim.EXIT) {
             containerAnim = ContainerAnim.IDLE;
@@ -1587,23 +1985,63 @@ public class PhoneOverlay {
     }
 
     /** 返回上一页；HuhuTalk App 内顶层页右键返回桌面 */
+    public static void openDemoVideo(VideoCallPage video) {
+        if (!phoneOpen || !video.isDemoCall()) return;
+        forceFinishLaunch();
+        forceFinishTransition();
+        clearPrimaryHold();
+        if (getCurrentPage() instanceof FeedPage feed) feed.coverForDemo();
+        pageStack.push(video);
+        PhoneScreenTarget.markDirty();
+    }
+
+    public static void endDemoVideo(VideoCallPage video) {
+        if (!video.isDemoCall() || !pageStack.contains(video)) return;
+        forceFinishTransition();
+        if (primaryHoldOwner == video) clearPrimaryHold();
+        pageStack.remove(video);
+        if (renderedDemoVideo == video) renderedDemoVideo = null;
+        video.endDemoCall();
+        if (coldDemoOwner != null && video.belongsTo(coldDemoOwner)) {
+            restoreAfterColdDemo(coldDemoOwner);
+        }
+        PhoneScreenTarget.markDirty();
+    }
+
     public static void popPage() {
-        if (pageStack.isEmpty()) return;
-        if (pageStack.size() > 1 || inChatApp) VoiceCallHud.onPageBack(pageStack.peek());
+        if (callPath != null && callPath.owner() instanceof VideoCallPage
+                && callPath.session().equals(liveCall(callPath.owner()))) suspendedVideoPath = callPath;
+        clearCallPath();
+        if (pageStack.isEmpty()) {
+            forceFinishTransition();
+            return;
+        }
+        if (pageStack.peek() instanceof VideoCallPage video && video.isDemoCall()) {
+            endDemoVideo(video);
+            return;
+        }
+        if (!returningFromCallEnd && !(pageStack.peek() instanceof ChatPage chat && chat.isDemoIsolated())
+                && !isDemoGroup(pageStack.peek()) && (pageStack.size() > 1 || inChatApp)) {
+            VoiceCallHud.onPageBack(pageStack.peek());
+        }
         if (pageStack.size() > 1) {
-            // 内部页 pop 转场：当前页向右缩回，露出下层已渲染的上一级页
             IPhonePage closed = pageStack.pop();
             boolean closingDrawer = closed == settingsDrawer;
             closed.onClose();
             IPhonePage below = pageStack.peek();
-            below.onOpen();
-            beginTransition(closed, below, false);
+            boolean hidden = coldDemoOwner != null && belongsToDemo(closed, coldDemoOwner)
+                    && restoreAfterColdDemo(coldDemoOwner);
+            if (phoneOpen && !hidden) {
+                below.onOpen();
+                beginTransition(closed, below, false);
+            }
             if (closingDrawer) settingsDrawer = null;
         } else if (inChatApp) {
             // App 顶层页：返回桌面（桌面为另一套动画，此处瞬时切换）
+            forceFinishTransition();
             inChatApp = false;
             activeTab = Tab.MESSAGE;
-            pageStack.clear();
+            clearPageStack();
             pushTop(new MainPage());
         }
         // 桌面模式栈深 1：不弹出（返回交给右键关闭手机）
@@ -1618,9 +2056,19 @@ public class PhoneOverlay {
      */
     private static void beginTransition(IPhonePage from, IPhonePage to, boolean isPush) {
         if (!uiAnimEnabled() || from == null || to == null || from == to) {
+            forceFinishTransition();
             return;
         }
-        transFromLeft = isPush ? to == settingsDrawer : from == settingsDrawer;
+        IPhonePage moving = isPush ? to : from;
+        // 同一页面对折返时，以最后绘制的入场位置为退场起点。
+        boolean reverse = !isPush && moving.slidesFromLeft() && transTween != null
+                && transIsPush && transTo == from && transFrom == to;
+        transRenderedProgress = 0f;
+        transRenderedMoveX = 0;
+        transExitStartOffset = reverse ? 1f - transRenderedEnterEase : 0f;
+        transRenderedEnterEase = 0f;
+        transSettingsDrawer = moving == settingsDrawer;
+        transFromLeft = transSettingsDrawer || moving.slidesFromLeft();
         transFrom = from;
         transTo = to;
         transIsPush = isPush;
@@ -1633,6 +2081,10 @@ public class PhoneOverlay {
         transFrom = null;
         transTo = null;
         transIsPush = false;
+        transFromLeft = false;
+        transSettingsDrawer = false;
+        transExitStartOffset = 0f;
+        transRenderedEnterEase = 0f;
     }
 
     /** 创建某个 tab 的顶层页 */
@@ -1862,7 +2314,10 @@ public class PhoneOverlay {
             width = (int)Math.round(totalHeight * aspect);
         }
         phoneWidth = external ? externalW : Math.max(MIN_PHONE_W, Math.min(width, screenW - 20));
-        phoneHeight = Math.max(20, totalHeight - PhoneText.px(STATUSBAR_H) - PhoneText.px(WATERMARK_H));
+        boolean landscapeViewfinder = external && isLandscapeCameraPreview()
+                && transTween == null && !launchActive;
+        phoneHeight = landscapeViewfinder ? totalHeight
+                : Math.max(20, totalHeight - PhoneText.px(STATUSBAR_H) - PhoneText.px(WATERMARK_H));
         phoneTotalHeight = totalHeight;
         // 独立光标为归一化存储，天然自钳制；两个模式各自映射到自己的矩形
         // 待重置标记：布局尺寸此时才确定（且两个模式的手机高度不同），在这里把出生点校正到位
@@ -1935,12 +2390,8 @@ public class PhoneOverlay {
                 }
             }
         } else if (!uiAnimEnabled()) {
-            // 全局总开关关闭：瞬时切换，重置动画状态。
-            // ⚠ 必须是 else-if 而不是 else：离屏（模型屏）模式下第一支不成立，
-            // 若落到 else 就会**每帧**把 transTween / launchActive 清掉 ——
-            // 于是「点击 App 的切屏动画」在悬浮窗和模型屏两边都会消失（曾实测踩到，期 1d 又踩了一次）。
-            // 所以这里只重置**容器**动画，绝不碰 transTween / transFrom / transTo / launchActive / launchTween
-            // —— 那些是页面转场与启动动画的状态，与「整机呼出/收起」完全无关。
+            // 只有全局开关关闭时才清除页面转场，手持屏仍可播放转场。
+            forceFinishTransition();
             containerAnim = ContainerAnim.IDLE;
             containerTween = null;
         } else if (renderMode != RenderMode.FLOATING) {
@@ -1959,6 +2410,7 @@ public class PhoneOverlay {
                     PhoneText.px(STATUSBAR_H), PhoneText.px(WATERMARK_H));
         }
 
+        updateCallEnd(true);
         // 当前页面
         IPhonePage page = getCurrentPage();
         // 相机取景：手机体透明化，让游戏画面从取景框里透出来。
@@ -1978,11 +2430,55 @@ public class PhoneOverlay {
                 cameraTransparent ? 0x00111111 : 0xFF111111);
 
         var incomingVideo = PlayerIncomingCallUi.fullscreen();
+        renderedRealFullscreen = incomingVideo == null ? null : incomingVideo.id();
+        renderedDemoFullscreen = demoIncoming(CallDisplay.PHONE_FULLSCREEN);
+        renderedDemoVideo = null;
+        VoiceCallHud.startBannerFrame();
+        boolean maidDialing = incomingVideo == null && renderedDemoFullscreen == null
+                && visibleCallEnd == null && transTween == null && !launchActive
+                && page instanceof ChatPage chat
+                && chat.renderMaidDialing(graphics, phoneX, ry, phoneWidth, totalHeight);
         if (incomingVideo != null) {
             IncomingVideoCallScreen.render(graphics, incomingVideo, phoneX, ry, phoneWidth, totalHeight);
-        } else if (page instanceof VideoCallPage video && video.hasActiveVideo()
+        } else if (renderedDemoFullscreen != null) {
+            IncomingVideoCallScreen.render(graphics, renderedDemoFullscreen, phoneX, ry, phoneWidth, totalHeight);
+        } else if (maidDialing) {
+            // The dialing screen owns the phone surface.
+        } else if (visibleCallEnd != null) {
+            graphics.drawCenteredString(mc.font, PhoneText.tr(visibleCallEnd.messageKey()),
+                    phoneX + phoneWidth / 2, ry + totalHeight / 2, 0xFFFFFFFF);
+            if (!callEndDrawn) {
+                callEndDrawn = true;
+                CALL_END_LOG.info("Call end first frame session={} call={} terminal={} frame={} page={} depth={} resolution={}x{} guiScale={} fov={} pitch={}",
+                        visibleCallEnd.session(), visibleCallEnd.callId(), visibleCallEnd.endedAtNanos(),
+                        System.nanoTime(), page.getClass().getSimpleName(), pageStack.size(),
+                        mc.getWindow().getWidth(), mc.getWindow().getHeight(), mc.getWindow().getGuiScale(),
+                        mc.options.fov().get(), mc.player == null ? null : mc.player.getXRot());
+            }
+        } else if (page instanceof VideoCallPage video && displaysVideo(video)
                 && transTween == null && !launchActive) {
+            if (video.isDemoCall()) renderedDemoVideo = video;
+            if (callSurfaceObserver != null) callSurfaceObserver.accept(video,
+                    new int[] {0, phoneX, ry, phoneWidth, totalHeight, phoneX, ry, phoneWidth, totalHeight});
             video.renderFullscreen(graphics, phoneX, ry, phoneWidth, totalHeight, cursorLocalX(), cursorLocalY());
+        } else if (uiAnimEnabled() && transTween != null && transFrom != null && transTo != null
+                && (isFullSurfacePage(transFrom) || isFullSurfacePage(transTo))) {
+            float raw = transTween.raw();
+            float ease = transIsPush ? AnimEasing.easeOut(raw) : AnimEasing.easeIn(raw);
+            if (transIsPush) transRenderedEnterEase = ease;
+            float offset = transIsPush ? 1f - ease
+                    : transExitStartOffset + (1f - transExitStartOffset) * ease;
+            int moveDx = Math.round(phoneWidth * offset) * (transFromLeft ? -1 : 1);
+            float moveAlpha = transIsPush ? 0.3f + 0.7f * ease : 1f - 0.7f * offset;
+            IPhonePage under = transIsPush ? transFrom : transTo;
+            IPhonePage moving = transIsPush ? transTo : transFrom;
+            graphics.enableScissor(phoneX, ry, phoneX + phoneWidth, ry + totalHeight);
+            renderTransitionSurface(graphics, under, phoneX, ry, totalHeight, 1f);
+            renderTransitionSurface(graphics, moving, phoneX + moveDx, ry, totalHeight, moveAlpha);
+            graphics.disableScissor();
+            if (raw >= 1f) forceFinishTransition();
+        } else if (landscapeViewfinder && page != null) {
+            page.render(graphics, phoneX, ry, partialTick);
         } else {
             // 统一状态栏（圆角顶）
             renderStatusBar(graphics, phoneX, ry, phoneWidth);
@@ -2014,12 +2510,12 @@ public class PhoneOverlay {
             } else if (uiAnimEnabled() && transTween != null && transFrom != null && transTo != null) {
                 float raw = transTween.raw();
                 float ease = transIsPush ? AnimEasing.easeOut(raw) : AnimEasing.easeIn(raw);
-                // 移动页在最上层：push=新页自右盖入(alpha 0.3→1)；pop=当前页向右缩回(alpha 1→0.3)
-                int moveDx = transIsPush
-                        ? Math.round(phoneWidth * (1f - ease))   // +width → 0
-                        : Math.round(phoneWidth * ease);         // 0 → +width
+                if (transIsPush) transRenderedEnterEase = ease;
+                float offset = transIsPush ? 1f - ease
+                        : transExitStartOffset + (1f - transExitStartOffset) * ease;
+                int moveDx = Math.round(phoneWidth * offset);
                 if (transFromLeft) moveDx = -moveDx;
-                float moveAlpha = transIsPush ? 0.3f + 0.7f * ease : 1f - 0.7f * ease;
+                float moveAlpha = transIsPush ? 0.3f + 0.7f * ease : 1f - 0.7f * offset;
                 // 静止垫底页在最下层（alpha 恒为 1）
                 IPhonePage under = transIsPush ? transFrom : transTo;
                 IPhonePage moving = transIsPush ? transTo : transFrom;
@@ -2029,12 +2525,11 @@ public class PhoneOverlay {
                 renderPageTranslated(graphics, under, contentBaseX, contentBaseY, 1f);
                 renderPageTranslated(graphics, moving, contentBaseX + moveDx, contentBaseY, moveAlpha);
                 graphics.disableScissor();
+                transRenderedProgress = raw;
+                transRenderedMoveX = moveDx;
 
                 if (raw >= 1f) {
-                    transTween = null;
-                    transFrom = null;
-                    transTo = null;
-                    transIsPush = false;
+                    forceFinishTransition();
                 }
             } else if (page != null) {
                 page.render(graphics, contentBaseX, contentBaseY, partialTick);
@@ -2069,7 +2564,7 @@ public class PhoneOverlay {
             }
         }
 
-        if (incomingVideo == null) {
+        if (incomingVideo == null && renderedDemoFullscreen == null && !maidDialing) {
             PhoneMessageNotificationHud.render(graphics, phoneX, ry, phoneWidth, totalHeight);
             // 屏内气泡（"保存成功"这类结果提示）画在光标之下、一切页面内容之上
             renderBubble(graphics, phoneX, ry + PhoneText.px(STATUSBAR_H), phoneWidth, phoneHeight);
@@ -2167,6 +2662,29 @@ public class PhoneOverlay {
         page.render(g, x, y, 0f);
         RenderSystem.setShaderColor(1f, 1f, 1f, 1f);
         RenderSystem.disableBlend();
+    }
+
+    private static boolean isFullSurfacePage(IPhonePage page) {
+        return page instanceof VideoCallPage video && displaysVideo(video);
+    }
+
+    private static void renderTransitionSurface(GuiGraphics g, IPhonePage page, int x, int y, int height, float alpha) {
+        if (isFullSurfacePage(page)) {
+            RenderSystem.enableBlend();
+            RenderSystem.setShaderColor(1f, 1f, 1f, alpha);
+            if (callSurfaceObserver != null) callSurfaceObserver.accept(page,
+                    new int[] {1, x, y, phoneWidth, height, phoneX, renderedPhoneY, phoneWidth, height});
+            ((VideoCallPage) page).renderFullscreen(g, x, y, phoneWidth, height, -1, -1);
+            RenderSystem.setShaderColor(1f, 1f, 1f, 1f);
+            RenderSystem.disableBlend();
+        } else {
+            renderStatusBar(g, x, y, phoneWidth);
+            renderPageTranslated(g, page, x, y + PhoneText.px(STATUSBAR_H), alpha);
+            if (inChatApp && !pageStack.isEmpty() && page == pageStack.firstElement()) {
+                renderBottomNav(g, x, y + height - PhoneText.px(WATERMARK_H) - bottomNavH() - navRaise(), phoneWidth);
+            }
+            renderWatermark(g, x, y + height - PhoneText.px(WATERMARK_H), phoneWidth, PhoneText.px(WATERMARK_H));
+        }
     }
 
     /** 统一状态栏：时间 / 信号 / 电源 / 关闭（圆角顶；内容 0.75 倍×全局倍率、离开圆角范围） */
@@ -2360,19 +2878,46 @@ public class PhoneOverlay {
         }
 
         if (hasFullscreenIncoming()) {
-            int height = phoneHeight + getStatusBarHeight() + PhoneText.px(WATERMARK_H);
+            int height = phoneTotalHeight;
             double x = screenX - phoneX;
             double y = screenY - renderedPhoneY;
             if (x < 0 || y < 0 || x >= phoneWidth || y >= height) return false;
-            IncomingVideoCallScreen.click(phoneWidth, height, x, y, button, action);
+            var real = PlayerIncomingCallUi.fullscreen();
+            if (real != null) {
+                if (real.id().equals(renderedRealFullscreen)) {
+                    IncomingVideoCallScreen.click(phoneWidth, height, x, y, button, action);
+                }
+            } else {
+                var demo = demoIncoming(CallDisplay.PHONE_FULLSCREEN);
+                if (demo != null && demo == renderedDemoFullscreen) {
+                    if (button == GLFW.GLFW_MOUSE_BUTTON_RIGHT && action == GLFW.GLFW_PRESS) demo.reject().run();
+                    else IncomingVideoCallScreen.click(phoneWidth, height, x, y, button, action, demo.accept(), demo.reject());
+                }
+            }
             return true;
         }
 
+        if (visibleCallEnd != null) {
+            if (button == GLFW.GLFW_MOUSE_BUTTON_RIGHT && action == GLFW.GLFW_PRESS) popPage();
+            return true;
+        }
+
+        if (getCurrentPage() instanceof ChatPage chat
+                && chat.clickMaidDialing(phoneWidth, phoneTotalHeight, screenX - phoneX,
+                        screenY - renderedPhoneY, button, action)) return true;
+
+        double bannerX = screenX - phoneX;
+        double bannerY = screenY - renderedPhoneY;
+        if (bannerX >= 0 && bannerX < phoneWidth && bannerY >= 0 && bannerY < phoneTotalHeight
+                && VoiceCallHud.handleDemoClick(bannerX, bannerY, phoneWidth, button, action)) return true;
+
         // 页面转场/启动动画期间：普通点击屏蔽；
-        // 右键为全局最高抢占，强制打断当前动画并出栈返回（可连续右键连续出栈）。
+        // 右键抢占并出栈，出栈时可接续同一页面对的入场进度。
         if (uiAnimEnabled() && (transTween != null || launchActive)) {
             if (action == GLFW.GLFW_PRESS && button == GLFW.GLFW_MOUSE_BUTTON_RIGHT) {
-                forceFinishTransition();
+                if (pageStack.size() == 1 && !inChatApp) {
+                    forceFinishTransition();
+                }
                 forceFinishLaunch();
                 popPage();
             }
@@ -2388,12 +2933,14 @@ public class PhoneOverlay {
         // 逆矩阵矫正：容器动画期间渲染位移了 phoneY，命中判定必须对准渲染位置 renderedPhoneY
         double relX = screenX - phoneX;
         double relY = screenY - renderedPhoneY;
-        if (relX < 0 || relY < 0 || relX >= phoneWidth || relY >= phoneHeight + PhoneText.px(STATUSBAR_H) + PhoneText.px(WATERMARK_H)) {
+        if (relX < 0 || relY < 0 || relX >= phoneWidth || relY >= phoneTotalHeight) {
             return false;
         }
 
-        if (VoiceCallHud.handleClick(relX, relY, phoneWidth, button, action)) return true;
-        if (getCurrentPage() instanceof VideoCallPage video && video.hasActiveVideo()) {
+
+        if (VoiceCallHud.handleClick(relX, relY, phoneWidth, button, action, !isDemoGroup(getCurrentPage()))) return true;
+        if (getCurrentPage() instanceof VideoCallPage video && displaysVideo(video)) {
+            if (video.isDemoCall() && video != renderedDemoVideo) return true;
             if (button == GLFW.GLFW_MOUSE_BUTTON_RIGHT && action == GLFW.GLFW_PRESS) popPage();
             else video.clickFullscreen(phoneWidth, phoneTotalHeight, relX, relY, button, action);
             return true;
@@ -2408,7 +2955,7 @@ public class PhoneOverlay {
                 if (relX >= phoneWidth - 14 && relX <= phoneWidth) {
                     if (getCurrentPage() == settingsDrawer && settingsDrawer != null) popPage();
                     else hide();
-                } else if (button == GLFW.GLFW_MOUSE_BUTTON_LEFT && isFloatingScreen()) {
+                } else if (button == GLFW.GLFW_MOUSE_BUTTON_LEFT && isFloatingScreen() && !hasRenderedDemoCall()) {
                     dragging = true;
                     grabDX = (float) (screenX - phoneX);
                     grabDY = (float) (screenY - phoneY);
@@ -2498,8 +3045,12 @@ public class PhoneOverlay {
 
     /** 进入新世界时调用：关闭手机、清空页面栈（无动画，强制瞬时） */
     public static void resetForNewWorld() {
+        suspendedVideoPath = null;
         phoneOpen = false;
         renderMode = RenderMode.NONE;
+        demoOpenedPhone = false;
+        clearRenderedCallTargets();
+        DemoPhoneHost.reset();
         armHolderAutoOpen();
         endWindowDrag(false);
         // 切世界/退出：释放前摄取景离屏资源，兑现未完成的抓图请求（绝不悬着）
@@ -2518,7 +3069,7 @@ public class PhoneOverlay {
         containerTween = null;
         forceFinishTransition();
         forceFinishLaunch();
-        pageStack.clear();
+        clearPageStack();
         settingsDrawer = null;
         activeTab = Tab.MESSAGE;
         if (Minecraft.getInstance().screen instanceof PhoneInputScreen) {

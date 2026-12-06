@@ -17,16 +17,32 @@ import java.util.UUID;
 import com.huhutalk.client.MaidAvatarManager;
 import com.huhutalk.client.MaidStatusCache;
 import com.huhutalk.client.NotificationManager;
+import com.huhutalk.common.space.SpaceSubject;
 import com.huhutalk.client.PhotoLibrary;
+import com.huhutalk.client.render.LandscapePhoneViewfinder;
 import com.huhutalk.client.render.SelfieCameraTarget;
+import com.huhutalk.client.render.PhoneScreenTarget;
 import com.huhutalk.client.settings.HuhuTalkClientSettings;
+import com.huhutalk.phone.anim.AnimEasing;
+import com.huhutalk.phone.anim.AnimTween;
 import com.huhutalk.client.voice.PhoneVoicePlayer;
+import com.huhutalk.client.voice.CallEndSnapshot;
+import com.huhutalk.client.voice.PlayerIncomingCallUi;
 import com.huhutalk.client.voice.VoiceCallClient;
 import com.huhutalk.client.voice.VoiceMessageClient;
 import com.huhutalk.common.voice.VoiceMessageRef;
 import com.huhutalk.common.voice.VoicePlaybackSession;
 import com.huhutalk.core.chat.PhoneMessageQuote;
 import com.huhutalk.core.archive.ArchiveRole;
+import com.huhutalk.common.chat.ConversationArchive;
+import com.huhutalk.common.chat.ConversationArchive.Quote;
+import com.huhutalk.common.chat.ConversationArchive.Direction;
+import com.huhutalk.common.chat.PlayerTimelineEntry;
+import com.huhutalk.network.ConversationTimelinePayloads;
+import com.huhutalk.network.ConversationTimelinePayloads.MaidRow;
+import com.huhutalk.network.ConversationTimelinePayloads.MaidWindow;
+import com.huhutalk.network.ConversationTimelinePayloads.PlayerWindow;
+import com.huhutalk.common.chat.PlayerTextMessage;
 import com.huhutalk.event.ClientModEvents;
 import com.huhutalk.init.HuhuTalkSounds;
 import com.huhutalk.network.C2SMaidChatPacket;
@@ -76,7 +92,7 @@ import java.util.WeakHashMap;
  */
 public class ChatPage implements PhoneCameraHost {
     static final int AVATAR = 12;
-    private static final int MARGIN = 6;
+    static final int MARGIN = 6;
     static final int CHAT_BACKGROUND = 0xFFF0E4EA;
     static final int INPUT_BACKGROUND = 0xFFFFF5F8;
     private static final int INACTIVE_SEND_COLOR = 0xFFABBBC4;
@@ -98,10 +114,29 @@ public class ChatPage implements PhoneCameraHost {
 
     private final String stableId;
     private final UUID playerId;
-    private List<PlayerConversationClient.TimelineRow> playerRows = List.of();
+    private List<PlayerTimelineEntry> playerRows = List.of();
     private long playerItemAck;
     private final String maidName;
     private final List<ChatMessage> messages = new ArrayList<>();
+    private final java.util.Map<ChatMessage, PlayerTextMessage> playerTextRows = new java.util.IdentityHashMap<>();
+    private Quote maidDraftQuote;
+    static final int FOCUS_COLOR = 0xFFF5B647;
+    private final ConversationTimeline timeline = new ConversationTimeline();
+    private final java.util.NavigableMap<Long, PlayerTimelineEntry> playerWindow = new java.util.TreeMap<>();
+    private final java.util.NavigableMap<Long, MaidRow> maidWindow = new java.util.TreeMap<>();
+    private final java.util.Map<ChatMessage, Quote> originals = new java.util.IdentityHashMap<>();
+    private final java.util.Map<ChatMessage, Quote> sentQuotes = new java.util.IdentityHashMap<>();
+    private final java.util.Map<ChatMessage, String> knownMaidIds = new java.util.IdentityHashMap<>();
+    private final java.util.Map<UUID, ChatMessage> pendingMaidSends = new java.util.HashMap<>();
+    private boolean windowedPlayer;
+    private boolean historicalMaid;
+    private boolean timelineOlder;
+    private boolean timelineNewer;
+    private String timelineStatus = "";
+    private String focusedId;
+    private boolean centerFocus;
+    private ChatMessage heldMessage;
+    private Quote pendingReplyOriginal;
     /**
      * <b>隔离演示模式</b>（供附属模组 HuhuTalk-Demo 使用，见 {@link #ChatPage(String, String, boolean)}）。
      * <p>
@@ -112,6 +147,8 @@ public class ChatPage implements PhoneCameraHost {
      * 真实历史、更不能碰 LLM。默认 false，普通玩家的聊天路径一行都不受影响。
      */
     private final boolean demoIsolated;
+    private DemoSpacePages demoOwner;
+    private UUID demoLocalActor, demoPeerActor;
 
     // ==================== 语音消息（生成 / 播放） ====================
     /** 本页唯一的播放器；reset 由 onOpen/onClose/enterCameraMode 统一驱动。 */
@@ -129,11 +166,15 @@ public class ChatPage implements PhoneCameraHost {
     /** 待确认那条消息的文字（便于确认成功后补气泡 / 失败后还原到输入框） */
     private String pendingItemText = "";
     private String currentInput = "";
+    final PhoneGoalControls goalControls = new PhoneGoalControls();
     private boolean inputActive = false;
     private int cursorIndex = 0;
-    private boolean bottomPanelOpen = false;
     /** 当前打开的是底部哪个图标的扩展面板（-1 表示未打开） */
     private int extPanelIcon = -1;
+    private int drawnPanelIcon = -1;
+    private int drawnPanelHeight;
+    private int panelStartHeight;
+    private AnimTween panelTween;
     private int inputScrollOffset = 0;
     /** 是否正在等待女仆回复（用于"对方正在输入…"） */
     private boolean waitingResponse = false;
@@ -148,7 +189,6 @@ public class ChatPage implements PhoneCameraHost {
     /** 表情单元格边距（像素） */
     private static final int EMOTE_ITEM_PAD = 4;
     /** 表情在气泡里的绘制尺寸（像素） */
-    private static final int EMOTE_DRAW_SIZE = 36;
     /** 表情面板纵向滚动偏移（像素），滚轮在面板内滚动 */
     private int emojiScrollOffset = 0;
     /** 已枚举的女仆表情缓存（首次打开时填充） */
@@ -218,7 +258,6 @@ public class ChatPage implements PhoneCameraHost {
     /** 图片缩略图画廊的绘制边长 */
     private static final int GALLERY_ITEM = 56;
     /** 玩家图片消息气泡里图片的绘制边长 */
-    private static final int IMAGE_DRAW_SIZE = 48;
 
     // ==================== 断句逐条显示（任务2） ====================
     // 打字耗时由设置里的「每字耗时 / 单句上限」控制（见 typingMillis），不再用硬编码常量。
@@ -331,6 +370,7 @@ public class ChatPage implements PhoneCameraHost {
         this.voicePlayer = new PhoneVoicePlayer(this, stableId, demoIsolated);
         if (!demoIsolated) {
             for (ChatHistoryStorage.ChatMessageEntry e : ChatHistoryStorage.getMessages(stableId)) {
+                int start = messages.size();
                 if (e.outingId() != null) {
                     messages.add(new ChatMessage(com.huhutalk.client.MaidOutingClient.display(e.text()),
                             false, false, false, e.gameTime(), null, null));
@@ -347,7 +387,7 @@ public class ChatPage implements PhoneCameraHost {
                 } else if (e.image() != null) {
                     // 图片消息：直接整条恢复（图片已持久化在 chat_images，重进后仍可渲染）
                     messages.add(new ChatMessage(e.text(), e.isPlayer(), e.isError(), e.pending(), e.gameTime(),
-                            null, e.image(), null, e.quote()));
+                            e.emote(), e.image(), null, e.quote()));
                 } else if (e.emote() != null) {
                     // 表情消息：直接整条恢复（不按逗号拆句），保留 emote 路径
                     messages.add(new ChatMessage(e.text(), e.isPlayer(), e.isError(), e.pending(), e.gameTime(),
@@ -364,6 +404,12 @@ public class ChatPage implements PhoneCameraHost {
                 } else {
                     messages.add(new ChatMessage(e.text(), e.isPlayer(), e.isError(), e.pending(), e.gameTime(),
                             null, null, null, e.quote()));
+                }
+                for (int index = start; index < messages.size(); index++) {
+                    var bubble = messages.get(index);
+                    if (e.original() != null) originals.put(bubble, e.original());
+                    if (e.requestId() != null) pendingMaidSends.put(e.requestId(), bubble);
+                    if (e.outingId() != null) knownMaidIds.put(bubble, e.outingId().toString());
                 }
             }
             this.currentInput = ChatHistoryStorage.getDraft(stableId);
@@ -408,7 +454,22 @@ public class ChatPage implements PhoneCameraHost {
             }
             imageSending = false;
         }
-        var rows = PlayerConversationClient.timeline(playerId);
+        var liveRows = PlayerConversationClient.timeline(playerId).stream()
+                .map(row -> new PlayerTimelineEntry(row.text(), row.voice(), row.image(), row.item())).toList();
+        List<PlayerTimelineEntry> rows = liveRows;
+        if (windowedPlayer) {
+            var merged = new java.util.TreeMap<>(playerWindow);
+            if (!playerWindow.isEmpty()) {
+                long start = playerWindow.firstKey(), end = playerWindow.lastKey();
+                for (var row : liveRows) {
+                    long sequence = row.sequence();
+                    if (sequence >= start && (sequence <= end || !timelineNewer)) merged.put(sequence, row);
+                }
+            } else if (!timelineNewer) {
+                for (var row : liveRows) merged.put(row.sequence(), row);
+            }
+            rows = List.copyOf(merged.values());
+        }
         if ((playerImageRead == null || playerImageRead.isDone()) && System.nanoTime() >= playerImageNext) {
             for (var row : rows) {
                 var image = row.image();
@@ -434,8 +495,11 @@ public class ChatPage implements PhoneCameraHost {
         if (!rows.equals(playerRows)) {
             playerRows = rows;
             messages.clear();
+            originals.clear();
+            playerTextRows.clear();
             UUID local = Minecraft.getInstance().player == null ? null : Minecraft.getInstance().player.getUUID();
             for (var row : rows) {
+                int start = messages.size();
                 var text = row.text();
                 var voice = row.voice();
                 var image = row.image();
@@ -452,9 +516,18 @@ public class ChatPage implements PhoneCameraHost {
                     messages.add(new ChatMessage("", sender.equals(local), false, false, ticks, sticker, imageKey));
                 } else if (text != null && text.postId() != null) {
                     messages.add(forwardedPost(text.postId(), sender.equals(local), ticks));
-                } else messages.add(new ChatMessage(text == null ? "" : text.text(), sender.equals(local), false, false, ticks, null, null, null, null, ref));
+                } else {
+                    var message = new ChatMessage(text == null ? "" : text.text(), sender.equals(local), false, false,
+                            ticks, null, null, null, null, ref);
+                    messages.add(message);
+                    if (text != null) playerTextRows.put(message, text);
+                }
+                String name = sender.equals(local) && Minecraft.getInstance().player != null
+                        ? Minecraft.getInstance().player.getGameProfile().getName() : maidName;
+                var original = new Quote(row.id().toString(), row.sequence(), name, row.archiveText());
+                for (int index = start; index < messages.size(); index++) originals.put(messages.get(index), original);
             }
-            scrollOffset = 0;
+            if (!windowedPlayer) scrollOffset = 0;
         }
         if (!inputActive) {
             String draft = PlayerConversationClient.draft(playerId);
@@ -462,8 +535,10 @@ public class ChatPage implements PhoneCameraHost {
         }
     }
 
+    private final SpaceForwardBubble forwardBubbles = new SpaceForwardBubble();
+
     private static ChatMessage forwardedPost(UUID postId, boolean isPlayer, long gameTime) {
-        return new ChatMessage(PhoneText.tr("gui.huhutalk.space.forwarded_post"), isPlayer, false, false, gameTime,
+        return new ChatMessage("", isPlayer, false, false, gameTime,
                 null, null, null, null, null, postId);
     }
 
@@ -530,18 +605,28 @@ public class ChatPage implements PhoneCameraHost {
     @Override
     public void onOpen() {
         if (groupTools != null) return;
-        if (playerId != null) { PlayerConversationClient.open(playerId, maidName); currentInput = PlayerConversationClient.draft(playerId); cursorIndex = currentInput.length(); refreshPlayerMessages(); }
+        forwardBubbles.open();
+        if (playerId != null) {
+            if (windowedPlayer) PlayerConversationClient.openWindow(playerId, maidName);
+            else PlayerConversationClient.open(playerId, maidName);
+            currentInput = PlayerConversationClient.draft(playerId);
+            cursorIndex = currentInput.length();
+            refreshPlayerMessages();
+        } else if (!demoIsolated && !historicalMaid && ConversationTimeline.available()) {
+            requestTimeline(Direction.LATEST);
+        }
         // 返回本页时从 0 开始：同一条语音重新打开不保留旧的暂停帧位置。
         voicePlayer.reset();
         lastVoiceRevision = -1;
-        if (refreshVoiceMessages()) {
-            scrollOffset = 0;
-        }
+        if (!historicalMaid && refreshVoiceMessages()) scrollOffset = 0;
         PhoneOverlay.requestRedraw();
     }
 
     @Override
     public void onClose() {
+        forwardBubbles.close();
+        dismissMaidDialing();
+        goalControls.reset();
         if (groupTools != null) {
             cameraActive = false;
             cameraShot = null;
@@ -550,6 +635,9 @@ public class ChatPage implements PhoneCameraHost {
             releaseGroupCameraTexture();
             return;
         }
+        setBottomPanel(extPanelIcon, false);
+        timeline.clear();
+        heldMessage = null;
         if (playerId != null) { PlayerConversationClient.close(playerId); if (playerImageRead != null) playerImageRead.cancel(false); playerImageRequested.clear(); playerImageKeys.clear(); playerImageRead = null; playerRows = List.of(); }
         selfieRequestSeq++;
         selfieShotPending = false;
@@ -822,6 +910,27 @@ public class ChatPage implements PhoneCameraHost {
         transferClearAll();
     }
 
+    void loadDemoHistory(DemoSpacePages owner, com.huhutalk.api.phone.demo.DemoPhoneHost.Conversation conversation) {
+        if (!demoIsolated) throw new IllegalStateException("Demo history requires an isolated chat");
+        demoOwner = owner;
+        demoLocalActor = conversation.localActorId();
+        demoPeerActor = conversation.peerActorId();
+        demoClearMessages();
+        long now = System.currentTimeMillis(), game = currentGameTime();
+        for (var m : conversation.messages()) {
+            boolean own = m.authorId().equals(demoLocalActor);
+            long ticks = game - Math.max(0, (now - m.createdAtMillis()) / 50);
+            switch (m.type()) {
+                case TEXT -> messages.add(new ChatMessage(m.content(), own, false, false, ticks, null, null));
+                case EMOTE -> messages.add(new ChatMessage("", own, false, false, ticks, m.content(), null));
+                case IMAGE -> messages.add(new ChatMessage("", own, false, false, ticks, null, m.content()));
+                case FILE -> messages.add(new ChatMessage("", own, false, false, ticks, null, null,
+                        m.item()));
+            }
+        }
+        scrollOffset = 0;
+    }
+
     /** 演示：注入一条"玩家发送"的文本气泡（右侧）。 */
     public void demoAddPlayerText(String text) {
         if (!demoIsolated || text == null || text.isBlank()) {
@@ -999,6 +1108,10 @@ public class ChatPage implements PhoneCameraHost {
      * @param quote 只挂在本条回复的第一条断句气泡上；尾表情和后续断句都不带引用。
      */
     public void onReceiveMessage(String text, boolean isError, String emote, PhoneMessageQuote quote) {
+        onReceiveMessage(text, isError, emote, quote, null);
+    }
+
+    public void onReceiveMessage(String text, boolean isError, String emote, PhoneMessageQuote quote, Quote original) {
         // 新回复到来前，先把上一条仍在逐条播放的段落落定，避免重置队列时丢掉旧引用/尾段。
         flushPendingSplitting();
         // 收到女仆回复/提示 → 视为送达，清除未送达标记
@@ -1027,10 +1140,10 @@ public class ChatPage implements PhoneCameraHost {
             // 界面内接收音：未断句整段显示时响 1 次（受 DND 影响）
             playMaidMessageSound();
             if (!text.isBlank() || pendingEmoteLocal == null) {
-                messages.add(new ChatMessage(text, false, false, false, groupTime, null, null, null, quote));
+                addOriginal(new ChatMessage(text, false, false, false, groupTime, null, null, null, quote), original);
             }
             if (pendingEmoteLocal != null) {
-                messages.add(new ChatMessage("", false, false, false, groupTime, pendingEmoteLocal, null));
+                addOriginal(new ChatMessage("", false, false, false, groupTime, pendingEmoteLocal, null), original);
             }
             this.pendingReplyEmote = null;
             this.pendingReplyQuote = null;
@@ -1057,6 +1170,7 @@ public class ChatPage implements PhoneCameraHost {
         splitGameTime = groupTime; // 该回复的所有短句 + 附件表情共享同一发送时间
         pendingReplyEmote = pendingEmoteLocal;
         pendingReplyQuote = quote;
+        pendingReplyOriginal = original;
         splitting = true;
         waitingResponse = true; // 断句期间保持"对方正在输入…"
         // 登记本页：此后由客户端 tick 按真实时间推进，与"当前页是谁"解耦
@@ -1130,7 +1244,7 @@ public class ChatPage implements PhoneCameraHost {
         }
         // 文本全部显示完 → 附带的表情作为同一分组尾部出现
         if (splitIndex >= splitQueue.size() && pendingReplyEmote != null) {
-            messages.add(new ChatMessage("", false, false, false, splitGameTime, pendingReplyEmote, null));
+            addOriginal(new ChatMessage("", false, false, false, splitGameTime, pendingReplyEmote, null), pendingReplyOriginal);
             pendingReplyEmote = null;
         }
         // 全部显示完（含附件表情）→ 结束"正在输入…"并回执服务端
@@ -1150,8 +1264,8 @@ public class ChatPage implements PhoneCameraHost {
     private void appendSplitSegment() {
         int index = splitIndex;
         PhoneMessageQuote quote = index == 0 ? pendingReplyQuote : null;
-        messages.add(new ChatMessage(splitQueue.get(index), false, false, false, splitGameTime,
-                null, null, null, quote));
+        addOriginal(new ChatMessage(splitQueue.get(index), false, false, false, splitGameTime,
+                null, null, null, quote), pendingReplyOriginal);
         splitIndex++;
         if (index == 0) {
             pendingReplyQuote = null;
@@ -1214,7 +1328,7 @@ public class ChatPage implements PhoneCameraHost {
         }
         // 待显示表情作为该组尾部一次性列出
         if (pendingReplyEmote != null) {
-            messages.add(new ChatMessage("", false, false, false, splitGameTime, pendingReplyEmote, null));
+            addOriginal(new ChatMessage("", false, false, false, splitGameTime, pendingReplyEmote, null), pendingReplyOriginal);
             pendingReplyEmote = null;
         }
         // 复位断句状态，解除"对方正在输入…"
@@ -1306,6 +1420,12 @@ public class ChatPage implements PhoneCameraHost {
 
     /** 中央分发：文字 / 图片 / 带物品三条发送路径择一。隔离演示页一律不发（不碰 LLM）。 */
     private void routeChatSend() {
+        if (draftQuote() != null && (hasPendingTransfers() || transferLocked() || selectedImageKey != null)) {
+            messages.add(new ChatMessage(ConversationArchivePage.tr("text_only"), false, true, false,
+                    currentGameTime(), null, null));
+            PhoneOverlay.requestRedraw();
+            return;
+        }
         if (playerId != null) {
             saveDraft(currentInput);
             if (hasPendingTransfers() || transferLocked()) {
@@ -1318,7 +1438,12 @@ public class ChatPage implements PhoneCameraHost {
                 submittedImageKey = selectedImageKey; submittedImageBytes = selectedImageBytes;
                 PlayerConversationClient.sendImage(playerId, currentInput, scaled);
                 imageSending = PlayerConversationClient.imageState(playerId) == PlayerConversationClient.SendState.SENDING;
-            } else PlayerConversationClient.send(playerId);
+            } else {
+                PlayerConversationClient.send(playerId);
+                if (timelineNewer && PlayerConversationClient.sendState(playerId) == PlayerConversationClient.SendState.SENDING) {
+                    requestTimeline(Direction.LATEST);
+                }
+            }
             return;
         }
         if (demoIsolated) {
@@ -1430,13 +1555,30 @@ public class ChatPage implements PhoneCameraHost {
     private void sendCurrentMessage() {
         if (currentInput.isBlank()) return;
         String text = currentInput;
+        if (maidDraftQuote == null && goalControls.typed(text)) {
+            ChatHistoryStorage.setDraft(stableId, "");
+            currentInput = "";
+            cursorIndex = 0;
+            inputScrollOffset = 0;
+            PhoneOverlay.requestRedraw();
+            return;
+        }
         // 保险：若上一条回复还在逐条读条，先一口气列完，再发本条
         flushPendingSplitting();
-        messages.add(new ChatMessage(text, true, false, false, currentGameTime(), null, null));
-        ChatHistoryStorage.appendMessage(stableId, text, true, false);
+        var bubble = new ChatMessage(text, true, false, false, currentGameTime(), null, null);
+        messages.add(bubble);
+        if (maidDraftQuote != null) sentQuotes.put(bubble, maidDraftQuote);
+        var connection = Minecraft.getInstance().getConnection();
+        UUID requestId = connection != null && net.neoforged.neoforge.network.registration.NetworkRegistry.hasChannel(
+                connection, ConversationTimelinePayloads.MaidSent.TYPE.id()) ? UUID.randomUUID() : null;
+        if (requestId != null) pendingMaidSends.put(requestId, bubble);
+        ChatHistoryStorage.appendMessage(stableId, text, null, null, true, false, null, null, requestId);
         ChatHistoryStorage.setDraft(stableId, "");
         PacketDistributor.sendToServer(new C2SMaidChatPacket(stableId, text,
-                HuhuTalkClientSettings.isMaidWhisperEnabled(), HuhuTalkClientSettings.isImmersiveChatEnabled()));
+                HuhuTalkClientSettings.isMaidWhisperEnabled(), HuhuTalkClientSettings.isImmersiveChatEnabled(),
+                maidDraftQuote == null ? null : maidDraftQuote.id(), requestId));
+        if (timelineNewer) requestTimeline(Direction.LATEST);
+        maidDraftQuote = null;
         this.waitingResponse = true; // 进入"对方正在输入…"状态
         currentInput = "";
         cursorIndex = 0;
@@ -1452,7 +1594,7 @@ public class ChatPage implements PhoneCameraHost {
     /** 全局字体倍率 */
     private static float uiScale() { return PhoneText.scale(1.0f); }
     /** 缩放后默认字体的行高 */
-    private static int lh() { return Math.max(1, (int) (Minecraft.getInstance().font.lineHeight * PhoneText.scale(1.0f))); }
+    static int lh() { return Math.max(1, (int) (Minecraft.getInstance().font.lineHeight * PhoneText.scale(1.0f))); }
     /** 顶部导航栏高度：随字体倍率缩放 */
     private int navH() { return lh() + PhoneText.px(8); }
 
@@ -1512,7 +1654,7 @@ public class ChatPage implements PhoneCameraHost {
     /** 拓展功能栏高度（与单行输入框一致），贴屏幕底部 */
     private int extBarTop(int baseY) { return baseY + phoneH() - singleLineH(); }
     /** 输入框底：面板打开时被顶到面板上方，否则紧贴拓展栏 */
-    private int inputBottom(int baseY) { return bottomPanelOpen ? panelTop(baseY) : extBarTop(baseY); }
+    private int inputBottom(int baseY) { return panelTop(baseY); }
     private int inputTop(int baseY) { return inputBottom(baseY) - inputHeight(); }
     private int inputLeft(int baseX) { return baseX + FIELD_MARGIN; }
     private int inputRight(int baseX) { return sendX(baseX) - FIELD_MARGIN; }
@@ -1523,7 +1665,11 @@ public class ChatPage implements PhoneCameraHost {
 
     /** 上拉面板高度（打开时在拓展栏上方展开）。语音面板（左一图标）更高，好放"按住说话"大按钮。 */
     private int panelH() {
-        if (!bottomPanelOpen) return 0;
+        return drawnPanelHeight;
+    }
+
+    private int targetPanelHeight() {
+        if (extPanelIcon < 0) return 0;
         if (extPanelIcon == 0) return (int)(phoneH() * 0.26);
         // 表情面板（左二 🦊）：更高，好放三列可滚动表情网格
         if (extPanelIcon == 1) return (int)(phoneH() * 0.45);
@@ -1533,6 +1679,37 @@ public class ChatPage implements PhoneCameraHost {
         if (extPanelIcon == 4) return extraToolsPanelH();
         return (int)(phoneH() * 0.18);
     }
+    private void setBottomPanel(int icon, boolean animate) {
+        extPanelIcon = icon;
+        panelStartHeight = drawnPanelHeight;
+        panelTween = animate && HuhuTalkClientSettings.isUiAnimationEnabled()
+                && panelStartHeight != targetPanelHeight() ? new AnimTween() : null;
+        if (panelTween == null && groupTools == null) updateBottomPanel();
+        PhoneScreenTarget.markDirty();
+    }
+
+    private void updateBottomPanel() {
+        int height = targetPanelHeight();
+        if (panelTween != null) {
+            if (panelTween.finished() || !HuhuTalkClientSettings.isUiAnimationEnabled()) {
+                panelTween = null;
+            } else {
+                float raw = panelTween.raw();
+                float progress = height == 0 ? AnimEasing.easeIn(raw) : AnimEasing.easeOut(raw);
+                height = Math.round(panelStartHeight + (height - panelStartHeight) * progress);
+                PhoneScreenTarget.markDirty();
+            }
+        }
+        // The history is laid out from its bottom edge plus scrollOffset.
+        if (groupTools == null && scrollOffset > 0) scrollOffset += height - drawnPanelHeight;
+        drawnPanelHeight = height;
+        if (extPanelIcon >= 0 || height == 0) drawnPanelIcon = extPanelIcon;
+    }
+
+    private boolean panelAcceptsInput(int icon) {
+        return extPanelIcon == icon && drawnPanelIcon == icon && drawnPanelHeight > 0;
+    }
+
     /** 面板顶：直接位于拓展功能栏上方；打开时把输入框往上顶，而不是从输入框上方伸出 */
     private int panelTop(int baseY) { return extBarTop(baseY) - panelH(); }
 
@@ -1636,6 +1813,7 @@ public class ChatPage implements PhoneCameraHost {
             if (cameraActive) renderCameraMode(g, Minecraft.getInstance().font, baseX, baseY, phoneW());
             return;
         }
+        timeline.pending();
         if (playerId != null) refreshPlayerMessages();
         // 隔离演示页：请求"下一帧模型屏必须重绘"。
         // 为什么只在演示页做：模型屏（拿在手里那台）有一条"静止时 100ms 才重绘一次"的省电策略
@@ -1658,9 +1836,7 @@ public class ChatPage implements PhoneCameraHost {
             voiceActive = false;
         }
         // 合并本帧新到/新恢复的语音消息；仅 revision 变化时扫描，不重复 append 历史。
-        if (refreshVoiceMessages()) {
-            scrollOffset = 0;
-        }
+        if (!historicalMaid && refreshVoiceMessages()) scrollOffset = 0;
         // 生成/解码/播放状态在模型屏上也要及时刷新（静止时模型屏有 100ms 省电重绘）。
         if (hasActiveVoiceAnimation()) {
             PhoneOverlay.requestRedraw();
@@ -1684,7 +1860,9 @@ public class ChatPage implements PhoneCameraHost {
         PhoneText.draw(g, font, "←", baseX + PhoneText.px(6), navCenterY - lh() / 2, 0xFFFFFFFF, PhoneText.scale(1.0f));
         // 返回按钮右侧靠左放置女仆名称 + 状态（保留字号比例，垂直居中；超宽截断避免压住设置钮）
         String playerError = playerId == null ? "" : PlayerConversationClient.error(playerId);
-        String titleText = !playerError.isEmpty() ? PhoneText.tr(playerError) : waitingResponse ? PhoneText.tr("gui.huhutalk.chat.typing") : maidName;
+        String contactName = playerId == null ? maidName : NotificationManager.playerDisplayName(playerId, maidName);
+        String titleText = !playerError.isEmpty() ? PhoneText.tr(playerError)
+                : waitingResponse ? PhoneText.tr("gui.huhutalk.chat.typing") : contactName;
         int nameX = baseX + PhoneText.px(22);
         int gearX = baseX + w - PhoneText.px(16);
         int titleRight = gearX;
@@ -1704,8 +1882,9 @@ public class ChatPage implements PhoneCameraHost {
         PhoneText.draw(g, font, "⚙", gearX, navCenterY - lh() / 2, 0xFFFFFFFF, PhoneText.scale(1.0f));
 
         // ==================== 消息区（面板打开时输入框上移，消息区同步上移） ====================
+        updateBottomPanel();
         int msgTop = baseY + navH();
-        int msgBottom = inputTop(baseY) - 2;
+        int msgBottom = historyBottom(baseY);
         int viewH = Math.max(0, msgBottom - msgTop);
 
         int[] groupStart = computeGroupStart();
@@ -1716,6 +1895,17 @@ public class ChatPage implements PhoneCameraHost {
             totalH += bubbleHeight(font, messages.get(i), w, groupTop) + 4;
         }
         int maxScroll = Math.max(0, totalH - viewH);
+        if (centerFocus) {
+            int bottom = msgBottom - 4;
+            int center = msgTop + viewH / 2;
+            for (int index = n - 1; index >= 0; index--) {
+                var bubble = messages.get(index);
+                var bounds = bubbleBounds(font, 0, w, bottom, bubble);
+                if (isFocused(bubble)) scrollOffset = center - bottom + bounds.height() / 2;
+                bottom -= bubbleHeight(font, bubble, w, groupStart[index] == index) + 4;
+            }
+            centerFocus = false;
+        }
         scrollOffset = Math.max(0, Math.min(scrollOffset, maxScroll));
 
         g.enableScissor(baseX, msgTop, baseX + w, msgBottom);
@@ -1726,14 +1916,34 @@ public class ChatPage implements PhoneCameraHost {
             int idxInGroup = i - groupStart[i];
             // 女仆头像按 1/4/7… 段位显示；玩家消息始终显示头像；表情消息始终显示头像
             boolean showAvatar = m.emote() != null || m.isPlayer() || (idxInGroup % 3 == 0);
-            int totalBubble = drawBubble(g, font, baseX, y, w, m, showAvatar, groupTop);
+            if (isFocused(m)) {
+                var bounds = bubbleBounds(font, baseX, w, y, m);
+                PhoneShapes.fillRoundedRect(g, bounds.left() - 2, bounds.top() - 2,
+                        bounds.width() + 4, bounds.height() + 4, 4, FOCUS_COLOR);
+            }
+            int totalBubble;
+            if (m.postId() != null) {
+                var box = SpaceForwardBubble.bounds(baseX, y, w, m.isPlayer());
+                forwardBubbles.draw(g, font, box, m.postId(), m.isPlayer(), box.top() < msgBottom);
+                if (groupTop) drawBubbleTime(g, font, baseX, w, box.top(), m);
+                totalBubble = box.height() + (groupTop ? timeH() : 0);
+            } else {
+                totalBubble = drawBubble(g, font, baseX, y, w, m, showAvatar, groupTop);
+            }
             y -= totalBubble + 4;
         }
         g.disableScissor();
+        if (!timelineStatus.isEmpty()) {
+            PhoneText.drawCenteredIn(g, font, timelineStatus, baseX, msgTop, w, lh() + 4,
+                    0xFF503C51, PhoneText.scale(0.8f));
+        }
 
         // ==================== 输入区衬底 + 顶部细阴影 ====================
         // 输入区整体与页面同色，顶部细阴影与消息列表分隔
         int iTop = inputTop(baseY);
+        var quote = draftQuote();
+        goalControls.render(g, font, baseX, historyBottom(baseY) + 2, w);
+        if (quote != null) drawQuoteDock(g, font, baseX, iTop - quoteDockHeight(font), w, quote);
         PhoneLayout.topShadow(g, baseX, iTop - 2, w);
 
         renderExtensionPanel(g, font, baseX, baseY, w);
@@ -1759,19 +1969,21 @@ public class ChatPage implements PhoneCameraHost {
 
     private void renderExtensionPanel(GuiGraphics g, Font font, int baseX, int baseY, int w) {
         // ==================== 上拉面板（位于拓展栏上方；打开时把输入框顶上去） ====================
-        if (bottomPanelOpen) {
+        int icon = drawnPanelIcon;
+        if (panelH() > 0) {
             int pTop = panelTop(baseY);
             int pBottom = extBarTop(baseY);
             g.fill(baseX, pTop, baseX + w, pBottom, 0xFFF5E9EF);
             // 面板底部用淡灰色细线与拓展功能栏分隔
             g.fill(baseX, pBottom - 1, baseX + w, pBottom, 0xFFD9D2D6);
-            if (extPanelIcon == 0) {
+            g.enableScissor(baseX, pTop, baseX + w, pBottom);
+            if (icon == 0) {
                 renderVoiceButton(g, font, baseX, pTop, pBottom, w);
-            } else if (extPanelIcon == 1) {
+            } else if (icon == 1) {
                 renderEmotePanel(g, font, baseX, pTop, pBottom, w);
-            } else if (extPanelIcon == 2) {
+            } else if (icon == 2) {
                 renderGalleryPanel(g, font, baseX, pTop, pBottom, w);
-            } else if (extPanelIcon == 4) {
+            } else if (icon == 4) {
                 renderToolsPanel(g, font, baseX, pTop, pBottom, w);
             } else {
                 int panelMidY = (pTop + pBottom) / 2;
@@ -1780,6 +1992,7 @@ public class ChatPage implements PhoneCameraHost {
                         baseX + (w - font.width(panelText) * PhoneText.scale(1.0f)) / 2,
                         panelMidY - lh() / 2, 0xFF8A6A6A, PhoneText.scale(1.0f));
             }
+            g.disableScissor();
         }
 
     }
@@ -1845,14 +2058,10 @@ public class ChatPage implements PhoneCameraHost {
         if (m.item() != null) {
             return itemBubbleSize() + (groupTop ? timeH() : 0);
         }
-        // 表情消息：固定高度
-        if (m.emote() != null) {
-            return emoteBubbleSize() + (groupTop ? timeH() : 0);
+        if (m.image() != null || m.emote() != null) {
+            return Math.max(AVATAR, ChatImageLayout.rowHeight(m.emote() != null)) + (groupTop ? timeH() : 0);
         }
-        // 图片消息：固定高度（女仆竖图在同一绘制区内等比缩放，不改变共享气泡高度）
-        if (m.image() != null) {
-            return imageBubbleSize() + (groupTop ? timeH() : 0);
-        }
+        if (m.postId() != null) return SpaceForwardBubble.height() + (groupTop ? timeH() : 0);
         return measureTextBubble(font, m, phoneW).bubbleHeight() + (groupTop ? timeH() : 0);
     }
 
@@ -1870,7 +2079,9 @@ public class ChatPage implements PhoneCameraHost {
      * header 加入的高度同时计入这里，供滚动钳制使用。</p>
      */
     private TextBubbleMetrics measureTextBubble(Font font, ChatMessage m, int phoneW) {
-        return measureTextBubble(font, m.text(), phoneW, m.quote() != null);
+        var playerText = playerTextRows.get(m);
+        return measureTextBubble(font, m.text(), phoneW, m.quote() != null || sentQuotes.containsKey(m)
+                || playerText != null && playerText.quote() != null);
     }
 
     static TextBubbleMetrics measureTextBubble(Font font, String text, int phoneW, boolean hasQuote) {
@@ -1958,11 +2169,7 @@ public class ChatPage implements PhoneCameraHost {
             return drawItemBubble(g, font, baseX, yBottom, phoneW, m, showAvatar, groupTop);
         }
         // 表情消息：走纯图片气泡（始终带头像）
-        if (m.emote() != null) {
-            return drawEmoteBubble(g, font, baseX, yBottom, phoneW, m, showAvatar, groupTop);
-        }
-        // 图片消息：走本地图片气泡（玩家右侧原尺寸；女仆左侧等比缩放）
-        if (m.image() != null) {
+        if (m.image() != null || m.emote() != null) {
             return drawImageBubble(g, font, baseX, yBottom, phoneW, m, showAvatar, groupTop);
         }
         boolean isError = m.isError();
@@ -1981,6 +2188,11 @@ public class ChatPage implements PhoneCameraHost {
         int bubbleLeft = textBubbleLeft(baseX, phoneW, bubbleW, isPlayer);
         drawTextBubbleBackground(g, bubbleLeft, yTop, metrics, bgColor);
         int ty = yTop + PhoneText.px(2);
+        var playerText = playerTextRows.get(m);
+        if (playerText != null && playerText.quote() != null) {
+            ty = drawConversationQuote(g, font, playerText.quote(), bubbleLeft, bubbleW, ty);
+        }
+        if (sentQuotes.containsKey(m)) ty = drawConversationQuote(g, font, sentQuotes.get(m), bubbleLeft, bubbleW, ty);
         if (!isPlayer && m.quote() != null) ty = drawQuoteHeader(g, font, m.quote(), bubbleLeft, bubbleW, ty);
         drawTextBubbleLines(g, font, bubbleLeft, ty, metrics, textColor);
         if (isPlayer || showAvatar) {
@@ -1992,16 +2204,18 @@ public class ChatPage implements PhoneCameraHost {
                     0xFFFF3333, PhoneText.scale(1.0f));
         }
         // 同一时刻分组的顶部：在屏幕中间上方显示"xx天前"（保留 0.5 倍灰字字号与颜色）
-        if (groupTop) {
-            String timeText = formatGameTime(m.gameTime());
-            if (!timeText.isEmpty()) {
-                float ts = PhoneText.scale(0.5f);
-                int centerX = baseX + phoneW / 2;
-                PhoneText.draw(g, font, timeText,
-                        centerX - font.width(timeText) * ts / 2f, yTop - timeH(), 0xFF9A8A90, ts);
-            }
-        }
+        if (groupTop) drawBubbleTime(g, font, baseX, phoneW, yTop, m);
         return bubbleH + (groupTop ? timeH() : 0);
+    }
+
+    private void drawBubbleTime(GuiGraphics g, Font font, int baseX, int phoneW, int yTop, ChatMessage m) {
+        String timeText = formatGameTime(m.gameTime());
+        if (!timeText.isEmpty()) {
+            float ts = PhoneText.scale(0.5f);
+            int centerX = baseX + phoneW / 2;
+            PhoneText.draw(g, font, timeText,
+                    centerX - font.width(timeText) * ts / 2f, yTop - timeH(), 0xFF9A8A90, ts);
+        }
     }
 
     /**
@@ -2062,6 +2276,46 @@ public class ChatPage implements PhoneCameraHost {
         int dividerY = textTop + headerH + PhoneText.px(2);
         g.fill(bubbleLeft + padX, dividerY, bubbleLeft + bubbleW - padX, dividerY + 1, 0x55FFFFFF);
         return dividerY + 1 + PhoneText.px(2);
+    }
+
+    static int drawConversationQuote(GuiGraphics g, Font font, Quote quote, int left, int width, int top) {
+        int padding = PhoneText.px(4);
+        float scale = PhoneText.scale(QUOTE_HEADER_SCALE);
+        String label = quote.author() + ": " + quote.preview().replace('\n', ' ').replace('\r', ' ');
+        String preview = PhoneText.truncate(font, label, Math.max(1, width - 2 * padding), scale);
+        PhoneText.draw(g, font, preview, left + padding, top, 0xFFE8E8EF, scale);
+        int divider = top + PhoneText.height(font, scale) + PhoneText.px(2);
+        g.fill(left + padding, divider, left + width - padding, divider + 1, 0x55FFFFFF);
+        return top + quoteHeaderBlockHeight(font);
+    }
+
+    static int quoteDockHeight(Font font) {
+        return PhoneText.height(font, PhoneText.scale(0.8f)) + PhoneText.px(8);
+    }
+
+    static void drawQuoteDock(GuiGraphics g, Font font, int x, int y, int width, Quote quote) {
+        int height = quoteDockHeight(font);
+        int pad = PhoneText.px(4);
+        float scale = PhoneText.scale(0.8f);
+        String label = quote.author() + ": " + quote.preview().replace('\n', ' ').replace('\r', ' ');
+        g.fill(x, y, x + width, y + height, 0xFFF2DFE7);
+        PhoneText.drawLeftIn(g, font, label, x, y, width - height, height, pad, 0xFF503C51, scale);
+        PhoneText.drawCenteredIn(g, font, "×", x + width - height, y, height, height, 0xFF503C51, scale);
+    }
+
+    private Quote draftQuote() {
+        return playerId == null ? maidDraftQuote : PlayerConversationClient.quote(playerId);
+    }
+
+    private void setDraftQuote(Quote quote) {
+        if (playerId == null) maidDraftQuote = quote;
+        else PlayerConversationClient.quote(playerId, quote);
+        PhoneOverlay.requestRedraw();
+    }
+
+    private int historyBottom(int baseY) {
+        int quoteHeight = draftQuote() == null ? 0 : quoteDockHeight(Minecraft.getInstance().font);
+        return inputTop(baseY) - quoteHeight - 2 - goalControls.height();
     }
 
     /** 引用 header 的左半部分；作者来自归档角色，文案来自当前语言。 */
@@ -2295,16 +2549,7 @@ public class ChatPage implements PhoneCameraHost {
 
     // ==================== 物品气泡（M→P 传文件） ====================
 
-    /** 物品预览图标格子边长：两倍默认字体行高（随字体/缩放变化，不写死像素）。 */
-    private static int itemBox() {
-        return Math.max(8, 2 * lh());
-    }
-
-    /** 物品气泡总高度：上距 + 图标行 + 间距 + 两行状态/说明文字 + 下距 */
-    private int itemBubbleSize() {
-        int textH = lh() + 1;
-        return 6 + itemBox() + 5 + textH * 2 + 6;
-    }
+    private int itemBubbleSize() { return ChatItemBubble.height(); }
 
     /**
      * 预览 SNBT -> 已还原 ItemStack 的渲染缓存。
@@ -2361,46 +2606,14 @@ public class ChatPage implements PhoneCameraHost {
         }
     }
 
-    /** 画一个放大的物品图标（原生16px缩放后放进 box 大小的方框）。 */
-    private static void drawItemIcon(GuiGraphics g, ItemStack stack, int centerX, int centerY) {
-        if (stack == null || stack.isEmpty()) {
-            return;
-        }
-        PoseStack pose = g.pose();
-        pose.pushPose();
-        int ib = itemBox();
-        pose.translate(centerX - ib / 2f, centerY - ib / 2f, 0);
-        float s = ib / 16f;
-        pose.scale(s, s, 1f);
-        g.renderItem(stack, 0, 0);
-        pose.popPose();
-    }
-
     /**
      * 物品/文件气泡：画预览图标(最多前3个)、额外文件数说明与状态行。
      * 左侧 = 女仆发来的（M→P，整块可点击领取）；右侧 = 我发出去的（P→M，只作发送留痕，不可领取）。
      */
-    private record ItemBubbleMetrics(int left, int width, int shown, String summary, String status) {}
-
-    private ItemBubbleMetrics itemBubbleMetrics(Font font, int baseX, int phoneW, ChatMessage m) {
-        int ib = itemBox();
-        int maxW = phoneW - AVATAR * 2 - MARGIN * 2;
+    private ChatItemBubble.Metrics itemBubbleMetrics(Font font, int baseX, int phoneW, ChatMessage m) {
         boolean isPlayer = m.isPlayer();
-        com.huhutalk.phone.ItemTransfer.Payload payload = m.item();
-        java.util.List<com.huhutalk.phone.ItemTransfer.Preview> previews =
-                payload.previews == null ? java.util.Collections.emptyList() : payload.previews;
-
-        // 每格图标步进与内边距（跟随字体尺寸）
-        int step = ib + 6;
-        int padX = 6;
-        // 宽度能放下几个图标：最多 3；极端大字体(ib 很大)时自动减少，防止图标溢出屏幕
-        int iconFit = Math.min(3, (maxW - 2 * padX + step) / step);
-        iconFit = Math.max(1, iconFit);
-        int shown = Math.min(previews.size(), iconFit);
-
-        // 说明行（第二行 / 第三行），长度决定气泡在图标行之外还需多宽
-        int hidden = Math.max(0, payload.total - shown);
-        String lineA = hidden > 0 ? PhoneText.tr("gui.huhutalk.chat.and_more_files", hidden) : "";
+        var payload = m.item();
+        int count = payload.previews == null ? 0 : payload.previews.size();
         // used=true 的「特殊发送」（远程救援）：物品已被直接用掉，只展示效果文案，没有领取状态
         String lineB;
         if (isPlayer) {
@@ -2419,65 +2632,20 @@ public class ChatPage implements PhoneCameraHost {
                     : (payload.pending > 0
                             ? PhoneText.tr("gui.huhutalk.chat.pending_files", payload.pending) : "");
         }
-        float capTs = 0.7f;
-        // 气泡宽度贴合内容：图标行宽 与 说明最长一行 取大，封顶到 maxW（不再堆满整屏）
-        int iconRowW = 2 * padX + shown * ib + Math.max(0, shown - 1) * 6;
-        int capW = (int) (Math.max(font.width(lineA), font.width(lineB)) * capTs) + 2 * padX;
-        int bubbleW = Math.max(1, Math.min(maxW, Math.max(iconRowW, Math.max(capW, ib + 2 * padX))));
-        // 左右分侧：左侧 = 女仆发来的文件（M→P，可领取）；右侧 = 我发出去的文件（P→M，不可领取）
-        int bubbleLeft = isPlayer
-                ? baseX + phoneW - AVATAR - MARGIN - bubbleW
-                : baseX + AVATAR + MARGIN;
-        return new ItemBubbleMetrics(bubbleLeft, bubbleW, shown, lineA, lineB);
+        return ChatItemBubble.measure(font, baseX, phoneW, isPlayer, count, payload.total, lineB, 0);
     }
 
     private int drawItemBubble(GuiGraphics g, Font font, int baseX, int yBottom, int phoneW, ChatMessage m,
                                boolean showAvatar, boolean groupTop) {
-        ItemBubbleMetrics metrics = itemBubbleMetrics(font, baseX, phoneW, m);
-        int bubbleH = itemBubbleSize(), yTop = yBottom - bubbleH, radius = Math.max(2, bubbleH / 5);
-        int bubbleLeft = metrics.left(), bubbleW = metrics.width();
-        int ib = itemBox(), step = ib + 6, padX = 6, textH = lh() + 1;
-        int shown = metrics.shown();
-        String lineA = metrics.summary(), lineB = metrics.status();
+        var metrics = itemBubbleMetrics(font, baseX, phoneW, m);
+        int bubbleH = itemBubbleSize(), yTop = yBottom - bubbleH;
         boolean isPlayer = m.isPlayer();
         var payload = m.item();
-        var previews = payload.previews;
-        float capTs = 0.7f;
-        // 已使用的特殊发送换一个底色（墨绿），与普通待领取文件气泡（蓝灰）一眼可辨；
-        // 玩家侧用与玩家文字/图片气泡同一个亮蓝，方向一眼可辨
         int bubbleColor = isPlayer ? 0xFF5294BF : (payload.used ? 0xFF4E6B5A : 0xFF525A6E);
-        PhoneShapes.fillRoundedRect(g, bubbleLeft, yTop, bubbleW, bubbleH, radius, bubbleColor);
-
-        // 第一行：预览图标（最多 shown 个）
-        int iconCenterY = yTop + 6 + ib / 2;
-        int cx = bubbleLeft + padX + ib / 2;
-        for (int i = 0; i < shown; i++) {
-            ItemStack st = previewToStack(previews.get(i));
-            // 图标底色框
-            PhoneShapes.fillRoundedRect(g, cx - ib / 2 - 1, iconCenterY - ib / 2 - 1,
-                    ib + 2, ib + 2, 4, 0x33000000);
-            drawItemIcon(g, st, cx, iconCenterY);
-            // 每个物品的数量小字（右上角）
-            if (!st.isEmpty() && st.getCount() > 1) {
-                String cnt = String.valueOf(st.getCount());
-                PhoneText.draw(g, font, cnt,
-                        cx + ib / 2f - font.width(cnt) * 0.6f, iconCenterY - ib / 2f - 2,
-                        0xFFFFFFFF, 0.6f);
-            }
-            cx += step;
-        }
-
-        // 第二行：超出图标数量的说明（仅当有多出的文件）
-        int textX = bubbleLeft + padX;
-        int textY = yTop + 6 + ib + 4;
-        if (!lineA.isEmpty()) {
-            PhoneText.draw(g, font, lineA, textX, textY, isPlayer ? 0xFFE4EEF8 : 0xFFD8DCE6, capTs);
-        }
-        // 第三行：领取/发送状态
-        int stateY = textY + textH;
         int stateColor = isPlayer ? 0xFFCFE8FF
                 : (payload.used ? 0xFF9FE6B4 : (payload.claimed() ? 0xFF7FE08A : 0xFFFFE08A));
-        PhoneText.draw(g, font, lineB, textX, stateY, stateColor, capTs);
+        ChatItemBubble.draw(g, font, metrics, yTop, isPlayer, bubbleColor, stateColor,
+                i -> previewToStack(payload.previews.get(i)));
 
         if (showAvatar) {
             // 玩家侧头像在右（与玩家文字/图片气泡一致）
@@ -2496,6 +2664,10 @@ public class ChatPage implements PhoneCameraHost {
     }
 
     private void drawAvatarPlaceholder(GuiGraphics g, int x, int y, boolean isPlayer) {
+        if (demoOwner != null) {
+            demoOwner.avatar(g, demoOwner.source.subject(isPlayer ? demoLocalActor : demoPeerActor), x, y, AVATAR, 0xFFB0BEC5);
+            return;
+        }
         Minecraft mc = Minecraft.getInstance();
         if (playerId != null) {
             UUID id = isPlayer && mc.player != null ? mc.player.getUUID() : playerId;
@@ -2798,7 +2970,7 @@ public class ChatPage implements PhoneCameraHost {
 
     /** 命中附加栏里的某个工具，返回 {@link #EXTRA_TOOLS} 下标；-1=未命中。 */
     private int hitExtraTool(double relX, double relY) {
-        if (!bottomPanelOpen || extPanelIcon != 4) {
+        if (!panelAcceptsInput(4)) {
             return -1;
         }
         ExtraToolLayout layout = extraToolLayout();
@@ -2853,8 +3025,7 @@ public class ChatPage implements PhoneCameraHost {
 
     void openFileTransfer() {
         PhoneOverlay.pushPage(new FileTransferPage(this));
-        bottomPanelOpen = false;
-        extPanelIcon = -1;
+        setBottomPanel(-1, false);
     }
 
     void useGroupMemberTool(int tool) {
@@ -2891,11 +3062,62 @@ public class ChatPage implements PhoneCameraHost {
     }
 
     private enum CallToolPhase { IDLE, WAITING, CONNECTED, BUSY }
+    private CallEndSnapshot.Session maidDialSession;
+    private boolean maidDialVideo;
+    private long maidDialFirstFrame;
     private boolean openVideoOnConnect;
 
+    public void dismissMaidDialing() {
+        maidDialSession = null;
+        maidDialFirstFrame = 0L;
+    }
+
+    private VoiceCallClient.OutgoingDial currentMaidDial() {
+        if (maidDialSession == null) return null;
+        if (PlayerIncomingCallUi.fullscreen() == null
+                && PlayerIncomingCallUi.bubble() == null
+                && !PhoneOverlay.isDemoFullscreenIncoming()) {
+            var dial = VoiceCallClient.outgoingDial(stableId);
+            if (dial != null && maidDialSession.equals(dial.session())) return dial;
+        }
+        dismissMaidDialing();
+        PhoneOverlay.requestRedraw();
+        return null;
+    }
+
+    public boolean renderMaidDialing(GuiGraphics g, int x, int y, int width, int height) {
+        var dial = currentMaidDial();
+        if (dial == null) return false;
+        IncomingVideoCallScreen.renderDialing(g, stableId, maidName, maidDialVideo, x, y, width, height);
+        if (maidDialFirstFrame == 0L) {
+            maidDialFirstFrame = System.nanoTime();
+            var mc = Minecraft.getInstance();
+            LOGGER.info("Maid dialing first frame session={} video={} sent={} frame={} resolution={}x{} guiScale={} fov={} pitch={}",
+                    dial.session(), maidDialVideo, dial.sentAtNanos(), maidDialFirstFrame,
+                    mc.getWindow().getWidth(), mc.getWindow().getHeight(), mc.getWindow().getGuiScale(),
+                    mc.options.fov().get(), mc.player == null ? null : mc.player.getXRot());
+        }
+        return true;
+    }
+
+    public boolean clickMaidDialing(int width, int height, double x, double y, int button, int action) {
+        var dial = currentMaidDial();
+        if (dial == null) return false;
+        if (maidDialFirstFrame == 0L && button != GLFW.GLFW_MOUSE_BUTTON_RIGHT) {
+            // The previous frame can still show the chat's cancel tool while dialing.
+            return dial.acceptedAtNanos() != 0L;
+        }
+        if (IncomingVideoCallScreen.cancelClicked(width, height, x, y, button, action)) {
+            dismissMaidDialing();
+            VoiceCallClient.hangup();
+            PhoneOverlay.requestRedraw();
+        }
+        return true;
+    }
+    private boolean openVoiceOnConnect;
+
     public ChatPage showCallTools() {
-        bottomPanelOpen = true;
-        extPanelIcon = 4;
+        setBottomPanel(4, false);
         return this;
     }
 
@@ -2936,6 +3158,7 @@ public class ChatPage implements PhoneCameraHost {
             case WAITING -> {
                 if (tool == EXTRA_TOOL_CALL_MUTE) return;
                 openVideoOnConnect = false;
+                openVoiceOnConnect = false;
                 if (playerId != null) PlayerCallClient.cancel();
                 else VoiceCallClient.hangup();
             }
@@ -2950,10 +3173,21 @@ public class ChatPage implements PhoneCameraHost {
             }
             case IDLE -> {
                 if (tool == EXTRA_TOOL_CALL_MUTE) return;
-                boolean requested = playerId != null
-                        ? PlayerCallClient.dial(playerId, video ? PlayerCallState.Kind.VIDEO : PlayerCallState.Kind.VOICE)
-                        : MaidModPresence.isLoaded() && VoiceCallClient.dial(stableId, maidName);
+                if (playerId == null) {
+                    if (MaidModPresence.isLoaded() && VoiceCallClient.dial(stableId, maidName)) {
+                        var dial = VoiceCallClient.outgoingDial(stableId);
+                        if (dial != null) {
+                            maidDialSession = dial.session();
+                            maidDialVideo = video;
+                            maidDialFirstFrame = 0L;
+                        }
+                    }
+                    break;
+                }
+                boolean requested = PlayerCallClient.dial(playerId,
+                        video ? PlayerCallState.Kind.VIDEO : PlayerCallState.Kind.VOICE);
                 openVideoOnConnect = requested && video;
+                openVoiceOnConnect = requested && !video;
             }
         }
         PhoneOverlay.requestRedraw();
@@ -2971,6 +3205,28 @@ public class ChatPage implements PhoneCameraHost {
     }
 
     public void tickCallTools() {
+        if (groupTools == null && playerId == null && !demoIsolated && !historicalMaid) {
+            goalControls.tick(null, stableId);
+        }
+        var dial = currentMaidDial();
+        if (dial != null && dial.acceptedAtNanos() != 0L && maidDialFirstFrame != 0L
+                && System.nanoTime() - Math.max(maidDialFirstFrame, dial.sentAtNanos()) >= 1_000_000_000L) {
+            LOGGER.info("Maid call page entry session={} video={} sent={} frame={} accepted={} entry={} elapsedMillis={}",
+                    dial.session(), maidDialVideo, dial.sentAtNanos(), maidDialFirstFrame,
+                    dial.acceptedAtNanos(), System.nanoTime(), VoiceCallClient.elapsedMillis());
+            dismissMaidDialing();
+            PhoneOverlay.pushPage(new VideoCallPage(stableId, maidName, !maidDialVideo));
+            return;
+        }
+        if (openVoiceOnConnect) {
+            CallToolPhase phase = callToolPhase();
+            if (phase != CallToolPhase.WAITING) openVoiceOnConnect = false;
+            if (phase == CallToolPhase.CONNECTED && (playerId == null
+                    || playerCallForPeer() != null && playerCallForPeer().kind() == PlayerCallState.Kind.VOICE)) {
+                PhoneOverlay.pushPage(playerId == null
+                        ? new VideoCallPage(stableId, maidName, true) : new VideoCallPage(playerId, maidName, true));
+            }
+        }
         if (!openVideoOnConnect) return;
         CallToolPhase phase = callToolPhase();
         if (phase == CallToolPhase.CONNECTED && canOpenVideo()) openConnectedVideo();
@@ -3028,8 +3284,7 @@ public class ChatPage implements PhoneCameraHost {
         frontCamera = false;
         selfieShotPending = false;
         selfieRequestSeq++;
-        bottomPanelOpen = false;
-        extPanelIcon = -1;
+        setBottomPanel(-1, false);
         PhoneOverlay.requestRedraw();
     }
 
@@ -3205,6 +3460,10 @@ public class ChatPage implements PhoneCameraHost {
      */
     private void renderCameraMode(GuiGraphics g, Font font, int baseX, int baseY, int w) {
         int h = phoneH();
+        if (PhoneOverlay.isModelScreen() && PhoneOverlay.isLandscapeCameraPreview()) {
+            LandscapePhoneViewfinder.render(g, font, baseX, baseY, w, h, frontCamera, lastCamShotKey);
+            return;
+        }
         int navH = navH();
         boolean shot = cameraShot != null;
 
@@ -3712,7 +3971,7 @@ public class ChatPage implements PhoneCameraHost {
         if (items.isEmpty()) {
             return false;
         }
-        int pTop = panelTop(0), pBottom = extBarTop(0);
+        int pTop = panelTop(0) + stickerEntryHeight(), pBottom = extBarTop(0);
         if (relY < pTop || relY >= pBottom) {
             return false;
         }
@@ -3739,7 +3998,7 @@ public class ChatPage implements PhoneCameraHost {
         if (items.isEmpty()) {
             return false;
         }
-        int pTop = panelTop(0), pBottom = extBarTop(0);
+        int pTop = panelTop(0) + stickerEntryHeight(), pBottom = extBarTop(0);
         if (relY < pTop || relY >= pBottom) {
             return false;
         }
@@ -3887,7 +4146,7 @@ public class ChatPage implements PhoneCameraHost {
     // ==================== 表情包（左二 🦊 按钮） ====================
 
     private List<Entry> getAllEmotes() {
-        if (cachedEmotes == null) cachedEmotes = PlayerStickerCatalog.list(playerId != null || groupTools != null);
+        if (cachedEmotes == null) cachedEmotes = PlayerStickerCatalog.list(false);
         return cachedEmotes;
     }
 
@@ -3913,6 +4172,8 @@ public class ChatPage implements PhoneCameraHost {
         return new int[]{cellW, itemSize, rowH};
     }
 
+    private int stickerEntryHeight() { return demoIsolated ? 0 : PhoneText.px(20); }
+
     /** 表情面板内容总高度（用于滚动钳制） */
     private int emoteContentHeight() {
         int[] p = emoteGridParams();
@@ -3922,6 +4183,12 @@ public class ChatPage implements PhoneCameraHost {
 
     /** 绘制表情面板：三列向下排列，鼠标在面板内时滚轮可上下滚动。 */
     private void renderEmotePanel(GuiGraphics g, Font font, int baseX, int pTop, int pBottom, int w) {
+        if (!demoIsolated) {
+            float scale = PhoneText.scale(0.85f);
+            String label = PhoneText.truncate(font, CustomStickerPage.label("open"), w, scale);
+            PhoneText.drawCenteredIn(g, font, label, baseX, pTop, w, stickerEntryHeight(), 0xFF5A3150, scale);
+            pTop += stickerEntryHeight();
+        }
         List<Entry> emotes = getAllEmotes();
         if (emotes.isEmpty()) {
             String emptyText = PhoneText.tr("gui.huhutalk.chat.emote_empty");
@@ -3954,7 +4221,7 @@ public class ChatPage implements PhoneCameraHost {
 
     /** 判断 (relX,relY) 落在哪个表情格子上；未命中或面板未开返回 null。坐标相对手机左上角。 */
     private Entry hitEmote(double relX, double relY) {
-        if (!bottomPanelOpen || extPanelIcon != 1) {
+        if (!panelAcceptsInput(1)) {
             return null;
         }
         List<Entry> emotes = getAllEmotes();
@@ -3962,7 +4229,7 @@ public class ChatPage implements PhoneCameraHost {
             return null;
         }
         int[] p = emoteGridParams();
-        int pTop = panelTop(0), pBottom = extBarTop(0);
+        int pTop = panelTop(0) + stickerEntryHeight(), pBottom = extBarTop(0);
         if (relY < pTop || relY >= pBottom) {
             return null;
         }
@@ -4010,9 +4277,30 @@ public class ChatPage implements PhoneCameraHost {
             PhoneOverlay.showBubble(PhoneText.tr("gui.huhutalk.player_chat.send_failed"));
             return;
         }
-        String path = emote.toString();
-        messages.add(new ChatMessage("", true, false, false, currentGameTime(), path, null));
-        ChatHistoryStorage.appendMessage(stableId, "", path, true, false);
+        appendLocalSticker(emote.toString(), null);
+    }
+
+    private void sendCustomSticker(byte[] png) throws java.io.IOException {
+        if (demoIsolated) return;
+        if (groupTools != null) {
+            if (!groupTools.canSendGroupMedia()) throw new java.io.IOException("Group media is unavailable");
+            PhoneOverlay.popPage();
+            groupTools.sendGroupMedia(MessageType.STICKER, "", png);
+        } else if (playerId != null) {
+            PhoneOverlay.popPage();
+            PlayerConversationClient.sendSticker(playerId, png);
+        } else {
+            String historyKey = PhotoLibrary.persistChatImage(png);
+            if (historyKey == null) throw new java.io.IOException("Could not save sticker to chat history");
+            PhoneOverlay.popPage();
+            appendLocalSticker(historyKey, historyKey);
+        }
+        PhoneOverlay.requestRedraw();
+    }
+
+    private void appendLocalSticker(String path, String image) {
+        messages.add(new ChatMessage("", true, false, false, currentGameTime(), path, image));
+        ChatHistoryStorage.appendMessage(stableId, "", path, image, true, false);
         ChatHistoryStorage.setDraft(stableId, "");
         currentInput = "";
         cursorIndex = 0;
@@ -4044,145 +4332,51 @@ public class ChatPage implements PhoneCameraHost {
         }
     }
 
-    /** 表情消息气泡绘制尺寸（宽/高），含上下内边距 */
-    private int emoteBubbleSize() {
-        return EMOTE_DRAW_SIZE + PhoneText.px(8);
-    }
+    private record ChatImage(ResourceLocation texture, int[] size) {}
 
-    /** 绘制一条表情消息气泡：纯图片气泡，始终带头像。 */
-    private int drawEmoteBubble(GuiGraphics g, Font font, int baseX, int yBottom, int phoneW, ChatMessage m,
-                                boolean showAvatar, boolean groupTop) {
-        boolean isPlayer = m.isPlayer();
-        int pad = PhoneText.px(4);
-        int bubbleW = emoteBubbleSize();
-        int bubbleH = emoteBubbleSize();
-        int yTop = yBottom - bubbleH;
-        int radius = Math.max(2, bubbleH / 4);
-        String image = m.image();
-        boolean fromResource = image == null;
-        ResourceLocation rl = fromResource ? ResourceLocation.tryParse(m.emote())
-                : isPlayerImageLoading(image) ? null : PhotoLibrary.getOrLoadTexture(image);
-        int[] dims = fromResource ? emoteDims(m.emote()) : rl == null ? null : PhotoLibrary.getTextureSize(image);
-        if (dims == null) dims = new int[] {24, 24};
-        int sw = dims[0], sh = dims[1];
-
-        if (isPlayer) {
-            int bubbleRight = baseX + phoneW - AVATAR - MARGIN;
-            int bubbleLeft = bubbleRight - bubbleW;
-            PhoneShapes.fillRoundedRect(g, bubbleLeft, yTop, bubbleW, bubbleH, radius, 0xFF5294BF);
-            if (rl != null) {
-                g.blit(rl, bubbleLeft + pad, yTop + pad, EMOTE_DRAW_SIZE, EMOTE_DRAW_SIZE,
-                        0.0f, 0.0f, sw, sh, sw, sh);
-            } else {
-                g.fill(bubbleLeft + pad, yTop + pad, bubbleLeft + pad + EMOTE_DRAW_SIZE,
-                        yTop + pad + EMOTE_DRAW_SIZE, 0xFFB0BEC5);
-            }
-            drawAvatarPlaceholder(g, baseX + phoneW - AVATAR - 2, yTop, true);
-        } else {
-            int bubbleLeft = baseX + AVATAR + MARGIN;
-            PhoneShapes.fillRoundedRect(g, bubbleLeft, yTop, bubbleW, bubbleH, radius, 0xFF525A6E);
-            if (rl != null) {
-                g.blit(rl, bubbleLeft + pad, yTop + pad, EMOTE_DRAW_SIZE, EMOTE_DRAW_SIZE,
-                        0.0f, 0.0f, sw, sh, sw, sh);
-            } else {
-                g.fill(bubbleLeft + pad, yTop + pad, bubbleLeft + pad + EMOTE_DRAW_SIZE,
-                        yTop + pad + EMOTE_DRAW_SIZE, 0xFFB0BEC5);
-            }
-            if (showAvatar) {
-                drawAvatarPlaceholder(g, baseX + 2, yTop, false);
-            }
+    private ChatImage chatImage(ChatMessage message) {
+        String key = message.image();
+        if (key == null) {
+            return new ChatImage(ResourceLocation.tryParse(message.emote()), emoteDims(message.emote()));
         }
-        if (groupTop) {
-            String timeText = formatGameTime(m.gameTime());
-            if (!timeText.isEmpty()) {
-                float ts = PhoneText.scale(0.5f);
-                int centerX = baseX + phoneW / 2;
-                PhoneText.draw(g, font, timeText,
-                        centerX - font.width(timeText) * ts / 2f, yTop - timeH(), 0xFF9A8A90, ts);
-            }
-        }
-        return bubbleH + (groupTop ? timeH() : 0);
+        var texture = isPlayerImageLoading(key) ? null : PhotoLibrary.getOrLoadTexture(key);
+        return new ChatImage(texture, PhotoLibrary.getTextureSize(key));
     }
 
-    /** 玩家图片气泡尺寸（宽/高），含内边距 */
-    private int imageBubbleSize() {
-        return IMAGE_DRAW_SIZE + PhoneText.px(8);
-    }
-
-    /**
-     * 绘制一条本地图片气泡。玩家图在右侧、保持原尺寸与识图标记；
-     * 女仆图（自拍）在左侧使用女仆气泡底色与头像，竖图在共享绘制区内完整等比缩放。
-     */
     private int drawImageBubble(GuiGraphics g, Font font, int baseX, int yBottom, int phoneW, ChatMessage m,
                                 boolean showAvatar, boolean groupTop) {
-        boolean isPlayer = m.isPlayer();
-        int pad = PhoneText.px(4);
-        int bubbleW = imageBubbleSize();
-        int bubbleH = imageBubbleSize();
-        int yTop = yBottom - bubbleH;
-        int radius = Math.max(2, bubbleH / 4);
-        ResourceLocation rl = isPlayerImageLoading(m.image()) ? null : PhotoLibrary.getOrLoadTexture(m.image());
-        int[] d = rl == null ? null : PhotoLibrary.getTextureSize(m.image());
-
-        int bubbleLeft;
-        if (isPlayer) {
-            // 玩家图片保留原语义：右侧、原始绘制尺寸与识图标记。
-            bubbleLeft = baseX + phoneW - AVATAR - MARGIN - bubbleW;
-            PhoneShapes.fillRoundedRect(g, bubbleLeft, yTop, bubbleW, bubbleH, radius, 0xFF5294BF);
-            if (rl != null) {
-                g.blit(rl, bubbleLeft + pad, yTop + pad, IMAGE_DRAW_SIZE, IMAGE_DRAW_SIZE,
-                        0.0f, 0.0f, d[0], d[1], d[0], d[1]);
-                // 等待识图：图片上盖一层 30% 灰色滤镜 + 白字"压缩中…"，示意"还没发过去、女仆暂时没看到"
-                if (m.pending()) {
-                    g.fill(bubbleLeft + pad, yTop + pad, bubbleLeft + pad + IMAGE_DRAW_SIZE,
-                            yTop + pad + IMAGE_DRAW_SIZE, 0x4D808080);
-                    float ts = PhoneText.scale(0.5f);
-                    String compressing = PhoneText.tr("gui.huhutalk.chat.image_compressing");
-                    PhoneText.draw(g, font, compressing,
-                            bubbleLeft + pad + (IMAGE_DRAW_SIZE - font.width(compressing) * ts) / 2f,
-                            yTop + pad + (IMAGE_DRAW_SIZE - font.lineHeight * ts) / 2f,
-                            0xFFFFFFFF, ts);
-                }
-            } else {
-                g.fill(bubbleLeft + pad, yTop + pad, bubbleLeft + pad + IMAGE_DRAW_SIZE,
-                        yTop + pad + IMAGE_DRAW_SIZE, 0xFFB0BEC5);
+        boolean sticker = m.emote() != null;
+        int rowHeight = Math.max(AVATAR, ChatImageLayout.rowHeight(sticker));
+        int top = yBottom - rowHeight;
+        var image = chatImage(m);
+        var box = ChatImageLayout.fit(baseX, top, phoneW, m.isPlayer(), sticker, image.size());
+        if (image.texture() != null) {
+            box.draw(g, image.texture(), image.size());
+            if (m.pending()) {
+                g.fill(box.left(), top, box.left() + box.width(), top + box.height(), 0x4D808080);
+                PhoneText.drawCenteredIn(g, font, PhoneText.tr("gui.huhutalk.chat.image_compressing"),
+                        box.left(), top, box.width(), box.height(), 0xFFFFFFFF, PhoneText.scale(0.5f));
             }
-            // 识图出错：图片左侧标小红感叹号
-            if (m.isError()) {
-                PhoneText.draw(g, font, "!", bubbleLeft - PhoneText.px(8), yTop + PhoneText.px(2),
-                        0xFFFF3333, PhoneText.scale(1.0f));
-            }
-            drawAvatarPlaceholder(g, baseX + phoneW - AVATAR - 2, yTop, true);
-        } else {
-            // 女仆图片（自拍）：左侧、女仆底色与女仆头像；竖图完整等比缩放，不裁切。
-            bubbleLeft = baseX + AVATAR + MARGIN;
-            PhoneShapes.fillRoundedRect(g, bubbleLeft, yTop, bubbleW, bubbleH, radius, 0xFF525A6E);
-            if (rl != null) {
-                if (playerId != null) {
-                    PhoneImages.draw(g, rl, bubbleLeft + pad, yTop + pad,
-                            IMAGE_DRAW_SIZE, IMAGE_DRAW_SIZE, d[0], d[1]);
-                } else {
-                    PhoneImages.drawFit(g, rl, bubbleLeft + pad, yTop + pad,
-                            IMAGE_DRAW_SIZE, IMAGE_DRAW_SIZE, d[0], d[1]);
-                }
-            } else {
-                g.fill(bubbleLeft + pad, yTop + pad, bubbleLeft + pad + IMAGE_DRAW_SIZE,
-                        yTop + pad + IMAGE_DRAW_SIZE, 0xFFB0BEC5);
-            }
-            if (showAvatar) {
-                drawAvatarPlaceholder(g, baseX + 2, yTop, false);
-            }
+        } else if (!sticker) {
+            PhoneText.drawCenteredIn(g, font, GroupChatPage.tr("loading"),
+                    box.left(), top, box.width(), box.height(), 0xFF6D5963, PhoneText.scale(0.78f));
+        }
+        if (m.isError()) {
+            PhoneText.draw(g, font, "!", box.left() - PhoneText.px(8), top + PhoneText.px(2),
+                    0xFFFF3333, PhoneText.scale(1.0f));
+        }
+        if (m.isPlayer() || showAvatar) {
+            drawAvatarPlaceholder(g, textAvatarLeft(baseX, phoneW, m.isPlayer()), top, m.isPlayer());
         }
         if (groupTop) {
             String timeText = formatGameTime(m.gameTime());
             if (!timeText.isEmpty()) {
-                float ts = PhoneText.scale(0.5f);
-                int centerX = baseX + phoneW / 2;
-                PhoneText.draw(g, font, timeText,
-                        centerX - font.width(timeText) * ts / 2f, yTop - timeH(), 0xFF9A8A90, ts);
+                float scale = PhoneText.scale(0.5f);
+                PhoneText.draw(g, font, timeText, baseX + phoneW / 2 - font.width(timeText) * scale / 2f,
+                        top - timeH(), 0xFF9A8A90, scale);
             }
         }
-        return bubbleH + (groupTop ? timeH() : 0);
+        return rowHeight + (groupTop ? timeH() : 0);
     }
 
     // ==================== 语音气泡点击播放 ====================
@@ -4194,7 +4388,7 @@ public class ChatPage implements PhoneCameraHost {
      */
     private boolean tryPlayVoiceAt(double relX, double relY, int w) {
         int msgTop = navH();
-        int msgBottom = inputTop(0) - 2;
+        int msgBottom = historyBottom(0);
         if (relY < msgTop || relY > msgBottom || messages.isEmpty()) {
             return false;
         }
@@ -4225,7 +4419,7 @@ public class ChatPage implements PhoneCameraHost {
             return false;
         }
         double msgTop = navH();
-        double msgBottom = inputTop(0) - 2;
+        double msgBottom = historyBottom(0);
         if (relY < msgTop || relY > msgBottom || messages.isEmpty()) {
             return false;
         }
@@ -4239,20 +4433,24 @@ public class ChatPage implements PhoneCameraHost {
             int totalBubble = bubbleHeight(font, messages.get(i), w, groupTop) + 4;
             if (relY >= y - totalBubble && relY <= y) {
                 ChatMessage m = messages.get(i);
-                if (m.postId() != null) {
-                    var box = measureTextBubble(font, m, w);
-                    int left = m.isPlayer() ? w - AVATAR - MARGIN - box.bubbleWidth() : AVATAR + MARGIN;
-                    if (!hit(relX, relY, left, (int) y - box.bubbleHeight(), box.bubbleWidth(), box.bubbleHeight())) {
-                        return false;
+                if (playerId == null && m.image() != null && !m.isPlayer()) {
+                    var box = bubbleBounds(font, 0, w, (int) y, m);
+                    if (hit(relX, relY, box.left(), box.top(), box.width(), box.height())
+                            && ChatHistoryStorage.getMessages(stableId).stream().anyMatch(entry -> !entry.isPlayer()
+                                    && entry.requestId() != null && m.image().equals(entry.image()))) {
+                        PhoneOverlay.pushPage(new GalleryViewerPage(m.image(), false));
+                        return true;
                     }
-                    PhoneOverlay.pushPage(new SpacePostPage(m.postId()));
-                    return true;
+                }
+                if (m.postId() != null) {
+                    var box = SpaceForwardBubble.bounds(0, (int) y, w, m.isPlayer());
+                    return forwardBubbles.openPost(box, m.postId(), relX, relY);
                 }
                 var p = m.item();
                 // claimable() 已排除 used=true 的特殊发送：物品早被用掉了，点击不该发领取包。
                 // 玩家侧文件气泡（P→M，"我发出去的"）也没有可领取的实体。
                 if (p != null && !m.isPlayer() && p.claimable()) {
-                    ItemBubbleMetrics metrics = itemBubbleMetrics(font, 0, w, m);
+                    var metrics = itemBubbleMetrics(font, 0, w, m);
                     if (!hit(relX, relY, metrics.left(), (int) y - itemBubbleSize(),
                             metrics.width(), itemBubbleSize())) return false;
                     claimItemTransfer(p.transferId);
@@ -4291,6 +4489,261 @@ public class ChatPage implements PhoneCameraHost {
         return x >= rx && x <= rx + rw && y >= ry && y <= ry + rh;
     }
 
+    private ConversationArchive.Scope conversationScope() {
+        return playerId == null ? new ConversationArchive.Scope(ConversationArchive.Kind.MAID, stableId)
+                : new ConversationArchive.Scope(ConversationArchive.Kind.PLAYER, playerId.toString());
+    }
+
+    void openAt(String id, PlayerWindow window) {
+        windowedPlayer = true;
+        focusedId = id;
+        centerFocus = true;
+        applyPlayerWindow(window, Direction.AROUND);
+    }
+
+    void openAt(String id, MaidWindow window) {
+        historicalMaid = true;
+        focusedId = id;
+        centerFocus = true;
+        applyMaidWindow(window, Direction.AROUND);
+    }
+
+    void receiveTimeline(ConversationTimelinePayloads.Result result) {
+        timeline.receive(result);
+    }
+
+    private void requestTimeline(Direction direction) {
+        var rows = playerId == null ? maidWindow : playerWindow;
+        if (direction != Direction.LATEST && rows.isEmpty()) return;
+        long sequence = switch (direction) {
+            case OLDER -> rows.firstKey();
+            case NEWER -> rows.lastKey();
+            case AROUND, LATEST -> 0;
+        };
+        timeline.request(conversationScope(), direction, sequence, null, result -> {
+            timelineStatus = result.status() == com.huhutalk.network.ConversationArchivePayloads.Status.OK
+                    ? "" : ConversationArchivePage.tr(result.status().name().toLowerCase(java.util.Locale.ROOT));
+            if (result.data() instanceof MaidWindow data && playerId == null) applyMaidWindow(data, direction);
+            if (result.data() instanceof PlayerWindow data && playerId != null) applyPlayerWindow(data, direction);
+        });
+    }
+
+    private void applyPlayerWindow(PlayerWindow data, Direction direction) {
+        int previous = totalBubbleHeight();
+        if (direction == Direction.LATEST) {
+            playerWindow.clear();
+            focusedId = null;
+            scrollOffset = 0;
+        }
+        for (var row : data.window().rows()) {
+            playerWindow.put(row.sequence(), row);
+            if (row.item() != null) PlayerConversationClient.rememberWindowItem(playerId, row.item());
+        }
+        updateWindowEdges(data.window(), direction);
+        refreshPlayerMessages();
+        if (direction == Direction.NEWER) scrollOffset += totalBubbleHeight() - previous;
+    }
+
+    private void applyMaidWindow(MaidWindow data, Direction direction) {
+        int previous = totalBubbleHeight();
+        if (direction == Direction.LATEST) {
+            historicalMaid = false;
+            maidWindow.clear();
+            focusedId = null;
+            scrollOffset = 0;
+        }
+        for (var row : data.window().rows()) maidWindow.put(row.row().sequence(), row);
+        updateWindowEdges(data.window(), direction);
+        flushPendingSplitting();
+
+        var positions = new java.util.HashMap<String, MaidRow>();
+        for (var row : maidWindow.values()) {
+            positions.put(row.row().id(), row);
+            if (row.localId() != null) positions.put("transfer:" + row.localId(), row);
+        }
+        var local = new java.util.HashMap<Long, List<ChatMessage>>();
+        var legacy = new ArrayList<ChatMessage>();
+        var newer = new ArrayList<ChatMessage>();
+        for (var bubble : messages) {
+            Quote original = originals.get(bubble);
+            String knownId = original == null ? maidLocalIdentity(bubble) : original.id();
+            var entry = positions.get(knownId);
+            if (entry != null && entry.own() == bubble.isPlayer()) {
+                // Restore the native media bubble only when its exact server identity is known.
+                if (bubble.voice() != null || bubble.image() != null || bubble.item() != null || bubble.postId() != null) {
+                    originals.put(bubble, Quote.from(entry.row()));
+                    local.computeIfAbsent(entry.row().sequence(), ignored -> new ArrayList<>()).add(bubble);
+                }
+            } else if (original == null) {
+                legacy.add(bubble);
+            } else if (!timelineNewer && (maidWindow.isEmpty() || original.sequence() > maidWindow.lastKey())) {
+                newer.add(bubble);
+            }
+        }
+        messages.clear();
+        if (!historicalMaid) messages.addAll(legacy);
+        for (var entry : maidWindow.values()) {
+            var bubbles = local.get(entry.row().sequence());
+            if (bubbles != null) messages.addAll(bubbles);
+            else appendMaidRow(entry);
+        }
+        messages.addAll(newer);
+        var visible = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<ChatMessage, Boolean>());
+        visible.addAll(messages);
+        originals.keySet().retainAll(visible);
+        sentQuotes.keySet().retainAll(visible);
+        knownMaidIds.keySet().retainAll(visible);
+        if (direction == Direction.NEWER) scrollOffset += totalBubbleHeight() - previous;
+    }
+
+    private void appendMaidRow(MaidRow entry) {
+        var row = entry.row();
+        var original = Quote.from(row);
+        long time = entry.time() == 0 ? 0
+                : currentGameTime() - Math.max(0, (System.currentTimeMillis() - entry.time()) / 50);
+        var lines = entry.own() ? List.of(row.text()) : messageSegments(row.text());
+        for (int index = 0; index < lines.size(); index++) {
+            var bubble = new ChatMessage(lines.get(index), entry.own(), false, false, time, null, null);
+            addOriginal(bubble, original);
+            if (index == 0 && entry.quoted() != null) sentQuotes.put(bubble, entry.quoted());
+        }
+        if (entry.emote() != null) {
+            addOriginal(new ChatMessage("", entry.own(), false, false, time, entry.emote(), null), original);
+        }
+    }
+
+    private void updateWindowEdges(ConversationArchive.Window<?> data, Direction direction) {
+        if (direction != Direction.NEWER) timelineOlder = data.older();
+        if (direction != Direction.OLDER) timelineNewer = data.newer();
+    }
+
+    private void addOriginal(ChatMessage message, Quote original) {
+        messages.add(message);
+        if (original != null) originals.put(message, original);
+    }
+
+    public static void receiveMaidSent(ConversationTimelinePayloads.MaidSent packet) {
+        ChatHistoryStorage.acknowledgeMessage(packet.stableId(), packet.requestId(), packet.original());
+        if (PhoneOverlay.getCurrentPage() instanceof ChatPage page && page.matchesMaid(packet.stableId())) {
+            var bubble = page.pendingMaidSends.remove(packet.requestId());
+            if (bubble != null) page.originals.put(bubble, packet.original());
+            PhoneOverlay.requestRedraw();
+        }
+    }
+
+    private int totalBubbleHeight() {
+        int height = 0;
+        var font = Minecraft.getInstance().font;
+        int[] groups = computeGroupStart();
+        for (int index = 0; index < messages.size(); index++) {
+            height += bubbleHeight(font, messages.get(index), phoneW(), groups[index] == index) + 4;
+        }
+        return height;
+    }
+
+    private boolean isFocused(ChatMessage message) {
+        var original = originals.get(message);
+        return focusedId != null && original != null && focusedId.equals(original.id());
+    }
+
+    @Override
+    public boolean beginPrimaryHold(double x, double y) {
+        heldMessage = messageAt(x, y);
+        return heldMessage != null;
+    }
+
+    @Override
+    public boolean updatePrimaryHold(double x, double y, boolean reachedThreshold) {
+        return heldMessage != null && heldMessage == messageAt(x, y);
+    }
+
+    @Override
+    public void endPrimaryHold(boolean cancelled, boolean longPress) {
+        var message = heldMessage;
+        heldMessage = null;
+        if (cancelled || !longPress || message == null) return;
+        var original = originals.get(message);
+        if (original != null) {
+            setDraftQuote(original);
+        } else if (playerId == null) {
+            String localId = maidLocalIdentity(message);
+            if (localId == null || localId.length() > ConversationArchive.ID_LIMIT || !ConversationTimeline.available()) {
+                findOriginalInArchive();
+            } else {
+                timeline.request(conversationScope(), Direction.AROUND, 0, localId, result -> {
+                    if (result.data() instanceof MaidWindow window) {
+                        var row = window.window().rows().stream().filter(entry -> entry.own() == message.isPlayer()
+                                && (entry.row().id().equals(localId) || entry.localId() != null
+                                && localId.equals("transfer:" + entry.localId()))).findFirst();
+                        if (row.isPresent()) {
+                            var resolved = Quote.from(row.get().row());
+                            originals.put(message, resolved);
+                            setDraftQuote(resolved);
+                            return;
+                        }
+                    }
+                    findOriginalInArchive();
+                });
+            }
+        }
+    }
+
+    private String maidLocalIdentity(ChatMessage message) {
+        String known = knownMaidIds.get(message);
+        if (known != null) return known;
+        if (message.voice() != null) return message.voice().messageId();
+        if (message.item() != null && !message.item().transferId.isBlank()) return "transfer:" + message.item().transferId;
+        return null;
+    }
+
+    private void findOriginalInArchive() {
+        PhoneOverlay.pushPage(ConversationArchivePage.findOriginal(conversationScope(), maidName, this::setDraftQuote));
+    }
+
+    private record BubbleBounds(int left, int top, int width, int height) {}
+
+    private BubbleBounds bubbleBounds(Font font, int x, int width, int bottom, ChatMessage message) {
+        if (message.voice() != null) {
+            var box = voiceBubbleMetrics(font, x, bottom, width, message);
+            return new BubbleBounds(box.left(), box.top(), box.width(), box.height());
+        }
+        if (message.item() != null) {
+            var box = itemBubbleMetrics(font, x, width, message);
+            return new BubbleBounds(box.left(), bottom - itemBubbleSize(), box.width(), itemBubbleSize());
+        }
+        if (message.emote() != null || message.image() != null) {
+            boolean sticker = message.emote() != null;
+            int top = bottom - Math.max(AVATAR, ChatImageLayout.rowHeight(sticker));
+            var box = ChatImageLayout.fit(x, top, width, message.isPlayer(), sticker, chatImage(message).size());
+            return new BubbleBounds(box.left(), box.top(), box.width(), box.height());
+        }
+        if (message.postId() != null) {
+            var box = SpaceForwardBubble.bounds(x, bottom, width, message.isPlayer());
+            return new BubbleBounds(box.left(), box.top(), box.width(), box.height());
+        }
+        var box = measureTextBubble(font, message, width);
+        return new BubbleBounds(textBubbleLeft(x, width, box.bubbleWidth(), message.isPlayer()),
+                bottom - box.bubbleHeight(), box.bubbleWidth(), box.bubbleHeight());
+    }
+
+    private ChatMessage messageAt(double x, double y) {
+        int bottom = historyBottom(0);
+        if (demoIsolated || cameraActive || !ConversationArchivePage.available()
+                || y < navH() || y >= bottom) return null;
+        var font = Minecraft.getInstance().font;
+        int[] groups = computeGroupStart();
+        int top = bottom - 4 + scrollOffset;
+        for (int index = messages.size() - 1; index >= 0 && top > navH(); index--) {
+            var message = messages.get(index);
+            if (!message.isError() && (playerId == null || originals.containsKey(message))) {
+                var box = bubbleBounds(font, 0, phoneW(), top, message);
+                if (hit(x, y, box.left(), box.top(), box.width(), box.height())) return message;
+            }
+            top -= bubbleHeight(font, message, phoneW(), groups[index] == index) + 4;
+        }
+        return null;
+    }
+
     @Override
     public boolean mouseClicked(double relX, double relY, int button, int action) {
         if (button != GLFW.GLFW_MOUSE_BUTTON_LEFT) return false;
@@ -4311,9 +4764,17 @@ public class ChatPage implements PhoneCameraHost {
 
         if (relX >= w - 24 && relX <= w && relY >= 0 && relY <= navH()) {
             // 隔离演示页不得进入真实女仆资料，避免由此读取真实归档；仅消费点击。
-            if (!demoIsolated && playerId == null) {
-                PhoneOverlay.pushPage(new MaidInfoPage(stableId, maidName));
+            if (!demoIsolated) {
+                var contact = playerId == null ? SpaceSubject.maid(stableId) : SpaceSubject.player(playerId);
+                ContactSettingsPage.open(contact, maidName, this::setDraftQuote);
             }
+            return true;
+        }
+
+        if (goalControls.click(relX, relY - historyBottom(0) - 2, w)) return true;
+        var quote = draftQuote();
+        if (quote != null && relY >= inputTop(0) - quoteDockHeight(Minecraft.getInstance().font) && relY < inputTop(0)) {
+            if (relX >= w - quoteDockHeight(Minecraft.getInstance().font)) setDraftQuote(null);
             return true;
         }
 
@@ -4345,7 +4806,7 @@ public class ChatPage implements PhoneCameraHost {
 
     private boolean clickExtensions(double relX, double relY, int w) {
         // 语音面板（左一图标）里的圆形"按住说话"按钮：左键按住开始录音（松手检测在 render）
-        if (bottomPanelOpen && extPanelIcon == 0) {
+        if (panelAcceptsInput(0) && relY >= panelTop(0) && relY < extBarTop(0)) {
             int d = voiceBtnD();
             int cx = w / 2;
             int cy = voiceBtnCy();
@@ -4366,7 +4827,13 @@ public class ChatPage implements PhoneCameraHost {
         }
 
         // 表情面板（左二 🦊）：点击某张表情 → 发给女仆
-        if (bottomPanelOpen && extPanelIcon == 1) {
+        if (panelAcceptsInput(1)) {
+            int top = panelTop(0);
+            if (!demoIsolated && relX >= 0 && relX < w && relY >= top
+                    && relY < Math.min(top + stickerEntryHeight(), extBarTop(0))) {
+                PhoneOverlay.pushPage(new CustomStickerPage(false, this::sendCustomSticker));
+                return true;
+            }
             Entry hit = hitEmote(relX, relY);
             if (hit != null) {
                 sendEmote(hit.loc());
@@ -4375,7 +4842,7 @@ public class ChatPage implements PhoneCameraHost {
         }
 
         // 图片面板（🖼️）：仅在面板区域内处理删除/选中/拖动；面板外的点击（如底栏）放行，避免吞掉其它按钮
-        if (bottomPanelOpen && extPanelIcon == 2) {
+        if (panelAcceptsInput(2)) {
             int gTop = panelTop(0), gBottom = extBarTop(0);
             if (relY >= gTop && relY < gBottom) {
                 if (hitGalleryDelete(relX, relY)) {
@@ -4396,7 +4863,7 @@ public class ChatPage implements PhoneCameraHost {
         }
 
         // 附加栏(第5个"+"，index4)的工具面板：点工具图标则打开对应工具页/通话页
-        if (bottomPanelOpen && extPanelIcon == 4) {
+        if (panelAcceptsInput(4)) {
             int toolIndex = hitExtraTool(relX, relY);
             if (toolIndex >= 0) {
                 openExtraTool(toolIndex);
@@ -4417,13 +4884,7 @@ public class ChatPage implements PhoneCameraHost {
                     if (groupTools != null) PhoneOverlay.pushPage(this);
                     return true;
                 }
-                if (bottomPanelOpen && extPanelIcon == clickedIcon) {
-                    bottomPanelOpen = false;
-                    extPanelIcon = -1;
-                } else {
-                    bottomPanelOpen = true;
-                    extPanelIcon = clickedIcon;
-                }
+                setBottomPanel(extPanelIcon == clickedIcon ? -1 : clickedIcon, true);
                 return true;
             }
         }
@@ -4433,6 +4894,14 @@ public class ChatPage implements PhoneCameraHost {
 
     int extensionHeight() {
         return singleLineH() + panelH();
+    }
+
+    void updateGroupExtensions() {
+        updateBottomPanel();
+    }
+
+    boolean dragGroupExtensions(double x, double fromBottom) {
+        return dragAxisHorizontal(x, phoneH() + fromBottom);
     }
 
     void renderGroupExtensions(GuiGraphics g, Font font, int x, int bottom, int w) {
@@ -4463,8 +4932,7 @@ public class ChatPage implements PhoneCameraHost {
         groupRecorder.cancel();
         groupRecording = false;
         groupFinishing = false;
-        bottomPanelOpen = false;
-        extPanelIcon = -1;
+        setBottomPanel(-1, false);
         if (!cameraActive) releaseGroupCameraTexture();
     }
 
@@ -4503,7 +4971,7 @@ public class ChatPage implements PhoneCameraHost {
      */
     @Override
     public boolean dragAxisHorizontal(double relX, double relY) {
-        if (cameraActive || !bottomPanelOpen || extPanelIcon != 2) {
+        if (cameraActive || !panelAcceptsInput(2)) {
             return false;
         }
         return relY >= panelTop(0) && relY < extBarTop(0);
@@ -4512,10 +4980,10 @@ public class ChatPage implements PhoneCameraHost {
     @Override
     public boolean mouseScrolled(double relX, double relY, double scrollDelta) {
         // 表情面板打开且鼠标在面板内：滚动表情网格，而非消息区
-        if (bottomPanelOpen && extPanelIcon == 1) {
+        if (panelAcceptsInput(1)) {
             int pTop = panelTop(0), pBottom = extBarTop(0);
             if (relY >= pTop && relY <= pBottom) {
-                int viewH = Math.max(0, pBottom - pTop);
+                int viewH = Math.max(0, pBottom - pTop - stickerEntryHeight());
                 int maxScroll = Math.max(0, emoteContentHeight() - viewH);
                 // 内容跟手：网格用「上边距 - offset」定位，所以 offset 要**减**手势增量
                 // （往下拖 = 内容跟着往下走 = 看到更早的表情）。原来写成加，方向正好反了。
@@ -4527,7 +4995,7 @@ public class ChatPage implements PhoneCameraHost {
 
         // 图片面板打开且鼠标在面板内：横向翻页（主轴已在 dragAxisHorizontal 里切成横向，
         // 喂进来的 scrollDelta 就是横向增量）
-        if (bottomPanelOpen && extPanelIcon == 2) {
+        if (panelAcceptsInput(2)) {
             int pTop = panelTop(0), pBottom = extBarTop(0);
             if (relY >= pTop && relY <= pBottom) {
                 // 内容跟手：画廊用「左边距 - offset」定位，所以 offset 同样**减**手势增量
@@ -4537,11 +5005,12 @@ public class ChatPage implements PhoneCameraHost {
             }
         }
 
-        if (groupTools != null) return false;
+        if (groupTools != null) return panelH() > 0 && relY >= panelTop(0) && relY < extBarTop(0);
+        if (panelH() > 0 && relY >= panelTop(0) && relY < extBarTop(0)) return true;
         Font font = Minecraft.getInstance().font;
         int w = phoneW();
         int msgTop = navH();
-        int msgBottom = inputTop(0) - 2;
+        int msgBottom = historyBottom(0);
         int viewH = Math.max(0, msgBottom - msgTop);
         int[] gs = computeGroupStart();
         int totalH = 0;
@@ -4551,6 +5020,8 @@ public class ChatPage implements PhoneCameraHost {
         int maxScroll = Math.max(0, totalH - viewH);
         // 滚轮上滚（scrollDelta>0）→ 增加偏移看更早消息；下滚回到最新
         scrollOffset = Math.max(0, Math.min(scrollOffset + (int)(scrollDelta * SCROLL_SPEED), maxScroll));
+        if (scrollDelta > 0 && timelineOlder && scrollOffset == maxScroll) requestTimeline(Direction.OLDER);
+        if (scrollDelta < 0 && timelineNewer && scrollOffset == 0) requestTimeline(Direction.NEWER);
         return true;
     }
 

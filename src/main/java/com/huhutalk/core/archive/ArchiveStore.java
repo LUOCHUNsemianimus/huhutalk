@@ -31,6 +31,7 @@ import java.util.logging.Logger;
  * 这里静默淘汰旧消息。</p>
  */
 public final class ArchiveStore {
+    public static final String WORLD_DIRECTORY = "huhutalk_archive";
     private static final Logger LOG = Logger.getLogger("huhutalk.archive");
     private static final int MAX_PAGE_LIMIT = 1000;
 

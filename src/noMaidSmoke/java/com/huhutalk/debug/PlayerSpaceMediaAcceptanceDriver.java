@@ -4,7 +4,6 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.huhutalk.api.phone.ui.PhonePage;
 import com.huhutalk.api.phone.ui.PhoneTextArea;
-import com.huhutalk.client.PlayerStickerCatalog;
 import com.huhutalk.client.chat.PlayerTextMessageClient;
 import com.huhutalk.client.render.PhoneScreenTarget;
 import com.huhutalk.client.space.SpaceClient;
@@ -105,7 +104,9 @@ public final class PlayerSpaceMediaAcceptanceDriver {
 
     private enum Step {
         PHONE, TALK, FEED, OPEN_EDITOR, EDIT, FIRST_IMAGE, CANCEL_PICKER, REJECT_LARGE_IMAGE, REPLACE_IMAGE, VERIFY_IMAGE,
-        PICK_STICKER, VERIFY_STICKER, FOCUS, CANCEL_RECORDING, AFTER_CANCEL, RESTART_RECORDING, FINISH_RECORDING, ATTACHED,
+        PICK_STICKER, IMPORT_STICKER, REOPEN_STICKER, USE_STICKER,
+        OPEN_STICKER_TO_DELETE, DELETE_STICKER, REOPEN_DELETED_STICKERS, CANCEL_STICKER_DRAFT, STICKER_DRAFT_CANCELLED, DELETE_DRAFT, STICKER_OWNER_RETURN,
+        FOCUS, CANCEL_RECORDING, AFTER_CANCEL, RESTART_RECORDING, FINISH_RECORDING, ATTACHED,
         PREVIEW_PLAYING, PREVIEW_END, PUBLISH, PUBLISHED, OWNER_VOICE,
         WAIT_PUBLICATION, OPEN_DETAIL, DETAIL, DOWNLOAD_START, DOWNLOAD, PLAY, PLAYING, PAUSE, PAUSED, RESUMED, PLAY_ENDED,
         REPLAY, REPLAY_PLAYING, LEAVE_PLAYBACK, PLAYBACK_LEFT,
@@ -144,6 +145,8 @@ public final class PlayerSpaceMediaAcceptanceDriver {
     private Source firstImage;
     private Source secondImage;
     private Source oversizedImage;
+    private Path importedSticker;
+    private final List<String> stickerPathRequests = new ArrayList<>();
     private byte[] pcm;
     private byte[] selected;
     private Object firstPreview;
@@ -287,9 +290,7 @@ public final class PlayerSpaceMediaAcceptanceDriver {
             }
             case OPEN_EDITOR -> {
                 if (!feedReady()) break;
-                int half = number(page(), "headerButtonWidth");
-                contentClick(2 * pad() + 1.5 * half,
-                        number(page(), "composeTop") + number(page(), "controlHeight") / 2.0, "new draft");
+                openEditor();
                 advance(Step.EDIT);
             }
             case EDIT -> {
@@ -298,7 +299,7 @@ public final class PlayerSpaceMediaAcceptanceDriver {
                 require(field(page(), "visibility").get(page()) == PlayerVisibility.PUBLIC, "new draft is not public");
                 if (scene.kind != MediaKind.VOICE) editBody(mc, scene.body());
                 if (scene == Scene.PRIVATE) {
-                    contentClick(center(), number(page(), "visibilityTop") + number(page(), "controlHeight") / 2.0,
+                    editorClick("visibility",
                             "set private visibility");
                     require(field(page(), "visibility").get(page()) == PlayerVisibility.PRIVATE, "private toggle failed");
                 }
@@ -347,12 +348,8 @@ public final class PlayerSpaceMediaAcceptanceDriver {
                         "adding a local image did not preserve the earlier photo");
                 byte[] replacement = byte[].class.cast(call(photos.getLast(), "bytes"));
                 require(!Arrays.equals(replacement, selected), "second local photo is identical");
-                var grid = call(page(), "photoGrid");
-                Object first = List.class.cast(call(grid, "tiles")).getFirst();
-                int tileWidth = number(first, "width");
-                int removeWidth = Math.min(number(page(), "controlHeight"), tileWidth);
-                contentClick(pad() + tileWidth - removeWidth / 2.0,
-                        number(page(), "imageTop") + removeWidth / 2.0, "remove first local photo");
+                var removals = List.class.cast(call(call(page(), "editorLayout"), "removePhotos"));
+                boxClick(removals.getFirst(), "remove first local photo");
                 require(Arrays.equals(replacement, prepared(MediaKind.IMAGE)), "removing the first photo changed the second");
                 note("replacementEncoded", verifyImport(replacement, 320, 480, Color.BLUE));
                 selected = replacement;
@@ -362,11 +359,131 @@ public final class PlayerSpaceMediaAcceptanceDriver {
                 advance(Step.PUBLISH);
             }
             case PICK_STICKER -> {
-                row(1, center(), "open sticker selector");
+                Path game = mc.gameDirectory.toPath().toRealPath();
+                Path result = output.toRealPath();
+                require(game.getParent() != null && game.getParent().getParent() != null
+                                && game.equals(game.getParent().getParent().resolve("game/alice"))
+                                && result.equals(game.getParent().getParent().resolve("results/alice")),
+                        "sticker import requires the registered isolated Alice game and results directories");
+                Object editor = page();
+                Field selector = field(editor, "localImagePath");
+                Path source = output.resolve(firstImage.file());
+                require(selector.get(editor) == null && Files.isRegularFile(source), "fixture PNG unavailable");
+                Function<String, Path> choose = title -> {
+                    stickerPathRequests.add(title);
+                    return source;
+                };
+                selector.set(editor, choose);
+                try {
+                    editorClick("sticker", "open sticker selector");
+                } finally {
+                    selector.set(editor, null);
+                }
+                Object picker = stickerPicker();
+                require(stickerFiles(picker).isEmpty() && pickerStatus(picker).isEmpty(),
+                        "custom sticker picker must start empty and error-free");
+                note("stickerEmpty", Map.of("customEntries", 0, "resourceEntries", 0,
+                        "importLabel", stickerLabel("import"), "emptyLabel", stickerLabel("empty")));
                 capture("sticker-selector.png");
-                advance(Step.VERIFY_STICKER);
+                advance(Step.IMPORT_STICKER);
             }
-            case VERIFY_STICKER -> sticker(mc);
+            case IMPORT_STICKER -> {
+                Object picker = stickerPicker();
+                contentClick(center(), number(picker, "headerHeight") / 2.0, "import fixture PNG as sticker");
+                require(stickerPathRequests.equals(List.of(stickerLabel("import"))),
+                        "sticker import button did not request the fixture path exactly once: " + stickerPathRequests);
+                var entries = stickerFiles(picker);
+                require(entries.size() == 1 && pickerStatus(picker).equals(stickerLabel("imported")),
+                        "sticker import did not create one entry: " + pickerStatus(picker));
+                importedSticker = mc.gameDirectory.toPath().resolve("huhutalk/custom_stickers")
+                        .resolve(String.class.cast(entries.getFirst()));
+                byte[] png = Files.readAllBytes(importedSticker);
+                note("stickerImport", Map.of("file", importedSticker.getFileName().toString(),
+                        "normalized", verifyImport(png, 480, 270, Color.RED)));
+                capture("sticker-imported.png");
+                advance(Step.REOPEN_STICKER);
+            }
+            case REOPEN_STICKER -> {
+                Object previous = stickerPicker();
+                closeStickerPicker();
+                editorClick("sticker", "reopen sticker selector");
+                Object picker = stickerPicker();
+                require(previous != picker && pickerStatus(picker).isEmpty()
+                                && stickerFiles(picker).equals(List.of(importedSticker.getFileName().toString())),
+                        "reopened sticker selector did not reload the imported entry");
+                note("stickerReopened", importedSticker.getFileName().toString());
+                capture("sticker-reopened.png");
+                advance(Step.USE_STICKER);
+            }
+            case USE_STICKER -> {
+                Object picker = stickerPicker();
+                byte[] png = Files.readAllBytes(importedSticker);
+                contentClick(center() / 2, stickerRowCenter(picker), "use imported sticker");
+                require(field(page(), "stickers").get(page()) == null, "sticker selection did not close picker");
+                selected = prepared(MediaKind.STICKER);
+                require(Arrays.equals(png, selected), "draft sticker differs from the local copy");
+                note("stickerDraft", imageInfo(selected));
+                revealPreview();
+                capture("sticker-draft-preview.png");
+                advance(Step.PUBLISH);
+            }
+            case DELETE_DRAFT -> {
+                expectPage("ComposePostPage");
+                require(body().value().isEmpty() && attachment() == null, "expected a new empty deletion draft");
+                editorClick("sticker", "open library in the unpublished draft");
+                Object picker = stickerPicker();
+                require(stickerFiles(picker).equals(List.of(importedSticker.getFileName().toString())),
+                        "published sticker's local copy is missing");
+                contentClick(center() / 2, stickerRowCenter(picker), "select the same sticker in the unpublished draft");
+                require(Arrays.equals(selected, prepared(MediaKind.STICKER)), "second draft selected different bytes");
+                advance(Step.OPEN_STICKER_TO_DELETE);
+            }
+            case OPEN_STICKER_TO_DELETE -> {
+                editorClick("sticker", "reopen sticker selector to delete used entry");
+                advance(Step.DELETE_STICKER);
+            }
+            case DELETE_STICKER -> {
+                Object picker = stickerPicker();
+                require(stickerFiles(picker).equals(List.of(importedSticker.getFileName().toString())),
+                        "delete target differs from the selected entry");
+                contentClick(center() * 1.5, stickerRowCenter(picker), "delete selected sticker from library");
+                require(stickerFiles(picker).isEmpty() && pickerStatus(picker).equals(stickerLabel("deleted"))
+                                && Files.notExists(importedSticker), "sticker deletion failed: " + pickerStatus(picker));
+                Path original = output.resolve(firstImage.file());
+                require(Files.isRegularFile(original) && firstImage.sha256().equals(hash(Files.readAllBytes(original))),
+                        "sticker deletion affected the source PNG");
+                require(Arrays.equals(selected, prepared(MediaKind.STICKER)), "sticker deletion changed draft bytes");
+                note("stickerDeleted", Map.of("localCopyRemoved", true, "sourceSha256", firstImage.sha256(),
+                        "retainedDraftSha256", hash(selected)));
+                capture("sticker-deleted.png");
+                note("stickerDeletionPhase", Map.of("postId", expected.get(scene).id(),
+                        "atMillis", System.currentTimeMillis()));
+                advance(Step.REOPEN_DELETED_STICKERS);
+            }
+            case REOPEN_DELETED_STICKERS -> {
+                Object previous = stickerPicker();
+                closeStickerPicker();
+                editorClick("sticker", "reopen library after deletion");
+                Object picker = stickerPicker();
+                require(picker != previous && stickerFiles(picker).isEmpty() && pickerStatus(picker).isEmpty()
+                                && Files.notExists(importedSticker), "reopened sticker library retained deleted entry");
+                note("stickerLibraryEmptyAfterReopen", Map.of("postId", expected.get(scene).id(),
+                        "customEntries", 0, "resourceEntries", 0, "atMillis", System.currentTimeMillis()));
+                capture("sticker-reopened-empty.png");
+                advance(Step.CANCEL_STICKER_DRAFT);
+            }
+            case CANCEL_STICKER_DRAFT -> {
+                closeStickerPicker();
+                top(false, "cancel the unpublished deletion draft");
+                advance(Step.STICKER_DRAFT_CANCELLED);
+            }
+            case STICKER_DRAFT_CANCELLED -> {
+                if (!feedReady()) break;
+                verifyTimeline();
+                handoff = new Handoff(scene, self, peer, expected.get(scene), "");
+                publishHandoff("");
+                advance(Step.LEAVE_FEED);
+            }
             case FOCUS -> {
                 if (GLFW.glfwGetWindowAttrib(mc.getWindow().getWindow(), GLFW.GLFW_FOCUSED) == 0) {
                     GLFW.glfwFocusWindow(mc.getWindow().getWindow());
@@ -377,7 +494,7 @@ public final class PlayerSpaceMediaAcceptanceDriver {
             }
             case CANCEL_RECORDING -> {
                 if (!recordingReady()) break;
-                row(2, right(), "cancel first recording");
+                editorClick("cancelRecording", "cancel first recording");
                 advance(Step.AFTER_CANCEL);
             }
             case AFTER_CANCEL -> {
@@ -394,7 +511,7 @@ public final class PlayerSpaceMediaAcceptanceDriver {
             }
             case FINISH_RECORDING -> {
                 if (!recordingReady()) break;
-                row(2, left(), "finish recording");
+                editorClick("record", "finish recording");
                 advance(Step.ATTACHED);
             }
             case ATTACHED -> {
@@ -406,7 +523,7 @@ public final class PlayerSpaceMediaAcceptanceDriver {
                 save(scene.key() + "-recorded.wav", selected);
                 if (scene == Scene.VOICE) {
                     player = PhoneVoicePlayer.class.cast(field(page(), "player").get(page()));
-                    row(3, left(), "preview recorded voice");
+                    editorClick("play", "preview recorded voice");
                     advance(Step.PREVIEW_PLAYING);
                 } else {
                     advance(Step.PUBLISH);
@@ -470,6 +587,13 @@ public final class PlayerSpaceMediaAcceptanceDriver {
                 advance(Step.DOWNLOAD);
             }
             case DOWNLOAD -> readDownload();
+            case STICKER_OWNER_RETURN -> {
+                if (pageName().equals("SpacePostPage")) {
+                    back();
+                    break;
+                }
+                if (feedReady()) advance(Step.WAIT_PEER);
+            }
             case PLAY -> {
                 VoiceMessageRef cardRef = VoiceMessageRef.class.cast(call(field(page(), "card").get(page()), "voice"));
                 require(voiceRef.equals(cardRef), "voice control refers to a different attachment");
@@ -550,7 +674,7 @@ public final class PlayerSpaceMediaAcceptanceDriver {
                     advance(Step.PRIVATE_DETAIL);
                 } else {
                     capture(scene.key() + "-feed-readback.png");
-                    advance(Step.WAIT_PEER);
+                    advance(alice && scene == Scene.STICKER ? Step.OPEN_DETAIL : Step.WAIT_PEER);
                 }
             }
             case PRIVATE_DETAIL -> {
@@ -584,29 +708,41 @@ public final class PlayerSpaceMediaAcceptanceDriver {
         }
     }
 
-    private void sticker(Minecraft mc) throws Exception {
-        var value = field(page(), "stickers").get(page());
-        require(value instanceof List<?>, "sticker selector did not open");
-        var entries = List.class.cast(value);
-        if (entries.isEmpty()) {
-            List<PlayerStickerCatalog.Entry> builtIns = PlayerStickerCatalog.list(true);
-            List<PlayerStickerCatalog.Entry> maidResources = PlayerStickerCatalog.list(false);
-            note("stickerSources", Map.of("withPlayerFallback", builtIns, "maidResources", maidResources));
-            throw new IllegalStateException("Sticker selector is empty in the no-maid client");
-        }
-        var entry = PlayerStickerCatalog.Entry.class.cast(entries.getFirst());
-        byte[] source;
-        try (var stream = mc.getResourceManager().open(entry.loc())) {
-            source = stream.readAllBytes();
-        }
-        note("stickerResource", Map.of("location", entry.loc().toString(), "source", imageInfo(source)));
-        double tileCenter = pad() + number(page(), "tile") / 2.0;
-        contentClick(tileCenter, tileCenter, "choose first sticker");
-        selected = prepared(MediaKind.STICKER);
-        require(Arrays.equals(source, selected), "prepared sticker differs from the selected resource");
-        revealPreview();
-        capture("sticker-draft-preview.png");
-        advance(Step.PUBLISH);
+    private static Object stickerPicker() throws Exception {
+        Object picker = field(page(), "stickers").get(page());
+        require(picker != null && picker.getClass().getSimpleName().equals("CustomStickerPage"),
+                "custom sticker selector did not open");
+        require(List.of().equals(field(picker, "resources").get(picker)),
+                "no-maid sticker selector exposed resource entries");
+        return picker;
+    }
+
+    private static List<?> stickerFiles(Object picker) throws Exception {
+        return List.class.cast(field(picker, "files").get(picker));
+    }
+
+    private static String pickerStatus(Object picker) throws Exception {
+        return String.class.cast(field(picker, "status").get(picker));
+    }
+
+    private static String stickerLabel(String key) {
+        return I18n.get("gui.huhutalk.custom_sticker." + key);
+    }
+
+    private static double stickerRowCenter(Object picker) throws Exception {
+        return 2 * number(picker, "headerHeight") + number(picker, "rowHeight") / 2.0;
+    }
+
+    private void closeStickerPicker() throws Exception {
+        back();
+        expectPage("ComposePostPage");
+        require(field(page(), "stickers").get(page()) == null, "sticker selector did not close");
+    }
+
+    private void openEditor() throws Exception {
+        int half = number(page(), "headerButtonWidth");
+        contentClick(2 * pad() + 1.5 * half,
+                number(page(), "composeTop") + number(page(), "controlHeight") / 2.0, "new draft");
     }
 
     private void published() throws Exception {
@@ -628,6 +764,13 @@ public final class PlayerSpaceMediaAcceptanceDriver {
         require(hash.equals(hash(selected)) && size == selected.length, "server attachment differs from editor bytes");
         verifyTimeline();
         note("publishedPost", post);
+        if (scene == Scene.STICKER) {
+            note("stickerPublicationVerified", Map.of("postId", post.id(),
+                    "sha256", hash, "atMillis", System.currentTimeMillis()));
+            openEditor();
+            advance(Step.DELETE_DRAFT);
+            return;
+        }
         publishHandoff("");
         if (scene == Scene.PRIVATE) {
             voiceRef = SpaceClient.voiceRef(post.id(), post.voice());
@@ -697,8 +840,30 @@ public final class PlayerSpaceMediaAcceptanceDriver {
             if (scene == Scene.IMPORT) verifyImport(remote, 320, 480, Color.BLUE);
             note("downloadedImage", imageInfo(remote));
             save(scene.key() + "-received.png", remote);
-            advance(Step.LEAVE_FEED);
+            if (scene == Scene.STICKER) {
+                note("stickerHistoryRead", Map.of("postId", post.id(), "sha256", hash(remote),
+                        "atMillis", System.currentTimeMillis()));
+                if (!alice) verifyStickerArchive(post, remote);
+            }
+            advance(scene == Scene.STICKER && alice ? Step.STICKER_OWNER_RETURN : Step.LEAVE_FEED);
         }
+    }
+
+    private void verifyStickerArchive(Post post, byte[] remote) throws IOException {
+        Path archive = output.getParent().getParent().resolve("game/pro-smoke/world/huhutalk_space");
+        byte[] png = new ArchiveAssetStore(archive).read(post.image().sha256());
+        require(Arrays.equals(remote, png), "server archive PNG differs from Bob's downloaded sticker");
+        var snapshot = com.google.gson.JsonParser.parseString(Files.readString(archive.resolve("space.json")))
+                .getAsJsonObject();
+        int matches = 0;
+        for (var entry : snapshot.getAsJsonArray("posts")) {
+            Post stored = JSON.fromJson(entry.getAsJsonObject().get("post"), Post.class);
+            if (!post.id().equals(stored.id())) continue;
+            require(post.equals(stored), "archived sticker metadata differs from the publication");
+            matches++;
+        }
+        require(matches == 1, "server archive must contain exactly one record for the sticker post");
+        note("stickerArchive", Map.of("postId", post.id(), "sha256", hash(png), "bytes", png.length));
     }
 
     private void completeScene() throws Exception {
@@ -1072,7 +1237,7 @@ public final class PlayerSpaceMediaAcceptanceDriver {
         constructor.setAccessible(true);
         Consumer<Runnable> dispatch = mc::execute;
         field(page(), "recorder").set(page(), constructor.newInstance(provider, dispatch));
-        row(2, center(), "start recording");
+        editorClick("record", "start recording");
         require(captureState().equals("RECORDING"), "record button did not start capture: " + status());
     }
 
@@ -1151,9 +1316,7 @@ public final class PlayerSpaceMediaAcceptanceDriver {
         };
         pathSelector.set(editor, choose);
         try {
-            int pad = pad();
-            int half = (PhoneOverlay.getPhoneWidth() - 3 * pad) / 2;
-            row(0, 2 * pad + 1.5 * half,
+            editorClick("local",
                     file == null ? "choose local file and cancel" : "choose local " + file.getFileName());
         } finally {
             pathSelector.set(editor, null);
@@ -1230,7 +1393,7 @@ public final class PlayerSpaceMediaAcceptanceDriver {
     private static String hash(byte[] bytes) { return VoiceUploadProtocol.sha256Hex(bytes); }
 
     private void editBody(Minecraft mc, String text) throws Exception {
-        contentClick(2 * pad(), pad() + 2, "edit draft body");
+        editorClick("body", "edit draft body");
         require(mc.screen instanceof PhoneTextCaptureScreen, "draft text capture did not open");
         var editor = mc.screen;
         for (char ch : text.toCharArray()) require(editor.charTyped(ch, 0), "draft text rejected " + ch);
@@ -1272,13 +1435,24 @@ public final class PlayerSpaceMediaAcceptanceDriver {
         require(PhoneOverlay.getActiveTab() == tab, "tab touch did not select " + tab);
     }
 
-    private void row(int index, double x, String action) throws Exception {
-        int top = Integer.class.cast(call(page().getClass(), page(), "row", int.class, index));
-        contentClick(x, top + number(page(), "controlHeight") / 2.0, action);
+    private void editorClick(String part, String action) throws Exception {
+        boxClick(call(call(page(), "editorLayout"), part), action);
+    }
+
+    private void boxClick(Object box, String action) throws Exception {
+        contentClick(number(box, "x") + number(box, "width") / 2.0,
+                middleY(box), action);
+    }
+
+    private static double middleY(Object box) throws Exception {
+        return number(box, "y") + number(box, "height") / 2.0;
     }
 
     private void revealPreview() throws Exception {
-        reveal(number(page(), "imageTop") + number(page(), "previewHeight") / 2.0, "show draft preview");
+        var layout = call(page(), "editorLayout");
+        Object preview = call(layout, "preview");
+        if (preview == null) preview = List.class.cast(call(layout, "photos")).getFirst();
+        reveal(middleY(preview), "show draft preview");
     }
 
     private void top(boolean right, String action) throws Exception {
@@ -1317,8 +1491,6 @@ public final class PlayerSpaceMediaAcceptanceDriver {
     }
 
     private double center() { return PhoneOverlay.getPhoneWidth() / 2.0; }
-    private double left() { return PhoneOverlay.getPhoneWidth() / 4.0; }
-    private double right() { return PhoneOverlay.getPhoneWidth() * .75; }
     private static int pad() throws Exception { return number(page(), "pad"); }
     private static int contentTop() throws Exception { return PhoneOverlay.getStatusBarHeight() + number(page(), "contentTop"); }
 
@@ -1439,6 +1611,7 @@ public final class PlayerSpaceMediaAcceptanceDriver {
             report.put("step", step);
             report.put("page", pageName());
             report.put("inputs", List.of("Alice: isolated file path or cancellation supplied at the draft's path selector",
+                    "Alice: sticker import supplies the path selection result without automating the OS file dialog",
                     "Alice: isolated PCM file supplied at PlayerVoiceRecorder.LineProvider/TargetDataLine"));
             report.put("checks", observations);
             report.put("sceneOutcomes", outcomes);

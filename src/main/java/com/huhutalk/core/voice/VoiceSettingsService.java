@@ -45,6 +45,12 @@ public final class VoiceSettingsService {
         return stateFor(server).credentials();
     }
 
+    /** Reads the current world's selection for use by independently authorized synthesis. */
+    public static String worldVoiceSelection(MinecraftServer server, UUID ownerUuid, String maidStableId) {
+        Path path = server.getWorldPath(LevelResource.ROOT).resolve("data").resolve(SELECTIONS_FILE_NAME);
+        return VoiceSettingsStore.selectionOnly(path, ownerUuid.toString(), maidStableId);
+    }
+
     /** 本次合成采用的音色：个人覆盖 &gt; 全局默认 &gt; 平台出厂默认。 */
     public static String resolveVoiceId(MinecraftServer server, UUID ownerUuid, String maidStableId) {
         if (ownerUuid == null) {

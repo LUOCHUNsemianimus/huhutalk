@@ -88,15 +88,23 @@ public final class GroupChat {
     }
 
     public enum MessageType {
-        TEXT, ITEM, STICKER, IMAGE, VOICE;
+        TEXT, ITEM, STICKER, IMAGE, VOICE, SPACE_POST;
 
         public boolean media() {
             return this == STICKER || this == IMAGE || this == VOICE;
         }
     }
 
+    public static final UUID UNAVAILABLE_SPACE_POST_ID = new UUID(0L, 0L);
+    public static final String SPACE_POST_PLACEHOLDER = "[动态引用]";
+    public static final String SPACE_POST_UNAVAILABLE = "动态已删除或不可见";
+
     public record Message(long sequence, Actor sender, String text, long timestampMillis,
-                          MessageType type, UUID attachment) {
+                          MessageType type, UUID attachment, ConversationArchive.Quote quote) {
+        public Message(long sequence, Actor sender, String text, long timestampMillis, MessageType type, UUID attachment) {
+            this(sequence, sender, text, timestampMillis, type, attachment, null);
+        }
+
         public Message(long sequence, Actor sender, String text, long timestampMillis) {
             this(sequence, sender, text, timestampMillis, MessageType.TEXT, null);
         }
@@ -111,8 +119,34 @@ public final class GroupChat {
             } else if (attachment == null || text == null || text.length() > MAX_TEXT) {
                 throw new IllegalArgumentException("Invalid group attachment");
             }
+            if (quote != null && (type == MessageType.ITEM || quote.sequence() >= sequence)) {
+                throw new IllegalArgumentException("Invalid group quote position");
+            }
+        }
+
+        public Message visibleAfter(long cleared) {
+            return quote != null && quote.sequence() <= cleared
+                    ? new Message(sequence, sender, text, timestampMillis, type, attachment) : this;
         }
     }
+
+    public enum AutonomySource { LEGACY_WORLD, LEGACY_GROUP, GROUP_OVERRIDE }
+
+    public record AutonomyProfile(int openingIdleSeconds, boolean greeting, int existingMembers) {}
+
+    public record AutonomySnapshot(AutonomyProfile profile, AutonomySource source, boolean disabled) {}
+
+    public record TextProfile(int participants, int repliesPerParticipant) {
+        public TextProfile {
+            if (participants < 0 || participants > MAX_MEMBERS || repliesPerParticipant < 1) {
+                throw new IllegalArgumentException("Invalid group text profile");
+            }
+        }
+    }
+
+    public enum TextProfileSource { GROUP_OVERRIDE, WORLD_DEFAULT, LEGACY_GROUP, LEGACY_WORLD }
+
+    public record TextProfileSnapshot(TextProfile profile, TextProfileSource source, boolean disabled) {}
 
     public record Scheduling(boolean opening, int playerRounds, int autonomousRounds) {
         public Scheduling {
@@ -124,6 +158,17 @@ public final class GroupChat {
         public int rounds(boolean autonomous) {
             return autonomous ? autonomousRounds : playerRounds;
         }
+    }
+
+    public static String archiveText(Message message) {
+        return switch (message.type()) {
+            case SPACE_POST -> SPACE_POST_PLACEHOLDER;
+            case TEXT -> message.text();
+            case ITEM -> ConversationArchive.Media.ITEMS.summary(message.text());
+            case IMAGE -> ConversationArchive.Media.IMAGE.summary(message.text());
+            case STICKER -> ConversationArchive.Media.STICKER.summary(message.text());
+            case VOICE -> ConversationArchive.Media.VOICE.summary(message.text());
+        };
     }
 
     public static void requireText(String text, int limit) {

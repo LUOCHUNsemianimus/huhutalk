@@ -114,6 +114,73 @@ final class AgentScoutRoutes {
         return true;
     }
 
+    /** First unsafe node of a dry return route near camp. Native paths supply the walkable edges. */
+    static int villageReturnLimit(ServerLevel level, EntityMaid maid, Path path) {
+        int start = path.getNextNodeIndex();
+        BlockPos previous = start == 0 ? maid.blockPosition() : path.getNodePos(start - 1);
+        double previousHeight = start == 0 ? maid.getY() : villageFloor(level, maid, previous);
+        for (int i = start; i < path.getNodeCount(); i++) {
+            var node = path.getNodePos(i);
+            double height = villageFloor(level, maid, node);
+            int dx = node.getX() - previous.getX();
+            int dz = node.getZ() - previous.getZ();
+            if (!Double.isFinite(height) || !Double.isFinite(previousHeight)
+                    || Math.abs(height - previousHeight) > 1.0001
+                    || Math.abs(dx) > 1 || Math.abs(dz) > 1
+                    || height != previousHeight && (dx == 0 && dz == 0
+                            || !villageBodyClear(level, maid, height > previousHeight ? previous : node,
+                                    Math.max(height, previousHeight)))
+                    || dx != 0 && dz != 0 && (!safeCavePathSide(level, previous.offset(dx, 0, 0))
+                            || !safeCavePathSide(level, previous.offset(0, 0, dz)))) return i;
+            previous = node;
+            previousHeight = height;
+        }
+        return path.getNodeCount();
+    }
+
+    static double villageFloor(ServerLevel level, EntityMaid maid, BlockPos node) {
+        double height = AgentScoutObservation.standHeight(level, node);
+        if (!Double.isFinite(height)) {
+            // A native node can sit above partial support, or inside a stair's lower cell.
+            for (var pos : java.util.List.of(node, node.below())) {
+                var state = AgentProductionRoute.loaded(level, pos);
+                if (state == null || !state.getFluidState().isEmpty() || AgentScoutObservation.isDangerous(state)
+                        || state.getBlock() instanceof net.minecraft.world.level.block.FallingBlock) return Double.NaN;
+                var shape = state.getCollisionShape(level, pos);
+                for (var box : shape.toAabbs()) {
+                    if (box.minX <= .5 && box.maxX >= .5 && box.minZ <= .5 && box.maxZ >= .5) {
+                        double top = pos.getY() + box.maxY;
+                        if (Math.abs(top - node.getY()) < 1) height = Math.max(
+                                Double.isFinite(height) ? height : Double.NEGATIVE_INFINITY, top);
+                    }
+                }
+                if (Double.isFinite(height)) break;
+                if (!shape.isEmpty()) return Double.NaN;
+            }
+        }
+        if (!Double.isFinite(height)) return Double.NaN;
+        var support = AgentProductionRoute.loaded(level, BlockPos.containing(
+                node.getX() + .5, height - 1.0E-5, node.getZ() + .5));
+        if (support == null || support.getBlock() instanceof net.minecraft.world.level.block.FallingBlock) return Double.NaN;
+        return villageBodyClear(level, maid, node, height) ? height : Double.NaN;
+    }
+
+    private static boolean villageBodyClear(ServerLevel level, EntityMaid maid, BlockPos node, double height) {
+        double halfWidth = maid.getBbWidth() / 2.0;
+        double x = node.getX() + .5;
+        double z = node.getZ() + .5;
+        var body = new net.minecraft.world.phys.AABB(x - halfWidth, height + 1.0E-5, z - halfWidth,
+                x + halfWidth, height + maid.getBbHeight(), z + halfWidth);
+        for (var pos : BlockPos.betweenClosed(BlockPos.containing(body.minX, body.minY, body.minZ),
+                BlockPos.containing(body.maxX, body.maxY, body.maxZ))) {
+            var state = AgentProductionRoute.loaded(level, pos);
+            if (state == null || !state.getFluidState().isEmpty() || AgentScoutObservation.isDangerous(state)) {
+                return false;
+            }
+        }
+        return !level.getBlockCollisions(maid, body).iterator().hasNext();
+    }
+
     private static boolean safeCavePathSide(ServerLevel level, BlockPos side) {
         if (!level.isInWorldBounds(side) || !AgentNavigation.isChunkLoaded(level, side)) return false;
         return level.getBlockState(side).isCollisionShapeFullBlock(level, side)

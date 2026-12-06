@@ -1,12 +1,25 @@
 package com.huhutalk.core.space;
 
 import com.google.gson.Gson;
+import com.huhutalk.HuhuTalk;
 import com.huhutalk.common.space.SpaceSubject;
+import com.huhutalk.common.space.ProfileAlbum;
+import com.huhutalk.common.space.ProfileAlbum.Details;
+import com.huhutalk.common.space.ProfileAlbum.Photo;
+import com.huhutalk.common.space.ProfileAlbum.PostPhoto;
+import com.huhutalk.core.space.StoredProfile.Entry;
 import com.huhutalk.core.archive.ArchiveException;
+import com.huhutalk.core.archive.ArchiveEventKind;
+import com.huhutalk.core.archive.ArchiveRecord;
+import com.huhutalk.core.archive.ArchiveRole;
+import com.huhutalk.core.archive.ArchiveSource;
+import com.huhutalk.core.archive.ArchiveStore;
+import com.huhutalk.core.archive.ArchiveTurnContext;
 import com.huhutalk.core.archive.ArchiveAssetStore;
 import com.huhutalk.core.chat.PlayerTextMessageStore;
 import com.huhutalk.core.voice.VoiceAssetStore;
 import com.huhutalk.core.voice.VoiceAudioInfo;
+import com.huhutalk.network.S2CSpacePacket.ReminderOutcome;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -19,13 +32,17 @@ import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Function;
+import java.util.function.LongSupplier;
 import java.util.function.Consumer;
 import java.util.function.UnaryOperator;
 
@@ -51,6 +68,7 @@ public final class SpaceStore {
     private final Path metadata;
     private final ArchiveAssetStore assets;
     private final VoiceAssetStore voiceAssets;
+    private final Path chatArchive;
     private final Function<String, UUID> currentMaidOwner;
     private final PlayerInteraction interactions;
 
@@ -65,6 +83,7 @@ public final class SpaceStore {
         metadata = directory.resolve("space.json");
         assets = new ArchiveAssetStore(directory);
         voiceAssets = new VoiceAssetStore(directory.resolve("voice"));
+        chatArchive = worldRoot.resolve(ArchiveStore.WORLD_DIRECTORY);
         this.currentMaidOwner = Objects.requireNonNull(currentMaidOwner, "currentMaidOwner");
         this.interactions = Objects.requireNonNull(interactions, "interactions");
     }
@@ -96,6 +115,228 @@ public final class SpaceStore {
                 text, MediaKind.IMAGE, images, fromPhone, null);
     }
 
+    Post publishRemindedPost(UUID owner, UUID draft, PlayerVisibility visibility, String text,
+                             MediaKind kind, List<byte[]> media, List<String> reminders) throws IOException {
+        return publishRemindedPost(owner, draft, visibility, text, kind, media, reminders, System::currentTimeMillis);
+    }
+
+    Post publishRemindedPost(UUID owner, UUID draft, PlayerVisibility visibility, String text,
+                             MediaKind kind, List<byte[]> media, List<String> reminders, LongSupplier clock)
+            throws IOException {
+        return publishRemindedPost(owner, draft, visibility, text, kind, media, reminders, clock, SpaceParticipationSettings.DEFAULT_TIMING);
+    }
+
+    Post publishRemindedPost(UUID owner, UUID draft, PlayerVisibility visibility, String text,
+                             MediaKind kind, List<byte[]> media, List<String> reminders, LongSupplier clock,
+                             SpaceParticipationSettings.Timing timing) throws IOException {
+        return publish(SpaceSubject.player(owner), draft, visibility, text, kind, media, true, null,
+                ignored -> {}, null, null, false, reminders, clock, List::of, timing);
+    }
+
+    @FunctionalInterface
+    interface AutomaticTargets {
+        List<String> select() throws IOException;
+    }
+
+    Post publishParticipatingPost(UUID owner, UUID draft, PlayerVisibility visibility, String text,
+                                  MediaKind kind, List<byte[]> media, List<String> reminders, LongSupplier clock,
+                                  AutomaticTargets targets) throws IOException {
+        return publishParticipatingPost(owner, draft, visibility, text, kind, media, reminders, clock, targets,
+                SpaceParticipationSettings.DEFAULT_TIMING);
+    }
+
+    Post publishParticipatingPost(UUID owner, UUID draft, PlayerVisibility visibility, String text,
+                                  MediaKind kind, List<byte[]> media, List<String> reminders, LongSupplier clock,
+                                  AutomaticTargets targets, SpaceParticipationSettings.Timing timing) throws IOException {
+        return publish(SpaceSubject.player(owner), draft, visibility, text, kind, media, false, null,
+                ignored -> {}, null, null, false, reminders, clock, targets, timing);
+    }
+
+    Post publishParticipatingPost(UUID owner, UUID draft, PlayerVisibility visibility, String text,
+                                  MediaKind kind, List<byte[]> media, List<String> reminders, LongSupplier clock,
+                                  AutomaticTargets targets, SpaceParticipationSettings.Timing timing,
+                                  AutomaticTargets likeTargets, SpaceParticipationSettings.RandomLike randomLike)
+            throws IOException {
+        return publishParticipatingPost(owner, draft, visibility, text, kind, media, reminders, clock,
+                targets, timing, likeTargets, randomLike, false, () -> {});
+    }
+
+    Post publishParticipatingPost(UUID owner, UUID draft, PlayerVisibility visibility, String text,
+                                  MediaKind kind, List<byte[]> media, List<String> reminders, LongSupplier clock,
+                                  AutomaticTargets targets, SpaceParticipationSettings.Timing timing,
+                                  AutomaticTargets likeTargets, SpaceParticipationSettings.RandomLike randomLike,
+                                  boolean fromPhone, Runnable likesScheduled) throws IOException {
+        return publish(SpaceSubject.player(owner), draft, visibility, text, kind, media, fromPhone, null,
+                ignored -> {}, null, null, false, reminders, clock, targets, timing, likeTargets, randomLike, likesScheduled);
+    }
+
+    record ScheduledLike(UUID owner, UUID postId, String maidId, long dueAtMillis) {}
+
+    List<ScheduledLike> dueRandomLikes(long now) throws IOException {
+        var due = new ArrayList<ScheduledLike>();
+        for (var stored : load().posts()) {
+            if (stored.randomLikeDueTimes().isEmpty()) continue;
+            var post = stored.post();
+            UUID owner = UUID.fromString(post.author().id());
+            stored.randomLikeDueTimes().forEach((maid, time) -> {
+                if (now >= time) due.add(new ScheduledLike(owner, post.id(), maid, time));
+            });
+        }
+        return due;
+    }
+
+    /** The caller supplies current authorization, including the current random-like switch. */
+    boolean completeRandomLike(ScheduledLike plan, long now, boolean authorized) throws IOException {
+        return completeRandomLikes(List.of(new LikeSettlement(plan, authorized)), now);
+    }
+
+    record LikeSettlement(ScheduledLike plan, boolean authorized) {}
+
+    boolean completeRandomLikes(List<LikeSettlement> settlements, long now) throws IOException {
+        if (settlements.isEmpty()) return false;
+        var snapshot = load();
+        boolean liked = false;
+        boolean changed = false;
+        for (var settlement : settlements) {
+            var plan = settlement.plan();
+            var owner = SpaceSubject.player(plan.owner());
+            var maid = SpaceSubject.maid(plan.maidId());
+            var target = visiblePost(snapshot, owner, plan.postId());
+            if (target.isEmpty()) continue;
+            var stored = target.get();
+            Long due = stored.randomLikeDueTimes().get(maid.id());
+            if (!owner.equals(stored.post().author()) || due == null || due != plan.dueAtMillis() || now < due) {
+                continue;
+            }
+            liked |= settlement.authorized() && plan.owner().equals(currentMaidOwner.apply(maid.id()))
+                    && new Access(snapshot, maid).canRead(stored) && stored.likes().add(maid);
+            stored.randomLikeDueTimes().remove(maid.id());
+            changed = true;
+        }
+        if (changed) save(snapshot);
+        return liked;
+    }
+
+    private static boolean hasReminderPlan(StoredPost post, String maid) {
+        return post.reminders().contains(maid) || post.reminderDueTimes().containsKey(maid);
+    }
+
+    boolean hasSmartCommentPlan(UUID owner, UUID postId) throws IOException {
+        var author = SpaceSubject.player(owner);
+        return visiblePost(load(author), author, postId).filter(post -> author.equals(post.post().author()))
+                .map(post -> post.automaticComment() != null && !post.automaticComment().finished())
+                .orElse(false);
+    }
+
+    boolean isAutomaticReminder(UUID owner, UUID postId, String maid) throws IOException {
+        var author = SpaceSubject.player(owner);
+        return visiblePost(load(author), author, postId).filter(post -> author.equals(post.post().author()))
+                .map(post -> post.reminderDueTimes().containsKey(maid) && !post.reminders().contains(maid))
+                .orElse(false);
+    }
+
+    record ScheduledReminder(UUID owner, UUID postId, String maidId, long dueAtMillis) {
+        boolean isDue(long now) {
+            return now >= dueAtMillis;
+        }
+    }
+
+    List<ScheduledReminder> scheduledReminders() throws IOException {
+        var pending = new ArrayList<ScheduledReminder>();
+        for (var stored : load().posts()) {
+            var post = stored.post();
+            if (stored.reminderDueTimes().isEmpty()) continue;
+            UUID owner = UUID.fromString(post.author().id());
+            stored.reminderDueTimes().forEach((maid, due) -> {
+                if (reminderOutcome(stored, maid) == ReminderOutcome.PENDING) {
+                    pending.add(new ScheduledReminder(owner, post.id(), maid, due));
+                }
+            });
+        }
+        return pending;
+    }
+
+    private static ReminderOutcome reminderOutcome(StoredPost post, String maid) {
+        var key = new RequestKey(SpaceSubject.maid(maid), maidCommentRequestId(post.post().id()));
+        if (hasComment(post, key)) return ReminderOutcome.REPLIED;
+        var pending = post.reminderDueTimes().containsKey(maid) ? ReminderOutcome.PENDING : ReminderOutcome.FAILED;
+        return post.reminderOutcomes().getOrDefault(maid, pending);
+    }
+
+    private static long reminderDelayMillis(int index, SpaceParticipationSettings.Timing timing) {
+        return 1_000L * (timing.firstSeconds() + (long) timing.intervalSeconds() * index);
+    }
+
+    Map<String, ReminderOutcome> reminderOutcomes(UUID owner, UUID postId) throws IOException {
+        var author = SpaceSubject.player(owner);
+        var stored = visiblePost(load(author), author, postId).filter(post -> author.equals(post.post().author()));
+        if (stored.isEmpty()) return Map.of();
+        var post = stored.get();
+        var outcomes = new LinkedHashMap<String, ReminderOutcome>();
+        for (String id : post.reminders()) {
+            outcomes.put(id, reminderOutcome(post, id));
+        }
+        return outcomes;
+    }
+
+    record ParticipationOutcomePage(Map<String, ReminderOutcome> outcomes, int nextCursor) {}
+
+    Optional<ParticipationOutcomePage> participationOutcomes(UUID owner, UUID postId, int cursor, int limit)
+            throws IOException {
+        if (cursor < 0 || limit <= 0) return Optional.empty();
+        var author = SpaceSubject.player(owner);
+        var stored = visiblePost(load(author), author, postId).filter(post -> author.equals(post.post().author()));
+        if (stored.isEmpty()) return Optional.empty();
+        var post = stored.get();
+        var unique = new java.util.TreeSet<>(post.reminders());
+        unique.addAll(post.reminderDueTimes().keySet());
+        var ids = new ArrayList<>(unique);
+        if (cursor > ids.size() || (cursor != 0 && cursor == ids.size())) return Optional.empty();
+        int end = cursor + Math.min(limit, ids.size() - cursor);
+        var outcomes = new LinkedHashMap<String, ReminderOutcome>();
+        for (String maid : ids.subList(cursor, end)) outcomes.put(maid, reminderOutcome(post, maid));
+        return Optional.of(new ParticipationOutcomePage(outcomes, end < ids.size() ? end : 0));
+    }
+
+    void recordReminderOutcome(UUID owner, UUID postId, String maidId, ReminderOutcome outcome) throws IOException {
+        if (outcome == ReminderOutcome.SELECTABLE || outcome == ReminderOutcome.PENDING
+                || outcome == ReminderOutcome.REPLIED) throw new IllegalArgumentException("Expected a terminal receipt");
+        var author = SpaceSubject.player(owner);
+        var snapshot = load(author);
+        var target = visiblePost(snapshot, author, postId).filter(stored -> author.equals(stored.post().author())
+                && hasReminderPlan(stored, maidId));
+        if (target.isPresent() && target.get().reminderOutcomes().putIfAbsent(maidId, outcome) == null) save(snapshot);
+    }
+
+    private Optional<StoredPost> reminderPost(Snapshot snapshot, UUID owner, UUID postId, SpaceSubject maid)
+            throws IOException {
+        requireMaid(maid);
+        if (!owner.equals(currentMaidOwner.apply(maid.id()))) return Optional.empty();
+        var author = SpaceSubject.player(owner);
+        return visiblePost(snapshot, maid, postId).filter(post -> author.equals(post.post().author())
+                && hasReminderPlan(post, maid.id())
+                && !post.reminderOutcomes().containsKey(maid.id()));
+    }
+
+    Optional<MaidCommentTarget> reminderTarget(UUID owner, UUID postId, SpaceSubject maid) throws IOException {
+        return reminderPost(load(maid), owner, postId, maid).map(stored -> {
+            Post post = stored.post();
+            String input = post.text();
+            if (input.isBlank() && stored.reminders().contains(maid.id()) && !post.images().isEmpty()) {
+                input = "The owner shared " + post.images().size()
+                        + " image(s) without a caption. Only the image count is known. Do not describe the images.";
+            }
+            return new MaidCommentTarget(input, hasComment(stored, new RequestKey(maid, maidCommentRequestId(postId))));
+        });
+    }
+
+    MaidCommentResult finishReminder(UUID owner, UUID postId, SpaceSubject maid, String text) throws IOException {
+        var snapshot = load(maid);
+        var target = reminderPost(snapshot, owner, postId, maid);
+        if (target.isEmpty()) return MaidCommentResult.UNAVAILABLE;
+        return addMaidComment(snapshot, target.get(), maid, text, ignored -> {});
+    }
+
     private static List<byte[]> singleMedia(byte[] media) {
         return media == null ? List.of() : List.of(media);
     }
@@ -113,8 +354,47 @@ public final class SpaceStore {
     Post publishMaid(SpaceSubject operator, UUID requestId, MaidSource source, String text, byte[] png,
                      Consumer<Post> onCreated) throws IOException {
         requireMaid(operator);
+        if (source == MaidSource.AUTONOMOUS_GROUP_NOTE) {
+            throw new IllegalArgumentException("Autonomous group notes require the dedicated publication path");
+        }
         return publish(operator, requestId, null, text, MediaKind.IMAGE, singleMedia(png), false,
                 Objects.requireNonNull(source, "source"), onCreated);
+    }
+
+    boolean canPublishMaidPhoto(SpaceSubject viewer, SpaceSubject maid, boolean alsoInAlbum) throws IOException {
+        requireMaid(maid);
+        return canManageProfile(viewer, maid) && (!alsoInAlbum
+                || UUID.fromString(viewer.id()).equals(currentProfile(load(viewer), maid).publishingOwner()));
+    }
+
+    Optional<Post> publishMaidPhoto(SpaceSubject viewer, SpaceSubject maid, UUID request, String text,
+                                    byte[] png, boolean alsoInAlbum) throws IOException {
+        if (!canPublishMaidPhoto(viewer, maid, alsoInAlbum)) return Optional.empty();
+        return Optional.of(publish(maid, request, null, checkedText(text), MediaKind.IMAGE,
+                List.of(Objects.requireNonNull(png)), false, MaidSource.LEGACY, ignored -> {},
+                UUID.fromString(viewer.id()), null, alsoInAlbum));
+    }
+
+    Optional<Post> publishMaidFromConversation(SpaceSubject maid, UUID owner, UUID request, String text,
+                                                PostPhoto source, boolean alsoInAlbum) throws IOException {
+        requireMaid(maid);
+        if (!owner.equals(currentMaidOwner.apply(maid.id()))) return Optional.empty();
+        Snapshot snapshot = load(maid);
+        if (alsoInAlbum && (source == null || !owner.equals(currentProfile(snapshot, maid).publishingOwner()))) {
+            return Optional.empty();
+        }
+        byte[] png = null;
+        PostPhoto origin = null;
+        if (source != null) {
+            var image = ownedPostPhoto(snapshot, SpaceSubject.player(owner), maid, source);
+            if (image.isEmpty()) return Optional.empty();
+            png = readImage(image.get());
+            var parent = visiblePost(snapshot, SpaceSubject.player(owner), source.postId()).orElseThrow();
+            origin = parent.photoOrigin() == null ? source : parent.photoOrigin();
+        }
+        if (text.isBlank() && png == null) return Optional.empty();
+        return Optional.of(publish(maid, request, null, text, MediaKind.IMAGE, singleMedia(png), false,
+                MaidSource.PRIVATE_CHAT, ignored -> {}, owner, origin, alsoInAlbum));
     }
 
     Post publishLifeDecision(SpaceSubject maid, UUID owner, UUID batch, String text, byte[] png) throws IOException {
@@ -122,6 +402,29 @@ public final class SpaceStore {
         if (!owner.equals(currentMaidOwner.apply(maid.id()))) throw new IllegalStateException("Maid owner changed");
         return publish(maid, batch, null, text, MediaKind.IMAGE, singleMedia(png), false,
                 MaidSource.LIFE_STATUS, ignored -> {}, owner);
+    }
+
+    Optional<Post> publishAutonomousGroupNote(SpaceSubject maid, UUID owner, UUID eventId,
+                                              SpaceService.AutonomousGroupNote template, Consumer<Post> onCreated)
+            throws IOException {
+        if (maid.kind() != MAID || !owner.equals(currentMaidOwner.apply(maid.id()))) return Optional.empty();
+        var key = new RequestKey(maid, eventId);
+        var snapshot = load(maid);
+        for (StoredPost stored : snapshot.posts()) {
+            if (!key.equals(stored.key())) continue;
+            if (stored.source() != MaidSource.AUTONOMOUS_GROUP_NOTE
+                    || !new Access(snapshot, SpaceSubject.player(owner)).canRead(stored)) return Optional.empty();
+            return Optional.of(stored.post());
+        }
+        return Optional.of(publish(maid, eventId, null, template.body(), MediaKind.IMAGE, List.of(), false,
+                MaidSource.AUTONOMOUS_GROUP_NOTE, onCreated, owner));
+    }
+
+    Post publishGroupText(SpaceSubject maid, UUID owner, UUID request, String text) throws IOException {
+        requireMaid(maid);
+        if (!owner.equals(currentMaidOwner.apply(maid.id()))) throw new IllegalStateException("Maid owner changed");
+        return publish(maid, request, null, text, MediaKind.IMAGE, List.of(), false,
+                MaidSource.GROUP_CHAT, ignored -> {}, owner);
     }
 
     /** Its parent must cover the same audience as a new LIFE_STATUS post. */
@@ -141,6 +444,260 @@ public final class SpaceStore {
                     .findFirst().map(this::readImage);
         }
         return Optional.empty();
+    }
+
+    Optional<ProfileAlbum.View> profile(SpaceSubject viewer, SpaceSubject subject) throws IOException {
+        return profile(load(viewer), viewer, subject);
+    }
+
+    private Optional<ProfileAlbum.View> profile(Snapshot snapshot, SpaceSubject viewer, SpaceSubject subject)
+            throws IOException {
+        var access = new Access(snapshot, viewer);
+        boolean manageable = canManageProfile(viewer, subject);
+        if (!manageable && !profileVisible(snapshot, viewer, subject)) return Optional.empty();
+        StoredProfile profile = currentProfile(snapshot, subject);
+        List<Photo> photos = new ArrayList<>();
+        for (Entry entry : profile.entries()) {
+            if (albumVisible(access, profile, entry, manageable)) photos.add(entry.photo());
+        }
+        Set<UUID> visible = new HashSet<>();
+        photos.forEach(photo -> visible.add(photo.id()));
+        Details details = profile.details();
+        var view = new Details(details.name(), details.signature(),
+                details.cover() != null && visible.contains(details.cover()) ? details.cover() : null,
+                details.featured().stream().filter(visible::contains).toList());
+        return Optional.of(new ProfileAlbum.View(subject, view, photos, manageable,
+                manageable && profile.publishingOwner() != null));
+    }
+
+    Optional<ProfileAlbum.View> editProfile(SpaceSubject viewer, SpaceSubject subject, Details details)
+            throws IOException {
+        if (!canManageProfile(viewer, subject)) return Optional.empty();
+        Snapshot snapshot = load(viewer);
+        StoredProfile profile = currentProfile(snapshot, subject);
+        var photos = profile(snapshot, viewer, subject).orElseThrow().photos();
+        Set<UUID> available = new HashSet<>();
+        photos.forEach(photo -> available.add(photo.id()));
+        if ((details.cover() != null && !available.contains(details.cover()))
+                || !available.containsAll(details.featured())) {
+            throw new IllegalArgumentException("Cover and featured photos must be visible album entries");
+        }
+        saveProfile(snapshot, profile.withDetails(details));
+        return profile(snapshot, viewer, subject);
+    }
+
+    Optional<ProfileAlbum.View> setAlbumPublishing(SpaceSubject viewer, SpaceSubject maid, boolean enabled)
+            throws IOException {
+        requireMaid(maid);
+        if (!canManageProfile(viewer, maid)) return Optional.empty();
+        Snapshot snapshot = load(viewer);
+        saveProfile(snapshot, currentProfile(snapshot, maid).withPublishing(enabled));
+        return profile(snapshot, viewer, maid);
+    }
+
+    boolean canManageProfile(SpaceSubject viewer, SpaceSubject subject) {
+        return viewer.kind() == PLAYER && (subject.kind() == PLAYER ? viewer.equals(subject)
+                : canManageMaid(viewer, subject));
+    }
+
+    private boolean profileVisible(Snapshot snapshot, SpaceSubject viewer, SpaceSubject subject) {
+        if (subject.kind() == PLAYER) {
+            return !snapshot.contactPrivacy(UUID.fromString(subject.id()), UUID.fromString(viewer.id())).denyAccess();
+        }
+        UUID owner = currentMaidOwner.apply(subject.id());
+        return owner != null && !snapshot.contactPrivacy(owner, UUID.fromString(viewer.id())).denyAccess()
+                && snapshot.policy(subject).visibility() == MaidVisibility.PUBLIC;
+    }
+
+    private boolean albumVisible(Access access, StoredProfile profile, Entry entry, boolean manageable)
+            throws IOException {
+        if (entry.chatMessageId() != null) {
+            return manageable && privatePhoto(profile, entry.chatMessageId())
+                    .filter(parent -> parent.attachmentRefs().contains(entry.photo().image().sha256())).isPresent();
+        }
+        if (entry.source() == null) return manageable || profile.subject().kind() == PLAYER;
+        return visiblePost(access, entry.source().postId()).isPresent();
+    }
+
+    Optional<byte[]> publicMaidAlbumPhoto(SpaceSubject maid, UUID owner, Set<UUID> groupReaders)
+            throws IOException {
+        if (!owner.equals(currentMaidOwner.apply(maid.id()))) return Optional.empty();
+        var snapshot = load(maid);
+        var policy = snapshot.policy(maid);
+        var profile = currentProfile(snapshot, maid);
+        if (policy.visibility() != MaidVisibility.PUBLIC || !owner.equals(profile.publishingOwner())) {
+            return Optional.empty();
+        }
+        var readers = groupReaders.stream().map(id -> new Access(snapshot, SpaceSubject.player(id))).toList();
+        var posts = new HashMap<UUID, StoredPost>();
+        for (var post : snapshot.posts()) posts.put(post.post().id(), post);
+        for (var entry : profile.entries().reversed()) {
+            if (entry.source() == null || entry.chatMessageId() != null) continue;
+            var source = posts.get(entry.source().postId());
+            if (source == null || !source.post().author().equals(maid) || source.photoOrigin() != null
+                    || (source.topicOwner() != null && !owner.equals(source.topicOwner()))
+                    || source.post().sequence() <= policy.publicAfter()
+                    || (source.maidSource() != MaidSource.WORLD_NEWS && source.maidSource() != MaidSource.LEGACY)) {
+                continue;
+            }
+            boolean readable = true;
+            for (var reader : readers) {
+                if (!profileVisible(snapshot, reader.viewer, maid) || !reader.canRead(source)) {
+                    readable = false;
+                    break;
+                }
+            }
+            if (readable) return Optional.of(readImage(entry.photo().image()));
+        }
+        return Optional.empty();
+    }
+
+    Optional<byte[]> readAlbumPhoto(SpaceSubject viewer, SpaceSubject subject, UUID id, String hash)
+            throws IOException {
+        Snapshot snapshot = load(viewer);
+        boolean manage = canManageProfile(viewer, subject);
+        if (!manage && !profileVisible(snapshot, viewer, subject)) return Optional.empty();
+        var access = new Access(snapshot, viewer);
+        var profile = currentProfile(snapshot, subject);
+        for (Entry entry : profile.entries()) {
+            if (entry.photo().id().equals(id) && entry.photo().image().sha256().equals(hash)
+                    && albumVisible(access, profile, entry, manage)) {
+                var image = entry.photo().image();
+                return Optional.of(entry.chatMessageId() == null ? readImage(image)
+                        : readImage(new ArchiveAssetStore(chatArchive), image));
+            }
+        }
+        return Optional.empty();
+    }
+
+    Optional<ProfileAlbum.View> uploadAlbumPhoto(SpaceSubject viewer, SpaceSubject subject, UUID request, byte[] png)
+            throws IOException {
+        if (!canManageProfile(viewer, subject)) return Optional.empty();
+        ArchiveAssetStore.validatePngBytes(png);
+        Snapshot snapshot = load(viewer);
+        StoredProfile profile = currentProfile(snapshot, subject);
+        Image image = new Image(ArchiveAssetStore.sha256Hex(png), png.length);
+        StoredProfile updated = addAlbumEntry(profile, request, image, null, null);
+        if (!updated.equals(profile)) {
+            assets.store(png);
+            saveProfile(snapshot, updated);
+        }
+        return profile(snapshot, viewer, subject);
+    }
+
+    Optional<ProfileAlbum.View> linkAlbumPhoto(SpaceSubject viewer, SpaceSubject subject, UUID request,
+                                              PostPhoto source) throws IOException {
+        if (!canManageProfile(viewer, subject)) return Optional.empty();
+        Snapshot snapshot = load(viewer);
+        var original = ownedPostPhoto(snapshot, viewer, subject, source);
+        if (original.isEmpty()) return Optional.empty();
+        readImage(original.get());
+        var profile = currentProfile(snapshot, subject);
+        saveProfile(snapshot, addAlbumEntry(profile, request, original.get(), source, null));
+        return profile(snapshot, viewer, subject);
+    }
+
+    Optional<ProfileAlbum.View> removeAlbumPhoto(SpaceSubject viewer, SpaceSubject subject, UUID id)
+            throws IOException {
+        if (!canManageProfile(viewer, subject)) return Optional.empty();
+        Snapshot snapshot = load(viewer);
+        saveProfile(snapshot, currentProfile(snapshot, subject).withoutEntry(id));
+        return profile(snapshot, viewer, subject);
+    }
+
+    private Optional<Image> ownedPostPhoto(Snapshot snapshot, SpaceSubject viewer, SpaceSubject subject,
+                                          PostPhoto source) throws IOException {
+        return visiblePost(snapshot, viewer, source.postId()).map(StoredPost::post)
+                .filter(post -> post.author().equals(subject)).stream().flatMap(post -> post.images().stream())
+                .filter(image -> !image.sticker() && image.sha256().equals(source.hash())).findFirst();
+    }
+
+    boolean maidFilePhoto(SpaceSubject maid, UUID owner, UUID request, PostPhoto source) throws IOException {
+        Snapshot snapshot = load(maid);
+        var profile = currentProfile(snapshot, maid);
+        if (!owner.equals(profile.publishingOwner())) return false;
+        var original = ownedPostPhoto(snapshot, SpaceSubject.player(owner), maid, source);
+        if (original.isEmpty()) return false;
+        readImage(original.get());
+        var updated = addAlbumEntry(profile, request, original.get(), source, null);
+        saveProfile(snapshot, updated);
+        return updated.entries().contains(updated.receipts().get(request));
+    }
+
+    boolean maidFileChatPhoto(SpaceSubject maid, UUID request, ArchiveTurnContext turn) throws IOException {
+        Snapshot snapshot = load(maid);
+        var profile = currentProfile(snapshot, maid);
+        if (!turn.ownerUuid().equals(profile.publishingOwner()) || !maid.id().equals(turn.maidStableId())
+                || turn.source() != ArchiveSource.ONLINE_PHONE_IMAGE) return false;
+        var parent = privatePhoto(profile, turn.playerMessageId()).filter(record -> turn.turnId().equals(record.turnId())
+                && turn.originWorldId().equals(record.originWorldId()));
+        if (parent.isEmpty()) return false;
+        String hash = parent.get().attachmentRefs().getFirst();
+        byte[] png = new ArchiveAssetStore(chatArchive).read(hash);
+        ArchiveAssetStore.validatePngBytes(png);
+        var updated = addAlbumEntry(profile, request, new Image(hash, png.length), null, turn.playerMessageId());
+        saveProfile(snapshot, updated);
+        return updated.entries().contains(updated.receipts().get(request));
+    }
+
+    private Optional<ArchiveRecord> privatePhoto(StoredProfile profile, String messageId) {
+        return new ArchiveStore(chatArchive).findByMessageId(profile.owner(), profile.subject().id(), messageId)
+                .filter(record -> record.role() == ArchiveRole.PLAYER
+                        && record.source() == ArchiveSource.ONLINE_PHONE_IMAGE
+                        && record.event() != null && record.event().kind() == ArchiveEventKind.IMAGE_SENT
+                        && !record.attachmentRefs().isEmpty());
+    }
+
+    Optional<PostPhoto> latestMaidPhoto(SpaceSubject maid, UUID owner) throws IOException {
+        Snapshot snapshot = load(maid);
+        if (!canManageProfile(SpaceSubject.player(owner), maid)) return Optional.empty();
+        Access access = new Access(snapshot, SpaceSubject.player(owner));
+        for (StoredPost stored : snapshot.posts().reversed()) {
+            if (!stored.post().author().equals(maid) || !access.canRead(stored)) continue;
+            for (Image image : stored.post().images()) {
+                if (!image.sticker()) return Optional.of(new PostPhoto(stored.post().id(), image.sha256()));
+            }
+        }
+        return Optional.empty();
+    }
+
+    private static StoredProfile addAlbumEntry(StoredProfile profile, UUID request, Image image,
+                                               PostPhoto source, String chatMessageId) {
+        Entry previous = profile.receipts().get(Objects.requireNonNull(request));
+        if (previous != null) {
+            if (!previous.photo().image().equals(image) || !Objects.equals(previous.source(), source)
+                    || !Objects.equals(previous.chatMessageId(), chatMessageId)) {
+                throw requestConflict();
+            }
+            return profile;
+        }
+        for (Entry entry : profile.entries()) {
+            if (entry.photo().image().equals(image) && Objects.equals(entry.source(), source)
+                    && Objects.equals(entry.chatMessageId(), chatMessageId)) {
+                return profile.withEntry(request, entry);
+            }
+        }
+        if (profile.entries().size() >= ProfileAlbum.MAX_PHOTOS) throw new IllegalStateException("Album is full");
+        return profile.withEntry(request, new Entry(new Photo(request, image), source, chatMessageId));
+    }
+
+    private StoredProfile currentProfile(Snapshot snapshot, SpaceSubject subject) {
+        UUID owner = subject.kind() == MAID ? currentMaidOwner.apply(subject.id()) : null;
+        StoredProfile stored = snapshot.profiles().get(profileKey(subject));
+        if (stored == null || !Objects.equals(owner, stored.owner())) return StoredProfile.empty(subject, owner);
+        return stored;
+    }
+
+    private static String profileKey(SpaceSubject subject) {
+        return subject.kind().name() + ":" + subject.id();
+    }
+
+    private void saveProfile(Snapshot snapshot, StoredProfile profile) throws IOException {
+        if (putProfile(snapshot, profile)) save(snapshot);
+    }
+
+    private static boolean putProfile(Snapshot snapshot, StoredProfile profile) {
+        return !profile.equals(snapshot.profiles().put(profileKey(profile.subject()), profile));
     }
 
     PrivacySettings privacySettings(UUID player) throws IOException {
@@ -164,6 +721,11 @@ public final class SpaceStore {
 
     ContactPrivacy contactPrivacy(UUID owner, UUID contact) throws IOException {
         return load(SpaceSubject.player(owner)).contactPrivacy(owner, contact);
+    }
+
+    boolean allowsPrivateGroupAudience(UUID owner, UUID listener, boolean friendsOnly) throws IOException {
+        return listener != null && !contactPrivacy(owner, listener).denyAccess()
+                && (!friendsOnly || interactions.exists(owner, listener));
     }
 
     ContactPrivacy setContactPrivacy(UUID owner, UUID contact, ContactPrivacy rules) throws IOException {
@@ -316,11 +878,55 @@ public final class SpaceStore {
         Comment comment = new Comment(UUID.randomUUID(), stored.comments().size() + 1L, operator,
                 System.currentTimeMillis(), body, target);
         stored.comments().add(new StoredComment(requestId, comment));
+        if (operator.kind() == MAID && stored.post().author().kind() == PLAYER) {
+            UUID owner = currentMaidOwner.apply(operator.id());
+            if (owner != null && SpaceSubject.player(owner).equals(stored.post().author())) {
+                stored.likes().add(operator);
+            }
+        }
         save(snapshot);
         return new CommentWrite(comment, true);
     }
 
     record CommentWrite(Comment comment, boolean created) {}
+
+    List<Post> sharedMaidPosts(UUID ownerId, SpaceSubject maid, String excerpt, boolean ownerOnly, int limit)
+            throws IOException {
+        checkPage(0, limit);
+        if (!ownerId.equals(currentMaidOwner.apply(maid.id()))) return List.of();
+        var snapshot = load(maid);
+        var owner = SpaceSubject.player(ownerId);
+        var playerAccess = new Access(snapshot, owner);
+        var maidAccess = new Access(snapshot, maid);
+        List<Post> matches = new ArrayList<>();
+        for (var stored : snapshot.posts().reversed()) {
+            var post = stored.post();
+            if ((!ownerOnly || owner.equals(post.author())) && post.text().contains(excerpt)
+                    && playerAccess.canRead(stored) && maidAccess.canRead(stored)) {
+                matches.add(post);
+                if (matches.size() == limit) break;
+            }
+        }
+        return List.copyOf(matches);
+    }
+
+    Optional<MaidCommentTarget> requestedMaidCommentTarget(UUID ownerId, SpaceSubject maid, UUID postId)
+            throws IOException {
+        if (!ownerId.equals(currentMaidOwner.apply(maid.id()))) return Optional.empty();
+        var stored = sharedPost(load(maid), ownerId, maid, postId);
+        if (stored == null || stored.post().text().isBlank()) return Optional.empty();
+        return Optional.of(new MaidCommentTarget(stored.post().text(),
+                hasComment(stored, new RequestKey(maid, maidCommentRequestId(postId)))));
+    }
+
+    MaidCommentResult addRequestedMaidComment(UUID ownerId, SpaceSubject maid, UUID postId, String text,
+                                               Consumer<Comment> created) throws IOException {
+        if (!ownerId.equals(currentMaidOwner.apply(maid.id()))) return MaidCommentResult.UNAVAILABLE;
+        var snapshot = load(maid);
+        var stored = sharedPost(snapshot, ownerId, maid, postId);
+        if (stored == null || stored.post().text().isBlank()) return MaidCommentResult.UNAVAILABLE;
+        return addMaidComment(snapshot, stored, maid, text, created);
+    }
 
     Optional<MaidCommentTarget> maidCommentTarget(SpaceSubject maid, UUID postId) throws IOException {
         requireMaid(maid);
@@ -372,21 +978,42 @@ public final class SpaceStore {
         if (target.isEmpty()) return Optional.empty();
         StoredPost stored = target.get();
         AutomaticComment state = stored.automaticComment();
-        if (state.finished() || state.attempts() >= MAX_AUTO_COMMENT_ATTEMPTS) return Optional.empty();
-        var candidate = candidates.stream()
-                .filter(maid -> state.maidId() == null || state.maidId().equals(maid.id()))
-                .filter(maid -> maid.kind() == MAID && ownerId.equals(currentMaidOwner.apply(maid.id())))
-                .findFirst();
-        if (candidate.isEmpty()) return Optional.empty();
-        SpaceSubject maid = candidate.get();
-        if (!new Access(snapshot, maid).canRead(stored)) return Optional.empty();
-        boolean alreadyCommented = hasComment(stored, new RequestKey(maid, maidCommentRequestId(postId)));
-        int attempt = alreadyCommented ? state.attempts() : state.attempts() + 1;
-        var claim = new AutomaticCommentClaim(maid, attempt, stored.post().text());
-        if (!alreadyCommented && !ready.test(claim)) return Optional.empty();
-        stored.withAutomaticComment(snapshot, new AutomaticComment(maid.id(), attempt, alreadyCommented));
+        if (state.attempts() >= MAX_AUTO_COMMENT_ATTEMPTS) {
+            HuhuTalk.LOGGER.debug("Automatic space comment {}: attempt_limit", postId);
+            return Optional.empty();
+        }
+        if (state.finished()) return Optional.empty();
+        if (hasUnremindedMaidComment(stored)) {
+            stored.withAutomaticComment(snapshot, new AutomaticComment(state.maidId(), state.attempts(), true, false));
+            save(snapshot);
+            return Optional.empty();
+        }
+        var eligible = new ArrayList<AutomaticCommentClaim>();
+        for (SpaceSubject maid : candidates) {
+            if (stored.reminders().contains(maid.id())) continue;
+            if (state.maidId() != null && state.skipped() == state.maidId().equals(maid.id())) continue;
+            if (maid.kind() != MAID || !ownerId.equals(currentMaidOwner.apply(maid.id()))) continue;
+            if (new Access(snapshot, maid).canRead(stored)) {
+                eligible.add(new AutomaticCommentClaim(postId, maid, state.attempts() + 1, stored.post().text()));
+            }
+        }
+        if (eligible.isEmpty()) {
+            HuhuTalk.LOGGER.debug("Automatic space comment {}: candidates_exhausted", postId);
+            if (state.skipped()) {
+                stored.withAutomaticComment(snapshot, new AutomaticComment(state.maidId(), state.attempts(), true, true));
+                save(snapshot);
+            }
+            return Optional.empty();
+        }
+        var candidate = eligible.stream().filter(ready).findFirst();
+        if (candidate.isEmpty()) {
+            HuhuTalk.LOGGER.debug("Automatic space comment {}: admission_denied", postId);
+            return Optional.empty();
+        }
+        var claim = candidate.get();
+        stored.withAutomaticComment(snapshot, new AutomaticComment(claim.maid().id(), claim.attempt(), false, false));
         save(snapshot);
-        return alreadyCommented ? Optional.empty() : Optional.of(claim);
+        return candidate;
     }
 
     boolean finishAutomaticComment(UUID ownerId, UUID postId, AutomaticCommentClaim claim, Optional<String> comment)
@@ -397,25 +1024,30 @@ public final class SpaceStore {
     AutomaticCommentResult settleAutomaticComment(UUID ownerId, UUID postId, AutomaticCommentClaim claim,
                                                    Optional<String> comment) throws IOException {
         SpaceSubject maid = claim.maid();
-        if (!ownerId.equals(currentMaidOwner.apply(maid.id()))) return AutomaticCommentResult.UNAVAILABLE;
+        if (!postId.equals(claim.postId()) || !ownerId.equals(currentMaidOwner.apply(maid.id()))) {
+            return AutomaticCommentResult.UNAVAILABLE;
+        }
         Snapshot snapshot = load(maid);
         var target = maidCommentPost(snapshot, maid, postId).filter(stored -> isAutomaticCommentPost(stored.post())
                 && stored.post().author().equals(SpaceSubject.player(ownerId))
-                && new AutomaticComment(maid.id(), claim.attempt(), false).equals(stored.automaticComment()));
+                && new AutomaticComment(maid.id(), claim.attempt(), false, false).equals(stored.automaticComment()));
         if (target.isEmpty()) return AutomaticCommentResult.UNAVAILABLE;
+        boolean alreadyPublished = hasUnremindedMaidComment(target.get());
+        boolean skipped = comment.isEmpty() && !alreadyPublished;
         StoredPost updated = target.get().withAutomaticComment(snapshot,
-                new AutomaticComment(maid.id(), claim.attempt(), true));
+                new AutomaticComment(maid.id(), claim.attempt(),
+                        !skipped || claim.attempt() >= MAX_AUTO_COMMENT_ATTEMPTS, skipped));
         // Commit the receipt and the idempotent comment in the same snapshot.
-        if (comment.isPresent() && addMaidComment(snapshot, updated, maid, comment.get(), ignored -> {}) == MaidCommentResult.PUBLISHED) {
+        if (!alreadyPublished && comment.isPresent() && addMaidComment(snapshot, updated, maid, comment.get(), ignored -> {}) == MaidCommentResult.PUBLISHED) {
             return AutomaticCommentResult.PUBLISHED;
         }
         save(snapshot);
-        return comment.isEmpty() ? AutomaticCommentResult.SILENT : AutomaticCommentResult.ALREADY_PUBLISHED;
+        return skipped ? AutomaticCommentResult.SILENT : AutomaticCommentResult.ALREADY_PUBLISHED;
     }
 
     enum AutomaticCommentResult { PUBLISHED, SILENT, ALREADY_PUBLISHED, UNAVAILABLE }
 
-    record AutomaticCommentClaim(SpaceSubject maid, int attempt, String text) {}
+    record AutomaticCommentClaim(UUID postId, SpaceSubject maid, int attempt, String text) {}
 
     Optional<SpaceSubject> automaticReplyRecipient(UUID postId, Comment incoming) throws IOException {
         return visiblePost(load(incoming.author()), incoming.author(), postId)
@@ -526,6 +1158,13 @@ public final class SpaceStore {
         return visiblePost(snapshot, maid, postId).filter(stored -> !stored.post().text().isBlank());
     }
 
+    private static boolean hasUnremindedMaidComment(StoredPost stored) {
+        UUID requestId = maidCommentRequestId(stored.post().id());
+        return stored.comments().stream().anyMatch(comment -> comment.comment().author().kind() == MAID
+                && !stored.reminders().contains(comment.comment().author().id())
+                && requestId.equals(comment.requestId()));
+    }
+
     private static boolean hasComment(StoredPost stored, RequestKey key) {
         return stored.comments().stream().anyMatch(comment -> key.equals(comment.key()));
     }
@@ -567,11 +1206,53 @@ public final class SpaceStore {
     private Post publish(SpaceSubject author, UUID requestId, PlayerVisibility visibility, String text,
                          MediaKind kind, List<byte[]> media, boolean fromPhone, MaidSource source,
                          Consumer<Post> onCreated, UUID lifeOwner) throws IOException {
+        return publish(author, requestId, visibility, text, kind, media, fromPhone, source, onCreated,
+                lifeOwner, null, false);
+    }
+
+    private Post publish(SpaceSubject author, UUID requestId, PlayerVisibility visibility, String text,
+                         MediaKind kind, List<byte[]> media, boolean fromPhone, MaidSource source,
+                         Consumer<Post> onCreated, UUID lifeOwner, PostPhoto photoOrigin,
+                         boolean alsoInAlbum) throws IOException {
+        return publish(author, requestId, visibility, text, kind, media, fromPhone, source, onCreated,
+                lifeOwner, photoOrigin, alsoInAlbum, List.of(), System::currentTimeMillis, List::of,
+                SpaceParticipationSettings.DEFAULT_TIMING);
+    }
+
+    private Post publish(SpaceSubject author, UUID requestId, PlayerVisibility visibility, String text,
+                         MediaKind kind, List<byte[]> media, boolean fromPhone, MaidSource source,
+                         Consumer<Post> onCreated, UUID lifeOwner, PostPhoto photoOrigin,
+                         boolean alsoInAlbum, List<String> reminders, LongSupplier reminderClock,
+                         AutomaticTargets automaticTargets, SpaceParticipationSettings.Timing timing) throws IOException {
+        return publish(author, requestId, visibility, text, kind, media, fromPhone, source, onCreated,
+                lifeOwner, photoOrigin, alsoInAlbum, reminders, reminderClock, automaticTargets, timing,
+                List::of, SpaceParticipationSettings.DEFAULT_RANDOM_LIKE);
+    }
+
+    private Post publish(SpaceSubject author, UUID requestId, PlayerVisibility visibility, String text,
+                         MediaKind kind, List<byte[]> media, boolean fromPhone, MaidSource source,
+                         Consumer<Post> onCreated, UUID lifeOwner, PostPhoto photoOrigin,
+                         boolean alsoInAlbum, List<String> reminders, LongSupplier reminderClock,
+                         AutomaticTargets automaticTargets, SpaceParticipationSettings.Timing timing,
+                         AutomaticTargets likeTargets, SpaceParticipationSettings.RandomLike randomLike)
+            throws IOException {
+        return publish(author, requestId, visibility, text, kind, media, fromPhone, source, onCreated,
+                lifeOwner, photoOrigin, alsoInAlbum, reminders, reminderClock, automaticTargets, timing,
+                likeTargets, randomLike, () -> {});
+    }
+
+    private Post publish(SpaceSubject author, UUID requestId, PlayerVisibility visibility, String text,
+                         MediaKind kind, List<byte[]> media, boolean fromPhone, MaidSource source,
+                         Consumer<Post> onCreated, UUID lifeOwner, PostPhoto photoOrigin,
+                         boolean alsoInAlbum, List<String> reminders, LongSupplier reminderClock,
+                         AutomaticTargets automaticTargets, SpaceParticipationSettings.Timing timing,
+                         AutomaticTargets likeTargets, SpaceParticipationSettings.RandomLike randomLike, Runnable likesScheduled)
+            throws IOException {
         RequestKey key = new RequestKey(author, requestId);
         UUID topicOwner = source == MaidSource.PRIVATE_CHAT
                 ? Objects.requireNonNull(currentMaidOwner.apply(author.id()), "private chat owner") : lifeOwner;
         String checked = checkedText(text);
-        String body = lifeOwner == null ? checked : text;
+        String body = lifeOwner == null || source == MaidSource.PRIVATE_CHAT ? checked : text;
         if (media.size() > MAX_POST_IMAGES || (kind != MediaKind.IMAGE && media.size() > 1)) {
             throw new IllegalArgumentException("Invalid space media count");
         }
@@ -600,7 +1281,8 @@ public final class SpaceStore {
                 // An old news receipt can be replayed without widening the stored post's historical scope.
                 boolean sameSource = stored.source() == source || stored.source() == null
                         && (source == MaidSource.LEGACY || source == MaidSource.WORLD_NEWS);
-                if (!sameSource || !Objects.equals(stored.topicOwner(), topicOwner)
+                if (!stored.reminders().equals(reminders) || !sameSource || !Objects.equals(stored.topicOwner(), topicOwner)
+                        || !Objects.equals(stored.photoOrigin(), photoOrigin) || stored.alsoInAlbum() != alsoInAlbum
                         || old.playerVisibility() != visibility || !old.text().equals(body)
                         || !old.images().equals(images)
                         || !Objects.equals(old.voice(), voice)
@@ -616,6 +1298,16 @@ public final class SpaceStore {
         }
         Post post = Post.withImages(UUID.randomUUID(), snapshot.posts().size() + 1L, author,
                 System.currentTimeMillis(), visibility, body, images, voice);
+        var planned = new LinkedHashSet<>(reminders);
+        if (visibility == PlayerVisibility.PUBLIC) {
+            UUID owner = UUID.fromString(author.id());
+            if (!snapshot.contactPrivacy(owner, owner).denyAccess()) {
+                for (String id : automaticTargets.select()) {
+                    var maid = SpaceSubject.maid(id);
+                    if (owner.equals(currentMaidOwner.apply(maid.id()))) planned.add(maid.id());
+                }
+            }
+        }
         // Commit the content first so metadata only ever points to a complete asset.
         if (voice == null) {
             for (byte[] bytes : contents) assets.store(bytes);
@@ -624,10 +1316,37 @@ public final class SpaceStore {
                     "", post.createdAtMillis(), contents.getFirst());
         }
         AutomaticComment automaticComment = fromPhone && isAutomaticCommentPost(post)
-                ? new AutomaticComment(null, 0, false) : null;
-        snapshot.posts().add(new StoredPost(requestId, post, new HashSet<>(), new ArrayList<>(), automaticComment,
-                source == null ? null : source.name(), topicOwner));
+                ? new AutomaticComment(null, 0, false, false) : null;
+        var dueTimes = new LinkedHashMap<String, Long>();
+        if (!planned.isEmpty()) {
+            long now = reminderClock.getAsLong();
+            for (String maid : planned) {
+                dueTimes.put(maid, now + reminderDelayMillis(dueTimes.size(), timing));
+            }
+        }
+        var likeDueTimes = new LinkedHashMap<String, Long>();
+        var stored = new StoredPost(requestId, post, new HashSet<>(), new ArrayList<>(), automaticComment,
+                source == null ? null : source.name(), topicOwner, photoOrigin, alsoInAlbum, reminders, null,
+                dueTimes, likeDueTimes);
+        if (visibility == PlayerVisibility.PUBLIC && randomLike.enabled() && randomLike.probability() > 0) {
+            UUID owner = UUID.fromString(author.id());
+            long due = reminderClock.getAsLong() + 1_000L * randomLike.delaySeconds();
+            for (String id : new LinkedHashSet<>(likeTargets.select())) {
+                var maid = SpaceSubject.maid(id);
+                if (owner.equals(currentMaidOwner.apply(maid.id())) && new Access(snapshot, maid).canRead(stored)
+                        && randomLike.includesRoll(ThreadLocalRandom.current().nextInt(100))) {
+                    stored.randomLikeDueTimes().put(maid.id(), due);
+                }
+            }
+        }
+        snapshot.posts().add(stored);
+        if (alsoInAlbum) {
+            Image image = images.getFirst();
+            var profile = currentProfile(snapshot, author);
+            putProfile(snapshot, addAlbumEntry(profile, requestId, image, new PostPhoto(post.id(), image.sha256()), null));
+        }
         save(snapshot);
+        if (!stored.randomLikeDueTimes().isEmpty()) likesScheduled.run();
         onCreated.accept(post);
         return post;
     }
@@ -664,10 +1383,14 @@ public final class SpaceStore {
     }
 
     private Optional<StoredPost> visiblePost(Snapshot snapshot, SpaceSubject viewer, UUID postId) throws IOException {
+        return visiblePost(new Access(snapshot, viewer), postId);
+    }
+
+    private Optional<StoredPost> visiblePost(Access access, UUID postId) throws IOException {
         Objects.requireNonNull(postId, "postId");
-        for (StoredPost stored : snapshot.posts()) {
+        for (StoredPost stored : access.snapshot.posts()) {
             if (stored.post().id().equals(postId)) {
-                return new Access(snapshot, viewer).canRead(stored) ? Optional.of(stored) : Optional.empty();
+                return access.canRead(stored) ? Optional.of(stored) : Optional.empty();
             }
         }
         return Optional.empty();
@@ -700,10 +1423,16 @@ public final class SpaceStore {
         }
 
         boolean canRead(StoredPost stored) throws IOException {
+            if (stored.photoOrigin() != null
+                    && visiblePost(this, stored.photoOrigin().postId()).isEmpty()) return false;
             Post post = stored.post();
             SpaceSubject author = post.author();
             MaidSource source = stored.maidSource();
             UUID owner = author.kind() == MAID ? principal(author) : null;
+            if (source == MaidSource.AUTONOMOUS_GROUP_NOTE) {
+                return viewer.kind() == PLAYER && owner != null && owner.equals(stored.topicOwner())
+                        && owner.equals(principal(viewer));
+            }
             if ((source == MaidSource.PRIVATE_CHAT || stored.topicOwner() != null)
                     && (owner == null || !owner.equals(stored.topicOwner()))) {
                 return false;
@@ -725,12 +1454,13 @@ public final class SpaceStore {
             if (explicit != null && !explicitAllows) return false;
             return switch (source) {
                 case WORLD_NEWS -> true;
-                case LIFE_STATUS, AGENT -> friends(owner, reader) && !snapshot.contactPrivacy(owner, reader).denyAccess();
+                case LIFE_STATUS, AGENT, GROUP_CHAT -> friends(owner, reader) && !snapshot.contactPrivacy(owner, reader).denyAccess();
                 case PRIVATE_CHAT -> owner != null && switch (snapshot.settings(owner).maidTopics()) {
                     case PUBLIC -> true;
                     case FRIENDS -> friends(owner, reader);
                     case OWNER_ONLY -> false;
                 };
+                case AUTONOMOUS_GROUP_NOTE -> false;
                 case LEGACY -> explicitAllows;
             };
         }
@@ -783,7 +1513,11 @@ public final class SpaceStore {
     }
 
     private byte[] readImage(Image image) {
-        byte[] bytes = assets.read(image.sha256());
+        return readImage(assets, image);
+    }
+
+    private static byte[] readImage(ArchiveAssetStore source, Image image) {
+        byte[] bytes = source.read(image.sha256());
         if (bytes.length != image.byteSize()) {
             throw new ArchiveException(ArchiveException.Code.CORRUPT, "Space image size mismatch");
         }
@@ -792,6 +1526,10 @@ public final class SpaceStore {
 
     private Snapshot load(SpaceSubject actor) throws IOException {
         Objects.requireNonNull(actor, "actor");
+        return load();
+    }
+
+    private Snapshot load() throws IOException {
         if (Thread.currentThread() != serverThread) {
             throw new IllegalStateException("Space store must run on its server thread");
         }
@@ -799,7 +1537,7 @@ public final class SpaceStore {
         try {
             json = Files.readString(metadata);
         } catch (NoSuchFileException absent) {
-            return new Snapshot(SCHEMA, new HashMap<>(), new ArrayList<>(), new HashMap<>(), new HashMap<>());
+            return new Snapshot(SCHEMA, new HashMap<>(), new ArrayList<>(), new HashMap<>(), new HashMap<>(), new HashMap<>());
         }
         try {
             return Objects.requireNonNull(GSON.fromJson(json, Snapshot.class), "snapshot");
@@ -860,10 +1598,10 @@ public final class SpaceStore {
         }
     }
 
-    private record AutomaticComment(String maidId, int attempts, boolean finished) {
+    private record AutomaticComment(String maidId, int attempts, boolean finished, boolean skipped) {
         private AutomaticComment {
             if (attempts < 0 || attempts > MAX_AUTO_COMMENT_ATTEMPTS
-                    || (maidId == null && (attempts != 0 || finished))) {
+                    || (maidId == null && (attempts != 0 || skipped))) {
                 throw new IllegalArgumentException("Invalid automatic space comment state");
             }
             if (maidId != null) SpaceSubject.maid(maidId);
@@ -871,8 +1609,22 @@ public final class SpaceStore {
     }
 
     private record StoredPost(UUID requestId, Post post, Set<SpaceSubject> likes, List<StoredComment> comments,
-                              AutomaticComment automaticComment, String maidSourceId, UUID topicOwner) {
+                              AutomaticComment automaticComment, String maidSourceId, UUID topicOwner,
+                              PostPhoto photoOrigin, boolean alsoInAlbum, List<String> reminders,
+                              Map<String, ReminderOutcome> reminderOutcomes, Map<String, Long> reminderDueTimes,
+                              Map<String, Long> randomLikeDueTimes) {
         private StoredPost {
+            reminders = reminders == null ? List.of() : List.copyOf(reminders);
+            reminderOutcomes = reminderOutcomes == null ? new HashMap<>() : new HashMap<>(reminderOutcomes);
+            reminderDueTimes = reminderDueTimes == null ? Map.of() : Map.copyOf(reminderDueTimes);
+            randomLikeDueTimes = randomLikeDueTimes == null ? new LinkedHashMap<>()
+                    : new LinkedHashMap<>(randomLikeDueTimes);
+            randomLikeDueTimes.keySet().forEach(SpaceSubject::maid);
+            if (!randomLikeDueTimes.isEmpty() && (post.author().kind() != PLAYER
+                    || post.playerVisibility() != PlayerVisibility.PUBLIC
+                    || randomLikeDueTimes.containsValue(null))) {
+                throw new IllegalArgumentException("Invalid random like plan");
+            }
             if (maidSourceId != null) {
                 requireMaid(post.author());
                 MaidSource.valueOf(maidSourceId);
@@ -901,7 +1653,8 @@ public final class SpaceStore {
         }
 
         StoredPost withAutomaticComment(Snapshot snapshot, AutomaticComment state) {
-            StoredPost updated = new StoredPost(requestId, post, likes, comments, state, maidSourceId, topicOwner);
+            StoredPost updated = new StoredPost(requestId, post, likes, comments, state, maidSourceId, topicOwner,
+                    photoOrigin, alsoInAlbum, reminders, reminderOutcomes, reminderDueTimes, randomLikeDueTimes);
             snapshot.posts().set(Math.toIntExact(post.sequence() - 1), updated);
             return updated;
         }
@@ -909,7 +1662,7 @@ public final class SpaceStore {
 
     private record Snapshot(int schema, Map<String, MaidPolicy> maidPolicies, List<StoredPost> posts,
                             Map<UUID, PrivacySettings> settings,
-                            Map<UUID, Map<UUID, ContactPrivacy>> contactRules) {
+                            Map<UUID, Map<UUID, ContactPrivacy>> contactRules, Map<String, StoredProfile> profiles) {
         private Snapshot {
             if (schema != SCHEMA) throw new IllegalArgumentException("Unsupported space schema");
             settings = settings == null ? new HashMap<>() : new HashMap<>(Map.copyOf(settings));
@@ -918,6 +1671,7 @@ public final class SpaceStore {
                 contactRules.forEach((owner, contacts) -> migratedRules.put(owner, new HashMap<>(Map.copyOf(contacts))));
             }
             contactRules = migratedRules;
+            profiles = profiles == null ? new HashMap<>() : new HashMap<>(Map.copyOf(profiles));
             for (var entry : maidPolicies.entrySet()) {
                 SpaceSubject.maid(entry.getKey());
                 if (entry.getValue().publicAfter() > posts.size()) {
@@ -927,6 +1681,7 @@ public final class SpaceStore {
             Set<UUID> ids = new HashSet<>();
             Set<RequestKey> requests = new HashSet<>();
             long postSequence = 0;
+            Map<UUID, StoredPost> originals = new HashMap<>();
             for (StoredPost stored : posts) {
                 Post post = stored.post();
                 if (post.sequence() != ++postSequence || !ids.add(post.id()) || !requests.add(stored.key())
@@ -934,6 +1689,16 @@ public final class SpaceStore {
                         || (stored.automaticComment() != null && !isAutomaticCommentPost(post))
                         || post.images().stream().anyMatch(image -> image.byteSize() > ArchiveAssetStore.MAX_ASSET_BYTES)) {
                     throw new IllegalArgumentException("Invalid stored space post");
+                }
+                if (stored.photoOrigin() == null) {
+                    originals.put(post.id(), stored);
+                } else {
+                    var origin = originals.get(stored.photoOrigin().postId());
+                    if (origin == null || !origin.post().author().equals(post.author())
+                            || origin.post().images().stream().noneMatch(image -> !image.sticker()
+                                    && image.sha256().equals(stored.photoOrigin().hash()))) {
+                        throw new IllegalArgumentException("Invalid stored photo origin");
+                    }
                 }
                 long commentSequence = 0;
                 Map<UUID, SpaceSubject> earlier = new HashMap<>();

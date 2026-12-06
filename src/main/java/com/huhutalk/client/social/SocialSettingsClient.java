@@ -1,9 +1,14 @@
 package com.huhutalk.client.social;
 
 import com.huhutalk.HuhuTalk;
+import com.huhutalk.network.SocialSettingsPayloads.BudgetReceipt;
+import com.huhutalk.network.SocialSettingsPayloads.BudgetRequest;
 import com.huhutalk.network.SocialSettingsPayloads.Field;
 import com.huhutalk.network.SocialSettingsPayloads.Receipt;
 import com.huhutalk.network.SocialSettingsPayloads.Request;
+import com.huhutalk.core.space.SpaceService.AutomaticSource;
+import com.huhutalk.network.SocialSettingsPayloads.SourceRequest;
+import com.huhutalk.network.SocialSettingsPayloads.SourceReceipt;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.multiplayer.ClientPacketListener;
@@ -24,6 +29,7 @@ import java.util.concurrent.TimeUnit;
 public final class SocialSettingsClient {
     private static final long TIMEOUT = TimeUnit.SECONDS.toNanos(10);
     private static Pending pending;
+    private static PendingSource pendingSource;
 
     private SocialSettingsClient() {}
 
@@ -34,16 +40,33 @@ public final class SocialSettingsClient {
         }
 
         private boolean supported() {
-            return connection != null && level != null && player != null
+            return connected()
                     && NetworkRegistry.hasChannel(connection, Request.TYPE.id())
                     && NetworkRegistry.hasChannel(connection, Receipt.TYPE.id());
         }
+
+        private boolean connected() {
+            return connection != null && level != null && player != null && connection.getConnection().isConnected();
+        }
+
+        public boolean supportsSource() {
+            return connected()
+                    && NetworkRegistry.hasChannel(connection, SourceRequest.TYPE.id())
+                    && NetworkRegistry.hasChannel(connection, SourceReceipt.TYPE.id());
+        }
+
+        public boolean supportsBudget() {
+            return connected()
+                    && NetworkRegistry.hasChannel(connection, BudgetRequest.TYPE.id())
+                    && NetworkRegistry.hasChannel(connection, BudgetReceipt.TYPE.id());
+        }
     }
 
-    private record Pending(Session session, UUID exchange, long started, CompletableFuture<Receipt> response) {}
+    private record Pending(Session session, UUID exchange, boolean extended, long started, CompletableFuture<Receipt> response) {}
 
     public static CompletableFuture<Receipt> request(Session session, String maidId, Field field, int value) {
-        if (!session.equals(Session.current()) || !session.supported()) {
+        boolean extended = session.supportsBudget();
+        if (!session.equals(Session.current()) || (!extended && (!session.supported() || field.requiresBudgetChannel()))) {
             return CompletableFuture.failedFuture(new IllegalStateException("Social settings channel unavailable"));
         }
         if (pending != null && !pending.response().isDone()) {
@@ -51,9 +74,9 @@ public final class SocialSettingsClient {
         }
         var response = new CompletableFuture<Receipt>();
         var request = new Request(UUID.randomUUID(), session.level().dimension().location(), maidId, field, value);
-        pending = new Pending(session, request.exchange(), System.nanoTime(), response);
+        pending = new Pending(session, request.exchange(), extended, System.nanoTime(), response);
         try {
-            PacketDistributor.sendToServer(request);
+            PacketDistributor.sendToServer(extended ? new BudgetRequest(request) : request);
         } catch (RuntimeException error) {
             pending = null;
             response.completeExceptionally(error);
@@ -61,9 +84,50 @@ public final class SocialSettingsClient {
         return response;
     }
 
+    private record PendingSource(Session session, SourceRequest request, long started,
+                                 CompletableFuture<AutomaticSource> response) {}
+
+    public static CompletableFuture<AutomaticSource> requestSource(Session session, String maidId) {
+        if (!session.equals(Session.current()) || !session.supportsSource()) {
+            return CompletableFuture.failedFuture(new IllegalStateException("Automatic source channel unavailable"));
+        }
+        if (pendingSource != null && !pendingSource.response().isDone()) {
+            return CompletableFuture.failedFuture(new IllegalStateException("Automatic source request already pending"));
+        }
+        var response = new CompletableFuture<AutomaticSource>();
+        var request = new SourceRequest(UUID.randomUUID(), session.level().dimension().location(), maidId);
+        pendingSource = new PendingSource(session, request, System.nanoTime(), response);
+        try {
+            PacketDistributor.sendToServer(request);
+        } catch (RuntimeException error) {
+            pendingSource = null;
+            response.completeExceptionally(error);
+        }
+        return response;
+    }
+
+    public static void receiveSource(SourceReceipt receipt, Player receiver) {
+        var current = pendingSource;
+        if (current != null && current.session().supportsSource() && current.request().equals(receipt.request())
+                && current.session().player() == receiver && current.session().equals(Session.current())) {
+            pendingSource = null;
+            current.response().complete(receipt.source());
+        }
+    }
+
     public static void receive(Receipt receipt, Player receiver) {
+        receive(receipt, receiver, false);
+    }
+
+    public static void receiveBudget(BudgetReceipt packet, Player receiver) {
+        receive(packet.receipt(), receiver, true);
+    }
+
+    private static void receive(Receipt receipt, Player receiver, boolean extended) {
         Pending current = pending;
-        if (current != null && current.exchange().equals(receipt.exchange())
+        if (current != null && current.extended() == extended
+                && (extended ? current.session().supportsBudget() : current.session().supported())
+                && current.exchange().equals(receipt.exchange())
                 && current.session().player() == receiver && current.session().equals(Session.current())) {
             pending = null;
             current.response().complete(receipt);
@@ -72,6 +136,16 @@ public final class SocialSettingsClient {
 
     @SubscribeEvent
     public static void tick(ClientTickEvent.Post event) {
+        var source = pendingSource;
+        if (source != null) {
+            if (source.response().isDone() || !source.session().equals(Session.current())) {
+                pendingSource = null;
+                source.response().cancel(false);
+            } else if (System.nanoTime() - source.started() >= TIMEOUT) {
+                pendingSource = null;
+                source.response().completeExceptionally(new IllegalStateException("Automatic source receipt timed out"));
+            }
+        }
         Pending current = pending;
         if (current == null) return;
         if (current.response().isDone() || !current.session().equals(Session.current())) {

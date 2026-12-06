@@ -10,6 +10,8 @@ import com.huhutalk.phone.PhoneInputScreen;
 import com.huhutalk.phone.PhoneOverlay;
 import com.huhutalk.phone.pages.VideoCallPage;
 import com.mojang.blaze3d.pipeline.TextureTarget;
+import com.huhutalk.client.voice.GroupVideoClient;
+import net.minecraft.client.Screenshot;
 import com.mojang.logging.LogUtils;
 import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.Minecraft;
@@ -42,6 +44,9 @@ public final class VideoCallView {
      */
     private static long failureDeadline;
     private static boolean renderingMaid;
+    private static TextureTarget groupMaidTarget;
+    private static long nextGroupMaidFrame;
+    private static int groupMaidIndex;
     /** 上一帧采用的画面档位/帧率，用于切换时立刻释放禁用画路并复位调度。 */
     private static boolean lastRealistic;
     private static int lastFps;
@@ -60,9 +65,10 @@ public final class VideoCallView {
 
     private VideoCallView() {}
 
-    /** 指定实体是否就是本次快照的取景主体；旁边的女仆一律返回 false。 */
+    /** One-shot pose and expression hooks apply only to the subjects selected for this photo. */
     static boolean isMaidSnapshot(Entity entity) {
-        return maidSnapshot && entity != null && entity == snapshotSubject;
+        return entity != null && ((maidSnapshot && entity == snapshotSubject)
+                || (groupSnapshotPose() != null && groupSnapshotPose.actors().containsKey(entity)));
     }
 
     /** 本次背景自拍快照使用的真实前摄 FOV；普通自拍返回 0，表示沿用原默认。 */
@@ -109,16 +115,18 @@ public final class VideoCallView {
         if (maid == null || output == null || framing == null || maidSnapshot || groupSnapshotPose != null) {
             return false;
         }
-        if (framing == MaidSelfieFraming.GROUP) {
+        if (framing == MaidSelfieFraming.GROUP || framing == MaidSelfieFraming.MAIDS) {
             Minecraft mc = Minecraft.getInstance();
-            groupSnapshotPose = MaidGroupSelfieCamera.find(mc, maid, deltaTracker, MaidSelfieFraming.clampRoll(roll));
+            groupSnapshotPose = MaidGroupSelfieCamera.find(mc, maid, deltaTracker,
+                    MaidSelfieFraming.clampRoll(roll), framing == MaidSelfieFraming.GROUP);
             if (groupSnapshotPose == null) {
                 LogUtils.getLogger().debug("[HuhuTalk/Selfie] No visible group camera position");
                 return false;
             }
             try {
-                // Keep the local player as the detached camera entity so the normal world pass draws both models.
-                return SelfieCameraTarget.renderVideoFrame(output, mc.player, deltaTracker, null, false, null);
+                // Keep the local player as the detached camera entity so the world pass can draw its model.
+                return SelfieCameraTarget.renderVideoFrame(output, mc.player, deltaTracker, null, false, null)
+                        && groupSnapshotPose.allRendered();
             } finally {
                 groupSnapshotPose = null;
             }
@@ -149,6 +157,8 @@ public final class VideoCallView {
                 MaidVideoCamera.probe(Minecraft.getInstance(), maid, deltaTracker);
             }
             if (MaidVideoCamera.cameraPose(maid) == null) {
+                LogUtils.getLogger().debug("[HuhuTalk/Selfie] No front camera pose for model {} and framing {}",
+                        maid.getModelId(), framing.id());
                 return false;
             }
             LogUtils.getLogger().debug("[HuhuTalk/Selfie] snapshot framing={} direction={} fov={} roll={}",
@@ -206,6 +216,7 @@ public final class VideoCallView {
                 && !(PhoneOverlay.isModelScreen() && !PhoneOverlay.hasModelScreen())
                 && PhoneOverlay.getCurrentPage() instanceof VideoCallPage page
                 && !page.isPlayerCall()
+                && !page.isGroupCall()
                 && page.hasActiveVideo();
     }
 
@@ -350,10 +361,53 @@ public final class VideoCallView {
         }
     }
 
+    public static void updateGroupMaidCameras(DeltaTracker deltaTracker) {
+        var mc = Minecraft.getInstance();
+        var cameras = GroupVideoClient.cameras();
+        if (mc.level == null || mc.player == null || cameras.isEmpty()) {
+            if (groupMaidTarget != null) {
+                groupMaidTarget.destroyBuffers();
+                groupMaidTarget = null;
+                mc.getMainRenderTarget().bindWrite(true);
+            }
+            groupMaidIndex = 0;
+            nextGroupMaidFrame = 0;
+            return;
+        }
+        long now = System.nanoTime();
+        if (now - nextGroupMaidFrame < 0 || mc.isPaused() || mc.noRender
+                || SelfieCameraTarget.isRendering() || !PlayerCallVideoCapture.canEncodeGroupMaid()) return;
+        int fps = HuhuTalkClientSettings.getVideoCallFps();
+        nextGroupMaidFrame = now + NANOS_PER_SECOND / (fps > 0 ? Math.min(fps, 10) : 10);
+        var camera = cameras.get(Math.floorMod(groupMaidIndex++, cameras.size()));
+        if (!(mc.level.getEntity(camera.entity()) instanceof EntityMaid maid) || !maid.getUUID().equals(camera.entityId())
+                || !matches(maid, camera.maid().toString(), mc)) return;
+        try {
+            if (groupMaidTarget == null) groupMaidTarget = new TextureTarget(320, 480, true, Minecraft.ON_OSX);
+            MaidVideoCamera.probe(mc, maid, deltaTracker);
+            renderingMaid = true;
+            if (SelfieCameraTarget.renderVideoFrame(groupMaidTarget, maid, deltaTracker, null, false, null)) {
+                PlayerCallVideoCapture.encodeGroupMaid(Screenshot.takeScreenshot(groupMaidTarget),
+                        GroupVideoClient.callId(), camera.maid());
+            }
+        } catch (RuntimeException failure) {
+            nextGroupMaidFrame = now + FAILURE_BACKOFF;
+            LogUtils.getLogger().warn("HuhuTalk group maid camera render failed", failure);
+        } finally {
+            renderingMaid = false;
+            mc.getMainRenderTarget().bindWrite(true);
+        }
+    }
+
     private static boolean matches(EntityMaid maid, String stableId, Minecraft mc) {
         return maid.level() == mc.level && !maid.isRemoved() && maid.isAlive()
                 && maid.isOwnedBy(mc.player) && maid instanceof StableIdProvider provider
                 && stableId.equals(provider.getStableId());
+    }
+
+    public static boolean isRenderingMaidFeed() {
+        return renderingMaid && SelfieCameraTarget.isRendering()
+                && SelfieCameraTarget.selfiePassSubject() instanceof EntityMaid;
     }
 
     public static boolean isMaidCamera(Entity entity) {

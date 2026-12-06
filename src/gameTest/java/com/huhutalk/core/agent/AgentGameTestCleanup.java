@@ -4,6 +4,7 @@ import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
 import com.huhutalk.core.chat.HuhuTalkChatCallback;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 import java.util.function.Supplier;
 import net.minecraft.gametest.framework.GameTestHelper;
 import net.minecraft.gametest.framework.GameTestInfo;
@@ -11,16 +12,23 @@ import net.minecraft.gametest.framework.GameTestListener;
 import net.minecraft.gametest.framework.GameTestRunner;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.level.TicketType;
 import net.minecraft.world.level.ChunkPos;
 
 /** Lifecycle for the isolated, non-overlapping fixtures using this helper. */
 final class AgentGameTestCleanup implements GameTestListener {
+    private static final TicketType<UUID> FIXTURE_TICKET =
+            TicketType.create("huhutalk_agent_gametest", UUID::compareTo);
+    private static final int ENTITY_TICKING_DISTANCE = 2;
+
     private final ServerLevel level;
     private final Supplier<ServerPlayer> owner;
     private final Supplier<? extends EntityMaid> maid;
     private final Supplier<HuhuTalkChatCallback> callback;
     private final Supplier<String> goalId;
     private final List<ChunkPos> forced = new ArrayList<>();
+    private final List<ChunkPos> fixtureChunks = new ArrayList<>();
+    private UUID fixtureKey;
     private boolean cleaned;
 
     AgentGameTestCleanup(GameTestHelper helper, Supplier<ServerPlayer> owner,
@@ -36,6 +44,13 @@ final class AgentGameTestCleanup implements GameTestListener {
 
     void forceChunk(int x, int z) {
         if (level.setChunkForced(x, z, true)) forced.add(new ChunkPos(x, z));
+    }
+
+    void holdEntityTickingChunk(int x, int z) {
+        if (fixtureKey == null) fixtureKey = UUID.randomUUID();
+        var chunk = new ChunkPos(x, z);
+        level.getChunkSource().addRegionTicket(FIXTURE_TICKET, chunk, ENTITY_TICKING_DISTANCE, fixtureKey);
+        fixtureChunks.add(chunk);
     }
 
     private void cleanup() {
@@ -67,10 +82,14 @@ final class AgentGameTestCleanup implements GameTestListener {
                     if (entity != null) entity.discard();
                     if (owner.get() != null) ProbeOwner.unregister(owner.get());
                 } finally {
-                    int released = 0;
+                    for (var chunk : fixtureChunks) {
+                        level.getChunkSource().removeRegionTicket(FIXTURE_TICKET, chunk, ENTITY_TICKING_DISTANCE, fixtureKey);
+                    }
+                    int released = fixtureChunks.size();
                     for (var chunk : forced) if (level.setChunkForced(chunk.x, chunk.z, false)) released++;
                     System.out.println("[AgentGameTestCleanup] cancelled=" + cancelled + " maid=" + (entity != null ? 1 : 0)
-                            + " owner=" + (owner.get() != null ? 1 : 0) + " chunks=" + released + "/" + forced.size());
+                            + " owner=" + (owner.get() != null ? 1 : 0)
+                            + " chunks=" + released + "/" + (forced.size() + fixtureChunks.size()));
                 }
             }
         }

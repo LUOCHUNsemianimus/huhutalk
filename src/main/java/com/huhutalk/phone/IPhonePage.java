@@ -12,6 +12,9 @@ public interface IPhonePage {
     /** 页面被弹出栈时调用 */
     default void onClose() {}
 
+    /** 页面从左侧进入并向左侧退出。 */
+    default boolean slidesFromLeft() { return false; }
+
     /** 每帧渲染，baseX/baseY 为手机在屏幕上的左上角坐标 */
     void render(GuiGraphics graphics, int baseX, int baseY, float partialTick);
 

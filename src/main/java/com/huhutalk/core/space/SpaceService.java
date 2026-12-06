@@ -2,6 +2,13 @@ package com.huhutalk.core.space;
 
 import com.huhutalk.integration.maid.MaidAgreements;
 import com.huhutalk.HuhuTalk;
+import com.huhutalk.common.space.SpaceModels.Participation;
+import com.huhutalk.common.space.SpaceModels.ParticipationContact;
+import com.huhutalk.common.space.SpaceModels.ParticipationMode;
+import com.huhutalk.network.SpaceParticipationPayloads;
+import com.huhutalk.network.SpaceInteractionTimingPayloads;
+import com.huhutalk.network.SpaceLikeSettingsPayloads;
+import com.huhutalk.network.SpaceParticipationOutcomePayloads;
 import com.huhutalk.common.StableIdProvider;
 import com.huhutalk.common.chat.PlayerImageMessageProtocol;
 import com.huhutalk.common.chat.PlayerImageMessageProtocol.ErrorCode;
@@ -13,6 +20,7 @@ import com.huhutalk.common.space.SpaceModels.Image;
 import com.huhutalk.common.space.SpaceModels.MaidFeedPreference;
 import com.huhutalk.common.space.SpaceModels.MaidSource;
 import com.huhutalk.common.space.SpaceModels.MaidTopicVisibility;
+import com.huhutalk.common.space.ProfileAlbum.PostPhoto;
 import com.huhutalk.common.space.SpaceModels.MediaKind;
 import com.huhutalk.common.space.SpaceModels.MaidVisibility;
 import com.huhutalk.common.space.SpaceModels.MaidVisibilityChange;
@@ -22,6 +30,7 @@ import com.huhutalk.common.space.SpaceModels.PostView;
 import com.huhutalk.common.space.SpaceModels.PrivacySettings;
 import com.huhutalk.common.space.SpaceSubject;
 import com.huhutalk.common.voice.MaidCallInvitation;
+import com.huhutalk.common.voice.MaidSelfieFraming;
 import com.huhutalk.core.archive.ArchiveException;
 import com.huhutalk.core.archive.ArchiveSource;
 import com.huhutalk.core.archive.ArchiveTurnContext;
@@ -32,6 +41,7 @@ import com.huhutalk.core.contact.MaidContactBook;
 import com.huhutalk.core.contact.PlayerContactBook;
 import com.huhutalk.core.social.GroupActivityService;
 import com.huhutalk.core.social.GroupPicnic;
+import com.huhutalk.core.social.GroupMining;
 import com.huhutalk.core.social.HomeOuting;
 import com.huhutalk.core.social.MaidLifeDecision;
 import com.huhutalk.core.social.MaidLifeProfile;
@@ -62,6 +72,8 @@ import com.huhutalk.core.social.SocialModel;
 import com.huhutalk.integration.maid.MaidSpacePublishing;
 import com.huhutalk.network.C2SSpacePacket;
 import com.huhutalk.network.S2CSpacePacket;
+import com.huhutalk.network.S2CSpacePacket.ReminderOutcome;
+import com.huhutalk.network.S2CSpacePacket.ReminderRow;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
@@ -75,8 +87,10 @@ import net.neoforged.neoforge.network.registration.NetworkRegistry;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.EnumSet;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -84,8 +98,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.PriorityQueue;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.BiConsumer;
 import java.util.function.LongSupplier;
@@ -118,6 +135,8 @@ public final class SpaceService {
         Operation operation = packet.operation();
         if (operation instanceof PrivacyOperation
                 && !NetworkRegistry.hasChannel(player.connection, PrivacyPacket.TYPE.id())) return;
+        if (operation instanceof ProfileOperation
+                && !NetworkRegistry.hasChannel(player.connection, ProfilePacket.TYPE.id())) return;
         Upload current = state.uploads.get(player);
         boolean matches = current != null && current.exchange.equals(packet.exchange())
                 && current.dimension.equals(packet.dimension());
@@ -149,6 +168,10 @@ public final class SpaceService {
                 case Begin begin -> begin(state, player, packet, begin.draft(), begin.kind(),
                         List.of(new UploadPart(begin.size(), begin.hash())));
                 case BeginGallery begin -> begin(state, player, packet, begin.draft(), MediaKind.IMAGE, begin.parts());
+                case BeginAlbumPhoto begin -> store(server, state).canManageProfile(viewer, begin.subject())
+                        ? begin(state, player, packet, begin, MediaKind.IMAGE, List.of(begin.part())) : hidden();
+                case BeginMaidPhotoPost begin -> canPublishMaidPhoto(server, store(server, state), viewer, begin)
+                        ? begin(state, player, packet, begin, MediaKind.IMAGE, List.of(begin.part())) : hidden();
                 case Chunk chunk -> {
                     current.transfer.add(chunk.index(), chunk.bytes());
                     yield null;
@@ -161,14 +184,10 @@ public final class SpaceService {
                         yield new S2CSpacePacket.UploadReady();
                     }
                     state.uploads.remove(player);
-                    if (current.parts.size() == 1) {
-                        yield savePlayer(server, state, player, current.draft, current.kind, current.completed.getFirst());
-                    }
-                    Post post = store(server, state).publishPlayerGallery(player.getUUID(), current.draft.draftId(),
-                            current.draft.visibility(), current.draft.text(), current.completed, MaidModPresence.isLoaded());
-                    yield new S2CSpacePacket.Published(post);
+                    yield finishUpload(server, state, player, viewer, current);
                 }
-                case Publish draft -> savePlayer(server, state, player, draft, MediaKind.IMAGE, null);
+                case Publish draft -> savePlayer(server, state, player, draft, MediaKind.IMAGE, List.of());
+                case ReminderQuery query -> reminderRows(server, state, player, query.postId());
                 case Forward forward -> forward(player, packet.exchange(), forward);
                 case ReadImage read -> {
                     PlayerImageMessageProtocol.requireHash(read.hash());
@@ -180,7 +199,30 @@ public final class SpaceService {
                     sendMedia(player, packet, store(server, state).readVoice(viewer, read.postId(), read.hash()));
                     yield null;
                 }
+                case ReadProfile read -> visible(store(server, state).profile(viewer, read.subject()),
+                        S2CSpacePacket.Profile::new);
+                case EditProfile edit -> visible(store(server, state).editProfile(viewer, edit.subject(), edit.details()),
+                        S2CSpacePacket.Profile::new);
+                case SetMaidAlbumPublishing write -> visible(store(server, state).setAlbumPublishing(viewer,
+                        write.subject(), write.enabled()), S2CSpacePacket.Profile::new);
+                case LinkAlbumPhoto link -> visible(store(server, state).linkAlbumPhoto(viewer, link.subject(),
+                        link.draftId(), link.source()), S2CSpacePacket.Profile::new);
+                case RemoveAlbumPhoto remove -> visible(store(server, state).removeAlbumPhoto(viewer, remove.subject(),
+                        remove.photoId()), S2CSpacePacket.Profile::new);
+                case ReadAlbumPhoto read -> {
+                    PlayerImageMessageProtocol.requireHash(read.hash());
+                    sendMedia(player, packet, store(server, state).readAlbumPhoto(viewer, read.subject(),
+                            read.photoId(), read.hash()));
+                    yield null;
+                }
                 case ReadPrivacy ignored -> new S2CSpacePacket.Preferences(privacySettings(player));
+                case C2SSpacePacket.ReadGroupSharing read -> new S2CSpacePacket.GroupSharing(
+                        com.huhutalk.core.social.GroupPrivateSharing.options(player, read.after()));
+                case C2SSpacePacket.SetGroupSharing write -> {
+                    com.huhutalk.core.social.GroupPrivateSharing.set(player, write.group(), write.maid(), write.audience());
+                    yield new S2CSpacePacket.GroupSharing(
+                            com.huhutalk.core.social.GroupPrivateSharing.options(player, write.after()));
+                }
                 case SetMaidTopics write -> new S2CSpacePacket.Preferences(setMaidTopicVisibility(player, write.value()));
                 case SetMaidFeed write -> new S2CSpacePacket.Preferences(setMaidFeedPreference(player, write.value()));
                 case SetPlayerFeed write -> new S2CSpacePacket.Preferences(setPlayerFeedPreference(player, write.value()));
@@ -192,11 +234,17 @@ public final class SpaceService {
             if (result instanceof S2CSpacePacket.Published || result instanceof S2CSpacePacket.Commented
                     || operation instanceof Like && result instanceof S2CSpacePacket.Details) {
                 notifyChange(server, false);
+            } else if (result instanceof S2CSpacePacket.Profile && (operation instanceof EditProfile
+                    || operation instanceof LinkAlbumPhoto || operation instanceof RemoveAlbumPhoto
+                    || operation instanceof SetMaidAlbumPublishing || operation instanceof Commit)) {
+                notifyChange(server, operation instanceof RemoveAlbumPhoto);
             } else if (operation instanceof WritePolicy policy && result instanceof S2CSpacePacket.Policy) {
                 notifyChange(server, policy.change() != MaidVisibilityChange.PUBLIC_INCLUDE_HISTORY);
             }
             if (MaidModPresence.isLoaded()) {
-                if (result instanceof S2CSpacePacket.Published published && SpaceStore.isAutomaticCommentPost(published.post())) {
+                if (result instanceof S2CSpacePacket.Published published
+                        && SpaceStore.isAutomaticCommentPost(published.post())
+                        && store(server, state).hasSmartCommentPlan(player.getUUID(), published.post().id())) {
                     queueAutomaticInteraction(server, state, player.getUUID(), player,
                             new AutomaticInteraction(published.post().id(), null, null));
                 }
@@ -246,11 +294,45 @@ public final class SpaceService {
     }
 
     /** Called with the live maid from the private phone chat path. */
+    /** Resolve only a group's shareable copy of an already public maid album photo. */
+    public static Optional<byte[]> publicMaidAlbumPhoto(MinecraftServer server, String stableId, UUID owner,
+                                                       Set<UUID> groupReaders) throws IOException {
+        return store(server, state(server)).publicMaidAlbumPhoto(SpaceSubject.maid(stableId), owner, groupReaders);
+    }
+
     public static Optional<Post> postForMaidForward(ServerPlayer sender, TamableAnimal maid, UUID postId) throws IOException {
         var server = authenticatedServer(sender);
         if (!maid.isOwnedBy(sender)) return Optional.empty();
         return store(server, state(server)).forwardablePost(SpaceSubject.player(sender.getUUID()),
                 maidOperator(server, maid), postId);
+    }
+
+    public static boolean canForwardToGroup(ServerPlayer sender, com.huhutalk.common.chat.GroupChat.Group group,
+                                            UUID postId) throws IOException {
+        var server = authenticatedServer(sender);
+        var viewer = SpaceSubject.player(sender.getUUID());
+        var state = state(server);
+        var space = store(server, state);
+        for (var member : group.members()) {
+            SpaceSubject recipient;
+            if (member.actor().kind() == com.huhutalk.common.chat.GroupChat.Kind.PLAYER) {
+                recipient = SpaceSubject.player(member.actor().id());
+            } else {
+                if (!MaidModPresence.isLoaded()) return false;
+                String stableId = member.actor().id().toString();
+                TamableAnimal maid = MaidSpacePublishing.findMaid(server, stableId);
+                if (!MaidSpacePublishing.isEligible(maid) || !member.owner().equals(maid.getOwnerUUID())
+                        || !member.owner().equals(state.owner(server, stableId))) return false;
+                recipient = maidOperator(server, maid);
+            }
+            if (space.forwardablePost(viewer, recipient, postId).isEmpty()) return false;
+        }
+        return true;
+    }
+
+    public static boolean canReadGroupPost(ServerPlayer player, UUID postId) throws IOException {
+        var server = authenticatedServer(player);
+        return store(server, state(server)).detail(SpaceSubject.player(player.getUUID()), postId).isPresent();
     }
 
     private static S2CSpacePacket.Result execute(MinecraftServer server, State state, SpaceSubject viewer,
@@ -322,7 +404,7 @@ public final class SpaceService {
     }
 
     private static S2CSpacePacket.Result begin(State state, ServerPlayer player, C2SSpacePacket packet,
-                                               Publish draft, MediaKind kind, List<UploadPart> parts) {
+                                               Operation draft, MediaKind kind, List<UploadPart> parts) {
         if (state.uploads.containsKey(player) || state.uploads.size() >= MAX_UPLOADS) {
             return new S2CSpacePacket.Failure(ErrorCode.BUSY);
         }
@@ -340,13 +422,534 @@ public final class SpaceService {
         return new S2CSpacePacket.UploadReady();
     }
 
-    private static S2CSpacePacket.Published savePlayer(MinecraftServer server, State state, ServerPlayer player,
-                                                        Publish draft, MediaKind kind, byte[] media) throws IOException {
+    private static S2CSpacePacket.Result finishUpload(MinecraftServer server, State state, ServerPlayer player,
+                                                       SpaceSubject viewer, Upload upload) throws IOException {
+        byte[] first = upload.completed.getFirst();
         SpaceStore store = store(server, state);
-        Post post = MaidModPresence.isLoaded()
-                ? store.publishPhonePost(player.getUUID(), draft.draftId(), draft.visibility(), draft.text(), kind, media)
-                : store.publishPlayer(player.getUUID(), draft.draftId(), draft.visibility(), draft.text(), kind, media);
+        return switch (upload.draft) {
+            case BeginAlbumPhoto draft -> visible(store.uploadAlbumPhoto(viewer, draft.subject(), draft.draftId(), first),
+                    S2CSpacePacket.Profile::new);
+            case BeginMaidPhotoPost draft -> canPublishMaidPhoto(server, store, viewer, draft)
+                    ? visible(store.publishMaidPhoto(viewer, draft.subject(), draft.draftId(),
+                            draft.text(), first, draft.alsoInAlbum()), S2CSpacePacket.Published::new) : hidden();
+            case Publish draft -> savePlayer(server, state, player, draft, upload.kind, upload.completed);
+            default -> throw new IllegalStateException("Unexpected space upload draft");
+        };
+    }
+
+    private static boolean canPublishMaidPhoto(MinecraftServer server, SpaceStore store, SpaceSubject viewer,
+                                               BeginMaidPhotoPost draft) throws IOException {
+        return store.canPublishMaidPhoto(viewer, draft.subject(), draft.alsoInAlbum())
+                && socialPolicy(server).effective(new SocialPolicyStore.Scope(
+                        UUID.fromString(viewer.id()), draft.subject().id())).spacePost();
+    }
+
+    private static S2CSpacePacket.Published savePlayer(MinecraftServer server, State state, ServerPlayer player,
+                                                        Publish draft, MediaKind kind, List<byte[]> media) throws IOException {
+        SpaceStore store = store(server, state);
+        UUID owner = player.getUUID();
+        boolean maidLoaded = MaidModPresence.isLoaded();
+        var participation = playerParticipation(server, owner, maidLoaded);
+        boolean smart = participation.mode() == ParticipationMode.SMART;
+        var timing = interactionTiming(server, owner);
+        var randomLike = maidLoaded ? randomLikeSettings(server, owner) : SpaceParticipationSettings.DEFAULT_RANDOM_LIKE;
+        Post post = store.publishParticipatingPost(owner, draft.draftId(), draft.visibility(), draft.text(), kind,
+                media, draft.reminders(), state.lifeClock,
+                smart ? List::of : () -> participationTargets(server, state, player, participation), timing,
+                () -> randomLikeTargets(server, state, player, participation, randomLike), randomLike,
+                smart && (maidLoaded || !draft.reminders().isEmpty()), () -> state.scheduledLikes = null);
+        if (!smart || !draft.reminders().isEmpty()) state.scheduledReminders = null;
         return new S2CSpacePacket.Published(post);
+    }
+
+    private static S2CSpacePacket.Result reminderRows(MinecraftServer server, State state, ServerPlayer player,
+                                                      UUID postId) throws IOException {
+        UUID owner = player.getUUID();
+        if (postId == null) {
+            if (!MaidModPresence.isLoaded()) return new S2CSpacePacket.ReminderRows(List.of());
+            var policy = socialPolicy(server);
+            var rows = new ArrayList<ReminderRow>();
+            for (var entry : ownedSocialMaids(player).entrySet()) {
+                var scope = new SocialPolicyStore.Scope(owner, entry.getKey());
+                if (reminderCandidate(server, state, policy, scope).isEmpty()) continue;
+                rows.add(new ReminderRow(scope.maidId(), reminderName(entry.getValue()), ReminderOutcome.SELECTABLE));
+                if (rows.size() == 256) break;
+            }
+            return new S2CSpacePacket.ReminderRows(rows);
+        }
+        var outcomes = store(server, state).reminderOutcomes(owner, postId);
+        if (outcomes.isEmpty()) return hidden();
+        var rows = new ArrayList<ReminderRow>();
+        outcomes.forEach((maid, outcome) ->
+                rows.add(new ReminderRow(maid, reminderRowName(state, owner, maid), outcome)));
+        return new S2CSpacePacket.ReminderRows(rows);
+    }
+
+    public static SpaceParticipationOutcomePayloads.Result participationOutcomes(
+            ServerPlayer player, SpaceParticipationOutcomePayloads.Request request) {
+        var server = player.getServer();
+        UUID owner = player.getUUID();
+        if (server == null || !server.isSameThread() || server.getPlayerList().getPlayer(owner) != player
+                || player.hasDisconnected() || !player.connection.getConnection().isConnected()) return null;
+        var status = SpaceParticipationOutcomePayloads.Status.UNAVAILABLE;
+        try {
+            var state = state(server);
+            var page = store(server, state).participationOutcomes(owner, request.postId(), request.cursor(),
+                    SpaceParticipationOutcomePayloads.PAGE_SIZE);
+            if (page.isPresent()) {
+                var rows = new ArrayList<ReminderRow>();
+                page.get().outcomes().forEach((maid, outcome) ->
+                        rows.add(new ReminderRow(maid, reminderRowName(state, owner, maid), outcome)));
+                return new SpaceParticipationOutcomePayloads.Result(request.exchange(), owner, request.postId(),
+                        request.cursor(), SpaceParticipationOutcomePayloads.Status.OK, page.get().nextCursor(), rows);
+            }
+        } catch (IOException failure) {
+            HuhuTalk.LOGGER.warn("Could not read participation outcomes for {}", request.postId(), failure);
+            status = SpaceParticipationOutcomePayloads.Status.FAILED;
+        }
+        return new SpaceParticipationOutcomePayloads.Result(request.exchange(), owner, request.postId(),
+                request.cursor(), status, 0, List.of());
+    }
+
+    private static String reminderRowName(State state, UUID owner, String maid) {
+        var tracked = state.maids.get(maid);
+        return tracked != null && owner.equals(tracked.entity().getOwnerUUID())
+                ? reminderName(tracked.entity().getDisplayName()) : "";
+    }
+
+    private static Participation playerParticipation(MinecraftServer server, UUID owner, boolean fromPhone) {
+        if (!fromPhone) return new Participation(ParticipationMode.SMART, List.of());
+        try {
+            return SpaceParticipationSettings.read(server.getWorldPath(LevelResource.ROOT), owner);
+        } catch (IOException failure) {
+            HuhuTalk.LOGGER.warn("Space automatic participation disabled for {}", owner, failure);
+            return new Participation(ParticipationMode.OFF, List.of());
+        }
+    }
+
+    public static SpaceInteractionTimingPayloads.Result interactionTiming(
+            ServerPlayer player, SpaceInteractionTimingPayloads.Request request) {
+        var server = player.getServer();
+        UUID owner = player.getUUID();
+        if (server == null || !server.isSameThread() || server.getPlayerList().getPlayer(owner) != player
+                || player.hasDisconnected() || !player.connection.getConnection().isConnected()) return null;
+        if (!owner.equals(request.owner()) || !player.level().dimension().location().equals(request.dimension())
+                || !MaidModPresence.isLoaded()) {
+            return new SpaceInteractionTimingPayloads.Result(request.exchange(), owner,
+                    SpaceInteractionTimingPayloads.Status.UNAVAILABLE, 0, 0);
+        }
+
+        SpaceParticipationSettings.Timing timing;
+        try {
+            timing = new SpaceParticipationSettings.Timing(request.firstSeconds(), request.intervalSeconds());
+        } catch (IllegalArgumentException invalid) {
+            return new SpaceInteractionTimingPayloads.Result(request.exchange(), owner,
+                    SpaceInteractionTimingPayloads.Status.INVALID, 0, 0);
+        }
+        var world = server.getWorldPath(LevelResource.ROOT);
+        try {
+            if (request.save()) SpaceParticipationSettings.writeTiming(world, owner, timing);
+            var saved = SpaceParticipationSettings.readTiming(world, owner);
+            return new SpaceInteractionTimingPayloads.Result(request.exchange(), owner,
+                    SpaceInteractionTimingPayloads.Status.OK, saved.firstSeconds(), saved.intervalSeconds());
+        } catch (IOException failure) {
+            HuhuTalk.LOGGER.warn("Could not access space interaction timing for {}", owner, failure);
+            return new SpaceInteractionTimingPayloads.Result(request.exchange(), owner,
+                    SpaceInteractionTimingPayloads.Status.FAILED, 0, 0);
+        }
+    }
+
+    public static SpaceLikeSettingsPayloads.Result randomLikeSettings(
+            ServerPlayer player, SpaceLikeSettingsPayloads.Request request) {
+        var server = player.getServer();
+        UUID owner = player.getUUID();
+        if (server == null || !server.isSameThread() || server.getPlayerList().getPlayer(owner) != player
+                || player.hasDisconnected() || !player.connection.getConnection().isConnected()) return null;
+        if (!owner.equals(request.owner()) || !player.level().dimension().location().equals(request.dimension())
+                || !MaidModPresence.isLoaded()) {
+            return new SpaceLikeSettingsPayloads.Result(request.exchange(), owner,
+                    SpaceLikeSettingsPayloads.Status.UNAVAILABLE, false, 0, 0, SpaceLikeSettingsPayloads.ALL);
+        }
+
+        var scope = switch (request.scope()) {
+            case SpaceLikeSettingsPayloads.ALL -> SpaceParticipationSettings.RandomLikeScope.ALL;
+            case SpaceLikeSettingsPayloads.SELECTED -> SpaceParticipationSettings.RandomLikeScope.SELECTED;
+            default -> null;
+        };
+        SpaceParticipationSettings.RandomLike settings;
+        try {
+            settings = new SpaceParticipationSettings.RandomLike(
+                    request.enabled(), request.probability(), request.delaySeconds(), scope);
+        } catch (IllegalArgumentException invalid) {
+            return new SpaceLikeSettingsPayloads.Result(request.exchange(), owner,
+                    SpaceLikeSettingsPayloads.Status.INVALID, false, 0, 0, SpaceLikeSettingsPayloads.ALL);
+        }
+        var world = server.getWorldPath(LevelResource.ROOT);
+        try {
+            if (request.save()) SpaceParticipationSettings.writeRandomLike(world, owner, settings);
+            var saved = SpaceParticipationSettings.readRandomLike(world, owner);
+            return new SpaceLikeSettingsPayloads.Result(request.exchange(), owner,
+                    SpaceLikeSettingsPayloads.Status.OK, saved.enabled(), saved.probability(),
+                    saved.delaySeconds(), saved.scope() == SpaceParticipationSettings.RandomLikeScope.ALL
+                            ? SpaceLikeSettingsPayloads.ALL : SpaceLikeSettingsPayloads.SELECTED);
+        } catch (IOException failure) {
+            HuhuTalk.LOGGER.warn("Could not access space random like settings for {}", owner, failure);
+            return new SpaceLikeSettingsPayloads.Result(request.exchange(), owner,
+                    SpaceLikeSettingsPayloads.Status.FAILED, false, 0, 0, SpaceLikeSettingsPayloads.ALL);
+        }
+    }
+
+    public static SpaceParticipationPayloads.Result participation(ServerPlayer player,
+                                                                  SpaceParticipationPayloads.Request request) {
+        var server = player.getServer();
+        UUID owner = player.getUUID();
+        if (server == null || !server.isSameThread() || server.getPlayerList().getPlayer(owner) != player
+                || player.hasDisconnected() || !player.connection.getConnection().isConnected()) return null;
+        if (!owner.equals(request.owner()) || !MaidModPresence.isLoaded()) {
+            return new SpaceParticipationPayloads.Result(request.exchange(), owner, SpaceParticipationPayloads.Status.UNAVAILABLE, null, List.of());
+        }
+        var world = server.getWorldPath(LevelResource.ROOT);
+        var currentState = state(server);
+        SpaceParticipationPayloads.Status status = SpaceParticipationPayloads.Status.OK;
+        Participation saved = null;
+        List<ParticipationContact> contacts = List.of();
+        try {
+            var candidates = participationContacts(server, currentState, player);
+            boolean overflow = candidates.size() > Participation.MAX_CONTACTS;
+            if (!overflow) contacts = candidates;
+            if (request.action() == SpaceParticipationPayloads.Action.RESTORE) {
+                SpaceParticipationSettings.write(world, owner, null);
+            } else if (request.action() == SpaceParticipationPayloads.Action.SAVE) {
+                try {
+                    var next = new Participation(request.mode(), request.selected());
+                    var eligible = candidates.stream().map(ParticipationContact::id).collect(java.util.stream.Collectors.toSet());
+                    if (eligible.containsAll(next.selected()) || SpaceParticipationSettings.validSelection(next,
+                            SpaceParticipationSettings.read(world, owner), eligible,
+                            id -> isOwnedParticipationContact(server, currentState, owner, id))) {
+                        SpaceParticipationSettings.write(world, owner, next);
+                    } else {
+                        status = SpaceParticipationPayloads.Status.INVALID_SELECTION;
+                    }
+                } catch (IllegalArgumentException invalid) {
+                    status = SpaceParticipationPayloads.Status.INVALID_SELECTION;
+                }
+            }
+            if (overflow && status == SpaceParticipationPayloads.Status.OK) status = SpaceParticipationPayloads.Status.TOO_MANY_CONTACTS;
+        } catch (IOException failure) {
+            HuhuTalk.LOGGER.warn("Could not load or save space participation for {}", owner, failure);
+            status = SpaceParticipationPayloads.Status.FAILED;
+        }
+        try {
+            saved = SpaceParticipationSettings.read(world, owner);
+            saved = new Participation(saved.mode(), saved.selected().stream()
+                    .filter(id -> isOwnedParticipationContact(server, currentState, owner, id))
+                    .toList());
+        } catch (IOException invalid) {
+            HuhuTalk.LOGGER.warn("Could not read space participation for {}", owner, invalid);
+            if (status == SpaceParticipationPayloads.Status.OK || status == SpaceParticipationPayloads.Status.TOO_MANY_CONTACTS) status = SpaceParticipationPayloads.Status.INVALID_SETTING;
+        }
+        return new SpaceParticipationPayloads.Result(request.exchange(), owner, status, saved, contacts);
+    }
+
+    private static List<String> participationTargets(MinecraftServer server, State state, ServerPlayer player,
+                                                     Participation participation) throws IOException {
+        if (participation.mode() == ParticipationMode.OFF
+                || participation.mode() == ParticipationMode.SELECTED && participation.selected().isEmpty()
+                || !socialPolicy(server).hasBudgetForNewRequest(state.lifeClock.getAsLong())) return List.of();
+        var eligible = participationContacts(server, state, player).stream().map(ParticipationContact::id).toList();
+        return SpaceParticipationSettings.automaticTargets(participation, eligible);
+    }
+
+    private static List<ParticipationContact> participationContacts(MinecraftServer server, State state,
+                                                                     ServerPlayer player) throws IOException {
+        var policy = socialPolicy(server);
+        UUID owner = player.getUUID();
+        return ownedSocialMaids(player).entrySet().stream()
+                .filter(entry -> isMaidContact(server, owner, entry.getKey()))
+                .filter(entry -> reminderCandidate(server, state, policy, new SocialPolicyStore.Scope(owner, entry.getKey()))
+                        .filter(candidate -> candidate.level() == player.serverLevel()).isPresent())
+                .map(entry -> new ParticipationContact(entry.getKey(), reminderName(entry.getValue())))
+                .toList();
+    }
+
+    private static boolean isMaidContact(MinecraftServer server, UUID owner, String maid) {
+        var entry = MaidContactBook.get(server).getEntry(maid);
+        return entry != null && owner.toString().equals(entry.getOwnerUuid());
+    }
+
+    private static boolean isOwnedParticipationContact(MinecraftServer server, State state, UUID owner, String maid) {
+        return isMaidContact(server, owner, maid) && owner.equals(state.owner(server, maid));
+    }
+
+    private static String reminderName(Component component) {
+        String name = component.getString();
+        return name.substring(0, name.offsetByCodePoints(0, Math.min(64, name.codePointCount(0, name.length()))));
+    }
+
+    private static Optional<AutomaticCommentCandidate> reminderCandidate(
+            MinecraftServer server, State state, SocialPolicyStore policy, SocialPolicyStore.Scope scope) {
+        var tracked = state.maids.get(scope.maidId());
+        if (tracked == null || activityScope(server, tracked.entity(), scope.owner(), scope.maidId()) == null
+                || !(tracked.entity().level() instanceof ServerLevel level)
+                || !policy.effective(scope).spaceComment()) return Optional.empty();
+        var permission = policy.channelPermission(scope, Channel.SPACE_INTERACTION);
+        return MaidSpacePublishing.automaticCommentModel(server, scope.owner(), tracked.entity())
+                .map(model -> new AutomaticCommentCandidate(tracked, level, model, permission));
+    }
+
+    private static SpaceParticipationSettings.RandomLike randomLikeSettings(MinecraftServer server, UUID owner) {
+        try {
+            return SpaceParticipationSettings.readRandomLike(server.getWorldPath(LevelResource.ROOT), owner);
+        } catch (IOException failure) {
+            HuhuTalk.LOGGER.warn("Could not read space random like settings for {}", owner, failure);
+            return SpaceParticipationSettings.DEFAULT_RANDOM_LIKE;
+        }
+    }
+
+    private static List<String> randomLikeTargets(MinecraftServer server, State state, ServerPlayer player,
+                                                  Participation participation,
+                                                  SpaceParticipationSettings.RandomLike settings) {
+        UUID owner = player.getUUID();
+        try {
+            var policy = socialPolicy(server);
+            return ownedSocialMaids(player).keySet().stream()
+                    .filter(maid -> settings.includesContact(participation, maid))
+                    .filter(maid -> isMaidContact(server, owner, maid))
+                    .filter(maid -> canRandomLike(server, state.maids.get(maid), policy,
+                            new SocialPolicyStore.Scope(owner, maid)))
+                    .toList();
+        } catch (IOException failure) {
+            HuhuTalk.LOGGER.warn("Could not determine random like candidates for {}", owner, failure);
+            return List.of();
+        }
+    }
+
+    private static boolean canRandomLike(MinecraftServer server, TrackedMaid tracked, SocialPolicyStore policy,
+                                         SocialPolicyStore.Scope scope) {
+        return activityScope(server, tracked.entity(), scope.owner(), scope.maidId()) != null
+                && MaidSpacePublishing.hasPhone(tracked.entity()) && policy.effective(scope).spaceComment();
+    }
+
+    private record PendingLike(SpaceStore.ScheduledLike plan, long checkAtMillis) {}
+
+    private static void tickRandomLikes(MinecraftServer server, State state) {
+        long now = state.lifeClock.getAsLong();
+        if (now < state.retryLikesAt) return;
+        var queue = state.scheduledLikes;
+        if (queue != null && (queue.isEmpty() || queue.element().checkAtMillis() > now)) return;
+        var batch = new ArrayList<PendingLike>(4);
+        try {
+            var space = store(server, state);
+            if (queue == null) {
+                queue = new PriorityQueue<>(Comparator.comparingLong(PendingLike::checkAtMillis));
+                for (var plan : space.dueRandomLikes(Long.MAX_VALUE)) {
+                    queue.add(new PendingLike(plan, plan.dueAtMillis()));
+                }
+                state.scheduledLikes = queue;
+            }
+            var settlements = new ArrayList<SpaceStore.LikeSettlement>(4);
+            var deferred = new ArrayList<PendingLike>(4);
+            for (int count = 0; count < 4 && !queue.isEmpty() && queue.element().checkAtMillis() <= now; count++) {
+                var pending = queue.remove();
+                batch.add(pending);
+                var plan = pending.plan();
+                var scope = new SocialPolicyStore.Scope(plan.owner(), plan.maidId());
+                boolean authorized;
+                try {
+                    var world = server.getWorldPath(LevelResource.ROOT);
+                    var settings = SpaceParticipationSettings.readRandomLike(world, plan.owner());
+                    authorized = settings.enabled()
+                            && (settings.scope() == SpaceParticipationSettings.RandomLikeScope.ALL
+                                    || settings.includesContact(SpaceParticipationSettings.read(world, plan.owner()), plan.maidId()))
+                            && isMaidContact(server, plan.owner(), plan.maidId())
+                            && plan.owner().equals(state.owner(server, plan.maidId()));
+                } catch (IOException failure) {
+                    deferred.add(new PendingLike(plan, now + 5_000L));
+                    HuhuTalk.LOGGER.warn("Could not verify random like settings for {}", plan.owner(), failure);
+                    continue;
+                }
+                if (authorized) {
+                    var policy = socialPolicy(server);
+                    var tracked = state.maids.get(plan.maidId());
+                    if (tracked == null && policy.effective(scope).spaceComment()) {
+                        deferred.add(new PendingLike(plan, now + 5_000L));
+                        continue;
+                    }
+                    authorized = tracked != null && canRandomLike(server, tracked, policy, scope);
+                }
+                settlements.add(new SpaceStore.LikeSettlement(plan, authorized));
+            }
+            boolean liked = space.completeRandomLikes(settlements, now);
+            queue.addAll(deferred);
+            batch.clear();
+            if (liked) notifyChange(server, false);
+        } catch (IOException | RuntimeException failure) {
+            if (queue != null) queue.addAll(batch);
+            state.retryLikesAt = now + 5_000L;
+            HuhuTalk.LOGGER.warn("Could not advance scheduled space random likes", failure);
+        }
+    }
+
+    private static void tickReminders(MinecraftServer server, State state) {
+        long now = state.lifeClock.getAsLong();
+        var queue = state.scheduledReminders;
+        if (queue != null && (queue.isEmpty() || !queue.element().isDue(now))) return;
+        var space = store(server, state);
+        try {
+            if (queue == null) {
+                queue = new PriorityQueue<>(Comparator.comparingLong(SpaceStore.ScheduledReminder::dueAtMillis));
+                queue.addAll(space.scheduledReminders());
+                state.scheduledReminders = queue;
+            }
+            for (int count = 0; count < 4 && !queue.isEmpty() && queue.element().isDue(now); count++) {
+                var scheduled = queue.element();
+                var task = new ReminderTask(scheduled.postId(), scheduled.maidId());
+                if (!state.activeReminders.contains(task)) {
+                    var player = server.getPlayerList().getPlayer(scheduled.owner());
+                    ReminderOutcome outcome;
+                    try {
+                        outcome = player == null ? ReminderOutcome.NOT_ELIGIBLE
+                                : startReminder(server, state, player, space, task);
+                    } catch (IOException | RuntimeException failure) {
+                        HuhuTalk.LOGGER.warn("Could not start space reminder for {}", task.postId(), failure);
+                        outcome = ReminderOutcome.FAILED;
+                    }
+                    if (outcome == ReminderOutcome.BUSY) {
+                        queue.remove();
+                        queue.add(new SpaceStore.ScheduledReminder(scheduled.owner(), scheduled.postId(),
+                                scheduled.maidId(), now + 2_000L));
+                        continue;
+                    }
+                    if (outcome != ReminderOutcome.PENDING && outcome != ReminderOutcome.REPLIED) {
+                        space.recordReminderOutcome(scheduled.owner(), task.postId(), task.maidId(), outcome);
+                    }
+                }
+                queue.remove();
+            }
+        } catch (IOException | RuntimeException failure) {
+            HuhuTalk.LOGGER.warn("Could not advance scheduled space reminders", failure);
+        }
+    }
+
+    private static ReminderOutcome startReminder(MinecraftServer server, State state, ServerPlayer player,
+                                                  SpaceStore space, ReminderTask task) throws IOException {
+        if (!MaidModPresence.isLoaded() || !isOnline(server, player)) return ReminderOutcome.NOT_ELIGIBLE;
+        var scope = new SocialPolicyStore.Scope(player.getUUID(), task.maidId());
+        var maid = SpaceSubject.maid(task.maidId());
+        var target = space.reminderTarget(scope.owner(), task.postId(), maid).orElse(null);
+        if (target == null) return ReminderOutcome.NOT_ELIGIBLE;
+        if (target.alreadyCommented()) return ReminderOutcome.REPLIED;
+        if (target.text().isBlank()) return ReminderOutcome.NO_CONTENT;
+        var policy = socialPolicy(server);
+        var candidate = reminderCandidate(server, state, policy, scope).orElse(null);
+        if (candidate == null || player.serverLevel() != candidate.level()) return ReminderOutcome.NOT_ELIGIBLE;
+        boolean automatic = space.isAutomaticReminder(scope.owner(), task.postId(), task.maidId());
+        if (automatic && !isMaidContact(server, scope.owner(), task.maidId())) return ReminderOutcome.NOT_ELIGIBLE;
+        if (state.activeReminders.size() >= MAX_PENDING_AUTO_COMMENTS
+                || state.activeReminders.stream().anyMatch(active -> active.maidId().equals(task.maidId()))
+                || (automatic && MaidSpacePublishing.spaceReplyBusy(server, scope.owner(),
+                        candidate.tracked().entity(), task.maidId()))) return ReminderOutcome.BUSY;
+        // Same durable post/maid reservation as the first automatic comment attempt.
+        var reservation = policy.reserveSpaceInteraction(scope, Stage.SPACE_COMMENT, task.postId(), 1,
+                state.lifeClock.getAsLong(), candidate.model().tracksDispatch());
+        if (reservation.request() == null) {
+            return switch (reservation.admission()) {
+                case LIMIT, COOLDOWN -> ReminderOutcome.BUDGET;
+                case DISABLED -> ReminderOutcome.NOT_ELIGIBLE;
+                case RESERVED, DUPLICATE -> ReminderOutcome.FAILED;
+            };
+        }
+        var request = reservation.request();
+        state.activeReminders.add(task);
+        try {
+            if (state.spaceRequestTrace != null) state.spaceRequestTrace.accept(request, target.text());
+            var observer = spaceDispatchObserver(server, state, policy, candidate, request, () ->
+                    state.activeReminders.contains(task) && reminderEligible(server, state, player, task,
+                            candidate, request, policy, space)
+                            && (!automatic || !MaidSpacePublishing.spaceReplyBusy(server, scope.owner(),
+                                    candidate.tracked().entity(), task.maidId()))
+                            && space.reminderTarget(scope.owner(), task.postId(), maid)
+                                    .filter(current -> !current.alreadyCommented() && current.equals(target)).isPresent());
+            candidate.model().request(target.text(), false, observer).whenCompleteAsync((reply, failure) ->
+                    completeReminder(server, state, player, task, candidate, request, policy, space, reply, failure),
+                    server);
+        } catch (RuntimeException failure) {
+            completeReminder(server, state, player, task, candidate, request, policy, space, null, failure);
+            return ReminderOutcome.FAILED;
+        }
+        return ReminderOutcome.PENDING;
+    }
+
+    private static void completeReminder(MinecraftServer server, State state, ServerPlayer player, ReminderTask task,
+                                         AutomaticCommentCandidate candidate, SocialPolicyStore.Request request,
+                                         SocialPolicyStore policy, SpaceStore space, SocialModel.Reply reply,
+                                         Throwable failure) {
+        if (STATES.get(server) != state || !state.activeReminders.remove(task)) return;
+        var outcome = ReminderOutcome.FAILED;
+        var status = Status.UNKNOWN;
+        try {
+            if (failure != null) HuhuTalk.LOGGER.warn("Space reminder generation failed for {}", task.postId(), failure);
+            if (state.spaceResponseTrace != null) state.spaceResponseTrace.accept(request, reply);
+            if (failure == null && reply != null) {
+                status = reply.status();
+                if (status == Status.SUCCEEDED) {
+                    outcome = finishReminder(server, state, player, task, candidate, request, policy, space, reply.text());
+                    if (outcome != ReminderOutcome.REPLIED && outcome != ReminderOutcome.SKIPPED) status = Status.FAILED;
+                }
+            }
+        } catch (IOException | RuntimeException error) {
+            HuhuTalk.LOGGER.warn("Could not deliver space reminder for {}", task.postId(), error);
+            status = Status.UNKNOWN;
+        }
+        try {
+            policy.settle(request.id(), status, "space_reminder_" + outcome.name().toLowerCase(java.util.Locale.ROOT),
+                    reply == null ? null : reply.usage(), null);
+        } catch (IOException | RuntimeException error) {
+            HuhuTalk.LOGGER.warn("Could not settle space reminder {}", request.id(), error);
+        }
+        if (outcome != ReminderOutcome.REPLIED) {
+            try {
+                space.recordReminderOutcome(request.scope().owner(), task.postId(), task.maidId(), outcome);
+            } catch (IOException error) {
+                HuhuTalk.LOGGER.warn("Could not save space reminder result for {}", task.postId(), error);
+            }
+        }
+    }
+
+    private static ReminderOutcome finishReminder(MinecraftServer server, State state, ServerPlayer player,
+                                                   ReminderTask task, AutomaticCommentCandidate candidate,
+                                                   SocialPolicyStore.Request request, SocialPolicyStore policy,
+                                                   SpaceStore space, String text) throws IOException {
+        var scope = request.scope();
+        var maid = SpaceSubject.maid(task.maidId());
+        if (!reminderEligible(server, state, player, task, candidate, request, policy, space)) {
+            return ReminderOutcome.NOT_ELIGIBLE;
+        }
+        if (!policy.canDeliverSpaceInteraction(request, candidate.permission(), state.lifeClock.getAsLong())) {
+            return ReminderOutcome.BUDGET;
+        }
+        if (text.isBlank() || "SKIP".equals(text.strip())) return ReminderOutcome.SKIPPED;
+        var result = space.finishReminder(scope.owner(), task.postId(), maid, text);
+        if (result == SpaceStore.MaidCommentResult.UNAVAILABLE) return ReminderOutcome.NOT_ELIGIBLE;
+        if (result == SpaceStore.MaidCommentResult.PUBLISHED) notifyChange(server, false);
+        return ReminderOutcome.REPLIED;
+    }
+
+    private static boolean reminderEligible(MinecraftServer server, State state, ServerPlayer player,
+                                            ReminderTask task, AutomaticCommentCandidate candidate,
+                                            SocialPolicyStore.Request request, SocialPolicyStore policy,
+                                            SpaceStore space) throws IOException {
+        var scope = request.scope();
+        var tracked = candidate.tracked();
+        var level = candidate.level();
+        return isOnline(server, player) && player.getUUID().equals(scope.owner()) && player.serverLevel() == level
+                && state.maids.get(task.maidId()) == tracked && tracked.entity().level() == level
+                && server.getLevel(level.dimension()) == level
+                && reminderCandidate(server, state, policy, scope).isPresent()
+                && policy.channelPermission(scope, Channel.SPACE_INTERACTION).equals(candidate.permission())
+                && (!space.isAutomaticReminder(scope.owner(), task.postId(), task.maidId())
+                        || isMaidContact(server, scope.owner(), task.maidId()))
+                && space.reminderTarget(scope.owner(), task.postId(), SpaceSubject.maid(task.maidId())).isPresent();
     }
 
     private static void sendMedia(ServerPlayer player, C2SSpacePacket packet, Optional<byte[]> media) {
@@ -385,7 +988,95 @@ public final class SpaceService {
         return post;
     }
 
-    /** A picnic recap follows the same owner-bound visibility rules as other life posts. */
+    /** A conversational tool may act only for its live maid and authenticated owner. */
+    public static String publishFromMaidChat(ServerPlayer owner, TamableAnimal maid, String stableId,
+                                            UUID request, String text, PostPhoto source, ArchiveTurnContext turn,
+                                            boolean albumOnly, boolean alsoInAlbum, boolean latest) throws IOException {
+        MinecraftServer server = authenticatedServer(owner);
+        if (activityScope(server, maid, owner.getUUID(), stableId) == null || !MaidSpacePublishing.hasPhone(maid)) {
+            return "The active owner and maid could not be verified. Nothing was published.";
+        }
+        var subject = maidOperator(server, maid);
+        var store = store(server, state(server));
+        if ((albumOnly || alsoInAlbum) && !store.canPublishMaidPhoto(SpaceSubject.player(owner.getUUID()), subject, true)) {
+            return "The owner has not enabled maid album publishing. Nothing was published.";
+        }
+        if (albumOnly) {
+            if (source == null && turn.source() == ArchiveSource.ONLINE_PHONE_IMAGE) {
+                if (!store.maidFileChatPhoto(subject, request, turn)) {
+                    return "No available photo was filed from this private chat message.";
+                }
+                notifyChange(server, false);
+                return "The photo was filed in your album for the owner only.";
+            }
+            if (source == null) source = store.latestMaidPhoto(subject, owner.getUUID()).orElse(null);
+            if (source == null || !store.maidFilePhoto(subject, owner.getUUID(), request, source)) {
+                return "There is no available photo from your own space to file in the album.";
+            }
+            notifyChange(server, false);
+            return "The photo was filed in your album with its original space permissions.";
+        }
+        if (!socialPolicy(server).effective(new SocialPolicyStore.Scope(owner.getUUID(), stableId)).spacePost()) {
+            return "Space posting is disabled. Nothing was published.";
+        }
+        if (latest) {
+            source = store.latestMaidPhoto(subject, owner.getUUID()).orElse(null);
+            if (source == null) return "There is no available photo from your own space. Nothing was published.";
+        }
+        var post = store.publishMaidFromConversation(subject, owner.getUUID(), request, text, source, alsoInAlbum);
+        if (post.isEmpty()) return "No allowed photo or post content was available. Nothing was published.";
+        notifyChange(server, false);
+        return "Space post saved with ID " + post.get().id() + ".";
+    }
+
+    public enum AutonomousGroupNote {
+        GROUP_ACTIVITY_UPDATE;
+
+        String body() {
+            return switch (this) {
+                case GROUP_ACTIVITY_UPDATE -> "记录了一次群活动。";
+            };
+        }
+    }
+
+    /** Publishes a fixed owner-only note for a trusted server caller with a live source check. */
+    public static Optional<UUID> publishAutonomousGroupNote(ServerPlayer owner, Entity maid, String stableMaidId,
+                                                           UUID eventId, AutonomousGroupNote template,
+                                                           BooleanSupplier sourceStillAllowed) throws IOException {
+        if (owner == null || eventId == null || template == null || sourceStillAllowed == null) {
+            return Optional.empty();
+        }
+        MinecraftServer server = owner.getServer();
+        if (server == null || !server.isSameThread() || !isOnline(server, owner)
+                || activityScope(server, maid, owner.getUUID(), stableMaidId) == null
+                || !MaidSpacePublishing.hasPhone(maid)) return Optional.empty();
+
+        UUID ownerId = owner.getUUID();
+        State state = state(server);
+        if (!ownerId.equals(state.owner(server, stableMaidId))) return Optional.empty();
+        var policy = socialPolicy(server).effective(new SocialPolicyStore.Scope(ownerId, stableMaidId));
+        if (!policy.social() || !policy.spacePost()) return Optional.empty();
+
+        var space = store(server, state);
+        var author = maidOperator(server, maid);
+        if (!sourceStillAllowed.getAsBoolean()) return Optional.empty();
+        return space.publishAutonomousGroupNote(author, ownerId, eventId, template,
+                ignored -> send(owner, S2CSpacePacket.NOTICE, new S2CSpacePacket.Change(false))).map(Post::id);
+    }
+
+    /** A group command creates an owner-bound text post. */
+    public static Post publishGroupText(ServerPlayer owner, Entity maid, String stableId, UUID receipt, String text)
+            throws IOException {
+        MinecraftServer server = authenticatedServer(owner);
+        if (!isOnline(server, owner) || activityScope(server, maid, owner.getUUID(), stableId) == null
+                || !MaidSpacePublishing.hasPhone(maid)) throw new SecurityException("Maid or owner unavailable");
+        var policy = socialPolicy(server).effective(new SocialPolicyStore.Scope(owner.getUUID(), stableId));
+        if (!policy.social() || !policy.spacePost()) throw new SecurityException("Social or space posting disabled");
+        Post post = store(server, state(server)).publishGroupText(maidOperator(server, maid), owner.getUUID(), receipt, text);
+        notifyChange(server, false);
+        return post;
+    }
+
     public static void publishPicnic(MinecraftServer server, Entity maid, SocialPolicyStore.Scope scope,
                                     UUID receipt, String text) throws IOException {
         if (activityScope(server, maid, scope.owner(), scope.maidId()) == null
@@ -502,6 +1193,27 @@ public final class SpaceService {
                     });
         }
         return state.groupActivities;
+    }
+
+    public enum SourceStatus {
+        AVAILABLE, MAID_UNAVAILABLE, LLM_DISABLED, SITE_MISSING, SITE_DISABLED, MODEL_MISSING, CREDENTIAL_MISSING
+    }
+
+    public record AutomaticSource(SourceStatus status, String provider, String model) {
+        public static final int MAX_LABEL = 256;
+
+        public static AutomaticSource unavailable(SourceStatus status) {
+            return new AutomaticSource(status, "", "");
+        }
+    }
+
+    public static AutomaticSource automaticSource(ServerPlayer player, String stableId) {
+        var scope = ownedSocialMaid(player, stableId);
+        if (scope.isEmpty()) return AutomaticSource.unavailable(SourceStatus.MAID_UNAVAILABLE);
+        var server = authenticatedServer(player);
+        var entity = state(server).maids.get(scope.get().maidId()).entity();
+        if (entity.level() != player.level()) return AutomaticSource.unavailable(SourceStatus.MAID_UNAVAILABLE);
+        return MaidSpacePublishing.automaticSource(server, scope.get().owner(), entity);
     }
 
     /** A stable ID is a lookup key only. The requester must still own the live maid. */
@@ -755,6 +1467,32 @@ public final class SpaceService {
         return result;
     }
 
+    public static List<Post> sharedMaidPosts(
+            ServerPlayer owner, TamableAnimal maid, String excerpt, boolean ownerOnly, int limit) throws IOException {
+        var server = authenticatedServer(owner);
+        if (!maid.isOwnedBy(owner)) return List.of();
+        return store(server, state(server)).sharedMaidPosts(owner.getUUID(), maidOperator(server, maid),
+                excerpt, ownerOnly, limit);
+    }
+
+    public static Optional<SpaceStore.MaidCommentTarget> requestedMaidCommentTarget(
+            ServerPlayer owner, TamableAnimal maid, UUID postId) throws IOException {
+        var server = authenticatedServer(owner);
+        if (!maid.isOwnedBy(owner)) return Optional.empty();
+        return store(server, state(server)).requestedMaidCommentTarget(owner.getUUID(), maidOperator(server, maid), postId);
+    }
+
+    public static SpaceStore.MaidCommentResult addRequestedMaidComment(
+            ServerPlayer owner, TamableAnimal maid, UUID postId, String text) throws IOException {
+        var server = authenticatedServer(owner);
+        if (!maid.isOwnedBy(owner)) return SpaceStore.MaidCommentResult.UNAVAILABLE;
+        var state = state(server);
+        var result = store(server, state).addRequestedMaidComment(owner.getUUID(), maidOperator(server, maid),
+                postId, text, comment -> onCommentWritten(server, state, postId, comment));
+        if (result == SpaceStore.MaidCommentResult.PUBLISHED) notifyChange(server, false);
+        return result;
+    }
+
     public static List<SpaceStore.MaidReplyTarget> findRequestedMaidReplies(
             ServerPlayer owner, TamableAnimal maid, UUID postId, String quote) throws IOException {
         var server = authenticatedServer(owner);
@@ -783,6 +1521,13 @@ public final class SpaceService {
 
     private static SpaceStore store(MinecraftServer server, State state) {
         return new SpaceStore(server.getWorldPath(LevelResource.ROOT), maid -> state.owner(server, maid));
+    }
+
+    /** Uses the same relationship and contact privacy as the space audience controls. */
+    public static boolean allowsPrivateGroupAudience(MinecraftServer server, UUID owner, UUID listener,
+                                                     boolean friendsOnly) throws IOException {
+        if (owner.equals(listener)) return true;
+        return store(server, state(server)).allowsPrivateGroupAudience(owner, listener, friendsOnly);
     }
 
     private static <T> S2CSpacePacket.Result visible(Optional<T> value, Function<T, S2CSpacePacket.Result> result) {
@@ -827,11 +1572,12 @@ public final class SpaceService {
                 var groupActivities = groupActivities(server);
                 if (server.getTickCount() % 20 == 0) groupActivities.reconcile();
                 GroupPicnic.tick(server, groupActivities);
+                GroupMining.tick(server, groupActivities);
             } catch (IOException error) {
                 HuhuTalk.LOGGER.warn("Could not advance group activities", error);
             }
         }
-        State state = STATES.get(server);
+        State state = MaidModPresence.isLoaded() ? state(server) : STATES.get(server);
         if (state == null) return;
         long now = System.nanoTime();
         state.uploads.entrySet().removeIf(entry -> expired(entry.getValue(), now));
@@ -859,6 +1605,10 @@ public final class SpaceService {
             }
         }
         if (ownerChanged) notifyChange(server, true);
+        if (MaidModPresence.isLoaded()) {
+            tickRandomLikes(server, state);
+            if (server.getTickCount() % 5 == 0) tickReminders(server, state);
+        }
         tickAutomaticComments(server, state);
         tickMaidLife(server);
         if (!state.maids.isEmpty() && server.getTickCount() % NEWS_POLL_TICKS == 0
@@ -884,16 +1634,28 @@ public final class SpaceService {
         }
     }
 
+    private static SpaceParticipationSettings.Timing interactionTiming(MinecraftServer server, UUID owner) {
+        try {
+            return SpaceParticipationSettings.readTiming(server.getWorldPath(LevelResource.ROOT), owner);
+        } catch (IOException failure) {
+            HuhuTalk.LOGGER.warn("Could not read space interaction timing for {}; using defaults", owner, failure);
+            return SpaceParticipationSettings.DEFAULT_TIMING;
+        }
+    }
+
     private static void queueAutomaticInteraction(MinecraftServer server, State state, UUID ownerId,
                                                   ServerPlayer publisher, AutomaticInteraction event) {
         if (event.equals(state.activeAutoComment) || state.autoComments.containsKey(event)
-                || state.autoComments.size() >= MAX_PENDING_AUTO_COMMENTS) return;
+                || state.autoComments.size() + (state.activeAutoComment == null ? 0 : 1) >= MAX_PENDING_AUTO_COMMENTS) return;
         try {
             var policy = socialPolicy(server);
             var allowed = policy.effectiveOwner(ownerId);
             long now = state.lifeClock.getAsLong();
-            if (!allowed.spaceComment() || (event.replying() && !allowed.spaceReply())
-                    || policy.usedToday(now) >= policy.world().dailyLimit()) return;
+            if (!allowed.spaceComment() || (event.replying() && !allowed.spaceReply())) return;
+            if (!policy.hasBudgetForNewRequest(now)) {
+                logAutomaticInteraction(event, "budget_denied");
+                return;
+            }
             var permissions = new LinkedHashMap<String, SocialPolicyStore.OutingPermission>();
             var candidates = event.replying() ? List.of(event.recipient().id())
                     : state.maids.keySet().stream().sorted().toList();
@@ -905,7 +1667,12 @@ public final class SpaceService {
                         || !effective.spaceComment() || (event.replying() && !effective.spaceReply())) continue;
                 permissions.put(id, policy.channelPermission(scope, Channel.SPACE_INTERACTION));
             }
-            if (!permissions.isEmpty()) state.autoComments.put(event, new QueuedInteraction(ownerId, publisher, permissions, now));
+            if (!permissions.isEmpty()) {
+                var timing = interactionTiming(server, ownerId);
+                now = state.lifeClock.getAsLong();
+                state.autoComments.put(event, new QueuedInteraction(ownerId, publisher, permissions, now,
+                        now + 1_000L * timing.firstSeconds(), timing.intervalSeconds()));
+            }
         } catch (IOException | RuntimeException failure) {
             HuhuTalk.LOGGER.warn("Could not queue automatic space interaction for {}", event.reference(), failure);
         }
@@ -913,7 +1680,9 @@ public final class SpaceService {
 
     private static void tickAutomaticComments(MinecraftServer server, State state) {
         if (state.activeAutoComment != null || state.autoComments.isEmpty()) return;
-        var queued = state.autoComments.pollFirstEntry();
+        long tickNow = state.lifeClock.getAsLong();
+        var queued = removeDueInteraction(state.autoComments, tickNow);
+        if (queued == null) return;
         var event = queued.getKey();
         var publisher = queued.getValue().publisher();
         if (!event.replying() && !isOnline(server, publisher)) return;
@@ -921,8 +1690,14 @@ public final class SpaceService {
             var policy = socialPolicy(server);
             var ownerId = queued.getValue().ownerId();
             long now = state.lifeClock.getAsLong();
-            if (policy.usedToday(now) >= policy.world().dailyLimit()
-                    || now - queued.getValue().queuedAt() >= TimeUnit.MINUTES.toMillis(2)) return;
+            if (!policy.hasBudgetForNewRequest(now)) {
+                logAutomaticInteraction(event, "budget_denied");
+                return;
+            }
+            if (now - queued.getValue().queuedAt() >= TimeUnit.MINUTES.toMillis(2)) {
+                logAutomaticInteraction(event, "queue_expired");
+                return;
+            }
             Map<SpaceSubject, AutomaticCommentCandidate> candidates = new LinkedHashMap<>();
             for (var saved : queued.getValue().permissions().entrySet()) {
                 String id = saved.getKey();
@@ -943,45 +1718,68 @@ public final class SpaceService {
                     candidates.put(identity, new AutomaticCommentCandidate(tracked, level, model.get(), saved.getValue()));
                 }
             }
-            if (candidates.isEmpty()) return;
+            if (event.replying() && candidates.isEmpty()) {
+                logAutomaticInteraction(event, "no_eligible_candidate");
+                return;
+            }
             var space = store(server, state);
             SpaceStore.AutomaticCommentClaim claim = null;
             SpaceSubject maid;
             String input;
-            int attempt;
+            SocialPolicyStore.Reservation reservation;
             if (event.replying()) {
                 maid = candidates.keySet().iterator().next();
                 var target = space.automaticReplyTarget(ownerId, event.postId(), event.replyId(), maid).orElse(null);
                 if (target == null) return;
                 input = MaidSpacePublishing.replyContext(candidates.get(maid).tracked().entity(), target);
-                attempt = 1;
+                reservation = policy.reserveSpaceInteraction(new SocialPolicyStore.Scope(ownerId, maid.id()),
+                        event.stage(), event.reference(), 1, now, candidates.get(maid).model().tracksDispatch());
             } else {
-                claim = space.claimAutomaticComment(ownerId, event.postId(), List.copyOf(candidates.keySet()),
-                        next -> policy.spaceInteractionReady(new SocialPolicyStore.Scope(ownerId, next.maid().id()),
-                                event.stage(), event.reference(), next.attempt(), now)).orElse(null);
-                if (claim == null) return;
-                maid = claim.maid();
+                // Keep the admission check and reservation on the same policy snapshot.
+                synchronized (policy) {
+                    claim = space.claimAutomaticComment(ownerId, event.postId(), List.copyOf(candidates.keySet()),
+                            next -> policy.spaceInteractionReady(new SocialPolicyStore.Scope(ownerId, next.maid().id()),
+                                    event.stage(), event.reference(), next.attempt(), now)).orElse(null);
+                    if (claim == null) return;
+                    maid = claim.maid();
+                    reservation = policy.reserveSpaceInteraction(new SocialPolicyStore.Scope(ownerId, maid.id()),
+                            event.stage(), event.reference(), claim.attempt(), now, candidates.get(maid).model().tracksDispatch());
+                }
                 input = claim.text();
-                attempt = claim.attempt();
             }
-            var scope = new SocialPolicyStore.Scope(ownerId, maid.id());
-            var reservation = policy.reserveSpaceInteraction(scope, event.stage(), event.reference(), attempt, now);
-            if (reservation.request() == null) return;
-            dispatchAutomaticInteraction(server, state, policy, publisher, event, candidates.get(maid),
+            if (reservation.request() == null) {
+                logAutomaticInteraction(event, reservation.admission().name());
+                return;
+            }
+            dispatchAutomaticInteraction(server, state, policy, queued.getValue(), event, candidates.get(maid),
                     reservation.request(), claim, input);
         } catch (IOException | RuntimeException failure) {
             HuhuTalk.LOGGER.warn("Could not start automatic space interaction for {}", event.reference(), failure);
         }
     }
 
+    private static Map.Entry<AutomaticInteraction, QueuedInteraction> removeDueInteraction(
+            Map<AutomaticInteraction, QueuedInteraction> queue, long now) {
+        return SpaceInteractionSchedule.removeDue(queue, now, QueuedInteraction::dueAt);
+    }
+
+    private static void logAutomaticInteraction(AutomaticInteraction event, String outcome) {
+        HuhuTalk.LOGGER.debug("Automatic space interaction {}: {}", event.reference(), outcome);
+    }
+
     private static void dispatchAutomaticInteraction(MinecraftServer server, State state, SocialPolicyStore policy,
-                                                      ServerPlayer publisher, AutomaticInteraction event,
+                                                      QueuedInteraction queued, AutomaticInteraction event,
                                                       AutomaticCommentCandidate candidate, SocialPolicyStore.Request request,
                                                       SpaceStore.AutomaticCommentClaim claim, String input) throws IOException {
         state.activeAutoComment = event;
         try {
             if (state.spaceRequestTrace != null) state.spaceRequestTrace.accept(request, input);
-            candidate.model().request(input, event.replying()).whenCompleteAsync((reply, failure) -> {
+            logAutomaticInteraction(event, "request_content=text");
+            var observer = spaceDispatchObserver(server, state, policy, candidate, request, () ->
+                    event.equals(state.activeAutoComment)
+                            && automaticInteractionEligible(server, state, queued.publisher(), event, candidate, request)
+                            && automaticTargetCurrent(server, state, event, candidate, request, claim, input));
+            candidate.model().request(input, event.replying(), observer).whenCompleteAsync((reply, failure) -> {
                 if (STATES.get(server) != state) return;
                 try {
                     if (state.spaceResponseTrace != null) state.spaceResponseTrace.accept(request, reply);
@@ -990,13 +1788,16 @@ public final class SpaceService {
                     } else if (reply.status() != Status.SUCCEEDED) {
                         policy.settle(request.id(), reply.status(), reply.result(), reply.usage(), null);
                     } else {
-                        String outcome = finishAutomaticInteraction(server, state, policy, publisher, event, candidate,
+                        String outcome = finishAutomaticInteraction(server, state, policy, queued.publisher(), event, candidate,
                                 request, claim, reply.text());
                         var status = switch (outcome) {
                             case "space_comment", "space_reply", "silent" -> Status.SUCCEEDED;
                             default -> Status.FAILED;
                         };
-                        policy.settle(request.id(), status, outcome, reply.usage(), null);
+                        boolean settled = policy.settle(request.id(), status, outcome, reply.usage(), null);
+                        if (settled && !event.replying() && "silent".equals(outcome)) {
+                            state.autoComments.putFirst(event, queued.afterAttempt(state.lifeClock.getAsLong()));
+                        }
                     }
                 } catch (IOException | RuntimeException error) {
                     HuhuTalk.LOGGER.warn("Could not finish automatic space interaction for {}", event.reference(), error);
@@ -1017,21 +1818,89 @@ public final class SpaceService {
         }
     }
 
+    @FunctionalInterface
+    private interface SpaceSendEligibility {
+        boolean isCurrent() throws IOException;
+    }
+
+    private static SocialModel.DispatchObserver spaceDispatchObserver(
+            MinecraftServer server, State state, SocialPolicyStore policy, AutomaticCommentCandidate candidate,
+            SocialPolicyStore.Request request, SpaceSendEligibility eligibility) {
+        if (request.dispatch() == null) {
+            if (!candidate.model().tracksDispatch()) {
+                HuhuTalk.LOGGER.debug("Automatic space model HTTP observation unavailable");
+            }
+            return null;
+        }
+        return new SocialModel.DispatchObserver() {
+            @Override
+            public boolean beforeSend(String provider, String model) throws IOException {
+                if (!(server.isSameThread() && !server.isStopped() && STATES.get(server) == state
+                        && state.socialPolicy == policy && candidate.model().matchesDispatch(provider, model)
+                        && eligibility.isCurrent())) return false;
+                var source = MaidSpacePublishing.automaticSource(server, request.scope().owner(),
+                        candidate.tracked().entity());
+                return policy.beginSpaceDispatch(request, candidate.permission(), state.lifeClock.getAsLong(),
+                        source.provider(), source.model());
+            }
+
+            @Override
+            public void response(int httpStatus, SocialPolicyStore.Usage usage) {
+                server.execute(() -> {
+                    if (STATES.get(server) != state || state.socialPolicy != policy) return;
+                    try {
+                        policy.observeSpaceResponse(request, httpStatus, usage);
+                    } catch (IOException error) {
+                        HuhuTalk.LOGGER.warn("Could not save space HTTP evidence {}", request.id());
+                    }
+                });
+            }
+        };
+    }
+
+    private static boolean automaticInteractionEligible(MinecraftServer server, State state, ServerPlayer publisher,
+                                                        AutomaticInteraction event, AutomaticCommentCandidate candidate,
+                                                        SocialPolicyStore.Request request) {
+        var scope = request.scope();
+        var maid = candidate.tracked().entity();
+        var level = candidate.level();
+        return (event.replying() || (isOnline(server, publisher) && publisher.getUUID().equals(scope.owner())))
+                && state.maids.get(scope.maidId()) == candidate.tracked()
+                && maid.level() == level && server.getLevel(level.dimension()) == level
+                && MaidSpacePublishing.automaticCommentModel(server, scope.owner(), maid).isPresent()
+                && maidOperator(server, maid).equals(SpaceSubject.maid(scope.maidId()));
+    }
+
+    private static boolean automaticTargetCurrent(MinecraftServer server, State state, AutomaticInteraction event,
+                                                  AutomaticCommentCandidate candidate, SocialPolicyStore.Request request,
+                                                  SpaceStore.AutomaticCommentClaim claim, String input) throws IOException {
+        var scope = request.scope();
+        var identity = SpaceSubject.maid(scope.maidId());
+        var space = store(server, state);
+        var maid = candidate.tracked().entity();
+        if (event.replying()) {
+            return !MaidSpacePublishing.spaceReplyBusy(server, scope.owner(), maid, scope.maidId())
+                    && space.automaticReplyTarget(scope.owner(), event.postId(), event.replyId(), identity)
+                            .filter(target -> input.equals(MaidSpacePublishing.replyContext(maid, target))).isPresent();
+        }
+        var author = SpaceSubject.player(scope.owner());
+        return claim.postId().equals(event.postId()) && claim.maid().equals(identity)
+                && space.forwardablePost(author, identity, event.postId())
+                        .filter(post -> post.author().equals(author) && SpaceStore.isAutomaticCommentPost(post)
+                                && post.text().equals(claim.text())).isPresent();
+    }
+
     private static String finishAutomaticInteraction(MinecraftServer server, State state, SocialPolicyStore policy,
                                                       ServerPlayer publisher, AutomaticInteraction event,
                                                       AutomaticCommentCandidate candidate, SocialPolicyStore.Request request,
                                                       SpaceStore.AutomaticCommentClaim claim, String text) throws IOException {
         var scope = request.scope();
         var maid = candidate.tracked().entity();
-        var level = candidate.level();
         var identity = SpaceSubject.maid(scope.maidId());
-        if (!policy.canDeliverRequest(request, state.lifeClock.getAsLong())
-                || !policy.canDeliver(scope, Channel.SPACE_INTERACTION, candidate.permission())
-                || (!event.replying() && !isOnline(server, publisher))
-                || state.maids.get(scope.maidId()) != candidate.tracked()
-                || maid.level() != level || server.getLevel(level.dimension()) != level
-                || MaidSpacePublishing.automaticCommentModel(server, scope.owner(), maid).isEmpty()
-                || !maidOperator(server, maid).equals(identity)) return "eligibility_changed";
+        if (!policy.canDeliverSpaceInteraction(request, candidate.permission(), state.lifeClock.getAsLong())
+                || !automaticInteractionEligible(server, state, publisher, event, candidate, request)) {
+            return "eligibility_changed";
+        }
         var space = store(server, state);
         boolean silent = "SKIP".equals(text.strip());
         boolean published;
@@ -1077,7 +1946,8 @@ public final class SpaceService {
             HuhuTalk.LOGGER.warn("Could not open autonomous social state", failure);
         }
         for (var entry : state.maids.entrySet()) {
-            TamableAnimal entity = entry.getValue().entity();
+            TrackedMaid tracked = entry.getValue();
+            TamableAnimal entity = tracked.entity();
             var scope = activityScope(server, entity, entity.getOwnerUUID(), entry.getKey());
             if (scope == null) {
                 forgetMaidObservation(state, entry.getKey());
@@ -1093,19 +1963,23 @@ public final class SpaceService {
                 life(server, state).observe(scope.owner(), scope.maidId(), now, sample, MaidSourceActivity.POLL_TICKS,
                         MaidSpacePublishing.hasWorkTask(sample), MaidSpacePublishing.observeInventory(entity, now),
                         Math.floorDiv(entity.level().getDayTime(), 24_000L), sample.observedHome(), preferences,
-                        !entity.isOrderedToSit() && !sample.followingOwner());
+                        false); // TLM work mode and schedule are configuration. Actual outputs arrive via event hooks.
             } catch (IOException failure) {
                 HuhuTalk.LOGGER.warn("Could not open maid life archive", failure);
             }
             updateLegacyOuting(server, state, scope, entity, now);
             if (social != null && owner != null && isOnline(server, owner)) {
                 if (state.worldEvents.busy(scope.owner())) continue;
-                if (state.agreements().consider(owner, entity, scope.maidId(), social, state.lifeClock,
-                        state::traceLifeModel, () -> STATES.get(server) == state
+                var agreementPolicy = social;
+                if (state.agreements().consider(owner, entity, scope.maidId(), agreementPolicy, state.lifeClock,
+                        state::traceLifeModel, () -> server.isSameThread() && !server.isStopped()
+                                && STATES.get(server) == state && state.socialPolicy == agreementPolicy,
+                        () -> state.maids.get(scope.maidId()) == tracked
+                                && scope.owner().equals(tracked.owner())
                                 && activityScope(server, entity, scope.owner(), scope.maidId()) != null)) continue;
                 if (considerWorldEvent(state, owner, entity, new SocialPolicyStore.Scope(scope.owner(), scope.maidId()),
                         social)) continue;
-                considerLifeDecision(server, state, entry.getValue(), owner, scope, social, wallTime);
+                considerLifeDecision(server, state, entry.getValue(), owner, scope, social, wallTime, sample.situation());
             }
         }
         try {
@@ -1142,7 +2016,14 @@ public final class SpaceService {
         var privatePermission = policy.outingPermission(scope);
         try {
             return state.worldEvents.consider(policy, scope, fact, outlets, MaidSocialModel.chatLanguage(maid),
-                    model.provider(), model.modelName(), model.model(), server, state.lifeClock, (id, outlet, body) -> {
+                    model.provider(), model.modelName(), model.model(), receipt -> {
+                        // Always enqueue so completed futures cannot overtake queued HTTP evidence.
+                        if (!server.isStopped()) {
+                            server.tell(new net.minecraft.server.TickTask(server.getTickCount(), () -> {
+                                if (STATES.get(server) == state && state.socialPolicy == policy) receipt.run();
+                            }));
+                        }
+                    }, state.lifeClock, (id, outlet, body) -> {
                         if (STATES.get(server) != state || !isOnline(server, owner) || owner.isSpectator()
                                 || activityScope(server, maid, scope.owner(), scope.maidId()) == null
                                 || WorldFactData.knownFact(owner, maid, fact.id()).isEmpty()
@@ -1182,7 +2063,7 @@ public final class SpaceService {
 
     private static void considerLifeDecision(MinecraftServer server, State state, TrackedMaid tracked,
                                              ServerPlayer owner, MaidSourceActivity.Scope activityScope,
-                                             SocialPolicyStore policy, long now) {
+                                             SocialPolicyStore policy, long now, MaidLifeProfile.Situation situation) {
         Entity maid = tracked.entity();
         var scope = new SocialPolicyStore.Scope(activityScope.owner(), activityScope.maidId());
         try {
@@ -1211,31 +2092,47 @@ public final class SpaceService {
             boolean privateFacts = MaidLifeDecision.privateFacts(batch) || MaidLifeDecision.shareable(batch, false);
             if (!shareable && (!privateChat || !privateFacts)) return;
             var options = new MaidLifeDecision.Options(privateChat, shareable, photo != null,
-                    privateChat && MaidSpacePublishing.supportsGroupCapture(owner));
+                    privateChat && situation.terrain() == MaidLifeProfile.Terrain.FARMLAND_NEARBY
+                            && owner.level() == maid.level()
+                            && owner.distanceToSqr(maid) <= MaidSelfieFraming.GROUP_MAX_DISTANCE * MaidSelfieFraming.GROUP_MAX_DISTANCE
+                            && MaidSpacePublishing.supportsGroupCapture(owner));
             var visibility = shareable ? space.explicitMaidVisibility(ownerSubject, maidSubject) : Optional.empty();
 
             String setting = MaidSocialModel.roleTemplate(maid).filter(value -> value.length() <= 32_767).orElse(null);
             var persona = setting == null ? null : policy.persona(scope, SocialPersona.fingerprint(setting)).orElse(null);
-            if (setting != null && persona == null) {
+            if (setting != null && persona == null && maid.level() instanceof ServerLevel personaLevel) {
+                String fingerprint = SocialPersona.fingerprint(setting);
                 state.personas.consider(scope, setting, now, () -> state.traceLifeModel(MaidSocialModel.available(maid)),
-                        server, () -> STATES.get(server) == state,
-                        () -> current.getAsBoolean() && policy.effective(scope).social()
-                                && MaidSocialModel.roleTemplate(maid).filter(setting::equals).isPresent());
+                        server, () -> server.isSameThread() && !server.isStopped() && STATES.get(server) == state
+                                && state.socialPolicy == policy,
+                        () -> current.getAsBoolean() && maid.level() == personaLevel
+                                && server.getLevel(personaLevel.dimension()) == personaLevel
+                                && policy.effective(scope).social()
+                                && MaidSocialModel.roleTemplate(maid).map(SocialPersona::fingerprint)
+                                        .filter(fingerprint::equals).isPresent(), state.lifeClock);
                 return;
             }
             String language = MaidSocialModel.chatLanguage(maid);
+            var selected = MaidSocialModel.directDecision(maid);
             state.lifeDecisions.consider(archive, scope, batch, options, setting, persona, language,
-                    () -> state.traceLifeModel(MaidSocialModel.lifeDecision(maid)), server, () -> STATES.get(server) == state,
-                    state.lifeClock,
+                    () -> state.traceLifeModel(selected.map(MaidSocialModel.DirectDecision::model)), server,
+                    () -> server.isSameThread() && !server.isStopped() && STATES.get(server) == state
+                            && state.socialPolicy == policy, state.lifeClock,
                     decision -> current.getAsBoolean() && MaidSocialModel.roleTemplate(maid).filter(setting::equals).isPresent()
                             && language.equals(MaidSocialModel.chatLanguage(maid))
-                            && MaidSocialModel.lifeDecision(maid).isPresent()
+                            && policy.persona(scope, SocialPersona.fingerprint(setting)).filter(persona::equals).isPresent()
+                            && currentLifeSource(maid, selected)
                             && (decision.outlet() != MaidLifeDecision.Outlet.SPACE
                                     || (visibility.equals(space.explicitMaidVisibility(ownerSubject, maidSubject))
                                             && (decision.photo() == null
                                                     || lifePhotoBytes(space, maidSubject, scope.owner(), photo).isPresent())))
                             && (decision.outlet() != MaidLifeDecision.Outlet.PRIVATE
-                                    || lifePrivateReady(owner, maid, scope.maidId())),
+                                    || (lifePrivateReady(owner, maid, scope.maidId())
+                                        && (decision.body() != null || decision.photo() == null
+                                            || (owner.level() == maid.level()
+                                                && owner.distanceToSqr(maid) <= MaidSelfieFraming.GROUP_MAX_DISTANCE
+                                                        * MaidSelfieFraming.GROUP_MAX_DISTANCE
+                                                && MaidSpacePublishing.supportsGroupCapture(owner))))),
                     (id, decision) -> {
                         if (decision.outlet() == MaidLifeDecision.Outlet.SPACE) {
                             byte[] image = decision.photo() == null ? null
@@ -1273,17 +2170,21 @@ public final class SpaceService {
             }
             if (!state.lifeDecisions.storageReady(scope, todo.id(), now)) continue;
             var setting = MaidSocialModel.roleTemplate(maid).filter(value -> value.length() <= 32_767);
-            var model = state.traceLifeModel(MaidSocialModel.lifeDecision(maid));
+            var selected = MaidSocialModel.directDecision(maid);
+            var model = state.traceLifeModel(selected.map(MaidSocialModel.DirectDecision::model));
             if (setting.isEmpty() || model.isEmpty()) return false;
             String language = MaidSocialModel.chatLanguage(maid);
             state.lifeDecisions.considerStorage(archive, scope, todo, setting.get(), language, model.get(),
-                    server, () -> STATES.get(server) == state, state.lifeClock,
+                    server, () -> server.isSameThread() && !server.isStopped() && STATES.get(server) == state
+                            && state.socialPolicy == policy, state.lifeClock,
                     () -> isOnline(server, owner) && state.maids.get(scope.maidId()) == tracked
                             && activityScope(server, maid, scope.owner(), scope.maidId()) != null
                             && lifePrivateReady(owner, maid, scope.maidId())
                             && MaidSocialModel.roleTemplate(maid).equals(setting)
                             && language.equals(MaidSocialModel.chatLanguage(maid))
-                            && MaidSocialModel.lifeDecision(maid).isPresent()
+                            && currentLifeSource(maid, selected)
+                            && MaidSpacePublishing.hasPhone(maid)
+                            && !MaidSocialModel.hasArchivedLifeMessage(owner, maid, scope.maidId(), todo.id())
                             && archive.storageTodos(scope, server.overworld().getGameTime()).contains(todo),
                     (id, decision) -> {
                         if (!MaidSocialModel.archiveLifeMessage(owner, maid, scope.maidId(), id, decision.body())) {
@@ -1295,6 +2196,12 @@ public final class SpaceService {
             return true;
         }
         return false;
+    }
+
+    private static boolean currentLifeSource(Entity maid, Optional<MaidSocialModel.DirectDecision> selected) {
+        return MaidSocialModel.directDecision(maid).filter(current -> selected.filter(original ->
+                original.provider().equals(current.provider()) && original.modelName().equals(current.modelName()))
+                .isPresent()).isPresent();
     }
 
     private static boolean lifePrivateReady(ServerPlayer owner, Entity maid, String maidId) {
@@ -1414,7 +2321,7 @@ public final class SpaceService {
     private static final class Upload {
         final UUID exchange;
         final ResourceLocation dimension;
-        final Publish draft;
+        final Operation draft;
         final MediaKind kind;
         final List<UploadPart> parts;
         final int byteSize;
@@ -1422,7 +2329,7 @@ public final class SpaceService {
         final List<byte[]> completed = new ArrayList<>();
         SpaceImageTransfer transfer;
 
-        Upload(UUID exchange, ResourceLocation dimension, Publish draft, MediaKind kind,
+        Upload(UUID exchange, ResourceLocation dimension, Operation draft, MediaKind kind,
                List<UploadPart> parts, int byteSize) {
             this.exchange = exchange;
             this.dimension = dimension;
@@ -1440,6 +2347,7 @@ public final class SpaceService {
     }
 
     private record TrackedMaid(TamableAnimal entity, UUID owner) {}
+    private record ReminderTask(UUID postId, String maidId) {}
     private record AutomaticInteraction(UUID postId, UUID replyId, SpaceSubject recipient) {
         boolean replying() { return replyId != null; }
         Stage stage() { return replying() ? Stage.SPACE_REPLY : Stage.SPACE_COMMENT; }
@@ -1447,7 +2355,13 @@ public final class SpaceService {
     }
 
     private record QueuedInteraction(UUID ownerId, ServerPlayer publisher,
-                                     Map<String, SocialPolicyStore.OutingPermission> permissions, long queuedAt) {}
+                                     Map<String, SocialPolicyStore.OutingPermission> permissions, long queuedAt,
+                                     long dueAt, int intervalSeconds) {
+        QueuedInteraction afterAttempt(long now) {
+            return new QueuedInteraction(ownerId, publisher, permissions, queuedAt,
+                    now + 1_000L * intervalSeconds, intervalSeconds);
+        }
+    }
 
     private record AutomaticCommentCandidate(TrackedMaid tracked, ServerLevel level,
                                              MaidSpacePublishing.AutomaticCommentModel model,
@@ -1460,6 +2374,10 @@ public final class SpaceService {
         final Map<String, UUID> lastOwners = new HashMap<>();
         final Map<TamableAnimal, StableIdProvider> unidentified = new IdentityHashMap<>();
         final LinkedHashMap<AutomaticInteraction, QueuedInteraction> autoComments = new LinkedHashMap<>();
+        PriorityQueue<SpaceStore.ScheduledReminder> scheduledReminders;
+        PriorityQueue<PendingLike> scheduledLikes;
+        long retryLikesAt = Long.MIN_VALUE;
+        final Set<ReminderTask> activeReminders = new HashSet<>();
         AutomaticInteraction activeAutoComment;
         MaidNewsSchedule maidNews;
         MaidSourceActivity maidActivity;
@@ -1487,9 +2405,18 @@ public final class SpaceService {
         private Optional<SocialModel> traceLifeModel(Optional<SocialModel> available) {
             var trace = lifeModelTrace;
             if (trace == null) return available;
-            return available.map(model -> (instruction, input) -> {
-                trace.accept(instruction, input);
-                return model.request(instruction, input);
+            return available.map(model -> {
+                if (model instanceof SocialModel.Tracked tracked) {
+                    SocialModel.Tracked wrapped = (instruction, input, observer) -> {
+                        trace.accept(instruction, input);
+                        return tracked.request(instruction, input, observer);
+                    };
+                    return wrapped;
+                }
+                return (instruction, input) -> {
+                    trace.accept(instruction, input);
+                    return model.request(instruction, input);
+                };
             });
         }
 

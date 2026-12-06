@@ -22,6 +22,7 @@ public final class TaskAutonomousWork implements IMaidTask {
     @Override @Nullable public SoundEvent getAmbientSound(EntityMaid maid) { return null; }
     @Override public List<Pair<Integer, BehaviorControl<? super EntityMaid>>> createBrainTasks(EntityMaid maid) { return Lists.newArrayList(); }
     @Override public boolean enableLookAndRandomWalk(EntityMaid maid) { return false; }
+    @Override public boolean enableEating(EntityMaid maid) { return !AgentTeamCargo.holdsOrderedFood(maid); }
     @Override public boolean isHidden(EntityMaid maid) { return true; }
     @Override public String getMaidActionSummary() { return "Work on the current Agent goal."; }
 }

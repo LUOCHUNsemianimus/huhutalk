@@ -4,6 +4,7 @@ import com.huhutalk.HuhuTalk;
 import com.huhutalk.common.chat.PlayerImageMessageProtocol;
 import com.huhutalk.common.chat.PlayerImageMessageProtocol.ErrorCode;
 import com.huhutalk.common.space.SpaceImageTransfer;
+import com.huhutalk.common.space.ProfileAlbum;
 import com.huhutalk.common.space.SpaceModels.Image;
 import com.huhutalk.common.space.SpaceModels.MediaKind;
 import com.huhutalk.common.space.SpaceModels.Voice;
@@ -15,6 +16,11 @@ import com.huhutalk.common.space.SpaceSubject;
 import com.huhutalk.common.voice.VoiceUploadProtocol;
 import com.huhutalk.network.C2SSpacePacket;
 import com.huhutalk.network.S2CSpacePacket;
+import com.huhutalk.network.SpaceParticipationPayloads;
+import com.huhutalk.network.SpaceInteractionTimingPayloads;
+import com.huhutalk.network.SpaceLikeSettingsPayloads;
+import com.huhutalk.network.SpaceParticipationOutcomePayloads;
+import com.huhutalk.common.space.SpaceModels.ParticipationMode;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.multiplayer.ClientPacketListener;
@@ -47,6 +53,10 @@ public final class SpaceClient {
     private static final int MAX_REQUESTS = 8;
     private static final Map<UUID, Pending> PENDING = new HashMap<>();
     private static final List<Consumer<Update>> OBSERVERS = new ArrayList<>();
+    private static final Map<UUID, SettingsRequest<SpaceParticipationPayloads.Result>> PARTICIPATION = new HashMap<>();
+    private static final Map<UUID, SettingsRequest<SpaceInteractionTimingPayloads.Result>> TIMING = new HashMap<>();
+    private static final Map<UUID, SettingsRequest<SpaceLikeSettingsPayloads.Result>> LIKE_SETTINGS = new HashMap<>();
+    private static final Map<UUID, OutcomeRequest> OUTCOMES = new HashMap<>();
     private static Session session;
     private static ClientPacketListener loggingOut;
     private static ClientLevel unloading;
@@ -141,18 +151,22 @@ public final class SpaceClient {
 
     public static CompletableFuture<Result> publish(Draft draft, PlayerVisibility visibility, String text,
                                                     MediaKind kind, byte[] media) {
-        return publishMedia(draft, visibility, text, kind, media == null ? List.of() : List.of(media));
+        return publishMedia(draft, visibility, text, kind, media == null ? List.of() : List.of(media), List.of());
     }
 
     public static CompletableFuture<Result> publishGallery(Draft draft, PlayerVisibility visibility, String text,
                                                            List<byte[]> images) {
-        return publishMedia(draft, visibility, text, MediaKind.IMAGE, images);
+        return publishMedia(draft, visibility, text, MediaKind.IMAGE, images, List.of());
     }
 
-    private static CompletableFuture<Result> publishMedia(Draft draft, PlayerVisibility visibility, String text,
-                                                           MediaKind kind, List<byte[]> media) {
+    public static CompletableFuture<Result> reminders(UUID postId) {
+        return request(new C2SSpacePacket.ReminderQuery(postId));
+    }
+
+    public static CompletableFuture<Result> publishMedia(Draft draft, PlayerVisibility visibility, String text,
+                                                          MediaKind kind, List<byte[]> media, List<String> reminders) {
         if (!current(draft) || media.size() > SpaceModels.MAX_POST_IMAGES) return failure(ErrorCode.INVALID_REQUEST);
-        var post = new C2SSpacePacket.Publish(draft.id, visibility, text);
+        var post = new C2SSpacePacket.Publish(draft.id, visibility, text, reminders);
         if (media.isEmpty()) return request(post);
         int limit = kind == MediaKind.VOICE ? SpaceModels.MAX_VOICE_BYTES : PlayerImageMessageProtocol.MAX_IMAGE_BYTES;
         for (byte[] part : media) {
@@ -192,6 +206,61 @@ public final class SpaceClient {
         return audio;
     }
 
+    /** Profile/album UI methods share the space session and its invalidation notifications. */
+    public static boolean profileAlbumAvailable() {
+        return available() && supportsProfile(session);
+    }
+
+    public static CompletableFuture<Result> profile(SpaceSubject subject) {
+        return request(new C2SSpacePacket.ReadProfile(subject));
+    }
+
+    public static CompletableFuture<Result> saveProfile(SpaceSubject subject, ProfileAlbum.Details details) {
+        return request(new C2SSpacePacket.EditProfile(subject, details));
+    }
+
+    public static CompletableFuture<Result> setMaidAlbumPublishing(SpaceSubject maid, boolean enabled) {
+        return request(new C2SSpacePacket.SetMaidAlbumPublishing(maid, enabled));
+    }
+
+    public static CompletableFuture<Result> publishAlbumPhoto(SpaceSubject subject, Draft draft, byte[] png) {
+        return uploadProfilePhoto(draft, png, part -> new C2SSpacePacket.BeginAlbumPhoto(subject, draft.id, part));
+    }
+
+    /** An explicit owner action. Leave alsoInAlbum false unless the user selects it. */
+    public static CompletableFuture<Result> publishMaidPhotoPost(SpaceSubject maid, Draft draft, String text,
+                                                                 byte[] png, boolean alsoInAlbum) {
+        return uploadProfilePhoto(draft, png, part ->
+                new C2SSpacePacket.BeginMaidPhotoPost(maid, draft.id, text, alsoInAlbum, part));
+    }
+
+    private static CompletableFuture<Result> uploadProfilePhoto(Draft draft, byte[] png,
+            java.util.function.Function<C2SSpacePacket.UploadPart, C2SSpacePacket.ProfileOperation> begin) {
+        if (!current(draft)) return failure(ErrorCode.INVALID_REQUEST);
+        if (png == null || png.length == 0) return failure(ErrorCode.IMAGE_INVALID);
+        if (png.length > PlayerImageMessageProtocol.MAX_IMAGE_BYTES) return failure(ErrorCode.IMAGE_TOO_LARGE);
+        if (PENDING.values().stream().anyMatch(pending -> pending.upload != null)) return failure(ErrorCode.BUSY);
+        byte[] upload = png.clone();
+        var part = new C2SSpacePacket.UploadPart(upload.length, VoiceUploadProtocol.sha256Hex(upload));
+        return request(begin.apply(part), List.of(upload), null);
+    }
+
+    public static CompletableFuture<Result> linkAlbumPhoto(SpaceSubject subject, Draft draft,
+                                                           ProfileAlbum.PostPhoto source) {
+        if (!current(draft)) return failure(ErrorCode.INVALID_REQUEST);
+        return request(new C2SSpacePacket.LinkAlbumPhoto(subject, draft.id, source));
+    }
+
+    public static CompletableFuture<Result> removeAlbumPhoto(SpaceSubject subject, UUID id) {
+        return request(new C2SSpacePacket.RemoveAlbumPhoto(subject, id));
+    }
+
+    public static CompletableFuture<Result> albumPhoto(SpaceSubject subject, ProfileAlbum.Photo photo) {
+        var image = photo.image();
+        return request(new C2SSpacePacket.ReadAlbumPhoto(subject, photo.id(), image.sha256()), null,
+                new Download(image.sha256(), image.byteSize(), false));
+    }
+
     public static CompletableFuture<Result> maidVisibility(SpaceSubject maid) {
         return request(new C2SSpacePacket.ReadPolicy(maid));
     }
@@ -206,6 +275,10 @@ public final class SpaceClient {
 
     public static CompletableFuture<Result> privacySettings() {
         return request(new C2SSpacePacket.ReadPrivacy());
+    }
+
+    public static CompletableFuture<Result> groupSharing(C2SSpacePacket.PrivacyOperation operation) {
+        return request(operation);
     }
 
     public static CompletableFuture<Result> contactPrivacy(UUID contact) {
@@ -236,6 +309,9 @@ public final class SpaceClient {
     private static CompletableFuture<Result> request(C2SSpacePacket.Operation operation, List<byte[]> upload, Download media) {
         if (!available()) return failure(ErrorCode.NO_PERMISSION);
         if (operation instanceof C2SSpacePacket.PrivacyOperation && !supportsPrivacy(session)) {
+            return failure(ErrorCode.NO_PERMISSION);
+        }
+        if (operation instanceof C2SSpacePacket.ProfileOperation && !supportsProfile(session)) {
             return failure(ErrorCode.NO_PERMISSION);
         }
         if (PENDING.size() >= MAX_REQUESTS) return failure(ErrorCode.BUSY);
@@ -317,8 +393,11 @@ public final class SpaceClient {
 
     private static void send(Pending pending, C2SSpacePacket.Operation operation) {
         var request = new C2SSpacePacket(pending.exchange, pending.session.level().dimension().location(), operation);
-        PacketDistributor.sendToServer(operation instanceof C2SSpacePacket.PrivacyOperation
-                ? new C2SSpacePacket.PrivacyPacket(request) : request);
+        PacketDistributor.sendToServer(switch (operation) {
+            case C2SSpacePacket.PrivacyOperation ignored -> new C2SSpacePacket.PrivacyPacket(request);
+            case C2SSpacePacket.ProfileOperation ignored -> new C2SSpacePacket.ProfilePacket(request);
+            default -> request;
+        });
     }
 
     private static void finish(Pending pending, Result result) {
@@ -350,6 +429,163 @@ public final class SpaceClient {
         return NetworkRegistry.hasChannel(current.connection(), C2SSpacePacket.PrivacyPacket.TYPE.id());
     }
 
+    private static boolean supportsProfile(Session current) {
+        return NetworkRegistry.hasChannel(current.connection(), C2SSpacePacket.ProfilePacket.TYPE.id());
+    }
+
+    public static boolean participationAvailable() {
+        return settingsChannels(SpaceParticipationPayloads.Request.TYPE.id(),
+                SpaceParticipationPayloads.Result.TYPE.id());
+    }
+
+    private static boolean settingsChannels(net.minecraft.resources.ResourceLocation request,
+                                            net.minecraft.resources.ResourceLocation result) {
+        syncSession();
+        return session != null && NetworkRegistry.hasChannel(session.connection(), request)
+                && NetworkRegistry.hasChannel(session.connection(), result);
+    }
+
+    public static CompletableFuture<SpaceParticipationPayloads.Result> participation(
+            SpaceParticipationPayloads.Action action, ParticipationMode mode, List<String> selected) {
+        var future = new CompletableFuture<SpaceParticipationPayloads.Result>();
+        if (!participationAvailable() || PARTICIPATION.size() >= MAX_REQUESTS) {
+            future.completeExceptionally(new IllegalStateException("Space participation unavailable"));
+            return future;
+        }
+        UUID exchange = UUID.randomUUID();
+        var pending = new SettingsRequest<>(session, System.nanoTime(), future);
+        PARTICIPATION.put(exchange, pending);
+        future.whenComplete((result, error) -> PARTICIPATION.remove(exchange, pending));
+        try {
+            PacketDistributor.sendToServer(new SpaceParticipationPayloads.Request(
+                    exchange, session.player(), action, mode, List.copyOf(selected)));
+        } catch (RuntimeException failure) {
+            HuhuTalk.LOGGER.warn("Could not send space participation request", failure);
+            future.completeExceptionally(failure);
+        }
+        return future;
+    }
+
+    public static void receiveParticipation(SpaceParticipationPayloads.Result result, Player recipient) {
+        syncSession();
+        var pending = PARTICIPATION.get(result.exchange());
+        if (matchesSettingsRequest(pending, result.owner(), recipient)) pending.future().complete(result);
+    }
+
+    public static boolean timingAvailable() {
+        return settingsChannels(SpaceInteractionTimingPayloads.Request.TYPE.id(),
+                SpaceInteractionTimingPayloads.Result.TYPE.id());
+    }
+
+    public static CompletableFuture<SpaceInteractionTimingPayloads.Result> interactionTiming(
+            boolean save, int firstSeconds, int intervalSeconds) {
+        var future = new CompletableFuture<SpaceInteractionTimingPayloads.Result>();
+        if (!timingAvailable() || TIMING.size() >= MAX_REQUESTS) {
+            future.completeExceptionally(new IllegalStateException("Space timing request unavailable"));
+            return future;
+        }
+        UUID exchange = UUID.randomUUID();
+        var pending = new SettingsRequest<>(session, System.nanoTime(), future);
+        TIMING.put(exchange, pending);
+        future.whenComplete((result, error) -> TIMING.remove(exchange, pending));
+        try {
+            PacketDistributor.sendToServer(new SpaceInteractionTimingPayloads.Request(exchange, session.player(),
+                    session.level().dimension().location(), save, firstSeconds, intervalSeconds));
+        } catch (RuntimeException failure) {
+            HuhuTalk.LOGGER.warn("Could not send space timing request", failure);
+            future.completeExceptionally(failure);
+        }
+        return future;
+    }
+
+    public static void receiveTiming(SpaceInteractionTimingPayloads.Result result, Player recipient) {
+        syncSession();
+        var pending = TIMING.get(result.exchange());
+        if (matchesSettingsRequest(pending, result.owner(), recipient)) pending.future().complete(result);
+    }
+
+    public static boolean likeSettingsAvailable() {
+        return settingsChannels(SpaceLikeSettingsPayloads.Request.TYPE.id(),
+                SpaceLikeSettingsPayloads.Result.TYPE.id());
+    }
+
+    public static CompletableFuture<SpaceLikeSettingsPayloads.Result> randomLikeSettings(
+            boolean save, boolean enabled, int probability, int delaySeconds, int scope) {
+        var future = new CompletableFuture<SpaceLikeSettingsPayloads.Result>();
+        if (!likeSettingsAvailable() || LIKE_SETTINGS.size() >= MAX_REQUESTS) {
+            future.completeExceptionally(new IllegalStateException("Space random like settings request unavailable"));
+            return future;
+        }
+        UUID exchange = UUID.randomUUID();
+        var pending = new SettingsRequest<>(session, System.nanoTime(), future);
+        LIKE_SETTINGS.put(exchange, pending);
+        future.whenComplete((result, error) -> LIKE_SETTINGS.remove(exchange, pending));
+        try {
+            PacketDistributor.sendToServer(new SpaceLikeSettingsPayloads.Request(exchange, session.player(),
+                    session.level().dimension().location(), save, enabled, probability, delaySeconds, scope));
+        } catch (RuntimeException failure) {
+            HuhuTalk.LOGGER.warn("Could not send space random like settings request", failure);
+            future.completeExceptionally(failure);
+        }
+        return future;
+    }
+
+    public static void receiveLikeSettings(SpaceLikeSettingsPayloads.Result result, Player recipient) {
+        syncSession();
+        var pending = LIKE_SETTINGS.get(result.exchange());
+        if (matchesSettingsRequest(pending, result.owner(), recipient)) pending.future().complete(result);
+    }
+
+    public static boolean participationOutcomesAvailable() {
+        return settingsChannels(SpaceParticipationOutcomePayloads.Request.TYPE.id(),
+                SpaceParticipationOutcomePayloads.Result.TYPE.id());
+    }
+
+    public static CompletableFuture<SpaceParticipationOutcomePayloads.Result> participationOutcomes(
+            UUID postId, int cursor) {
+        var future = new CompletableFuture<SpaceParticipationOutcomePayloads.Result>();
+        if (!participationOutcomesAvailable() || OUTCOMES.size() >= MAX_REQUESTS) {
+            future.completeExceptionally(new IllegalStateException("Space participation outcomes unavailable"));
+            return future;
+        }
+        UUID exchange = UUID.randomUUID();
+        var pending = new OutcomeRequest(postId, cursor, new SettingsRequest<>(session, System.nanoTime(), future));
+        OUTCOMES.put(exchange, pending);
+        future.whenComplete((result, error) -> OUTCOMES.remove(exchange, pending));
+        try {
+            PacketDistributor.sendToServer(new SpaceParticipationOutcomePayloads.Request(exchange, postId, cursor));
+        } catch (RuntimeException failure) {
+            HuhuTalk.LOGGER.warn("Could not request space participation outcomes", failure);
+            future.completeExceptionally(failure);
+        }
+        return future;
+    }
+
+    public static void receiveParticipationOutcomes(SpaceParticipationOutcomePayloads.Result result, Player recipient) {
+        syncSession();
+        var pending = OUTCOMES.get(result.exchange());
+        if (pending != null && pending.postId().equals(result.postId()) && pending.cursor() == result.cursor()
+                && matchesSettingsRequest(pending.request(), result.owner(), recipient)) {
+            pending.request().future().complete(result);
+        }
+    }
+
+    private record OutcomeRequest(UUID postId, int cursor,
+                                  SettingsRequest<SpaceParticipationOutcomePayloads.Result> request) {}
+
+    private static boolean matchesSettingsRequest(SettingsRequest<?> pending, UUID owner, Player recipient) {
+        return pending != null && pending.session() == session && recipient == Minecraft.getInstance().player
+                && session.player().equals(owner);
+    }
+
+    private static List<SettingsRequest<?>> settingsRequests() {
+        List<SettingsRequest<?>> requests = new java.util.ArrayList<>(PARTICIPATION.values());
+        requests.addAll(TIMING.values());
+        requests.addAll(LIKE_SETTINGS.values());
+        OUTCOMES.values().forEach(pending -> requests.add(pending.request()));
+        return requests;
+    }
+
     private static void syncSession() {
         var mc = Minecraft.getInstance();
         var connection = mc.getConnection();
@@ -361,6 +597,9 @@ public final class SpaceClient {
         if (Objects.equals(active, session)) return;
         session = active;
         invalidate(Update.SESSION_CHANGED);
+        for (var pending : settingsRequests()) {
+            if (pending.session() != session) pending.future().cancel(false);
+        }
     }
 
     private static void invalidate(Update reason) {
@@ -404,6 +643,11 @@ public final class SpaceClient {
     public static void onClientTick(ClientTickEvent.Post event) {
         syncSession();
         long now = System.nanoTime();
+        for (var pending : settingsRequests()) {
+            if (now - pending.started() >= REQUEST_TIMEOUT) {
+                pending.future().completeExceptionally(new IllegalStateException("Space settings request timed out"));
+            }
+        }
         for (Pending pending : List.copyOf(PENDING.values())) {
             if (now - pending.started >= REQUEST_TIMEOUT) {
                 cancelUpload(pending);
@@ -412,6 +656,7 @@ public final class SpaceClient {
         }
     }
 
+    private record SettingsRequest<T>(Session session, long started, CompletableFuture<T> future) {}
     private record Session(ClientPacketListener connection, ClientLevel level, UUID player) {}
     private record Download(String hash, int size, boolean voice) {}
 

@@ -6,6 +6,7 @@ import com.github.tartaricacid.touhoulittlemaid.ai.service.function.schema.param
 import com.github.tartaricacid.touhoulittlemaid.ai.service.function.schema.parameter.Parameter;
 import com.github.tartaricacid.touhoulittlemaid.ai.service.function.schema.parameter.StringParameter;
 import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
+import com.huhutalk.core.chat.GoalChatCommand;
 import com.huhutalk.core.chat.HuhuTalkChatCallback;
 import com.mojang.serialization.Codec;
 import com.mojang.serialization.codecs.RecordCodecBuilder;
@@ -25,8 +26,8 @@ public class AgentGoalCancelTool implements ITool<AgentGoalCancelTool.Result> {
     private static final String TOOL_DESC = """
             Cancel the maid's current server-side goal. Pass the exact goal_id returned by
             huhutalk_agent_goal_begin or a later observe result. A missing or stale goal_id does not
-            cancel anything. Only call this when the master asks to stop/cancel the job or when the
-            active goal must be replaced.
+            cancel anything. Use it only for the master's explicit request to clear the current task.
+            A progress question, ordinary conversation, a pause request, or a recall request is not a clear request.
             """.trim();
 
     @Override
@@ -58,6 +59,9 @@ public class AgentGoalCancelTool implements ITool<AgentGoalCancelTool.Result> {
             return callback.addToolResult(
                     "cancel_goal is only usable during a normal online HuhuTalk phone text chat. "
                             + "Nothing was cancelled.", toolCallId);
+        }
+        if (GoalChatCommand.parse(phone.getAgentGoalRequestText(), false) != GoalChatCommand.CLEAR) {
+            return callback.addToolResult("Use the task bar or send an explicit clear-task command.", toolCallId);
         }
         return callback.addToolResult(AgentGoalService.cancel(phone, result.goalId()), toolCallId);
     }

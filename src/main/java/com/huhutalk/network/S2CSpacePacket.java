@@ -3,6 +3,9 @@ package com.huhutalk.network;
 import com.huhutalk.common.chat.PlayerImageMessageProtocol;
 import com.huhutalk.common.chat.PlayerImageMessageProtocol.ErrorCode;
 import com.huhutalk.common.space.SpaceModels.*;
+import com.huhutalk.common.space.ProfileAlbum;
+import com.huhutalk.common.chat.GroupChat;
+import com.huhutalk.core.social.GroupPrivateSharing;
 import net.minecraft.network.RegistryFriendlyByteBuf;
 import net.minecraft.network.codec.StreamCodec;
 import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
@@ -19,15 +22,20 @@ public record S2CSpacePacket(UUID exchange, Result result) implements CustomPack
 
     public sealed interface Result permits Posts, Details, Comments, Published, Commented, Policy,
             UploadReady, ImageStart, ImageChunk, ImageEnd, ImageData, VoiceData, Failure, Change,
-            Preferences, PolicyState, ContactPreferences, Forwarded {}
+            Preferences, PolicyState, ContactPreferences, Forwarded, Profile, GroupSharing, ReminderRows {}
+    public record Profile(ProfileAlbum.View view) implements Result {}
     public record Posts(Page<PostView> page) implements Result {}
     public record Details(PostView view) implements Result {}
     public record Forwarded() implements Result {}
     public record Comments(Page<Comment> page) implements Result {}
+    public enum ReminderOutcome { SELECTABLE, PENDING, REPLIED, NOT_ELIGIBLE, NO_CONTENT, BUDGET, SKIPPED, FAILED, BUSY }
+    public record ReminderRow(String maid, String name, ReminderOutcome outcome) {}
+    public record ReminderRows(java.util.List<ReminderRow> rows) implements Result {}
     public record Published(Post post) implements Result {}
     public record Commented(Comment comment) implements Result {}
     public record Policy(MaidVisibility visibility) implements Result {}
     public record Preferences(PrivacySettings settings) implements Result {}
+    public record GroupSharing(GroupPrivateSharing.Options options) implements Result {}
     public record ContactPreferences(ContactPrivacy rules) implements Result {}
     public record PolicyState(Optional<MaidVisibility> explicit) implements Result {}
     public record UploadReady() implements Result {}
@@ -42,11 +50,28 @@ public record S2CSpacePacket(UUID exchange, Result result) implements CustomPack
     public record Change(boolean discard) implements Result {}
 
     private enum Kind { POSTS, DETAILS, COMMENTS, PUBLISHED, COMMENTED, POLICY, UPLOAD_READY,
-        IMAGE_START, IMAGE_CHUNK, IMAGE_END, FAILURE, CHANGE, PREFERENCES, POLICY_STATE, CONTACT_PREFERENCES, FORWARDED }
+        IMAGE_START, IMAGE_CHUNK, IMAGE_END, FAILURE, CHANGE, PREFERENCES, POLICY_STATE, CONTACT_PREFERENCES, FORWARDED, PROFILE,
+        GROUP_SHARING, REMINDER_ROWS }
 
     private static void encode(RegistryFriendlyByteBuf buf, S2CSpacePacket packet) {
         buf.writeUUID(packet.exchange());
         switch (packet.result()) {
+            case GroupSharing result -> {
+                buf.writeEnum(Kind.GROUP_SHARING);
+                GroupChatPayloads.writeList(buf, result.options().rows(), GroupChat.PAGE_SIZE * GroupChat.MAX_MEMBERS,
+                        (b, row) -> {
+                            b.writeUUID(row.group());
+                            b.writeUtf(row.groupName(), GroupChat.MAX_NAME);
+                            b.writeUUID(row.maid());
+                            b.writeUtf(row.maidName(), GroupChat.MAX_NAME);
+                            b.writeEnum(row.audience());
+                        });
+                buf.writeOptional(Optional.ofNullable(result.options().nextGroup()), (b, id) -> b.writeUUID(id));
+            }
+            case Profile result -> {
+                buf.writeEnum(Kind.PROFILE);
+                SpaceWire.writeProfile(buf, result.view());
+            }
             case Posts result -> {
                 buf.writeEnum(Kind.POSTS);
                 SpaceWire.writePage(buf, result.page(), SpaceWire::writeView);
@@ -58,6 +83,14 @@ public record S2CSpacePacket(UUID exchange, Result result) implements CustomPack
             case Comments result -> {
                 buf.writeEnum(Kind.COMMENTS);
                 SpaceWire.writePage(buf, result.page(), SpaceWire::writeComment);
+            }
+            case ReminderRows result -> {
+                buf.writeEnum(Kind.REMINDER_ROWS);
+                buf.writeCollection(result.rows(), (b, row) -> {
+                    b.writeUtf(row.maid(), 128);
+                    b.writeUtf(row.name(), 128);
+                    b.writeEnum(row.outcome());
+                });
             }
             case Published result -> {
                 buf.writeEnum(Kind.PUBLISHED);
@@ -115,12 +148,22 @@ public record S2CSpacePacket(UUID exchange, Result result) implements CustomPack
     private static S2CSpacePacket decode(RegistryFriendlyByteBuf buf) {
         UUID exchange = buf.readUUID();
         Result result = switch (buf.readEnum(Kind.class)) {
+            case PROFILE -> new Profile(SpaceWire.readProfile(buf));
             case POSTS -> new Posts(SpaceWire.readPage(buf, SpaceWire::readView));
             case DETAILS -> new Details(SpaceWire.readView(buf));
             case COMMENTS -> new Comments(SpaceWire.readPage(buf, SpaceWire::readComment));
+            case REMINDER_ROWS -> new ReminderRows(buf.readCollection(
+                    net.minecraft.network.FriendlyByteBuf.limitValue(java.util.ArrayList::new, 256),
+                    b -> new ReminderRow(b.readUtf(128), b.readUtf(128), b.readEnum(ReminderOutcome.class))));
             case PUBLISHED -> new Published(SpaceWire.readPost(buf));
             case COMMENTED -> new Commented(SpaceWire.readComment(buf));
             case POLICY -> new Policy(buf.readEnum(MaidVisibility.class));
+            case GROUP_SHARING -> new GroupSharing(new GroupPrivateSharing.Options(
+                    GroupChatPayloads.readList(buf, GroupChat.PAGE_SIZE * GroupChat.MAX_MEMBERS,
+                            b -> new GroupPrivateSharing.Option(b.readUUID(), b.readUtf(GroupChat.MAX_NAME),
+                                    b.readUUID(), b.readUtf(GroupChat.MAX_NAME),
+                                    b.readEnum(GroupPrivateSharing.Audience.class))),
+                    buf.readOptional(b -> b.readUUID()).orElse(null)));
             case PREFERENCES -> new Preferences(new PrivacySettings(buf.readEnum(MaidTopicVisibility.class),
                     buf.readEnum(MaidFeedPreference.class), buf.readEnum(PlayerFeedPreference.class)));
             case CONTACT_PREFERENCES -> new ContactPreferences(

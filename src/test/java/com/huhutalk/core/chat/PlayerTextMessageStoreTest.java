@@ -14,6 +14,34 @@ import static org.junit.Assert.*;
 public class PlayerTextMessageStoreTest {
     @Rule public TemporaryFolder folder = new TemporaryFolder();
 
+    @Test public void authorizedArchiveAndQuoteUsePersistedAuthorAndMessageId() throws Exception {
+        var root = folder.getRoot().toPath();
+        var store = new PlayerTextMessageStore(root);
+        UUID alice = UUID.randomUUID(), bob = UUID.randomUUID(), other = UUID.randomUUID();
+        var original = store.send(alice, bob, UUID.randomUUID(), "Authentic Original");
+        java.util.function.Function<UUID, String> author = id -> id.equals(alice) ? "Alice" : "Bob";
+        for (int index = 0; index < 30; index++) store.send(bob, alice, UUID.randomUUID(), "Later " + index);
+        var rows = store.archive(bob, alice, author);
+        var search = com.huhutalk.common.chat.ConversationArchive.search(rows, "ALICE", 0);
+        assertEquals(List.of(rows.getFirst()), search.rows());
+        var found = com.huhutalk.common.chat.ConversationArchive.search(rows, "authentic original", 0).rows().getFirst();
+        assertEquals(original.messageId().toString(), found.id());
+        assertEquals(found, com.huhutalk.common.chat.ConversationArchive.around(rows, found.id()).rows().getFirst());
+        assertTrue(store.archive(bob, other, author).isEmpty());
+        assertThrows(SecurityException.class,
+                () -> store.send(bob, other, UUID.randomUUID(), "wrong peer", original.messageId(), author));
+        assertThrows(SecurityException.class,
+                () -> store.send(bob, alice, UUID.randomUUID(), "forged", UUID.randomUUID(), author));
+        UUID request = UUID.randomUUID();
+        var reply = store.send(bob, alice, request, "Reply", original.messageId(), author);
+        assertEquals("Alice", reply.quote().author());
+        assertEquals(original.text(), reply.quote().preview());
+        var reopened = new PlayerTextMessageStore(root);
+        assertEquals(reply, reopened.history(alice, bob, reply.sequence() - 1, 1).getFirst());
+        assertEquals(reply, reopened.send(bob, alice, request, "Reply", original.messageId(), author));
+        assertThrows(IllegalStateException.class, () -> reopened.send(bob, alice, request, "Reply"));
+    }
+
     @Test public void offlinePostReferenceSharesHistoryWithoutMakingPlainTextClickable() throws Exception {
         Path root = folder.getRoot().toPath();
         UUID sender = UUID.randomUUID(), recipient = UUID.randomUUID(), post = UUID.randomUUID();

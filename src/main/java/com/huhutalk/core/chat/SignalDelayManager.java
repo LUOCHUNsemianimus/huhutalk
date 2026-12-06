@@ -77,14 +77,15 @@ public final class SignalDelayManager {
      */
     public static void sendDelayedReply(ServerPlayer player, String stableId, String text, String emote,
                                         PhoneMessageQuote quote) {
-        sendDelayedReply(player, stableId, text, emote, quote, () -> true);
+        sendDelayedReply(player, stableId, text, emote, quote, null, () -> true);
     }
 
     static void sendDelayedReply(ServerPlayer player, String stableId, String text, String emote,
-                                 PhoneMessageQuote quote, BooleanSupplier allowed) {
+                                 PhoneMessageQuote quote, com.huhutalk.common.chat.ConversationArchive.Quote original,
+                                 BooleanSupplier allowed) {
         if (!allowed.getAsBoolean()) return;
         int delayTicks = delayTicksFor(player);
-        S2CMaidChatResponsePacket packet = new S2CMaidChatResponsePacket(stableId, text, emote, quote);
+        S2CMaidChatResponsePacket packet = new S2CMaidChatResponsePacket(stableId, text, emote, quote, original);
         if (delayTicks <= 0) {
             PacketDistributor.sendToPlayer(player, packet);
             return;

@@ -96,9 +96,77 @@ final class AgentResourceAction {
         return mineResource(level, maid, goal, target, Kind.IRON_ORE);
     }
 
+    static Outcome mineIron(ServerLevel level, EntityMaid maid, AgentGoal goal, BlockPos target, int limit) {
+        return mineResource(level, maid, goal, target, Kind.IRON_ORE, limit);
+    }
+
+    static Outcome mineDiamond(ServerLevel level, EntityMaid maid, AgentGoal goal, BlockPos target) {
+        if (AgentNavigationRecovery.routeSupportProtected(goal, level.dimension(), target)) {
+            return Outcome.fail("route_support_protected", goal.id());
+        }
+        if (!AgentOreObservation.isVisibleResource(level, maid.getEyePosition(), target)) {
+            return Outcome.fail("target_not_visible", goal.id());
+        }
+        BlockState state = level.getBlockState(target);
+        if (!state.is(BlockTags.DIAMOND_ORES)) return Outcome.fail("target_not_diamond_ore", goal.id());
+        return mineWithTool(level, maid, goal, target, state, Kind.STONE, "diamond_ore",
+                "one loaded diamond-ore block was mined with a suitable pickaxe", 1);
+    }
+
+    static boolean isOre(BlockState state) {
+        return state.is(net.neoforged.neoforge.common.Tags.Blocks.ORES)
+                && state.is(BlockTags.MINEABLE_WITH_PICKAXE);
+    }
+
+    static Outcome mineObservedOre(ServerLevel level, EntityMaid maid, AgentGoal goal,
+                                   BlockPos target, BlockState state) {
+        var owner = level.getServer().getPlayerList().getPlayer(goal.ownerUuid());
+        if (owner == null || !owner.mayBuild() || !level.mayInteract(owner, target)
+                || !maid.isWithinRestriction(target)
+                || AgentNavigationRecovery.routeSupportProtected(goal, level.dimension(), target)) {
+            return Outcome.fail("ore_protection_denied", goal.id());
+        }
+        if (!isOre(state) || !AgentOreObservation.isVisibleResource(level, maid.getEyePosition(), target)) {
+            return Outcome.fail("target_not_visible_ore", goal.id());
+        }
+        var items = AgentCraftAction.productionItems(level, goal);
+        var inventory = maid.getAvailableBackpackInv();
+        ItemStack tool = maid.getMainHandItem();
+        int slot = -1;
+        if (!AgentPickaxeReserve.ready(tool, 1, state)) {
+            slot = AgentPickaxeReserve.find(inventory, 1, state);
+            if (slot < 0) return Outcome.fail("requires_suitable_pickaxe", goal.id());
+            tool = inventory.getStackInSlot(slot);
+        }
+        var drops = Block.getDrops(state, level, target, level.getBlockEntity(target), maid, tool);
+        if (drops.stream().noneMatch(drop -> items.contains(BuiltInRegistries.ITEM.getKey(drop.getItem()).toString()))) {
+            return Outcome.fail("ore_not_authorized_for_goal", goal.id());
+        }
+        if (slot >= 0) {
+            var equipped = equipSlot(maid, goal, slot);
+            if (!equipped.ok()) return equipped;
+        }
+        var mined = breakAndCollect(level, maid, goal, target, state, maid.getMainHandItem(), "mined",
+                BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString(),
+                "one observed authorized ore was mined with a suitable pickaxe", Integer.MAX_VALUE, drops);
+        if (!mined.outcome().ok() || mined.provenItems() > 0) return mined.outcome();
+        return new Outcome(false, "ore_pickup_unconfirmed", mined.outcome().json());
+    }
+
     /** 后台 gather 入口：自动识别原木/石头/铁矿，再走同一套采集与掉落证明。 */
     static Outcome gather(ServerLevel level, EntityMaid maid, AgentGoal goal, BlockPos target) {
         return mineResource(level, maid, goal, target, null);
+    }
+
+    static Outcome harvestTrunkLog(ServerLevel level, EntityMaid maid, AgentGoal goal, AgentNaturalTrunk trunk,
+                                   BlockState state, ItemStack tool) {
+        BlockPos target = trunk.next();
+        if (!trunk.canContinue(level) || level.getBlockState(target) != state
+                || state.requiresCorrectToolForDrops() && !tool.isCorrectToolForDrops(state)) {
+            return Outcome.fail("confirmed_trunk_changed_or_wrong_tool", goal.id());
+        }
+        return breakAndCollect(level, maid, goal, target, state, tool, "mined", Kind.LOG.id(),
+                "one confirmed natural log harvested using native drops and pickup").outcome();
     }
 
     /**
@@ -106,6 +174,11 @@ final class AgentResourceAction {
      */
     private static Outcome mineResource(ServerLevel level, EntityMaid maid, AgentGoal goal,
                                         BlockPos target, Kind required) {
+        return mineResource(level, maid, goal, target, required, Integer.MAX_VALUE);
+    }
+
+    private static Outcome mineResource(ServerLevel level, EntityMaid maid, AgentGoal goal,
+                                        BlockPos target, Kind required, int pickupLimit) {
         if (AgentNavigationRecovery.routeSupportProtected(goal, level.dimension(), target)) {
             return Outcome.fail("route_support_protected", goal.id());
         }
@@ -122,11 +195,18 @@ final class AgentResourceAction {
             return Outcome.fail("target_not_gatherable", goal.id());
         }
 
+        return mineWithTool(level, maid, goal, target, original, kind, required == null ? kind.id() : null,
+                semantics(kind), pickupLimit);
+    }
+
+    private static Outcome mineWithTool(ServerLevel level, EntityMaid maid, AgentGoal goal, BlockPos target,
+                                        BlockState original, Kind kind, String resource, String description, int pickupLimit) {
         if (kind != Kind.LOG && !original.is(BlockTags.MINEABLE_WITH_PICKAXE))
             return Outcome.fail("wrong_tool", goal.id());
         ItemStack tool = maid.getMainHandItem();
-        if (kind != Kind.LOG && !AgentPickaxeReserve.ready(tool, 1, original)) {
-            int slot = AgentPickaxeReserve.find(maid.getAvailableBackpackInv(), 1, original);
+        int reserve = original.is(BlockTags.DIAMOND_ORES) ? 0 : 1;
+        if (kind != Kind.LOG && !AgentPickaxeReserve.ready(tool, reserve, original)) {
+            int slot = AgentPickaxeReserve.find(maid.getAvailableBackpackInv(), reserve, original);
             if (slot < 0) return Outcome.fail(AgentPickaxeReserve.hasSuitable(tool, maid.getAvailableBackpackInv(), original)
                     ? "tool_durability_low" : kind == Kind.IRON_ORE
                     ? "requires_stone_or_better_pickaxe" : "requires_pickaxe", goal.id());
@@ -135,10 +215,13 @@ final class AgentResourceAction {
             tool = maid.getMainHandItem();
         }
         if (!toolAllowed(kind, tool, original)) {
-            return Outcome.fail("wrong_tool", goal.id());
+            if (kind != Kind.LOG || !canBootstrapLog(level, maid, goal, target, original)) {
+                return Outcome.fail("wrong_tool", goal.id());
+            }
+            return breakAndCollect(level, maid, goal, target, original, ItemStack.EMPTY, "mined", resource,
+                    "one confirmed natural log harvested by hand", pickupLimit).outcome();
         }
-        return breakAndCollect(level, maid, goal, target, original, tool, "mined",
-                required == null ? kind.id() : null, semantics(kind)).outcome();
+        return breakAndCollect(level, maid, goal, target, original, tool, "mined", resource, description, pickupLimit).outcome();
     }
 
     /**
@@ -150,6 +233,13 @@ final class AgentResourceAction {
                                         BlockPos target, BlockState state) {
         if (state.isAir() || state.getDestroySpeed(level, target) < 0) {
             return Outcome.fail("target_not_breakable", goal.id());
+        }
+        if (state.is(Blocks.SHORT_GRASS) || state.is(Blocks.TALL_GRASS)) {
+            // Double-plant loot checks the other half, which neighbour updates can remove during the break.
+            var drops = state.is(Blocks.TALL_GRASS)
+                    ? Block.getDrops(state, level, target, null, maid, ItemStack.EMPTY) : null;
+            return breakAndCollect(level, maid, goal, target, state, ItemStack.EMPTY, "broken", null,
+                    "grass broken by hand using native loot", Integer.MAX_VALUE, drops).outcome();
         }
         ItemStack tool = maid.getMainHandItem();
         if (state.requiresCorrectToolForDrops() && !tool.isCorrectToolForDrops(state)) {
@@ -181,6 +271,20 @@ final class AgentResourceAction {
     static Break breakAndCollect(ServerLevel level, EntityMaid maid, AgentGoal goal,
                                  BlockPos target, BlockState original, ItemStack tool,
                                  String status, String resourceId, String semantics) {
+        return breakAndCollect(level, maid, goal, target, original, tool, status, resourceId, semantics, Integer.MAX_VALUE);
+    }
+
+    private static Break breakAndCollect(ServerLevel level, EntityMaid maid, AgentGoal goal,
+                                         BlockPos target, BlockState original, ItemStack tool,
+                                         String status, String resourceId, String semantics, int pickupLimit) {
+        return breakAndCollect(level, maid, goal, target, original, tool, status, resourceId,
+                semantics, pickupLimit, null);
+    }
+
+    private static Break breakAndCollect(ServerLevel level, EntityMaid maid, AgentGoal goal,
+                                         BlockPos target, BlockState original, ItemStack tool,
+                                         String status, String resourceId, String semantics, int pickupLimit,
+                                         List<ItemStack> authorizedDrops) {
         String blockBefore = BuiltInRegistries.BLOCK.getKey(original.getBlock()).toString();
         String toolId = BuiltInRegistries.ITEM.getKey(tool.getItem()).toString();
         int damageBefore = tool.getDamageValue();
@@ -195,7 +299,8 @@ final class AgentResourceAction {
                     damageBefore, damageBefore, false, blockBefore, blockBefore);
         }
 
-        List<ItemStack> drops = Block.getDrops(original, level, target, blockEntity, maid, tool);
+        List<ItemStack> drops = authorizedDrops == null
+                ? Block.getDrops(original, level, target, blockEntity, maid, tool) : authorizedDrops;
         original.spawnAfterBreak(level, target, tool, true);
         if (hadTool) {
             maid.hurtAndBreak(tool, 1);
@@ -223,9 +328,17 @@ final class AgentResourceAction {
             }
             Item item = drop.getItem();
             String itemId = BuiltInRegistries.ITEM.getKey(item).toString();
+            int permitted = Math.min(initial, pickupLimit);
+            if (permitted < initial) {
+                var excess = new ItemEntity(level, target.getX() + 0.5D, target.getY() + 0.5D,
+                        target.getZ() + 0.5D, drop.copyWithCount(initial - permitted));
+                excess.setDefaultPickUpDelay();
+                if (level.addFreshEntity(excess)) remainingTotal += initial - permitted;
+            }
+            if (permitted == 0) continue;
             int inventoryBefore = countItem(inventory, item);
             ItemEntity entity = new ItemEntity(level, target.getX() + 0.5D, target.getY() + 0.5D,
-                    target.getZ() + 0.5D, drop.copy());
+                    target.getZ() + 0.5D, drop.copyWithCount(permitted));
             entity.setNoPickUpDelay();
             if (!level.addFreshEntity(entity)) {
                 continue;
@@ -241,6 +354,7 @@ final class AgentResourceAction {
             remainingTotal += entityAfter;
             gainTotal += gained;
             provenTotal += proven;
+            pickupLimit -= proven;
 
             if (spawned > 1) {
                 entities.append(',');
@@ -330,6 +444,13 @@ final class AgentResourceAction {
                 || state.is(Blocks.COBBLESTONE)
                 || state.is(Blocks.DEEPSLATE)
                 || state.is(Blocks.COBBLED_DEEPSLATE);
+    }
+
+    static boolean canBootstrapLog(ServerLevel level, EntityMaid maid, AgentGoal goal, BlockPos target,
+                                   BlockState state) {
+        return AgentGoalService.isTeamGoal(goal) && !state.requiresCorrectToolForDrops()
+                && compatibleBackpackTool(maid, Kind.LOG, state) == null
+                && !AgentNaturalTrunk.findRooted(level, target).isEmpty();
     }
 
     static boolean toolAllowed(Kind kind, ItemStack tool, BlockState state) {

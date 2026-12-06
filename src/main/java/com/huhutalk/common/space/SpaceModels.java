@@ -6,6 +6,24 @@ import java.util.UUID;
 import java.util.regex.Pattern;
 
 public final class SpaceModels {
+    public enum ParticipationMode { SMART, OFF, ALL, SELECTED }
+
+    public record Participation(ParticipationMode mode, java.util.List<String> selected) {
+        public static final int MAX_CONTACTS = 1024;
+
+        public Participation {
+            java.util.Objects.requireNonNull(mode);
+            selected = java.util.List.copyOf(selected);
+            if ((mode != ParticipationMode.SELECTED && !selected.isEmpty())
+                    || selected.size() > MAX_CONTACTS || new java.util.HashSet<>(selected).size() != selected.size()
+                    || selected.stream().anyMatch(id -> id.isBlank() || id.length() > 128 || id.contains(","))) {
+                throw new IllegalArgumentException("Invalid participation selection");
+            }
+        }
+    }
+
+    public record ParticipationContact(String id, String name) {}
+
     public static final int MAX_TEXT_LENGTH = 2048;
     public static final int MAX_PAGE_SIZE = 100;
     public static final int MAX_POST_IMAGES = 9;
@@ -17,7 +35,7 @@ public final class SpaceModels {
 
     public enum PlayerVisibility { PUBLIC, PRIVATE }
     public enum MaidVisibility { OWNER_ONLY, PUBLIC }
-    public enum MaidSource { LEGACY, PRIVATE_CHAT, LIFE_STATUS, AGENT, WORLD_NEWS }
+    public enum MaidSource { LEGACY, PRIVATE_CHAT, LIFE_STATUS, AGENT, WORLD_NEWS, GROUP_CHAT, AUTONOMOUS_GROUP_NOTE }
     public enum MaidTopicVisibility { PUBLIC, FRIENDS, OWNER_ONLY }
     public enum MaidFeedPreference { NONE, OWN_AND_FRIENDS, OWN_ONLY, UNRESTRICTED }
     public enum PlayerFeedPreference { SELF_ONLY, FRIENDS, UNRESTRICTED }

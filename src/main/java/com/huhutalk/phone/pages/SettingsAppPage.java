@@ -79,12 +79,14 @@ public class SettingsAppPage extends PhonePage {
     /**
      * 全部分组。<b>扩展点</b>：要加条目就在这里加一行。
      */
+    private static final String AUTONOMOUS_TITLE = "gui.huhutalk.settings.autonomous";
+
     private static final List<Section> SECTIONS = List.of(
             new Section("gui.huhutalk.space.privacy.section", List.of(
                     new Entry(SpacePrivacySettingsPage.TITLE_KEY, () -> "", SpacePrivacySettingsPage::open))),
             new Section("gui.huhutalk.settings.section.ai", List.of(
-                    new Entry(SocialSettingsPage.TITLE_KEY, () -> "",
-                            () -> PhoneOverlay.pushPage(new SocialSettingsPage())),
+                    new Entry(AUTONOMOUS_TITLE, () -> "",
+                            () -> PhoneOverlay.pushPage(new SettingsAppPage(AUTONOMOUS_TITLE, SettingsAppPage.AUTONOMOUS_SECTIONS))),
                     new Entry("gui.huhutalk.settings.vision_model",
                             SettingsAppPage::visionSummary,
                             () -> {
@@ -105,7 +107,31 @@ public class SettingsAppPage extends PhonePage {
                             () -> PhoneOverlay.pushPage(new DesktopIconPage()))))
     );
 
+    private static final List<Section> AUTONOMOUS_SECTIONS = List.of(
+            new Section("gui.huhutalk.settings.section.ai", List.of(
+                    new Entry("gui.huhutalk.settings.autonomous.world", () -> "",
+                            () -> PhoneOverlay.pushPage(new SocialSettingsPage())),
+                    new Entry(SpaceParticipationSettingsPage.TITLE_KEY, () -> "",
+                            SpaceParticipationSettingsPage::open),
+                    new Entry("gui.huhutalk.settings.autonomous.group", () -> "",
+                            GroupChatPage::openSchedulingPicker),
+                    new Entry("gui.huhutalk.settings.autonomous.personal", () -> "",
+                            () -> GroupDialoguePaymentPage.open(null)),
+                    new Entry("gui.huhutalk.social.owner_title", () -> "",
+                            () -> PhoneOverlay.pushPage(new SocialSettingsPage(SocialSettingsPage.Scope.OWNER))),
+                    new Entry(MaidSocialSettingsPickerPage.TITLE_KEY, () -> "",
+                            () -> PhoneOverlay.pushPage(new MaidSocialSettingsPickerPage())))));
+
+    private final String titleKey;
+    private final List<Section> sections;
+
     public SettingsAppPage() {
+        this("gui.huhutalk.settings.title", SECTIONS);
+    }
+
+    private SettingsAppPage(String titleKey, List<Section> sections) {
+        this.titleKey = titleKey;
+        this.sections = sections;
     }
 
     /** 右侧摘要：当前识图走的平台 + 模型。 */
@@ -126,7 +152,7 @@ public class SettingsAppPage extends PhonePage {
 
     @Override
     protected String title() {
-        return PhoneText.tr("gui.huhutalk.settings.title");
+        return PhoneText.tr(titleKey);
     }
 
     /**
@@ -174,10 +200,10 @@ public class SettingsAppPage extends PhonePage {
         int totalH;
     }
 
-    private static Layout layout(Font font) {
+    private Layout layout(Font font) {
         Layout out = new Layout();
         int y = PhoneText.px(TOP_PAD);
-        for (Section s : SECTIONS) {
+        for (Section s : sections) {
             out.titleYs.add(y);
             y += titleH(font) + PhoneText.px(TITLE_GAP);
             int h = cardHeight(s);
@@ -210,8 +236,8 @@ public class SettingsAppPage extends PhonePage {
         int cardW = w - PhoneText.px(CARD_PAD) * 2;
         int rowH = rowH();
 
-        for (int si = 0; si < SECTIONS.size(); si++) {
-            Section s = SECTIONS.get(si);
+        for (int si = 0; si < sections.size(); si++) {
+            Section s = sections.get(si);
             PhoneText.draw(g, font, PhoneText.tr(s.titleKey()), originX + PhoneText.px(CARD_PAD + 2),
                     originY + scrollY(L.titleYs.get(si)), c.textMuted(), PhoneText.scale(GROUP_SCALE));
 
@@ -265,8 +291,8 @@ public class SettingsAppPage extends PhonePage {
         int cardW = width() - PhoneText.px(CARD_PAD) * 2;
         int rowH = rowH();
         int logical = logicalY(localY);
-        for (int si = 0; si < SECTIONS.size(); si++) {
-            List<Entry> entries = SECTIONS.get(si).entries();
+        for (int si = 0; si < sections.size(); si++) {
+            List<Entry> entries = sections.get(si).entries();
             for (int i = 0; i < entries.size(); i++) {
                 if (hit(cardX, rowY(L, si, i), cardW, rowH, localX, logical)) {
                     entries.get(i).open().run();

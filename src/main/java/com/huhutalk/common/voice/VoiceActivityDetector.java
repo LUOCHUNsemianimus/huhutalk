@@ -31,6 +31,16 @@ public final class VoiceActivityDetector {
         DISCARDED
     }
 
+    private final int maxFrames;
+
+    public VoiceActivityDetector() {
+        this(MAX_FRAMES);
+    }
+
+    public VoiceActivityDetector(int maxFrames) {
+        this.maxFrames = maxFrames;
+    }
+
     private final byte[] partial = new byte[FRAME_BYTES];
     private int partialFill;
     private final ArrayDeque<byte[]> preRoll = new ArrayDeque<>(PRE_ROLL_FRAMES);
@@ -117,7 +127,7 @@ public final class VoiceActivityDetector {
         } else {
             silenceFrames++;
         }
-        if (utteranceFrames >= MAX_FRAMES || silenceFrames >= SILENCE_END_FRAMES) {
+        if (utteranceFrames >= maxFrames || silenceFrames >= SILENCE_END_FRAMES) {
             return finish();
         }
         return Event.NONE;
@@ -125,7 +135,7 @@ public final class VoiceActivityDetector {
 
     private void trigger() {
         triggered = true;
-        utterance = new ByteArrayOutputStream(MAX_FRAMES * FRAME_BYTES);
+        utterance = new ByteArrayOutputStream(maxFrames * FRAME_BYTES);
         for (byte[] frame : preRoll) {
             utterance.write(frame, 0, frame.length);
         }

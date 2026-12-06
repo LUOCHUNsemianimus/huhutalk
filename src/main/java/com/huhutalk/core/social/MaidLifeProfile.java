@@ -1,6 +1,7 @@
 package com.huhutalk.core.social;
 
 import java.util.List;
+import java.util.Map;
 
 /** Private observations for the current owner. A stored last observation can be stale. */
 public record MaidLifeProfile(Observation current, Observation lastObserved, Presence lastMeeting,
@@ -28,8 +29,42 @@ public record MaidLifeProfile(Observation current, Observation lastObserved, Pre
         }
     }
 
+    public enum Company {
+        FOLLOWING_OWNER, OWNER_NEARBY, OTHER_COMPANY, ALONE_LOCALLY, UNKNOWN;
+
+        boolean withOwner() {
+            return this == FOLLOWING_OWNER || this == OWNER_NEARBY;
+        }
+    }
+
+    public enum Terrain { FARMLAND_NEARBY, NO_FARMLAND_OBSERVED, UNKNOWN }
+
+    /** Low-frequency observation without coordinates or identities of nearby entities. */
+    public record Situation(Company company, Terrain terrain, String biome) {
+        public static final Situation UNKNOWN = new Situation(Company.UNKNOWN, Terrain.UNKNOWN, null);
+
+        public Map<String, Object> publicContext() {
+            String nearbyCompany = switch (company) {
+                case FOLLOWING_OWNER, OWNER_NEARBY, OTHER_COMPANY -> "ACCOMPANIED";
+                case ALONE_LOCALLY -> "ALONE_LOCALLY";
+                case UNKNOWN -> "UNKNOWN";
+            };
+            return Map.of("company", nearbyCompany, "terrain", terrain);
+        }
+    }
+
     public record Sample(boolean homeMode, String observedHome, boolean followingOwner, String taskId,
-                         boolean workScheduled, boolean agentActive, boolean ownerNearby) {}
+                         boolean workScheduled, boolean agentActive, boolean ownerNearby, Situation situation) {
+        public Sample(boolean homeMode, String observedHome, boolean followingOwner, String taskId,
+                      boolean workScheduled, boolean agentActive, boolean ownerNearby) {
+            this(homeMode, observedHome, followingOwner, taskId, workScheduled, agentActive, ownerNearby,
+                    Situation.UNKNOWN);
+        }
+
+        public Sample {
+            if (situation == null) situation = Situation.UNKNOWN;
+        }
+    }
 
     public record Observation(long at, Sample sample, long observedTaskTicks) {}
 

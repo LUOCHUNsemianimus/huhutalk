@@ -50,7 +50,7 @@ final class MaidVideoPhoneRig {
                 .m10(vertical.x).m11(vertical.y).m12(vertical.z)
                 .m20(direction.x).m21(direction.y).m22(direction.z);
         Quaternionf desired = orientation.getNormalizedRotation(new Quaternionf());
-        Quaternionf relative = hand.getNormalizedRotation(new Quaternionf()).invert().mul(desired);
+        Quaternionf relative = hand.getUnnormalizedRotation(new Quaternionf()).invert().mul(desired);
         Vector3f local = new Matrix4f(hand).invert().transformPosition(center);
         stack.translate(local.x, local.y, local.z);
         stack.mulPose(relative);

@@ -55,6 +55,8 @@ public final class MaidSpacePrivacyFixtureServer {
 
     private MaidSpacePrivacyFixtureServer() {}
 
+    record MissingPost(UUID postId) {}
+
     record Scene(String stableId, UUID maid, UUID owner, UUID visitor, String tlmVersion) {
         SpaceSubject author() { return SpaceSubject.maid(stableId); }
     }
@@ -105,8 +107,10 @@ public final class MaidSpacePrivacyFixtureServer {
     private static final class Run {
         private final MinecraftServer server;
         private final Path output;
-        private final long deadline = System.nanoTime()
-                + Duration.ofSeconds(SocialHomeOutingFixture.ENABLED ? 360 : 240).toNanos();
+        private final long joinStartedAt = System.nanoTime();
+        private final long joinBudget = Duration.ofSeconds(360).toNanos();
+        private final long businessBudgetSeconds = SocialHomeOutingFixture.ENABLED ? 360 : 240;
+        private long businessDeadline;
         private final Map<String, Object> observations = new LinkedHashMap<>();
         private Step step = Step.JOIN;
         private Scene scene;
@@ -123,15 +127,29 @@ public final class MaidSpacePrivacyFixtureServer {
         }
 
         void tick() throws Exception {
-            require(System.nanoTime() < deadline, "Server timed out in " + step);
             if (step == Step.JOIN) {
+                require(System.nanoTime() - joinStartedAt < joinBudget,
+                        "Server JOIN timed out waiting for two connected space clients");
                 ServerPlayer owner = server.getPlayerList().getPlayerByName("HuhuAlice");
                 ServerPlayer visitor = server.getPlayerList().getPlayerByName("HuhuBob");
-                if (owner == null || visitor == null) return;
+                if (owner == null || visitor == null
+                        || !owner.connection.getConnection().isConnected()
+                        || !visitor.connection.getConnection().isConnected()
+                        || !NetworkRegistry.hasChannel(owner.connection, S2CSpacePacket.TYPE.id())
+                        || !NetworkRegistry.hasChannel(visitor.connection, S2CSpacePacket.TYPE.id())) return;
                 prepare(owner, visitor);
+                long businessStartedAt = System.nanoTime();
+                long joinElapsed = businessStartedAt - joinStartedAt;
+                require(joinElapsed < joinBudget, "Server JOIN timed out preparing the fixture");
+                observations.put("joinElapsedMillis", Duration.ofNanos(joinElapsed).toMillis());
+                observations.put("businessBudgetSeconds", businessBudgetSeconds);
+                businessDeadline = businessStartedAt + Duration.ofSeconds(businessBudgetSeconds).toNanos();
                 step = Step.FIRST_POST;
+                write(output.resolve("server-observations.json"), observations);
+                write(output.resolve("scene.json"), scene);
                 return;
             }
+            require(System.nanoTime() - businessDeadline < 0, "Server business window timed out in " + step);
             ServerPlayer owner = server.getPlayerList().getPlayer(scene.owner());
             ServerPlayer visitor = server.getPlayerList().getPlayer(scene.visitor());
             require(owner != null && visitor != null && !visitor.hasPermissions(2) && maid.isOwnedBy(owner)
@@ -184,11 +202,19 @@ public final class MaidSpacePrivacyFixtureServer {
                     if (!signal("alice", "privacy-checked") || !signal("bob", "history-checked")) return;
                     if (forward == null) forward = new MaidSpaceForwardFixture(server, output, scene, maid,
                             Post.class.cast(observations.get("new-post")));
-                    if (forward.verify() && signal("alice", "forward-checked") && signal("bob", "forward-checked")) {
-                        forward.close();
-                        step = SpacePrivacySettingsFixtureServer.ENABLED ? Step.SETTINGS : afterSettings();
-                        write(output.resolve("forward-finished.json"), Map.of("complete", true));
+                    if (!forward.verify() || !signal("bob", "forward-checked")) return;
+                    Path publication = output.resolveSibling("alice").resolve("owner-forward-publication.json");
+                    if (!Files.isRegularFile(publication)) return;
+                    if (!Files.isRegularFile(output.resolve("owner-forward-ready.json"))) {
+                        forward.prepareOwnerPost(read(publication, Post.class));
+                        return;
                     }
+                    Path missing = output.resolveSibling("alice").resolve("missing-forward-checked.json");
+                    if (!Files.isRegularFile(missing)) return;
+                    forward.verifyDenied(read(missing, MissingPost.class).postId());
+                    forward.close();
+                    step = SpacePrivacySettingsFixtureServer.ENABLED ? Step.SETTINGS : afterSettings();
+                    write(output.resolve("forward-finished.json"), Map.of("complete", true));
                 }
                 case HOME_OUTING -> {
                     if (outing == null) outing = new SocialHomeOutingFixture(server, output, owner, visitor);
@@ -216,10 +242,8 @@ public final class MaidSpacePrivacyFixtureServer {
         private void prepare(ServerPlayer owner, ServerPlayer visitor) throws IOException {
             String version = tlmVersion();
             require(ToolRegister.getTool(TOOL) != null, "The TLM registry is missing " + TOOL);
-            require(!owner.getUUID().equals(visitor.getUUID()) && !visitor.hasPermissions(2)
-                            && NetworkRegistry.hasChannel(owner.connection, S2CSpacePacket.TYPE.id())
-                            && NetworkRegistry.hasChannel(visitor.connection, S2CSpacePacket.TYPE.id()),
-                    "Expected a distinct ordinary visitor and two connected space clients");
+            require(!owner.getUUID().equals(visitor.getUUID()) && !visitor.hasPermissions(2),
+                    "Expected a distinct ordinary visitor");
             maid = spawnMaid(owner, MAID_NAME, true);
             scene = new Scene(MaidStableIdHelper.getOrCreateStableId(maid), maid.getUUID(),
                     owner.getUUID(), visitor.getUUID(), version);
@@ -229,8 +253,6 @@ public final class MaidSpacePrivacyFixtureServer {
             observations.put("pid", ProcessHandle.current().pid());
             observations.put("dedicated", true);
             observations.put("visitorPermissionLevelBelowTwo", true);
-            write(output.resolve("server-observations.json"), observations);
-            write(output.resolve("scene.json"), scene);
         }
 
         private void publish(String id, String body, byte[] png) throws IOException {

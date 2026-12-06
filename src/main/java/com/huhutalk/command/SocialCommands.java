@@ -21,6 +21,7 @@ import net.minecraft.server.level.ServerPlayer;
 
 import java.io.IOException;
 import java.util.Locale;
+import java.util.function.UnaryOperator;
 
 final class SocialCommands {
     private static final String KEY = "message.huhutalk.social.";
@@ -39,12 +40,20 @@ final class SocialCommands {
         }
         world.then(activity);
         world.then(Commands.literal("daily_limit")
+                .executes(withPolicy((context, policy) -> showWorld(context.getSource(), policy)))
                 .then(Commands.argument("calls", IntegerArgumentType.integer(0))
-                        .executes(withPolicy((context, policy) -> {
-                            int limit = IntegerArgumentType.getInteger(context, "calls");
-                            policy.setWorld(policy.world().withDailyLimit(limit));
-                            return showWorld(context.getSource(), policy);
-                        }))));
+                        .executes(withPolicy((context, policy) -> changeBudget(context.getSource(), policy,
+                                saved -> saved.withBudget(IntegerArgumentType.getInteger(context, "calls"),
+                                        false, saved.budgetPaused())))))
+                .then(Commands.literal("unlimited").executes(withPolicy((context, policy) ->
+                        changeBudget(context.getSource(), policy,
+                                saved -> saved.withBudget(saved.dailyLimit(), true, saved.budgetPaused())))))
+                .then(Commands.literal("pause").executes(withPolicy((context, policy) ->
+                        changeBudget(context.getSource(), policy,
+                                saved -> saved.withBudget(saved.dailyLimit(), saved.unlimited(), true)))))
+                .then(Commands.literal("resume").executes(withPolicy((context, policy) ->
+                        changeBudget(context.getSource(), policy,
+                                saved -> saved.withBudget(saved.dailyLimit(), saved.unlimited(), false))))));
 
         var owner = Commands.literal("owner").requires(source -> source.getEntity() instanceof ServerPlayer);
         addRestrictions(owner, false);
@@ -113,11 +122,21 @@ final class SocialCommands {
         return Component.translatable(KEY + (enabled ? "allowed" : "blocked"));
     }
 
+    private static int changeBudget(CommandSourceStack source, SocialPolicyStore policy,
+                                    UnaryOperator<WorldPolicy> update) throws IOException {
+        synchronized (policy) {
+            policy.setWorld(update.apply(policy.world()));
+            return showWorld(source, policy);
+        }
+    }
+
     private static int showWorld(CommandSourceStack source, SocialPolicyStore policy) {
         WorldPolicy world = policy.world();
         int used = policy.usedToday(System.currentTimeMillis());
         source.sendSuccess(() -> Component.translatable(KEY + "world",
-                Component.translatable(KEY + "activity." + activityName(world.activity())), used, world.dailyLimit()), false);
+                Component.translatable(KEY + "activity." + activityName(world.activity())), used, world.dailyLimit(),
+                Component.translatable("gui.huhutalk.social." + (world.unlimited() ? "budget_unlimited" : "budget_limited")),
+                Component.translatable("gui.huhutalk.social." + (world.budgetPaused() ? "budget_paused" : "budget_active"))), false);
         return 1;
     }
 

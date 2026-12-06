@@ -1,15 +1,22 @@
 package com.huhutalk.core.agent;
 
 import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
+import com.github.tartaricacid.touhoulittlemaid.api.event.MaidPickupEvent;
 import com.google.gson.JsonParser;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
 import com.huhutalk.common.PhoneHelper;
 import com.huhutalk.common.StableIdProvider;
+import com.huhutalk.HuhuTalk;
 import com.huhutalk.core.chat.HuhuTalkChatCallback;
 import com.huhutalk.core.archive.ArchiveTurnContext;
 import com.huhutalk.core.transfer.MaidTransferService;
 import com.huhutalk.core.space.SpaceService;
 import com.huhutalk.core.social.MaidLifeProfile.Kind;
 import com.huhutalk.core.social.MaidLifeFacts.ItemCount;
+import com.huhutalk.core.social.AgentTaskReports;
+import com.huhutalk.core.social.GroupTeamDelegation;
+import com.huhutalk.core.voice.VoiceCallService;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceLocation;
@@ -21,6 +28,8 @@ import net.minecraft.tags.ItemTags;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.animal.Cow;
+import net.minecraft.world.entity.Mob;
+import net.minecraft.world.entity.animal.Animal;
 import net.minecraft.world.entity.ai.navigation.PathNavigation;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
@@ -61,7 +70,7 @@ public final class AgentGoalService {
     /** 玩家原话的硬上限；空文本与超长文本都在建立前拒绝。 */
     public static final int MAX_REQUEST_CHARS = 512;
     /** 目标存活上限（游戏刻）；超时后观察/取消返回 goal_invalidated。 */
-    public static final long GOAL_TTL_TICKS = 20L * 60L * 20L;
+    public static final long GOAL_TTL_TICKS = AgentGoal.TTL_TICKS;
 
     /** 生命周期核验的最小间隔（游戏刻）：每间隔最多核验一个目标，轮转保证公平。 */
     private static final long VERIFY_INTERVAL_TICKS = 10L;
@@ -215,12 +224,20 @@ public final class AgentGoalService {
         if (phoneText.length() > MAX_REQUEST_CHARS) {
             return AgentGoalJson.error("request_too_long");
         }
-        AgentDelegation delegation = AgentDelegation.fromPhoneText(phoneText);
+        String replacement = com.huhutalk.core.chat.GoalChatCommand.replacement(phoneText);
+        AgentDelegation delegation = AgentDelegation.fromPhoneText(replacement == null ? phoneText : replacement);
         String request = delegation.request();
         if (request.isBlank()) {
             return AgentGoalJson.error("request_empty");
         }
-        boolean unlimited = delegation.mode() == AgentGoal.PerceptionMode.UNLIMITED;
+        var book = AgentBookOrder.parse(request, validation.server().registryAccess());
+        var contract = book == null ? AgentGoalProgress.freeze(request)
+                : AgentGoalProgress.Contract.verified(List.of(book));
+        if (book == null && AgentBookOrder.mentionsBook(request) && !contract.isVerified()) {
+            return AgentGoalJson.error("invalid_enchanted_book_order");
+        }
+        boolean unlimited = delegation.mode() == AgentGoal.PerceptionMode.UNLIMITED
+                && !isBookContract(contract);
         AgentMaterialRun.Order material = unlimited
                 ? AgentMaterialRun.Order.resolve(parameters.item(), parameters.count()) : null;
         if (unlimited && material == null) {
@@ -233,26 +250,36 @@ public final class AgentGoalService {
             return AgentGoalJson.error("scaffold_order_required");
         }
         EntityMaid maid = validation.maid();
+        if (AgentGroupMining.isMining(maid)) {
+            return AgentGoalJson.error("group_activity_in_progress");
+        }
         if (unlimited && validation.owner().level() != maid.level()) {
             return AgentGoalJson.error("dimension_mismatch");
         }
-        AgentGoalProgress.Baseline materialBaseline = unlimited ? inventorySnapshot(maid) : null;
-        if (unlimited && !materialBaseline.valid()) return AgentGoalJson.error(materialBaseline.reason());
+        var frozen = unlimited ? material.contract() : contract;
+        var baseline = inventorySnapshot(maid, bookLevels(frozen));
+        if (unlimited && !baseline.valid()) return AgentGoalJson.error(baseline.reason());
         PerServer state = state(validation.server());
         synchronized (state) {
             purgeExpired(validation.server(), state);
             long now = validation.server().overworld().getGameTime();
             AgentGoal existing = state.goals.get(maid.getUUID());
             if (existing != null) {
-                if (!existing.status().terminal()) {
-                    String invalid = goalInvalidReason(existing, validation);
-                    if (invalid == null) {
-                        return "{\"ok\":false,\"reason\":\"busy\",\"goal_id\":\""
-                                + AgentGoalJson.escape(existing.id())
-                                + "\",\"goal_status\":\"active\"}";
-                    }
+                boolean protectedGoal = !existing.status().terminal()
+                        && (isPaused(validation.server(), maid.getUUID(), existing.id())
+                            || goalInvalidReason(existing, validation) == null);
+                boolean explicitReplacement = replacement != null && !isTeamGoal(existing)
+                        && goalBindingReason(existing, validation) == null
+                        && !goalPauseBusy(validation.server(), state, existing)
+                        && !scaffoldMatches(state, maid.getUUID(), existing.id())
+                        && !state.ironWalks.containsKey(maid.getUUID());
+                if (teamSlotReserved(validation.server(), existing) || protectedGoal && !explicitReplacement) {
+                    return "{\"ok\":false,\"reason\":\"busy\",\"goal_id\":\""
+                            + AgentGoalJson.escape(existing.id())
+                            + "\",\"goal_status\":\"active\"}";
                 }
-                // 终态或失效目标不再占用单女仆槽位；释放其动作后允许建立新目标。
+                if (protectedGoal) cancelPrivateGoal(validation.server(), state, existing, maid, now);
+                // 释放旧代次的资源后再安装新目标。
                 closeMaterial(state, existing, maid, "goal_replaced");
                 closeIronReturn(state, maid.getUUID());
                 AgentGoalSavedData.get(validation.server()).removeIronReturn(maid.getUUID());
@@ -263,14 +290,12 @@ public final class AgentGoalService {
                 AgentWorkWalk.release(validation.server(), maid.getUUID(), maid);
                 discardOutcomes(state, existing.id());
             }
-            AgentGoalProgress.Contract contract = unlimited ? material.contract() : AgentGoalProgress.freeze(request);
-            AgentGoalProgress.Baseline baseline = unlimited ? materialBaseline : inventorySnapshot(maid);
             AgentGoal goal = AgentGoal.begin(UUID.randomUUID().toString(),
                     validation.owner().getUUID(), callback.getStableId(), maid.getUUID(),
-                    maid.level().dimension(), request, now, contract, baseline,
+                    maid.level().dimension(), request, now, frozen, baseline,
                     new AgentGoal.Origin(validation.owner().level().dimension(),
                             validation.owner().blockPosition()), delegation.mode());
-            if (!unlimited && (isCaveCommand(request) || isRawIronContract(contract))) {
+            if (!unlimited && (isCaveCommand(request) || isRawIronContract(frozen))) {
                 goal = goal.withCaveRoute(AgentCaveRoute.fresh(maid.blockPosition()));
                 state.caveActions.put(maid.getUUID(), new AgentCaveRouteAction(goal.id()));
             }
@@ -302,9 +327,9 @@ public final class AgentGoalService {
                     + "\",\"perception_mode\":\"" + goal.perceptionMode().id()
                     + "\",\"dimension\":\"" + AgentGoalJson.escape(goal.dimension().location().toString())
                     + "\",\"request\":\"" + AgentGoalJson.escape(goal.requestText())
-                    + "\",\"contract_status\":\"" + AgentGoalJson.escape(contract.status())
-                    + "\",\"contract_reason\":\"" + AgentGoalJson.escape(contract.reason())
-                    + "\",\"requirements\":" + contract.requirements().size() + "}}";
+                    + "\",\"contract_status\":\"" + AgentGoalJson.escape(frozen.status())
+                    + "\",\"contract_reason\":\"" + AgentGoalJson.escape(frozen.reason())
+                    + "\",\"requirements\":" + frozen.requirements().size() + "}}";
         }
     }
 
@@ -328,12 +353,14 @@ public final class AgentGoalService {
             }
             // 目标 ID、原话和进度只向记录本身绑定的所有者/女仆/代次/维度披露；
             // 终态也走同一绑定校验，错误主人或旧代次不产生任何副作用。
-            String binding = goalBindingReason(goal, validation);
+            String binding = goalIdentityReason(goal, validation.owner(), maid);
             if (binding != null) {
                 return AgentGoalJson.error(binding);
             }
-            if (!goal.status().terminal()) {
-                String invalid = goalInvalidReason(goal, validation);
+            if (!goal.status().terminal() && (isTeamGoal(goal) || !isPaused(validation.server(), maid.getUUID(), goal.id()))) {
+                String invalid = isTeamGoal(goal)
+                        ? lifecycleInvalidReason(goal, maid, validation.server(), now, false)
+                        : goalInvalidReason(goal, validation);
                 if (invalid != null) {
                     // 观察只读：过期/失效只构造临时展示快照，不写 SavedData、不改变目标、
                     // 不停止导航、不清回执；真实清理由 tick 生命周期入口负责。
@@ -346,15 +373,132 @@ public final class AgentGoalService {
             // 观察只读：这里不把库存达到要求改写成完成终态，也不谎报完成；完成判定由
             // 服务端 tick/行动入口提交，本入口只展示“数量已到但待核验”。
             AgentGoalProgress.Report report = progressForObservation(goal, maid);
-            if (goal.perceptionMode() == AgentGoal.PerceptionMode.UNLIMITED) {
+            if (usesPrivateMaterialRun(goal) || state.materialRuns.containsKey(maid.getUUID())
+                    && goal.perceptionMode() == AgentGoal.PerceptionMode.UNLIMITED) {
                 return materialObservation(validation.server(), state, goal, report, maid);
             }
-            return AgentGoalObservation.build(goal, maid,
+            String observation = AgentGoalObservation.build(goal, maid,
                     state.actions.get(maid.getUUID()), state.terminals.get(maid.getUUID()),
                     resourceFactJson(state, goal, maid.getUUID()),
                     activeSmeltJson(state, goal, maid.getUUID(), maidLevel), report,
                     rememberedTableFor(state, goal), goal.prospectStair(),
                     state.reachActions.get(maid.getUUID()), false, state.caveActions.get(maid.getUUID()));
+            if (!goal.status().terminal() && isPaused(validation.server(), maid.getUUID(), goal.id())) {
+                JsonObject view = JsonParser.parseString(observation).getAsJsonObject();
+                JsonObject observedGoal = view.getAsJsonObject("goal");
+                if (observedGoal != null) {
+                    observedGoal.addProperty("status", "paused");
+                    observedGoal.addProperty("status_reason", "goal_paused");
+                }
+                return view.toString();
+            }
+            return observation;
+        }
+    }
+
+    /** Owner-scoped projection for private conversation. Team orders require group authorization. */
+    public static Optional<String> ownerTaskFacts(ServerPlayer owner, EntityMaid maid, String stableId) {
+        return taskFacts(owner, maid, stableId, null).map(JsonObject::toString);
+    }
+
+    /** Read only the verified work facts for a currently authorized team lease. */
+    public static Optional<JsonObject> teamTaskFacts(ServerPlayer owner, EntityMaid maid, String stableId,
+                                                     UUID group, String goalId) {
+        var server = owner.getServer();
+        if (server == null || !server.isSameThread() || !GroupTeamDelegation.permitsReportLease(
+                server, group, owner.getUUID(), stableId, maid.getUUID(), goalId)) return Optional.empty();
+        return taskFacts(owner, maid, stableId, goalId);
+    }
+
+    private static Optional<JsonObject> taskFacts(ServerPlayer owner, EntityMaid maid, String stableId,
+                                                  String teamGoalId) {
+        MinecraftServer server = owner.getServer();
+        if (server == null || !server.isSameThread() || !owner.isAlive()
+                || server.getPlayerList().getPlayer(owner.getUUID()) != owner
+                || !maid.isAlive() || maid.isRemoved() || maid.getServer() != server
+                || !maid.isOwnedBy(owner) || !PhoneHelper.hasPhone(maid)
+                || !(maid instanceof StableIdProvider provider) || stableId == null
+                || !stableId.equals(provider.getStableId())) return Optional.empty();
+
+        PerServer state = existingState(server);
+        if (state == null) return Optional.empty();
+        synchronized (state) {
+            UUID maidId = maid.getUUID();
+            AgentGoal goal = state.goals.get(maidId);
+            boolean privateOwner = teamGoalId == null;
+            if (goal == null || (privateOwner ? goalBindingReason(goal, owner, maid) != null
+                    : !isTeamGoal(goal) || !teamGoalId.equals(goal.id())
+                        || goalIdentityReason(goal, owner, maid) != null)) return Optional.empty();
+
+            long now = server.overworld().getGameTime();
+            if (!goal.status().terminal() && expired(server, goal, now - goal.createdGameTime())) {
+                goal = goal.withStatus(AgentGoal.Status.EXPIRED, "goal_expired", now);
+            }
+            var report = progressForObservation(goal, maid);
+            var facts = new JsonObject();
+            facts.addProperty("status", !goal.status().terminal() && isPaused(server, maidId, goal.id())
+                    ? "paused" : goal.status().jsonName());
+            facts.addProperty("progress_stage", report.stage());
+            facts.addProperty("counts_verified", report.verified());
+            appendCurrentTaskPhase(server, state, goal, facts);
+            if (privateOwner) {
+                facts.addProperty("goal_id", goal.id());
+                facts.addProperty("scope", "private_owner");
+                facts.addProperty("server_tick", server.getTickCount());
+                facts.addProperty("request", goal.requestText());
+                String reason = goal.statusReason();
+                if (reason == null || reason.isBlank()) reason = report.blockedReason();
+                if (reason != null && !reason.isBlank()) facts.addProperty("status_reason", reason);
+            } else {
+                facts.remove("last_action_reason");
+                facts.remove("blocked_reason");
+            }
+
+            var items = new JsonArray();
+            for (var item : report.items()) {
+                var counts = new JsonObject();
+                counts.addProperty("item", item.itemId());
+                counts.addProperty("required", item.required());
+                if (report.verified()) {
+                    counts.addProperty("confirmed_for_goal", item.confirmed());
+                    counts.addProperty("verified_delivery", item.delivered());
+                    counts.addProperty("remaining", item.remaining());
+                    if (!goal.status().terminal()) counts.addProperty("currently_in_stock", item.currentCount());
+                }
+                items.add(counts);
+            }
+            facts.add("requirements", items);
+            return Optional.of(facts);
+        }
+    }
+
+    private static void appendCurrentTaskPhase(MinecraftServer server, PerServer state, AgentGoal goal,
+                                               JsonObject facts) {
+        UUID maidId = goal.maidUuid();
+        var trip = AgentGoalSavedData.get(server).ironReturn(maidId);
+        if (trip != null && trip.matches(goal) && trip.returning()) {
+            facts.addProperty("action", "returning_to_owner");
+            facts.addProperty("last_action_reason", trip.reason());
+            return;
+        }
+        if (goal.status().terminal()) return;
+        var material = state.materialRuns.get(maidId);
+        var interaction = state.reachActions.get(maidId);
+        var navigation = state.actions.get(maidId);
+        var lastNavigation = state.terminals.get(maidId);
+        if (material != null && material.matches(goal)) {
+            facts.addProperty("action", material.production() == null ? material.phase() : material.production().phase());
+            if (!material.reason().isBlank()) facts.addProperty("last_action_reason", material.reason());
+        } else if (interaction != null && interaction.matches(goal) && interaction.running()) {
+            facts.addProperty("action", interaction.interaction().id());
+        } else if (goal.caveRoute() != null) {
+            facts.addProperty("action", "cave_" + goal.caveRoute().phase().name().toLowerCase(java.util.Locale.ROOT));
+        } else if (navigation != null && goal.id().equals(navigation.goalId())) {
+            facts.addProperty("action", navigation.ownerFeet() == null ? "moving" : "returning_to_owner");
+            if (navigation.yieldingExternal()) facts.addProperty("blocked_reason", "movement_priority");
+        } else if (lastNavigation != null && goal.id().equals(lastNavigation.goalId())
+                && lastNavigation.status() == AgentNavigation.Status.BLOCKED) {
+            facts.addProperty("last_action_reason", lastNavigation.reason());
         }
     }
 
@@ -399,17 +543,115 @@ public final class AgentGoalService {
                 }
                 return AgentGoalJson.error("goal_not_active");
             }
-            String invalid = goalInvalidReason(goal, validation);
+            String invalid = isPaused(validation.server(), maid.getUUID(), goal.id())
+                    ? null : goalInvalidReason(goal, validation);
             if (invalid != null) {
                 markTerminal(validation.server(), state, goal,
                         terminalStatusFor(invalid), invalid, maid, now);
                 return AgentGoalJson.error("goal_invalidated");
             }
-            AgentGoal terminal = markTerminal(validation.server(), state, goal,
-                    AgentGoal.Status.CANCELLED, "goal_cancelled", maid, now);
+            AgentGoal terminal = cancelPrivateGoal(validation.server(), state, goal, maid, now);
             return "{\"ok\":true,\"status\":\"cancelled\",\"goal_id\":\""
                     + AgentGoalJson.escape(terminal.id()) + "\"}";
         }
+    }
+
+    public record ChatGoal(String id, String request, UUID maid, boolean paused) {}
+
+    public static ChatGoal privateChatGoal(ServerPlayer owner, String stableId) {
+        var server = owner.getServer();
+        if (server == null || !server.isSameThread()) return null;
+        var state = state(server);
+        synchronized (state) {
+            var goal = findPrivateChatGoal(owner, server, state, stableId, null);
+            return goal == null ? null : new ChatGoal(goal.id(), goal.requestText(), goal.maidUuid(),
+                    isPaused(server, goal.maidUuid(), goal.id()));
+        }
+    }
+
+    public static TeamControlResult controlPrivateChatGoal(ServerPlayer owner, String stableId, String expectedGoal,
+                                                           boolean pause, boolean recall) {
+        var server = owner.getServer();
+        if (server == null || !server.isSameThread() || !owner.isAlive() || owner.isSpectator()
+                || server.getPlayerList().getPlayer(owner.getUUID()) != owner
+                || expectedGoal == null || expectedGoal.isBlank()) return TeamControlResult.DENIED;
+        var state = state(server);
+        synchronized (state) {
+            var goal = findPrivateChatGoal(owner, server, state, stableId, expectedGoal);
+            if (goal == null) return TeamControlResult.DENIED;
+            var maid = findMaidForGoal(server, goal);
+            if (maid == null) return TeamControlResult.BUSY;
+            long now = server.overworld().getGameTime();
+            var worker = goal.maidUuid();
+            var data = AgentGoalSavedData.get(server);
+            if (!pause) {
+                if (data.isPaused(worker, expectedGoal)) {
+                    cancelActiveAction(state, worker, "goal_resumed", maid, now);
+                    var resumed = data.resumePrivate(goal, now);
+                    state.goals.put(worker, resumed);
+                    discardOutcomes(state, expectedGoal);
+                    if (!AgentMaterialRun.isLocationOrder(resumed)) AgentDecisionLoop.resumePaused(server, resumed);
+                    enqueueVerification(state, worker);
+                }
+                return TeamControlResult.RESUMED;
+            }
+            if (!data.isPaused(worker, expectedGoal)) {
+                if (usesPrivateMaterialRun(goal) && !AgentMaterialRun.isLocationOrder(goal)
+                        || goal.caveRoute() != null || state.ironWalks.containsKey(worker)
+                        || scaffoldMatches(state, worker, expectedGoal) || state.prospectStairs.containsKey(worker)
+                        || goalPauseBusy(server, state, goal)) return TeamControlResult.BUSY;
+                data.pausePrivate(goal, now);
+                suspendGoal(server, state, goal, maid, now);
+                closeMaterial(state, goal, maid, "goal_paused");
+                if (AgentNativeFishing.applies(goal)) AgentNativeFishing.release(server, goal, "goal_paused");
+            }
+            if (recall && maid.distanceToSqr(owner) > 4) {
+                if (!(maid.level() instanceof ServerLevel level) || owner.level() != level) return TeamControlResult.BUSY;
+                var action = state.actions.get(worker);
+                if (action != null && action.privateRecall() && action.keepsOwnerTarget(owner.blockPosition()))
+                    return TeamControlResult.PAUSED;
+                if (action != null && action.privateRecall()) cancelActiveAction(state, worker, "owner_moved", maid, now);
+                if (!returnToOwnerLocked(state, level, maid, owner, goal, now, true).ok()) return TeamControlResult.BUSY;
+            } else if (recall && owner.level() != maid.level()) {
+                return TeamControlResult.BUSY;
+            }
+            return TeamControlResult.PAUSED;
+        }
+    }
+
+    public static boolean clearPrivateChatGoal(ServerPlayer owner, String stableId, String expectedGoal) {
+        if (expectedGoal == null || expectedGoal.isBlank()) return false;
+        var server = owner.getServer();
+        if (server == null || !server.isSameThread() || !owner.isAlive() || owner.isSpectator()
+                || server.getPlayerList().getPlayer(owner.getUUID()) != owner) return false;
+        var state = existingState(server);
+        if (state == null) return false;
+        synchronized (state) {
+            var goal = findPrivateChatGoal(owner, server, state, stableId, expectedGoal);
+            if (goal == null) return false;
+            cancelPrivateGoal(server, state, goal, findMaidForGoal(server, goal), server.overworld().getGameTime());
+            return true;
+        }
+    }
+
+    private static AgentGoal findPrivateChatGoal(ServerPlayer owner, MinecraftServer server, PerServer state,
+                                                 String stableId, String expectedGoal) {
+        long now = server.overworld().getGameTime();
+        for (var goal : state.goals.values()) {
+            if (isTeamGoal(goal) || goal.status().terminal() || !owner.getUUID().equals(goal.ownerUuid())
+                    || !stableId.equals(goal.stableId()) || expectedGoal != null && !expectedGoal.equals(goal.id())
+                    || expired(server, goal, now - goal.createdGameTime())) continue;
+            var maid = findMaidForGoal(server, goal);
+            if (maid == null && expectedGoal == null && isPaused(server, goal.maidUuid(), goal.id())) return goal;
+            if (maid != null && maid.isOwnedBy(owner) && PhoneHelper.hasPhone(maid)
+                    && goalBindingReason(goal, owner, maid) == null) return goal;
+        }
+        return null;
+    }
+
+    private static AgentGoal cancelPrivateGoal(MinecraftServer server, PerServer state, AgentGoal goal,
+                                                EntityMaid maid, long now) {
+        return markTerminal(server, state, goal, AgentGoal.Status.CANCELLED, "goal_cancelled", maid, now);
     }
 
     /**
@@ -455,7 +697,7 @@ public final class AgentGoalService {
             if (goal.ownerUuid() == null || !goal.ownerUuid().equals(player.getUUID())) {
                 return ClaimResult.fail("owner_changed");
             }
-            if (goal.perceptionMode() == AgentGoal.PerceptionMode.UNLIMITED) {
+            if (goal.perceptionMode() == AgentGoal.PerceptionMode.UNLIMITED && (isTeamGoal(goal) || usesPrivateMaterialRun(goal))) {
                 return ClaimResult.fail(isSingleIronIngotGoal(goal) ? "material_kept_in_backpack" : "material_automatic_handoff");
             }
             EntityMaid maid = findMaidForGoal(server, goal);
@@ -484,7 +726,7 @@ public final class AgentGoalService {
                     > AgentGoalDelivery.MAX_CLAIM_DISTANCE_SQ) {
                 return ClaimResult.fail("player_too_far");
             }
-            AgentGoalProgress.Baseline current = inventorySnapshot(maid);
+            AgentGoalProgress.Baseline current = inventorySnapshot(maid, bookLevels(goal.contract()));
             if (!current.valid()) {
                 return ClaimResult.fail(current.reason());
             }
@@ -632,8 +874,15 @@ public final class AgentGoalService {
 
     private static NavigationAttempt returnToOwnerLocked(PerServer state, ServerLevel level, EntityMaid maid,
                                                            ServerPlayer owner, AgentGoal goal, long now) {
-        if (AgentSingleBlockOrder.parse(goal.requestText()) != null || AgentAnimalAction.isMilkGoal(goal.contract())
-                || isSingleIronIngotGoal(goal) || goal.caveRoute() != null || isCaveIron(goal))
+        return returnToOwnerLocked(state, level, maid, owner, goal, now, false);
+    }
+
+    private static NavigationAttempt returnToOwnerLocked(PerServer state, ServerLevel level, EntityMaid maid,
+                                                           ServerPlayer owner, AgentGoal goal, long now,
+                                                           boolean privateRecall) {
+        if (!privateRecall && !isTeamGoal(goal) && (AgentSingleBlockOrder.parse(goal.requestText()) != null
+                || AgentAnimalAction.isMilkGoal(goal.contract())
+                || isSingleIronIngotGoal(goal) || goal.caveRoute() != null || isCaveIron(goal)))
             return NavigationAttempt.fail("action_not_authorized_for_goal");
         if (state.actions.containsKey(maid.getUUID()) || state.reachActions.containsKey(maid.getUUID())
                 || state.scaffoldSteps.containsKey(maid.getUUID()) || state.caveActions.containsKey(maid.getUUID())
@@ -645,6 +894,12 @@ public final class AgentGoalService {
                 || nav.getPath() != null && !nav.isDone()) return NavigationAttempt.fail("external_navigation");
         if (owner.level() != level) return NavigationAttempt.fail("owner_dimension_mismatch");
         BlockPos feet = owner.blockPosition().immutable();
+        double maximum = AgentNavigation.MAX_TARGET_DISTANCE - 2;
+        if (privateRecall && AgentScoutObservation.horizontalDistanceSquared(maid.blockPosition(), feet) > maximum * maximum) {
+            var hop = AgentMaterialRun.nextRecallHop(maid, level, feet);
+            if (hop == null) return NavigationAttempt.fail("owner_no_safe_stand");
+            return navigatePrivateRecall(state, level, maid, goal, feet, hop.getTarget(), now);
+        }
         String failure = "owner_no_safe_stand";
         int[][] offsets = {{1,0},{-1,0},{0,1},{0,-1},{1,1},{1,-1},{-1,1},{-1,-1}};
         for (int[] offset : offsets) {
@@ -652,15 +907,31 @@ public final class AgentGoalService {
             if (!level.isInWorldBounds(target) || !level.getWorldBorder().isWithinBounds(target)
                     || !AgentNavigation.isChunkLoaded(level, target) || !AgentNavigation.isChunkLoaded(level, target.below())
                     || !AgentScoutObservation.isUsableStand(level, target)) continue;
-            NavigationAttempt attempt = navigateValidated(state, level, maid, goal, target, now, false, true);
+            if (privateRecall && (!maid.isWithinRestriction(target) || !level.mayInteract(owner, target))) continue;
+            NavigationAttempt attempt = privateRecall
+                    ? navigatePrivateRecall(state, level, maid, goal, feet, target, now)
+                    : navigateValidated(state, level, maid, goal, target, now, false, true);
             if (attempt.ok()) {
-                state.actions.get(maid.getUUID()).bindOwnerFeet(feet);
+                if (!privateRecall) state.actions.get(maid.getUUID()).bindOwnerFeet(feet);
                 return attempt;
             }
             failure = attempt.reason();
             if ("external_navigation".equals(failure)) break;
         }
         return NavigationAttempt.fail(failure);
+    }
+
+    private static NavigationAttempt navigatePrivateRecall(PerServer state, ServerLevel level, EntityMaid maid,
+                                                            AgentGoal goal, BlockPos ownerFeet, BlockPos target, long now) {
+        var owner = level.getServer().getPlayerList().getPlayer(goal.ownerUuid());
+        if (owner == null || !level.mayInteract(owner, target)) return NavigationAttempt.fail("target_not_permitted");
+        var attempt = navigateValidated(state, level, maid, goal, target, now, false, true);
+        if (attempt.ok()) {
+            var action = state.actions.get(maid.getUUID());
+            action.bindOwnerFeet(ownerFeet);
+            action.markPrivateRecall();
+        }
+        return attempt;
     }
 
     private static String navigateLocked(HuhuTalkChatCallback callback, String goalId, int x, int y, int z) {
@@ -744,6 +1015,16 @@ public final class AgentGoalService {
                                                        EntityMaid maid, AgentGoal goal, BlockPos target, long now,
                                                        boolean internalReachSegment, boolean fullApproachPath,
                                                        AgentProspectStairs batch, boolean exactObservationStand) {
+        return navigateValidated(state, level, maid, goal, target, now, internalReachSegment, fullApproachPath,
+                batch, exactObservationStand, false);
+    }
+
+    private static NavigationAttempt navigateValidated(PerServer state, ServerLevel level,
+                                                       EntityMaid maid, AgentGoal goal,
+                                                       BlockPos target, long now,
+                                                       boolean internalReachSegment, boolean fullApproachPath,
+                                                       AgentProspectStairs batch, boolean exactObservationStand,
+                                                       boolean cargoWalk) {
         if (goal.caveRoute() != null && goal.caveRoute().phase() == AgentCaveRoute.Phase.RETURN_UNVERIFIED)
             return NavigationAttempt.fail("cave_return_unreachable");
         if (prospectStairsBusy(state, maid.getUUID(), batch)) return NavigationAttempt.fail("prospect_stairs_in_progress");
@@ -776,7 +1057,8 @@ public final class AgentGoalService {
                 isSingleIronIngotGoal(goal), goal.id(), goal.prospectStair(), maid.blockPosition(), target));
         boolean ownWork = existing != null && existing.running() && existing.usesWalkTarget()
                 && goal.id().equals(existing.goalId()) && existing.ownsWalkTarget(maid);
-        boolean followPrivilege = isSingleIronIngotGoal(goal) || goal.caveRoute() != null;
+        boolean followPrivilege = isSingleIronIngotGoal(goal) || goal.caveRoute() != null
+                || AgentLiveDelivery.isLiveGoal(goal);
         boolean followingOwner = followPrivilege && AgentNavigation.isFollowingOwner(maid);
         boolean workWalkRoute = AgentNavigation.useWorkRoute(
                 yieldFollow, goal.caveRoute() != null, registeredStand, followingOwner, ownWork);
@@ -830,11 +1112,43 @@ public final class AgentGoalService {
             return NavigationAttempt.fail(reason);
         }
         AgentCaveRoute caveRoute = goal.caveRoute();
+        var owner = level.getServer().getPlayerList().getPlayer(goal.ownerUuid());
+        boolean villageReturn = cargoWalk && caveRoute == null && !egressCandidate && !maid.isInLiquid()
+                && owner != null && owner.level() == level && target.distSqr(owner.blockPosition()) <= 144
+                && maid.blockPosition().distSqr(owner.blockPosition()) <= 576;
+        boolean dryVillage = false;
+        if (villageReturn) {
+            Path candidate = route.path();
+            int safeNodes = AgentScoutRoutes.villageReturnLimit(level, maid, candidate);
+            // Keep a validated route to the far bank ahead of a partial dry approach.
+            var surface = AgentSurfaceSwim.inspect(level, candidate, target);
+            boolean fullWaterRoute = surface.water() && surface.failure() == null
+                    && AgentScoutObservation.endsAt(candidate, target);
+            if (safeNodes > candidate.getNextNodeIndex()) {
+                var last = candidate.getNodePos(safeNodes - 1);
+                if (safeNodes == candidate.getNodeCount() && last.equals(target)) {
+                    dryVillage = true;
+                } else if (!fullWaterRoute && !last.equals(maid.blockPosition()) && !last.equals(owner.blockPosition())
+                        && last.distSqr(target) < maid.blockPosition().distSqr(target)
+                        && maid.isWithinRestriction(last) && level.mayInteract(owner, last)
+                        && Math.floor(AgentScoutRoutes.villageFloor(level, maid, last)) == last.getY()) {
+                    var nodes = new ArrayList<net.minecraft.world.level.pathfinder.Node>(safeNodes);
+                    for (int i = 0; i < safeNodes; i++) nodes.add(candidate.getNode(i));
+                    route = new AgentNavigation.PathResult(new Path(nodes, last, true), null);
+                    target = last;
+                    dryVillage = true;
+                }
+            }
+        }
         boolean reverseLanding = !internalReachSegment && caveRoute != null
                 && caveRoute.revisitsLanding(maid.blockPosition(), target);
         boolean surfaceSearch = !internalReachSegment && caveRoute != null
                 && caveRoute.phase() == AgentCaveRoute.Phase.SEARCHING;
-        boolean drySurface = surfaceSearch && AgentScoutRoutes.safeSurfacePath(level, route.path());
+        boolean drySurface = dryVillage || (surfaceSearch || cargoWalk) && AgentScoutRoutes.safeSurfacePath(level, route.path());
+        if (cargoWalk && (!AgentScoutObservation.endsAt(route.path(), target)
+                || drySurface && !dryVillage && !AgentMaterialRun.reversible(level, route.path(), maid))) {
+            return NavigationAttempt.fail("team_return_path_unsafe");
+        }
         if (reverseLanding && !AgentScoutRoutes.allNodesDry(level, route.path())) {
             rememberNavigationFailure(state, goal, maid, target, "cave_path_unsafe", now);
             return NavigationAttempt.fail("cave_path_unsafe");
@@ -865,16 +1179,25 @@ public final class AgentGoalService {
                 rememberNavigationFailure(state, goal, maid, target, surface.failure(), now);
                 return NavigationAttempt.fail(surface.failure());
             }
-            plannedWater = surface.water();
+            boolean teamWaterExit = isTeamGoal(goal) && maid.isInWater() && !internalReachSegment;
+            if (teamWaterExit && (maid.getAirSupply() <= 100
+                    || !AgentSurfaceSwim.safeShoreStart(level, maid.blockPosition(), maid.getEyePosition())
+                    || !surfaceRouteValid(level, maid, route.path(), target, false, maid.blockPosition()))) {
+                return NavigationAttempt.fail("team_shore_path_unsafe");
+            }
+            plannedWater = surface.water() || teamWaterExit;
         }
         if (plannedWater && (!AgentWorkWalk.highPriorityAllowsYield(maid)
                 || maid.getBrain().getMemory(MemoryModuleType.WALK_TARGET).isPresent()
                 || (navigation.getPath() != null && !navigation.isDone()))) {
             return NavigationAttempt.fail("external_navigation");
         }
+        if (cargoWalk && !drySurface && !plannedWater && !fluidEgress) {
+            return NavigationAttempt.fail("team_return_path_unsafe");
+        }
         AgentNavigation action = new AgentNavigation(UUID.randomUUID().toString(), goal.id(),
                 maid.getUUID(), level.dimension(), target, now, exactStand);
-        if (drySurface) action.requireDrySurfacePath();
+        if (drySurface) action.requireDrySurfacePath(dryVillage);
         if (plannedWater) action.useSurfaceSwim();
         if (fluidEgress) action.useFluidEgress(maid.blockPosition(), egressFluid);
         if (exactStand && (yieldFollow || reverseLanding)) {
@@ -966,7 +1289,13 @@ public final class AgentGoalService {
             if ((caveRoute == null || plannedWater) && !fluidEgress) {
                 AgentSurfaceSwim.Result installed = AgentSurfaceSwim.inspect(level, actualPath, target);
                 String failure = installed.failure();
-                if (failure == null && installed.water() != plannedWater) failure = "surface_path_changed";
+                if (failure == null && plannedWater && maid.isInWater() && isTeamGoal(goal) && !internalReachSegment) {
+                    if (!surfaceRouteValid(level, maid, actualPath, target, false, maid.blockPosition())) {
+                        failure = "team_shore_path_unsafe";
+                    }
+                } else if (failure == null && installed.water() != plannedWater) {
+                    failure = "surface_path_changed";
+                }
                 if (failure == null && installed.water() && (!actualPath.canReach() || !AgentScoutObservation.endsAt(actualPath, target))) {
                     failure = "surface_path_target_unreachable";
                 }
@@ -1027,10 +1356,11 @@ public final class AgentGoalService {
             if (state != null) {
                 synchronized (state) {
                     AgentGoal goal = state.goals.get(maid.getUUID());
-                    if (goal != null && goal.perceptionMode() == AgentGoal.PerceptionMode.UNLIMITED) {
+                    if (goal != null && (usesPrivateMaterialRun(goal) || isTeamGoal(goal))) {
                         if (keepsIronReturnTask(level.getServer(), goal, maid)) {
                             return AgentWorkWalk.highPriorityAllowsYield(maid);
                         }
+                        if (isTeamGoal(goal)) return AgentWorkWalk.workYieldActive(level.getServer(), goal, maid);
                         AgentMaterialRun run = state.materialRuns.get(maid.getUUID());
                         ServerPlayer owner = level.getServer().getPlayerList().getPlayer(goal.ownerUuid());
                         return run != null && run.matches(goal) && owner != null && owner.level() == level
@@ -1055,6 +1385,611 @@ public final class AgentGoalService {
         synchronized (state) {
             return state.goals.get(maidId);
         }
+    }
+
+    static boolean isTeamGoal(AgentGoal goal) {
+        return goal != null && goal.isTeamOrder();
+    }
+
+    public static void beforeNativeMaidPickup(MaidPickupEvent.ItemResultPre event) {
+        AgentHuntPickup.before(event);
+    }
+
+    public static void afterNativeMaidPickup(MaidPickupEvent.ItemResultPost event) {
+        AgentHuntPickup.after(event);
+    }
+
+    static long goalTtl(MinecraftServer server, AgentGoal goal) {
+        return isTeamGoal(goal) ? GroupTeamDelegation.workerDuration(server, goal.id()) : GOAL_TTL_TICKS;
+    }
+
+    private static boolean expired(MinecraftServer server, AgentGoal goal, long age) {
+        if (!isTeamGoal(goal) && isPaused(server, goal.maidUuid(), goal.id())) return false;
+        long ttl = goalTtl(server, goal);
+        return age < 0 || age > ttl || isTeamGoal(goal) && age == ttl;
+    }
+
+    private static boolean teamSlotReserved(MinecraftServer server, AgentGoal goal) {
+        return isTeamGoal(goal) && GroupTeamDelegation.hasAssignment(server, goal.id(), goal.maidUuid());
+    }
+
+    public static boolean canStartTeamWorker(ServerPlayer owner, Entity entity) {
+        if (!(entity instanceof EntityMaid maid) || !(maid.level() instanceof ServerLevel level)
+                || owner.level() != level || !level.getServer().isSameThread() || owner.isSpectator() || !owner.isAlive()
+                || !maid.isOwnedBy(owner) || !maid.isAlive() || !PhoneHelper.hasPhone(maid)
+                || !AgentWorkWalk.highPriorityAllowsYield(maid) || AgentGroupMining.isMining(maid)) return false;
+        var state = state(level.getServer());
+        var previous = state.goals.get(maid.getUUID());
+        return (previous == null || previous.status().terminal())
+                && !teamSlotReserved(level.getServer(), previous)
+                && !state.ironWalks.containsKey(maid.getUUID())
+                && (AgentNavigation.isFollowingOwner(maid) || !AgentAutonomousWork.hasActivePath(maid)
+                && !maid.getBrain().hasMemoryValue(MemoryModuleType.WALK_TARGET));
+    }
+
+    private static final String HUNTED_FERTILIZER_REQUEST =
+            " Craft an axe, hunt a skeleton for bone, and convert its bone to bone meal for the crop.";
+
+    static boolean requiresHuntedFertilizer(AgentGoal goal) {
+        return goal.isTeamOrder() && goal.requestText().endsWith(HUNTED_FERTILIZER_REQUEST);
+    }
+
+    public static boolean beginTeamWorker(ServerPlayer owner, Entity entity, UUID stableId,
+                                          String goalId, long started, String item, int quantity) {
+        return beginTeamWorker(owner, entity, stableId, goalId, started, item, quantity, false);
+    }
+
+    public static boolean beginTeamWorker(ServerPlayer owner, Entity entity, UUID stableId,
+                                          String goalId, long started, String item, int quantity,
+                                          boolean huntedFertilizer) {
+        return beginTeamWorker(owner, entity, stableId, goalId, started, item, quantity, huntedFertilizer, false);
+    }
+
+    static boolean beginLiveTeamWorker(ServerPlayer owner, Entity entity, UUID stableId, String goalId,
+                                       long started, String species, int quantity) {
+        return beginTeamWorker(owner, entity, stableId, goalId, started, species, quantity, false, true);
+    }
+
+    private static boolean beginTeamWorker(ServerPlayer owner, Entity entity, UUID stableId,
+                                            String goalId, long started, String item, int quantity,
+                                            boolean huntedFertilizer, boolean live) {
+        if (!canStartTeamWorker(owner, entity) || !(entity instanceof EntityMaid maid)
+                || !(maid instanceof StableIdProvider identity)
+                || !stableId.toString().equals(identity.getStableId()) || !goalId.startsWith("team/")
+                || !GroupTeamDelegation.permits(owner.getServer(), goalId, maid.getUUID())) return false;
+        var server = owner.getServer();
+        var counts = live ? Map.<String, Integer>of() : GroupTeamDelegation.startingStock(server, goalId, maid.getUUID());
+        if (counts == null || !live && !inventorySnapshot(maid).valid()) return false;
+        var baseline = AgentGoalProgress.Baseline.of(counts);
+        var state = state(server);
+        var previous = state.goals.get(maid.getUUID());
+        if (previous != null) discardOutcomes(state, previous.id());
+        state.terminals.remove(maid.getUUID());
+        state.materialReceipts.remove(maid.getUUID());
+        state.resourceResults.remove(maid.getUUID());
+        var contract = live ? AgentGoalProgress.Contract.unverified(AgentLiveDelivery.CONTRACT)
+                : AgentGoalProgress.Contract.verified(List.of(new AgentGoalProgress.Requirement(item, quantity,
+                        GroupTeamDelegation.bookLevels(server, goalId, maid.getUUID(), item))));
+        var goal = AgentGoal.begin(goalId, owner.getUUID(), stableId.toString(), maid.getUUID(),
+                maid.level().dimension(), (live ? "Bring alive " : "Acquire ") + quantity + " " + item + " for the team."
+                        + (huntedFertilizer ? HUNTED_FERTILIZER_REQUEST : ""),
+                started, contract,
+                baseline, new AgentGoal.Origin(maid.level().dimension(), owner.blockPosition()),
+                AgentGoal.PerceptionMode.UNLIMITED);
+        state.goals.put(maid.getUUID(), goal);
+        AgentAutonomousWork.enter(maid, goal);
+        persist(server, goal);
+        if (!live) resumeTeamWorker(owner, entity, goalId);
+        return true;
+    }
+
+    public record TeamWorkerProgress(int delivered, boolean terminal, String reason) {}
+
+    public static Map<String, Integer> teamStartingStock(Entity entity, String orderPrefix) {
+        return teamStartingStock(entity, orderPrefix, Map.of());
+    }
+
+    public static Map<String, Integer> teamStartingStock(Entity entity, String orderPrefix,
+                                                        Map<String, Integer> bookLevels) {
+        if (!(entity instanceof EntityMaid maid) || !(maid.level() instanceof ServerLevel level)) return null;
+        var previous = state(level.getServer()).goals.get(maid.getUUID());
+        var baseline = isTeamGoal(previous) && previous.id().startsWith(orderPrefix)
+                ? previous.baseline() : inventorySnapshot(maid, bookLevels);
+        if (baseline.valid() && !bookLevels.isEmpty() && orderPrefix.startsWith("team/")
+                && (!isTeamGoal(previous) || !previous.id().startsWith(orderPrefix))) {
+            AgentExactBookCargo.capture(maid, orderPrefix);
+        }
+        return baseline.valid() ? baseline.counts() : null;
+    }
+
+    public static Map<String, Integer> teamCargo(Entity entity, Map<String, Integer> baseline,
+                                                 java.util.Set<String> items) {
+        return teamCargo(entity, baseline, items, Map.of());
+    }
+
+    public static Map<String, Integer> teamCargo(Entity entity, Map<String, Integer> baseline,
+                                                 java.util.Set<String> items, Map<String, Integer> bookLevels) {
+        if (!(entity instanceof EntityMaid maid)) return Map.of();
+        var stock = inventorySnapshot(maid, bookLevels);
+        if (!stock.valid()) return Map.of();
+        var cargo = new HashMap<String, Integer>();
+        for (String item : items) {
+            int earned = stock.counts().getOrDefault(item, 0) - baseline.getOrDefault(item, 0);
+            if (AgentNativeFishing.fishItem(item)) {
+                var goal = goalFor(maid.getServer(), maid.getUUID());
+                if (!AgentNativeFishing.applies(goal) || goal.status().terminal()
+                        || !goal.contract().requirements().getFirst().itemId().equals(item)) continue;
+                int delivered = goal.deliveries().stream().mapToInt(AgentGoalProgress.Delivery::count).sum();
+                earned = Math.min(earned, AgentNativeFishing.credited(maid, goal.id()) - delivered);
+            }
+            if (earned > 0) {
+                int available = AgentBookOrder.ITEM.equals(item) && !bookLevels.isEmpty()
+                        ? stock.counts().getOrDefault(item, 0) : AgentGoalDelivery.countTeamCargo(maid, item);
+                cargo.put(item, Math.min(earned, available));
+            }
+        }
+        cargo.values().removeIf(count -> count == 0);
+        return Map.copyOf(cargo);
+    }
+
+    public static int handoffTeamCargo(ServerPlayer owner, Entity source, Entity target, String item, int count) {
+        return handoffTeamCargo(owner, source, target, item, count, Map.of());
+    }
+
+    public static int handoffTeamCargo(ServerPlayer owner, Entity source, Entity target, String item, int count,
+                                       Map<String, Integer> storedEnchantments) {
+        return AgentGoalDelivery.handoffTeamCargo(owner, source, target, item, count, storedEnchantments);
+    }
+
+    public static boolean teamMaterialAllowed(MinecraftServer server, UUID worker, String goal, String item) {
+        return teamMaterialAllowed(server, worker, goal, item, null);
+    }
+
+    public static boolean teamMaterialAllowed(MinecraftServer server, UUID worker, String goal, String item,
+                                               AgentBookOrder.Material material) {
+        var ctx = backgroundContext(server, worker, goal).orElse(null);
+        if (material != null) {
+            return ctx != null && isTeamGoal(ctx.goal()) && AgentBookOrder.ITEM.equals(item)
+                    && material.enchantment() != null && material.level() > 0
+                    && material.level() <= material.limits().getOrDefault(material.enchantment(), 0)
+                    && ctx.goal().contract().requirements().stream().anyMatch(requirement ->
+                            item.equals(requirement.itemId()) && requirement.storedEnchantments().equals(material.limits()));
+        }
+        return ctx != null && isTeamGoal(ctx.goal())
+                && ctx.goal().contract().requirements().stream().noneMatch(requirement -> requirement.itemId().equals(item))
+                && (AgentFishingBookSupply.anvilMaterial(ctx, item)
+                        || AgentCraftAction.authorizesMaterial(ctx.level(), ctx.goal(), item));
+    }
+
+    public static int teamMaterialCount(MinecraftServer server, UUID worker, String goal, String item) {
+        return teamMaterialCount(server, worker, goal, item, null);
+    }
+
+    public static int teamMaterialCount(MinecraftServer server, UUID worker, String goal, String item,
+                                        AgentBookOrder.Material material) {
+        var ctx = backgroundContext(server, worker, goal).orElse(null);
+        if (material != null) {
+            return ctx == null ? 0 : AgentExactBookCargo.materials(ctx.maid(), goal).stream()
+                    .filter(material::matches).mapToInt(ItemStack::getCount).sum();
+        }
+        return ctx == null ? 0 : AgentGoalDelivery.count(ctx.maid(), item)
+                + AgentTeamMaterials.heldFarmSupply(ctx.maid(), item);
+    }
+
+    public record TeamMaterialSlot(UUID backpack, com.huhutalk.integration.maid.MaidGapAccess.Chest chest,
+                                   int slot) {}
+
+    public static Map<TeamMaterialSlot, Integer> teamMaterialSlots(ServerPlayer owner, UUID worker, String goal,
+                                                                   String item, int retain, boolean includeBag) {
+        return teamMaterialSlots(owner, worker, goal, item, null, retain, includeBag);
+    }
+
+    public static Map<TeamMaterialSlot, Integer> teamMaterialSlots(ServerPlayer owner, UUID worker, String goal,
+            String item, AgentBookOrder.Material material, int retain, boolean includeBag) {
+        return teamMaterialSlots(owner, worker, goal, item, material, retain, includeBag, goal);
+    }
+
+    public static Map<TeamMaterialSlot, Integer> teamMaterialSlots(ServerPlayer owner, UUID worker, String goal,
+            String item, AgentBookOrder.Material material, int retain, boolean includeBag, String orderGoal) {
+        var maid = teamMaterialMaid(owner, worker, goal);
+        return maid == null ? Map.of() : AgentTeamMaterials.slots(maid, item, material, retain, includeBag, orderGoal);
+    }
+
+    private static EntityMaid teamMaterialMaid(ServerPlayer owner, UUID worker, String goal) {
+        if (goal == null) {
+            var entity = owner.serverLevel().getEntity(worker);
+            return entity instanceof EntityMaid maid && canStartTeamWorker(owner, entity) ? maid : null;
+        }
+        var ctx = backgroundContext(owner.server, worker, goal).orElse(null);
+        return ctx != null && ctx.owner() == owner ? ctx.maid() : null;
+    }
+
+    public static int takeTeamMaterial(ServerPlayer owner, UUID donor, String donorGoal, UUID recipient,
+                                       String recipientGoal, TeamMaterialSlot slot, String item, int count, int retain) {
+        return takeTeamMaterial(owner, donor, donorGoal, recipient, recipientGoal, slot, item, null, count, retain);
+    }
+
+    public static int takeTeamMaterial(ServerPlayer owner, UUID donor, String donorGoal, UUID recipient,
+            String recipientGoal, TeamMaterialSlot slot, String item, AgentBookOrder.Material material,
+            int count, int retain) {
+        var server = owner.server;
+        if (!server.isSameThread() || count <= 0
+                || isPaused(server, recipient, recipientGoal) || isPaused(server, donor, donorGoal)
+                || !GroupTeamDelegation.permitsMaterialSource(owner, recipientGoal, recipient, donor, donorGoal, item)
+                || !teamMaterialAllowed(server, recipient, recipientGoal, item, material)) return 0;
+        var from = teamMaterialMaid(owner, donor, donorGoal);
+        var to = teamMaterialMaid(owner, recipient, recipientGoal);
+        if (from == null || to == null || !AgentWorkWalk.highPriorityAllowsYield(from)
+                || !AgentWorkWalk.highPriorityAllowsYield(to) || from != to && !AgentGoalDelivery.canHandoff(from, to)) {
+            return 0;
+        }
+        var state = existingState(server);
+        if (actionExclusiveError(state, from) != null || actionExclusiveError(state, to) != null
+                || state.reachActions.containsKey(donor) || state.reachActions.containsKey(recipient)
+                || state.furnaceJobs.containsKey(donor) || state.furnaceJobs.containsKey(recipient)) return 0;
+        if (slot.backpack() != null && donorGoal != null && !GroupTeamDelegation.isSupplyWorker(server, donorGoal, donor)) {
+            var goal = state.goals.get(donor);
+            int owned = goal.contract().requirements().stream().filter(req -> req.itemId().equals(item))
+                    .mapToInt(AgentGoalProgress.Requirement::count).sum();
+            int delivered = goal.deliveries().stream().filter(row -> row.itemId().equals(item))
+                    .mapToInt(AgentGoalProgress.Delivery::count).sum();
+            retain = Math.max(retain, owned - delivered);
+        }
+        var target = state.goals.get(recipient);
+        boolean huntedBone = "minecraft:bone".equals(item) && requiresHuntedFertilizer(target)
+                && !fertilizerReady(server, target);
+        if (huntedBone && (slot.backpack() == null || donorGoal == null
+                || AgentGoalSavedData.get(server).fertilizerStage(state.goals.get(donor)) != AgentHuntDemand.BONE_PICKED_UP)) {
+            return 0;
+        }
+        int moved = AgentTeamMaterials.take(from, to, slot, item, material, count, retain, recipientGoal);
+        if (moved > 0 && huntedBone) {
+            AgentGoalSavedData.get(server).setFertilizerStage(target, AgentHuntDemand.BONE_PICKED_UP);
+        }
+        return moved;
+    }
+
+    public enum TeamControlResult { PAUSED, RESUMED, DENIED, UNSUPPORTED, BUSY, EXPIRED }
+
+    public static boolean isPaused(MinecraftServer server, UUID maid, String goal) {
+        return AgentGoalSavedData.get(server).isPaused(maid, goal);
+    }
+
+    public static boolean canControlTeamWorker(ServerPlayer owner, UUID worker, String goalId) {
+        var server = owner.getServer();
+        var state = existingState(server);
+        if (state == null) return false;
+        synchronized (state) {
+            var goal = state.goals.get(worker);
+            if (!isTeamGoal(goal) || goal.status().terminal() || !goal.id().equals(goalId)
+                    || !owner.getUUID().equals(goal.ownerUuid()) || !supportsTeamWorkerPause(server, goal)) return false;
+            return ownedTeamWorker(server, owner, goal) != null;
+        }
+    }
+
+    private static EntityMaid ownedTeamWorker(MinecraftServer server, ServerPlayer owner, AgentGoal goal) {
+        var maid = findMaidForGoal(server, goal);
+        if (maid == null || !maid.isOwnedBy(owner) || goalIdentityReason(goal, owner, maid) != null) return null;
+        return maid;
+    }
+
+    private static boolean supportsTeamWorkerPause(MinecraftServer server, AgentGoal goal) {
+        return goal.contract().isVerified()
+                && "minecraft:wheat".equals(goal.contract().requirements().getFirst().itemId())
+                && !GroupTeamDelegation.isSupplyWorker(server, goal.id(), goal.maidUuid());
+    }
+
+    public static TeamControlResult controlTeamWorker(ServerPlayer owner, UUID group, UUID order,
+                                                       UUID worker, String goalId, boolean pause) {
+        var server = owner.getServer();
+        if (server == null || !server.isSameThread() || !owner.isAlive() || owner.isSpectator()
+                || server.getPlayerList().getPlayer(owner.getUUID()) != owner) return TeamControlResult.DENIED;
+        var state = state(server);
+        synchronized (state) {
+            var goal = state.goals.get(worker);
+            if (!isTeamGoal(goal) || !goal.id().equals(goalId) || !owner.getUUID().equals(goal.ownerUuid())
+                    || !GroupTeamDelegation.authorizesWorkerControl(owner, group, order, worker, goalId)) {
+                return TeamControlResult.DENIED;
+            }
+            var maid = ownedTeamWorker(server, owner, goal);
+            if (maid == null) return TeamControlResult.DENIED;
+            if (!supportsTeamWorkerPause(server, goal)) return TeamControlResult.UNSUPPORTED;
+            long now = server.overworld().getGameTime();
+            if (GroupTeamDelegation.workerTicksRemaining(server, goalId, now) == 0) {
+                markTerminal(server, state, goal, AgentGoal.Status.EXPIRED, "goal_expired", maid, now);
+                return TeamControlResult.EXPIRED;
+            }
+            if (goal.status().terminal()) return TeamControlResult.DENIED;
+            var data = AgentGoalSavedData.get(server);
+            if (data.isPaused(worker, goalId) == pause) {
+                return pause ? TeamControlResult.PAUSED : TeamControlResult.RESUMED;
+            }
+            if (pause) {
+                if (goalPauseBusy(server, state, goal)) return TeamControlResult.BUSY;
+                data.setPaused(goal, true);
+                suspendGoal(server, state, goal, maid, now);
+            } else {
+                data.setPaused(goal, false);
+                AgentDecisionLoop.resumePaused(server, goal);
+            }
+            return pause ? TeamControlResult.PAUSED : TeamControlResult.RESUMED;
+        }
+    }
+
+    private static boolean goalPauseBusy(MinecraftServer server, PerServer state, AgentGoal goal) {
+        var worker = goal.maidUuid();
+        var id = goal.id();
+        var furnace = state.furnaceJobs.get(worker);
+        var material = state.materialRuns.get(worker);
+        var reach = state.reachActions.get(worker);
+        return furnace != null && id.equals(furnace.goalId())
+                || material != null && material.matches(goal) && !material.locationOrder()
+                || reach != null && id.equals(reach.goalId()) && reach.interaction() == AgentReachInteract.Interaction.SMELT
+                || AgentDecisionLoop.hasQueuedSmelt(server, worker, id);
+    }
+
+    private static void suspendGoal(MinecraftServer server, PerServer state, AgentGoal goal, EntityMaid maid, long now) {
+        var worker = goal.maidUuid();
+        boolean interrupted = state.actions.containsKey(worker) || state.reachActions.containsKey(worker)
+                || scaffoldMatches(state, worker, goal.id());
+        AgentDecisionLoop.suspend(server, worker, goal.id(), interrupted);
+        cancelReachAction(state, worker, "goal_paused", maid, now);
+        var navigation = state.actions.get(worker);
+        if (navigation != null) {
+            finishAction(state, navigation, AgentNavigation.Status.CANCELLED, "goal_paused", now, maid, false);
+        }
+        finishScaffold(state, worker, goal.id(), "blocked", "goal_paused", maid);
+        AgentWorkWalk.release(server, worker, maid);
+    }
+
+    public static TeamWorkerProgress teamWorkerProgress(MinecraftServer server, UUID entity, String goalId) {
+        var goal = state(server).goals.get(entity);
+        if (!isTeamGoal(goal) || !goal.id().equals(goalId)) {
+            return new TeamWorkerProgress(0, true, "assignment_unavailable");
+        }
+        int count = goal.deliveries().stream().mapToInt(AgentGoalProgress.Delivery::count).sum();
+        return new TeamWorkerProgress(count, goal.status().terminal(), goal.statusReason());
+    }
+
+    public static void stopTeamWorker(MinecraftServer server, UUID entity, String goalId, String reason) {
+        var state = state(server);
+        var goal = state.goals.get(entity);
+        if (!isTeamGoal(goal) || !goal.id().equals(goalId) || goal.status().terminal()) return;
+        var level = server.getLevel(goal.dimension());
+        if (level != null) AgentHuntDemand.clear(level, entity);
+        var status = AgentGoal.Status.INVALIDATED;
+        if (isPaused(server, entity, goalId)) {
+            if ("expired".equals(reason)) status = AgentGoal.Status.EXPIRED;
+            if ("cancelled".equals(reason)) status = AgentGoal.Status.CANCELLED;
+        }
+        markTerminal(server, state, goal, status, reason, findMaidForGoal(server, goal),
+                server.overworld().getGameTime());
+    }
+
+    public static void resumeTeamWorker(ServerPlayer owner, Entity entity, String goalId) {
+        if (!(entity instanceof EntityMaid maid) || !(maid.level() instanceof ServerLevel level)
+                || owner.level() != level || !level.getServer().isSameThread() || owner.isSpectator()) return;
+        var server = level.getServer();
+        var state = state(server);
+        var goal = state.goals.get(maid.getUUID());
+        long now = server.overworld().getGameTime();
+        if (!isTeamGoal(goal) || !goal.id().equals(goalId) || goal.status().terminal()) return;
+        if (AgentLiveDelivery.isLiveGoal(goal) || isPaused(server, maid.getUUID(), goalId)) return;
+        if (!AgentAutonomousWork.ownsTask(maid, goal)) {
+            stopTeamWorker(server, maid.getUUID(), goalId, "maid_task_changed");
+            return;
+        }
+        if (AgentNativeFishing.active(maid)) return;
+        if (invalidReasonForTick(goal, maid, server, now) != null || !AgentWorkWalk.highPriorityAllowsYield(maid)) return;
+
+        var requirement = goal.contract().requirements().getFirst();
+        AgentTeamCargo.recoverPending(owner, maid, goal, requirement.itemId());
+        if (settleNearbyTeamWorker(owner, entity, goalId)) return;
+        if (state.materialRuns.containsKey(maid.getUUID())) return;
+        boolean fishing = AgentNativeFishing.applies(goal) && !GroupTeamDelegation.isSupplyWorker(server, goalId, maid.getUUID());
+        if (teamReturnReady(goal, maid)) {
+            if (state.actions.containsKey(maid.getUUID()) || state.reachActions.containsKey(maid.getUUID())
+                    || state.furnaceJobs.containsKey(maid.getUUID())) return;
+            if (maid.onGround() && !maid.isInLiquid() && owner.distanceToSqr(maid.getX(), maid.getY(), maid.getZ()) <= 9
+                    && AgentGoalDelivery.handoffVisible(maid, owner)) {
+                deliverTeamWorker(server, state, goal, maid, owner, now);
+            } else if (fishing) {
+                navigateTeamHandoff(new BackgroundContext(goal, owner, maid, level, now));
+            } else {
+                if (AgentDecisionLoop.statusFor(server, maid.getUUID(), goalId) == null) {
+                    AgentDecisionLoop.onGoalBegun(server, goal, maid);
+                }
+                if (!AgentDecisionLoop.returnTeamWorker(new BackgroundContext(goal, owner, maid, level, now))) {
+                    navigateTeamHandoff(new BackgroundContext(goal, owner, maid, level, now));
+                }
+            }
+            return;
+        }
+        if (fishing) {
+            AgentNativeFishing.advance(new BackgroundContext(goal, owner, maid, level, now));
+            return;
+        }
+        var planner = AgentDecisionLoop.statusFor(server, maid.getUUID(), goalId);
+        if (planner == null) {
+            AgentDecisionLoop.onGoalBegun(server, goal, maid);
+        } else if (!AgentDecisionLoop.isContinuable(server, maid.getUUID(), goalId)) {
+            stopTeamWorker(server, maid.getUUID(), goalId, planner.reason());
+        }
+    }
+
+    public static boolean settleNearbyTeamWorker(ServerPlayer owner, Entity entity, String goalId) {
+        if (!(entity instanceof EntityMaid maid) || maid.level() != owner.level()
+                || !owner.getServer().isSameThread() || owner.isSpectator()
+                || !maid.onGround() || maid.isInLiquid() || owner.distanceToSqr(entity) > 9
+                || !AgentGoalDelivery.handoffVisible(maid, owner)) return false;
+        var server = owner.getServer();
+        var state = state(server);
+        var id = maid.getUUID();
+        var goal = state.goals.get(id);
+        long now = server.overworld().getGameTime();
+        if (!isTeamGoal(goal) || AgentLiveDelivery.isLiveGoal(goal) || !goal.id().equals(goalId) || !owner.getUUID().equals(goal.ownerUuid())
+                || invalidReasonForTick(goal, maid, server, now) != null || !AgentWorkWalk.highPriorityAllowsYield(maid)
+                || GroupTeamDelegation.isSupplyWorker(server, goalId, id)
+                || state.actions.containsKey(id) || state.reachActions.containsKey(id)
+                || state.furnaceJobs.containsKey(id) || state.materialRuns.containsKey(id)) return false;
+        return deliverTeamWorker(server, state, goal, maid, owner, now);
+    }
+
+    /** Continues the physical return of an existing expedition after recall or loss of outing permission. */
+    public static boolean resumeLocationRecall(MinecraftServer server, String goalId, UUID worker, boolean requested) {
+        var state = state(server);
+        var goal = state.goals.get(worker);
+        if (!isTeamGoal(goal) || !goal.id().equals(goalId) || goal.status().terminal()) return false;
+        var data = AgentGoalSavedData.get(server);
+        var trip = data.locationTrip(goal);
+        if (trip == null || !requested && !trip.walkingBack()
+                && !(trip.teleported() && !AgentFriendlyEncounter.enabled(server.getLevel(goal.dimension())))) return false;
+        return AgentLocationSearch.recall(server, state, goal, trip, data);
+    }
+
+    static void cancelLocationActions(PerServer state, UUID worker, EntityMaid maid, long now) {
+        cancelReachAction(state, worker, "location_recalled", maid, now);
+        var action = state.actions.get(worker);
+        if (action != null) finishAction(state, action, AgentNavigation.Status.CANCELLED, "location_recalled", now, maid);
+    }
+
+    static boolean locationWalkingBack(MinecraftServer server, UUID worker, String goalId) {
+        var goal = state(server).goals.get(worker);
+        if (!isTeamGoal(goal) || goal.status().terminal() || !goal.id().equals(goalId)) return false;
+        var trip = AgentGoalSavedData.get(server).locationTrip(goal);
+        return trip != null && trip.walkingBack();
+    }
+
+    static boolean teamMilkPending(MinecraftServer server, AgentGoal goal) {
+        return state(server).goals.values().stream().anyMatch(peer -> isTeamGoal(peer) && !peer.status().terminal()
+                && !AgentLiveDelivery.isLiveGoal(peer)
+                && peer.contract().requirements().getFirst().itemId().equals("minecraft:milk_bucket")
+                && GroupTeamDelegation.sameOrder(server, goal.id(), goal.maidUuid(), peer.id(), peer.maidUuid()));
+    }
+
+    static NavigationAttempt navigateTeamHandoff(BackgroundContext ctx) {
+        return navigateTeamHandoff(ctx, stand -> true);
+    }
+
+    static NavigationAttempt navigateTeamHandoff(BackgroundContext ctx, java.util.function.Predicate<BlockPos> retryable) {
+        var feet = ctx.maid().blockPosition();
+        var ownerFeet = ctx.owner().blockPosition().immutable();
+        var stands = new ArrayList<BlockPos>();
+        var state = state(ctx.level().getServer());
+        for (var pos : BlockPos.withinManhattan(ownerFeet, 3, 3, 3)) {
+            if (pos.equals(ownerFeet) || pos.equals(feet) || !retryable.test(pos)) continue;
+            double floor = AgentScoutRoutes.villageFloor(ctx.level(), ctx.maid(), pos);
+            if (Math.floor(floor) != pos.getY()) continue;
+            var landing = new Vec3(pos.getX() + .5, floor, pos.getZ() + .5);
+            if (!teamStandAvailable(ctx, pos) || !AgentGoalDelivery.handoffVisibleFrom(
+                    ctx.level(), ctx.maid(), landing, ctx.owner())) continue;
+            if (state.actions.values().stream().anyMatch(action -> action.running()
+                    && action.dimension().equals(ctx.level().dimension()) && action.target().equals(pos))) continue;
+            stands.add(pos.immutable());
+        }
+        stands.sort(java.util.Comparator.comparingDouble(feet::distSqr));
+        var failure = NavigationAttempt.fail("owner_no_safe_stand");
+        for (var stand : stands) {
+            var result = navigateTeamReturnSegment(ctx, stand);
+            if (result.ok()) {
+                GroupTeamDelegation.recordReceipt(ctx.level().getServer(), ctx.goal().id(), ctx.maid().getUUID(),
+                        "intent/handoff_stand", "feet=" + feet.toShortString() + " stand=" + stand.toShortString()
+                                + " action=" + result.actionId());
+                return result;
+            }
+            if ("external_navigation".equals(result.reason())) return result;
+            failure = result;
+        }
+        return failure;
+    }
+
+    static NavigationAttempt navigateTeamReturnSegment(BackgroundContext ctx, BlockPos stand) {
+        return navigateTeamSurfaceSegment(ctx, stand, true);
+    }
+
+    static void pauseLiveWalk(BackgroundContext ctx) {
+        var server = ctx.level().getServer();
+        var state = state(server);
+        var action = state.actions.get(ctx.maid().getUUID());
+        if (action != null && ctx.goal().id().equals(action.goalId())) {
+            cancelActiveAction(state, ctx.maid().getUUID(), "live_delivery_replan", ctx.maid(), ctx.now());
+        }
+    }
+
+    static NavigationAttempt navigateTeamSurfaceSegment(BackgroundContext ctx, BlockPos stand, boolean returningToOwner) {
+        var maid = ctx.maid();
+        var state = state(ctx.level().getServer());
+        if (state.actions.containsKey(maid.getUUID())) return NavigationAttempt.fail("external_navigation");
+        if (!teamStandAvailable(ctx, stand)) return NavigationAttempt.fail("team_return_stand_unavailable");
+        var result = navigateValidated(state, ctx.level(), maid, ctx.goal(), stand, ctx.now(),
+                false, true, null, true, true);
+        var trip = returningToOwner ? AgentGoalSavedData.get(ctx.level().getServer()).locationTrip(ctx.goal()) : null;
+        if (result.ok() && trip != null && trip.walkingBack()) state.actions.get(maid.getUUID()).markLocationRecall();
+        if (result.ok() && returningToOwner
+                && new BlockPos(result.x(), result.y(), result.z()).distSqr(ctx.owner().blockPosition()) <= 9) {
+            state.actions.get(maid.getUUID()).bindCargoRecipient(ctx.owner().blockPosition());
+        }
+        return result;
+    }
+
+    private static boolean teamStandAvailable(BackgroundContext ctx, BlockPos stand) {
+        var maid = ctx.maid();
+        return !stand.equals(ctx.owner().blockPosition()) && maid.isWithinRestriction(stand)
+                && ctx.level().mayInteract(ctx.owner(), stand)
+                && ctx.level().getEntitiesOfClass(net.minecraft.world.entity.LivingEntity.class,
+                        new net.minecraft.world.phys.AABB(stand).expandTowards(0, maid.getBbHeight() - 1, 0),
+                        entity -> entity.isAlive() && entity != maid).isEmpty();
+    }
+
+    static ResourceAttempt placeTeamSurfaceSupport(BackgroundContext ctx, String item, BlockPos target) {
+        var maid = ctx.maid();
+        var state = state(ctx.level().getServer());
+        String error = targetActionError(state, ctx.level(), maid, target);
+        if (error != null) return ResourceAttempt.fail(error);
+        var result = AgentCraftAction.placeBasic(ctx.level(), maid, ctx.goal(), item, target);
+        if (result.ok()) rememberPlacedBlock(state, ctx.goal(), maid, target, ctx.now());
+        return new ResourceAttempt(result.ok(), result.reason(), result.json());
+    }
+
+    static boolean beginTeamProduction(BackgroundContext context, String item, int minimum) {
+        var server = context.level().getServer();
+        var maid = context.maid();
+        var state = state(server);
+        if (isPaused(server, maid.getUUID(), context.goal().id())
+                || state.materialRuns.containsKey(maid.getUUID())) return false;
+        var failure = AgentGoalSavedData.get(server).productionFailure(context.goal(), item);
+        if (failure != null && !failure.changed(context.level(), maid, context.owner(), context.goal())) return false;
+        var run = AgentMaterialRun.teamProduction(context, item, minimum);
+        if (run == null) return false;
+        state.materialRuns.put(maid.getUUID(), run);
+        GroupTeamDelegation.recordReceipt(server, context.goal().id(), maid.getUUID(), "intent/production",
+                item + " inventory target " + minimum);
+        return true;
+    }
+
+    static boolean hasPendingTeamBatch(BackgroundContext context) {
+        if (!isTeamGoal(context.goal())) return false;
+        var state = state(context.level().getServer());
+        var worker = context.maid().getUUID();
+        return state.materialRuns.containsKey(worker) || state.furnaceJobs.containsKey(worker);
+    }
+
+    static boolean teamReturnReady(AgentGoal goal, EntityMaid maid) {
+        return fertilizerReady(maid.getServer(), goal) && AgentTeamCargo.returnReady(goal, maid);
+    }
+
+    private static boolean deliverTeamWorker(MinecraftServer server, PerServer state, AgentGoal goal,
+                                             EntityMaid maid, ServerPlayer owner, long now) {
+        return !isPaused(server, goal.maidUuid(), goal.id())
+                && fertilizerReady(server, goal) && AgentTeamCargo.deliver(server, state, goal, maid, owner, now);
+    }
+
+    static boolean fertilizerReady(MinecraftServer server, AgentGoal goal) {
+        return !requiresHuntedFertilizer(goal) || GroupTeamDelegation.huntedFertilizerApplied(server, goal.id());
+    }
+
+    static int fertilizerStage(ServerLevel level, AgentGoal goal) {
+        return AgentGoalSavedData.get(level.getServer()).fertilizerStage(goal);
     }
 
     private static String acceptedNavigationJson(AgentGoal goal, NavigationAttempt attempt) {
@@ -1479,11 +2414,34 @@ public final class AgentGoalService {
                     return ResourceAttempt.fail("invalid_block");
                 }
             } else if (interaction == AgentReachInteract.Interaction.MILK) {
-                Cow cow = AgentAnimalAction.seenCow(context.level(), context.maid(), entityId);
-                if (!AgentAnimalAction.isMilkGoal(goal.contract())
+                Mob cow = reachAnimal(context.level(), context.maid(), goal, entityId, true);
+                if (!AgentAnimalAction.permitsMilk(context.maid(), goal)
                         || cow == null || !target.equals(cow.blockPosition())) {
                     return ResourceAttempt.fail("entity_not_known");
                 }
+            } else if (interaction == AgentReachInteract.Interaction.HUNT) {
+                var animal = reachAnimal(context.level(), context.maid(), goal, entityId, false);
+                if (animal == null || !target.equals(animal.blockPosition())
+                        || !AgentAnimalAction.permitsHunt(context.maid(), goal, animal, item)) {
+                    return ResourceAttempt.fail("hunt_target_not_authorized");
+                }
+            } else if (interaction == AgentReachInteract.Interaction.HARVEST_CROP) {
+                if (!isTeamGoal(goal) || !AgentCropAction.visible(context.level(), context.maid(), target)) {
+                    return ResourceAttempt.fail("crop_not_known");
+                }
+                var crop = context.level().getBlockState(target);
+                var source = AgentLocationSource.forItem(item);
+                boolean locationHarvest = source != null && source.harvestAction();
+                String produce = locationHarvest && source.matches(crop) ? source.item() : AgentCropAction.harvestProduct(crop);
+                var products = AgentCraftAction.productionItems(context.level(), goal);
+                if (!AgentCropAction.mature(crop)) return ResourceAttempt.fail("crop_not_mature");
+                boolean clearingSnow = crop.is(Blocks.SNOW) && AgentCropAction.canClearSnow(context.level(), target)
+                        && products.stream().anyMatch(product -> AgentCropAction.seedFor(product) != null);
+                if (!clearingSnow && (produce == null || !products.contains(produce)
+                        && !("minecraft:wheat_seeds".equals(produce) && products.contains("minecraft:wheat")))) {
+                    return ResourceAttempt.fail("crop_not_authorized_for_goal");
+                }
+                boundBlockId = BuiltInRegistries.BLOCK.getKey(crop.getBlock()).toString();
             } else if (interaction == AgentReachInteract.Interaction.USE_ITEM_ON_BLOCK) {
                 var memory = resourceMemoryFor(context.maid(), goal);
                 boolean known = memory != null && memory.resources().stream().anyMatch(r -> target.equals(r.position()));
@@ -1503,9 +2461,19 @@ public final class AgentGoalService {
                 }
             } else {
                 AgentOreObservation.ResourceScan visible = AgentOreObservation.scanResources(
-                        context.level(), context.maid().blockPosition(), context.maid().getEyePosition());
+                        context.level(), context.maid().blockPosition(), context.maid().getEyePosition(), isTeamGoal(goal));
                 boundBlockId = AgentReachInteract.knownTargetId(interaction, target, visible,
                         resourceMemoryFor(context.maid(), goal), rememberedTableFor(state, goal));
+                if (boundBlockId == null && interaction == AgentReachInteract.Interaction.CRAFT
+                        && (AgentCraftAction.hasCraftingTableAt(context.level(), context.maid(), target)
+                            || teamProductionStations(context.maid(), goal, "minecraft:crafting_table").contains(target)
+                            || isTeamGoal(goal) && AgentCropAction.visible(context.level(), context.maid(), target)
+                                && context.level().getBlockState(target).is(Blocks.CRAFTING_TABLE))) {
+                    boundBlockId = "minecraft:crafting_table";
+                }
+                if (boundBlockId == null && isTeamGoal(goal) && interaction == AgentReachInteract.Interaction.MINE) {
+                    boundBlockId = AgentReachInteract.knownOreId(target, visible, resourceMemoryFor(context.maid(), goal));
+                }
                 if (boundBlockId == null) {
                     boolean consumed = background && interaction == AgentReachInteract.Interaction.GATHER_STONE
                             && AgentFirstIngotPrerequisites.appliesTo(goal)
@@ -1520,7 +2488,7 @@ public final class AgentGoalService {
             if (boundBlockId == null && !AgentNavigation.isChunkLoaded(context.level(), target)) {
                 return ResourceAttempt.fail("target_chunk_unloaded");
             }
-            if ((interaction.gatherKind() != null || interaction == AgentReachInteract.Interaction.MINE) && (AgentSingleBlockOrder.parse(goal.requestText()) != null
+            if (!isTeamGoal(goal) && (interaction.gatherKind() != null || interaction == AgentReachInteract.Interaction.MINE) && (AgentSingleBlockOrder.parse(goal.requestText()) != null
                     || AgentAnimalAction.isMilkGoal(goal.contract()))) {
                 return ResourceAttempt.fail("action_not_authorized_for_goal");
             }
@@ -1532,8 +2500,8 @@ public final class AgentGoalService {
                     context.level(), context.maid().getEyePosition(), target)) {
                 return ResourceAttempt.fail("target_not_visible");
             }
-            String targetError = reachInteractionTargetError(context.level(), context.maid(),
-                    interaction, recipeId);
+            String targetError = isTeamGoal(goal) && interaction == AgentReachInteract.Interaction.MINE
+                    ? null : reachInteractionTargetError(context.level(), context.maid(), interaction, recipeId);
             if (targetError != null) {
                 return ResourceAttempt.fail(targetError);
             }
@@ -1550,6 +2518,22 @@ public final class AgentGoalService {
                     return ResourceAttempt.fail("known_log_approach_blocked");
                 }
             }
+            if (isTeamGoal(goal) && resourceClaimedByPeer(server, maidId, context.level(), target, entityId)) {
+                return ResourceAttempt.fail("team_resource_claimed");
+            }
+            if (isTeamGoal(goal) && interaction == AgentReachInteract.Interaction.CRAFT
+                    && (!context.owner().mayBuild() || !context.level().mayInteract(context.owner(), target)
+                        || !context.maid().isWithinRestriction(target))) {
+                return ResourceAttempt.fail("station_not_permitted");
+            }
+            Mob routeAnimal = entityId != null && context.level().getEntity(entityId) instanceof Mob mob ? mob : null;
+            if (tracksOrderRoute(goal, interaction, routeAnimal)
+                    && !(routeAnimal == null ? canInteractNow(context.level(), context.maid(), interaction, target)
+                        : AgentAnimalAction.inReach(context.maid(), routeAnimal) && context.maid().hasLineOfSight(routeAnimal))
+                    && AgentGoalSavedData.get(server).failedOrderRoute(context.level(), goal, entityId, target,
+                            context.maid().blockPosition(), null, context.now()) != null) {
+                return ResourceAttempt.fail("order_approach_exhausted");
+            }
             if (validateOnly) return new ResourceAttempt(true, "", boundBlockId != null ? boundBlockId
                     : reviewBlockId != null ? reviewBlockId : "");
             long now = Math.max(server.overworld().getGameTime(), context.now());
@@ -1557,6 +2541,7 @@ public final class AgentGoalService {
                     goal.id(), maidId, context.level().dimension(), interaction, target,
                     recipeId == null ? "" : recipeId.trim(), item, fuel, entityId, toolRequest,
                     boundBlockId, targetNumber, targetKind, targetPurpose, now, targetSelection);
+            action.orderRouteOrigin = context.maid().blockPosition();
             state.reachActions.put(maidId, action);
             return new ResourceAttempt(true, "", action.acceptedJson());
         }
@@ -1624,7 +2609,8 @@ public final class AgentGoalService {
                     ? null : "missing_ingredients";
         }
         if (interaction == AgentReachInteract.Interaction.USE_ITEM_ON_BLOCK
-                || interaction.singleBlockOrder() || interaction == AgentReachInteract.Interaction.MILK
+                || interaction.singleBlockOrder() || interaction.animal()
+                || interaction == AgentReachInteract.Interaction.HARVEST_CROP
                 || interaction.gatherKind() != null
                 || interaction == AgentReachInteract.Interaction.SMELT) {
             return null; // Gather verifies the observed block and its tool before execution.
@@ -1685,10 +2671,26 @@ public final class AgentGoalService {
         }
     }
 
+    private static Mob reachAnimal(ServerLevel level, EntityMaid maid, AgentGoal goal, UUID id, boolean milk) {
+        var seen = milk ? AgentAnimalAction.seenCow(level, maid, id) : AgentAnimalAction.seenHuntTarget(level, maid, id);
+        return seen != null ? seen : AgentAnimalSearch.knownForReach(level, maid, goal, id, milk);
+    }
+
     private static void tickReachAction(PerServer state, ServerLevel level, EntityMaid maid,
                                         AgentGoal goal, AgentReachInteract action, long now) {
         if (!action.running()) {
             state.reachActions.remove(maid.getUUID(), action);
+            return;
+        }
+        var nativeHunt = AgentNativeHunt.forAction(maid, action);
+        if (nativeHunt != null) {
+            var outcome = nativeHunt.outcome(maid, goal);
+            if (outcome != null) {
+                if (outcome.ok()) recordGatherOutput(level, goal, action.actionId(), outcome);
+                finishReach(state, maid, goal, action, outcome.ok() ? AgentReachInteract.Status.SUCCEEDED
+                        : AgentReachInteract.Status.BLOCKED, outcome.ok() ? "native_hunt_step" : outcome.reason(),
+                        now, outcome.json());
+            }
             return;
         }
         if (action.expired(now)) {
@@ -1696,32 +2698,48 @@ public final class AgentGoalService {
                     "timeout", now, null);
             return;
         }
-        if ((action.interaction().singleBlockOrder() || action.interaction() == AgentReachInteract.Interaction.MILK)
+        if ((action.interaction().singleBlockOrder() || action.interaction().animal())
                 && (maid.isOrderedToSit() || maid.isPassenger() || maid.isSleeping() || maid.isUnderWater()
                 || maid.getSwimManager().isGoingToBreath()
                 || maid.getTarget() != null && maid.getTarget().isAlive())) {
-            finishReach(state, maid, goal, action, AgentReachInteract.Status.BLOCKED,
-                    "native_activity_in_progress", now, null);
+            if (!isTeamGoal(goal)) {
+                finishReach(state, maid, goal, action, AgentReachInteract.Status.BLOCKED,
+                        "native_activity_in_progress", now, null);
+            }
             return;
         }
-        Cow cow = action.interaction() == AgentReachInteract.Interaction.MILK
-                ? AgentAnimalAction.seenCow(level, maid, action.entityId()) : null;
-        if (action.interaction() == AgentReachInteract.Interaction.MILK && cow == null) {
+        Mob animal = switch (action.interaction()) {
+            case MILK -> reachAnimal(level, maid, goal, action.entityId(), true);
+            case HUNT -> reachAnimal(level, maid, goal, action.entityId(), false);
+            default -> null;
+        };
+        if (action.interaction().animal() && animal == null) {
             finishReach(state, maid, goal, action, AgentReachInteract.Status.BLOCKED,
                     "entity_lost_or_hidden", now, null);
             return;
         }
+        if (action.interaction() == AgentReachInteract.Interaction.HUNT
+                && !AgentAnimalAction.permitsHunt(maid, goal, animal, action.item())) {
+            finishReach(state, maid, goal, action, AgentReachInteract.Status.BLOCKED,
+                    "hunt_demand_released", now, null);
+            return;
+        }
+        boolean rangedHunt = action.interaction() == AgentReachInteract.Interaction.HUNT
+                && animal != null && AgentNativeHunt.withinRange(maid, goal, animal, action.item());
         AgentNavigation segment = action.segment();
-        boolean inReach = cow != null ? AgentAnimalAction.inReach(maid, cow) : canInteractNow(level, maid, action);
+        boolean inReach = animal != null ? maid.onGround() && (rangedHunt || AgentAnimalAction.inReach(maid, animal))
+                && maid.hasLineOfSight(animal) : canInteractNow(level, maid, action);
         if (segment != null && segment.running()) {
-            if (!inReach || maid.getTask() != TaskAutonomousWork.INSTANCE || !maid.onGround()
+            boolean moved = animal != null && !AgentAnimalAction.standInReach(segment.target(), animal.position())
+                    && action.movingTargetChanged(animal.blockPosition()) && now % 10 == 0;
+            if ((!inReach && !moved) || maid.getTask() != TaskAutonomousWork.INSTANCE || !maid.onGround()
                     || AgentFluidEgress.touching(level, maid) != null || maid.getAirSupply() <= 100
                     || !AgentWorkWalk.highPriorityAllowsYield(maid)
                     || state.actions.get(maid.getUUID()) != segment || !segment.stopAtInteractionRange(maid)) {
                 return;
             }
             finishAction(state, segment, AgentNavigation.Status.CANCELLED,
-                    "interaction_range_reached", now, maid, false, true);
+                    inReach ? "interaction_range_reached" : "animal_moved", now, maid, false, true);
             action.detachSegment();
         } else if (segment != null) {
             action.detachSegment();
@@ -1734,6 +2752,9 @@ public final class AgentGoalService {
                 finishReach(state, maid, goal, action, AgentReachInteract.Status.CANCELLED,
                         segment.outcome().reason(), now, null);
                 return;
+            }
+            if (!inReach && action.triedStand(segment.target())) {
+                rememberReachRoute(level, maid, goal, action, animal, segment.target(), now, segment.outcome().reason());
             }
         }
         if (!AgentWorkWalk.highPriorityAllowsYield(maid) || maid.getAirSupply() <= 100
@@ -1756,13 +2777,20 @@ public final class AgentGoalService {
                         exclusive, now, null);
                 return;
             }
+            if (rangedHunt) {
+                if (!AgentNativeHunt.begin(level, maid, goal, animal, action)) {
+                    finishReach(state, maid, goal, action, AgentReachInteract.Status.BLOCKED,
+                            "native_hunt_unavailable", now, null);
+                }
+                return;
+            }
             // 只有当前真实视线和触及都成立后才读取目标方块；此前记忆坐标只用于走回去，
             // 不能远程查询它现在是什么或是否已被移除。
-            BlockState targetState = cow == null ? level.getBlockState(action.target()) : null;
-            String actualId = cow == null ? BuiltInRegistries.BLOCK.getKey(targetState.getBlock()).toString() : "";
+            BlockState targetState = animal == null ? level.getBlockState(action.target()) : null;
+            String actualId = animal == null ? BuiltInRegistries.BLOCK.getKey(targetState.getBlock()).toString() : "";
             boolean identityChanged = action.boundBlockId() != null
                     && !AgentResourceMemory.sameIdentity(action.boundBlockId(), actualId);
-            if (cow == null && (!reachTargetStillValid(action, targetState) || identityChanged)
+            if (animal == null && (!reachTargetStillValid(action, targetState, isTeamGoal(goal)) || identityChanged)
                     && !(action.toolRequest() != null && action.toolRequest().expectedBlock() != null)) {
                 state.resourceMemories.put(maid.getUUID(), mutableMemory(state, goal, maid.getUUID())
                         .prune(level, maid.getEyePosition()));
@@ -1770,7 +2798,7 @@ public final class AgentGoalService {
                         "target_removed", now, null);
                 return;
             }
-            executeReachInteraction(state, level, maid, goal, action, targetState, cow, now);
+            executeReachInteraction(state, level, maid, goal, action, targetState, animal, now);
             return;
         }
         if (action.interaction() == AgentReachInteract.Interaction.USE_ITEM_ON_BLOCK
@@ -1790,7 +2818,7 @@ public final class AgentGoalService {
             return;
         }
         ReachMove move = startReachMovement(state, level, maid, goal, action,
-                cow == null ? action.target() : cow.blockPosition(), cow, now);
+                animal == null ? action.target() : animal.blockPosition(), animal, now);
         if (move.started()) {
             return;
         }
@@ -1798,17 +2826,23 @@ public final class AgentGoalService {
                 move.reason(), now, null);
     }
 
-    private static boolean reachTargetStillValid(AgentReachInteract action, BlockState state) {
+    private static boolean reachTargetStillValid(AgentReachInteract action, BlockState state, boolean team) {
         return switch (action.interaction()) {
             case CRAFT -> state.is(Blocks.CRAFTING_TABLE);
-            case MINE -> state.is(BlockTags.IRON_ORES);
+            case MINE -> team ? AgentResourceAction.isOre(state) : state.is(BlockTags.IRON_ORES);
             case GATHER_LOG -> state.is(BlockTags.LOGS);
             case GATHER_STONE -> AgentOreObservation.isVanillaStone(state);
+            case HARVEST_CROP -> {
+                var source = AgentLocationSource.forItem(action.item());
+                yield source != null && source.harvestAction() ? team && source.matches(state)
+                        : (team && state.is(Blocks.SNOW) || AgentCropAction.harvestProduct(state) != null)
+                        && AgentCropAction.mature(state);
+            }
             case SMELT -> state.is(Blocks.FURNACE);
             case PLACE_BLOCK -> state.isAir();
             case BREAK_BLOCK -> action.item().equals(BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString());
             case USE_ITEM_ON_BLOCK -> !state.isAir();
-            case MILK -> false;
+            case MILK, HUNT -> false;
         };
     }
 
@@ -1818,6 +2852,9 @@ public final class AgentGoalService {
      */
     private static boolean canInteractNow(ServerLevel level, EntityMaid maid,
                                           AgentReachInteract action) {
+        if (action.interaction() == AgentReachInteract.Interaction.HARVEST_CROP) {
+            return AgentToolUse.hit(level, maid, action.target(), null) != null;
+        }
         if (action.interaction() == AgentReachInteract.Interaction.USE_ITEM_ON_BLOCK) {
             var request = action.toolRequest();
             if (AgentToolUse.hit(level, maid, action.target(), request.face()) != null) return true;
@@ -1842,21 +2879,25 @@ public final class AgentGoalService {
     /** 一次 tick 最多推进一个合法导航段；返回给定时收口为稳定原因。 */
     private static ReachMove startReachMovement(PerServer state, ServerLevel level, EntityMaid maid,
                                                 AgentGoal goal, AgentReachInteract action,
-                                                BlockPos target, Cow cow, long now) {
+                                                BlockPos target, Mob cow, long now) {
         AgentResourceMemory.State memory = mutableMemory(state, goal, maid.getUUID());
         BlockPos maidPos = maid.blockPosition();
         boolean anyCandidate = false;
         boolean progressRejected = false;
         boolean resourceApproach = action.interaction() == AgentReachInteract.Interaction.GATHER_STONE
                 || action.interaction() == AgentReachInteract.Interaction.GATHER_LOG;
-        boolean toolUse = action.interaction() == AgentReachInteract.Interaction.USE_ITEM_ON_BLOCK;
+        boolean toolUse = action.interaction() == AgentReachInteract.Interaction.USE_ITEM_ON_BLOCK
+                || action.interaction() == AgentReachInteract.Interaction.HARVEST_CROP;
         boolean approachUnloaded = action.boundBlockId() != null && !AgentNavigation.isChunkLoaded(level, target);
         List<BlockPos> destinations = approachUnloaded ? List.of(target)
                 : AgentReachInteract.standCandidates(level, target, resourceApproach,
                         resourceApproach || toolUse ? maid.getEyeHeight() : 1.62D,
-                        toolUse ? maid : null, toolUse ? action.toolRequest().face() : null);
+                        toolUse ? maid : null, action.toolRequest() == null ? null : action.toolRequest().face());
         for (BlockPos stand : destinations) {
             if (action.triedStand(stand) || memory.isFailed(stand, maidPos)
+                    || tracksOrderRoute(goal, action.interaction(), cow)
+                        && AgentGoalSavedData.get(level.getServer()).failedOrderRoute(level, goal,
+                            action.entityId(), target, action.orderRouteOrigin, stand, now) != null
                     || cow != null && !AgentAnimalAction.standInReach(stand, cow.position())) {
                 continue;
             }
@@ -1894,12 +2935,13 @@ public final class AgentGoalService {
             // An ordinary arrival radius can stop the maid on the hidden side of a corner.
             // Plan the direct leg through to its viewpoint, with early completion on real reach.
             NavigationAttempt attempt = navigateValidated(state, level, maid, goal, navTarget,
-                    now, true, direct && (resourceApproach || toolUse));
+                    now, true, direct && (resourceApproach || toolUse || cow != null));
             if (attempt.ok()) {
                 action.segmentDispatched();
                 AgentNavigation navigation = state.actions.get(maid.getUUID());
                 if (navigation != null) {
                     action.attachSegment(navigation);
+                    if (cow != null) action.bindMovingTarget(cow.blockPosition());
                     action.bindRelaySegment(!direct && cow == null && action.boundBlockId() != null,
                             maid.onGround() && AgentScoutObservation.isUsableStand(level, maidPos) ? maidPos : null);
                 }
@@ -1914,8 +2956,26 @@ public final class AgentGoalService {
                 // 中继失败不计入交互站位额度；下一次仍可尝试同一目标旁的其他合法中继。
                 continue;
             }
+            rememberReachRoute(level, maid, goal, action, cow, stand, now, attempt.reason());
         }
         return ReachMove.exhausted(reachFailureReason(anyCandidate, action.standsTried(), progressRejected));
+    }
+
+    private static boolean tracksOrderRoute(AgentGoal goal, AgentReachInteract.Interaction kind, Mob animal) {
+        return goal.isTeamOrder() && (kind == AgentReachInteract.Interaction.CRAFT
+                || animal != null && (kind == AgentReachInteract.Interaction.MILK
+                    || kind == AgentReachInteract.Interaction.HUNT));
+    }
+
+    private static void rememberReachRoute(ServerLevel level, EntityMaid maid, AgentGoal goal,
+                                          AgentReachInteract action, Mob animal, BlockPos stand, long now, String reason) {
+        if (!tracksOrderRoute(goal, action.interaction(), animal)) return;
+        var target = animal == null ? action.target() : animal.blockPosition();
+        var failure = AgentOrderRouteFailure.capture(level, action.entityId(), target,
+                action.orderRouteOrigin, stand, maid.getUUID(), now);
+        AgentGoalSavedData.get(level.getServer()).rememberOrderRoute(goal, failure);
+        GroupTeamDelegation.recordReceipt(level.getServer(), goal.id(), maid.getUUID(),
+                "intent/route_failure", failure.detail() + " reason=" + reason);
     }
 
     static String reachFailureReason(boolean anyCandidate, int standsTried, boolean progressRejected) {
@@ -1984,7 +3044,9 @@ public final class AgentGoalService {
 
     private static void executeReachInteraction(PerServer state, ServerLevel level, EntityMaid maid,
                                                 AgentGoal goal, AgentReachInteract action,
-                                                BlockState targetState, Cow cow, long now) {
+                                                BlockState targetState, Mob animal, long now) {
+        if (action.interaction() == AgentReachInteract.Interaction.HARVEST_CROP
+                && !AgentCropAction.mature(targetState)) return; // Wait for native growth within the reach lease.
         if (action.interaction() == AgentReachInteract.Interaction.USE_ITEM_ON_BLOCK
                 && action.toolRequest().expectedBlock() != null) {
             executeToolEffect(state, level, maid, goal, action, targetState, now);
@@ -2002,8 +3064,54 @@ public final class AgentGoalService {
                     : AgentReachInteract.Status.BLOCKED, outcome.ok() ? "used_item" : outcome.reason(), now, outcome.json());
             return;
         }
-        if (cow != null || action.interaction().singleBlockOrder()) {
-            executeBasicReachInteraction(state, level, maid, goal, action, targetState, cow, now);
+        if (action.interaction() == AgentReachInteract.Interaction.HUNT && animal != null) {
+            var outcome = AgentAnimalAction.hunt(level, maid, goal, animal, action.item());
+            if (outcome.ok()) recordGatherOutput(level, goal, action.actionId(), outcome);
+            finishReach(state, maid, goal, action, outcome.ok() ? AgentReachInteract.Status.SUCCEEDED
+                    : AgentReachInteract.Status.BLOCKED, outcome.ok() ? "native_hunt_step" : outcome.reason(), now, outcome.json());
+            return;
+        }
+        if (animal instanceof Cow || action.interaction().singleBlockOrder()) {
+            executeBasicReachInteraction(state, level, maid, goal, action, targetState,
+                    animal instanceof Cow cow ? cow : null, now);
+            return;
+        }
+        if (action.interaction() == AgentReachInteract.Interaction.HARVEST_CROP) {
+            var owner = level.getServer().getPlayerList().getPlayer(goal.ownerUuid());
+            var source = AgentLocationSource.forItem(action.item());
+            boolean locationHarvest = source != null && source.harvestAction();
+            String product = locationHarvest ? source.item() : AgentCropAction.harvestProduct(targetState);
+            String crop = AgentCropAction.product(targetState);
+            int before = product == null ? 0 : AgentGoalDelivery.count(maid, product);
+            var outcome = owner != null && owner.mayBuild() && level.mayInteract(owner, action.target())
+                    && maid.isWithinRestriction(action.target())
+                    && (!isTeamGoal(goal) || crop == null || AgentGoalSavedData.get(level.getServer())
+                            .mayHarvestField(goal, crop, action.target().below(), now))
+                    && (!targetState.is(Blocks.SNOW) || AgentCropAction.canClearSnow(level, action.target()))
+                    && !AgentNavigationRecovery.routeSupportProtected(goal, level.dimension(), action.target())
+                    && (!locationHarvest || source.matches(targetState)
+                        && AgentCraftAction.productionItems(level, goal).contains(source.item()))
+                    ? locationHarvest
+                        ? source.harvest(new BackgroundContext(goal, owner, maid, level, now), action.target(), targetState)
+                        : AgentResourceAction.breakRegisteredBlock(level, maid, goal, action.target(), targetState)
+                    : AgentResourceAction.Outcome.fail("crop_protection_denied", goal.id());
+            String receipt = outcome.json();
+            if (outcome.ok()) {
+                recordGatherOutput(level, goal, action.actionId(), outcome);
+                var evidence = JsonParser.parseString(receipt).getAsJsonObject();
+                evidence.addProperty("crop_age", AgentCropAction.age(targetState));
+                if (product != null) {
+                    int after = AgentGoalDelivery.count(maid, product);
+                    evidence.addProperty("product", product);
+                    evidence.addProperty("backpack_before", before);
+                    evidence.addProperty("backpack_after", after);
+                    evidence.addProperty("backpack_gain", after - before);
+                    evidence.addProperty("net", after - goal.baseline().counts().getOrDefault(product, 0));
+                }
+                receipt = evidence.toString();
+            }
+            finishReach(state, maid, goal, action, outcome.ok() ? AgentReachInteract.Status.SUCCEEDED
+                    : AgentReachInteract.Status.BLOCKED, outcome.ok() ? "harvested" : outcome.reason(), now, receipt);
             return;
         }
         if (action.interaction() == AgentReachInteract.Interaction.SMELT) {
@@ -2020,6 +3128,13 @@ public final class AgentGoalService {
         String reason;
         AgentResourceAction.Kind gatherKind = action.interaction().gatherKind();
         if (action.interaction() == AgentReachInteract.Interaction.CRAFT) {
+            var owner = level.getServer().getPlayerList().getPlayer(goal.ownerUuid());
+            if (isTeamGoal(goal) && (owner == null || !owner.mayBuild() || !level.mayInteract(owner, action.target())
+                    || !maid.isWithinRestriction(action.target()))) {
+                finishReach(state, maid, goal, action, AgentReachInteract.Status.BLOCKED,
+                        "station_not_permitted", now, null);
+                return;
+            }
             int woodenBefore = countBackpackItem(maid, Items.WOODEN_PICKAXE);
             int stoneBefore = countBackpackItem(maid, Items.STONE_PICKAXE);
             int furnaceBefore = countBackpackItem(maid, Items.FURNACE);
@@ -2045,7 +3160,9 @@ public final class AgentGoalService {
                 }
             }
         } else if (gatherKind != null) {
-            if (gatherKind == AgentResourceAction.Kind.LOG && !AgentResourceAction.toolAllowed(gatherKind, maid.getMainHandItem(), targetState)) {
+            if (gatherKind == AgentResourceAction.Kind.LOG
+                    && !AgentResourceAction.toolAllowed(gatherKind, maid.getMainHandItem(), targetState)
+                    && !AgentResourceAction.canBootstrapLog(level, maid, goal, action.target(), targetState)) {
                 String tool = AgentResourceAction.compatibleBackpackTool(maid, gatherKind, targetState);
                 AgentResourceAction.Outcome equipped = tool == null
                         ? AgentResourceAction.Outcome.fail(gatherKind == AgentResourceAction.Kind.STONE
@@ -2069,8 +3186,9 @@ public final class AgentGoalService {
             }
         } else {
             int rawIronBefore = countAvailableItem(maid, Items.RAW_IRON);
-            AgentResourceAction.Outcome outcome = AgentResourceAction.mineIron(level, maid,
-                    goal, action.target());
+            AgentResourceAction.Outcome outcome = isTeamGoal(goal)
+                    ? AgentResourceAction.mineObservedOre(level, maid, goal, action.target(), targetState)
+                    : AgentResourceAction.mineIron(level, maid, goal, action.target());
             resultJson = outcome.json();
             status = outcome.ok() ? AgentReachInteract.Status.SUCCEEDED
                     : AgentReachInteract.Status.BLOCKED;
@@ -2088,7 +3206,7 @@ public final class AgentGoalService {
                                                      AgentGoal goal, AgentReachInteract action,
                                                      BlockState targetState, Cow cow, long now) {
         if (cow != null) {
-            var outcome = AgentAnimalAction.milk(maid, goal, cow);
+            var outcome = AgentAnimalAction.milk(level, maid, goal, cow);
             finishReach(state, maid, goal, action, outcome.ok() ? AgentReachInteract.Status.SUCCEEDED
                             : AgentReachInteract.Status.BLOCKED,
                     outcome.ok() ? "milked" : outcome.reason(), now, outcome.json());
@@ -2135,6 +3253,9 @@ public final class AgentGoalService {
         if (!state.reachActions.remove(action.maidUuid(), action)) {
             return;
         }
+        if (maid != null && action.interaction() == AgentReachInteract.Interaction.HUNT) {
+            AgentNativeHunt.release(maid, action);
+        }
         AgentNavigation segment = action.detachSegment();
         if (segment != null && !segment.running()) {
             action.segmentFinished(segment.status(), segment.outcome().reason());
@@ -2180,6 +3301,19 @@ public final class AgentGoalService {
                     current.id(), current.dimension().location().toString(), action.target().immutable()));
         }
         String json = action.terminalJson(now, resultJson);
+        if (isTeamGoal(current) && maid != null) {
+            GroupTeamDelegation.recordReceipt(maid.getServer(), current.id(), action.maidUuid(), action.actionId(), json);
+            if (status == AgentReachInteract.Status.BLOCKED && maid.level() instanceof ServerLevel level
+                    && ("no_interaction_stand".equals(reason) || "relay_no_progress".equals(reason)
+                        || "all_stands_failed".equals(reason) && action.standsTried() < AgentReachInteract.MAX_STAND_ATTEMPTS)) {
+                var entity = action.entityId() == null ? null : level.getEntity(action.entityId());
+                rememberReachRoute(level, maid, current, action, entity instanceof Mob mob ? mob : null, null, now, reason);
+            }
+            if (action.interaction() == AgentReachInteract.Interaction.MILK && action.entityId() != null
+                    && status == AgentReachInteract.Status.BLOCKED && maid.level() instanceof ServerLevel level) {
+                AgentSurfaceObservation.recordAnimalFailure(level, current, maid, action.entityId(), now);
+            }
+        }
         // 终态回执保留动作句柄、目标、段数/站位尝试和真实结果；失败不能退化成只含
         // action/reason 的通用事实，否则模型无法确认是哪一次提交结束。
         state.resourceResults.put(action.maidUuid(), new ResourceFact(current.id(),
@@ -2201,6 +3335,9 @@ public final class AgentGoalService {
         AgentReachInteract action = state.reachActions.remove(maidUuid);
         if (action == null || !action.running()) {
             return;
+        }
+        if (maid != null && action.interaction() == AgentReachInteract.Interaction.HUNT) {
+            AgentNativeHunt.release(maid, action);
         }
         AgentNavigation segment = action.detachSegment();
         if (segment != null && segment.running()
@@ -2252,10 +3389,12 @@ public final class AgentGoalService {
             if (goal == null || !goal.id().equals(goalId)) {
                 return java.util.Optional.empty();
             }
-            if (goal.status().terminal() || goal.perceptionMode() == AgentGoal.PerceptionMode.UNLIMITED
+            if (goal.status().terminal() || usesPrivateMaterialRun(goal)
                     || scaffoldMatches(state, maidId, goalId)) {
                 return java.util.Optional.empty();
             }
+            var trip = isTeamGoal(goal) ? AgentGoalSavedData.get(server).locationTrip(goal) : null;
+            if (trip != null && trip.walkingBack()) return java.util.Optional.empty();
             EntityMaid maid = findMaidForGoal(server, goal);
             if (maid == null) {
                 return java.util.Optional.empty();
@@ -2315,7 +3454,7 @@ public final class AgentGoalService {
                         goal.requestText(), observation.toString()));
             }
             AgentGoalProgress.Report report = evaluateProgress(goal, ctx.maid());
-            if (report.complete() && goal.caveRoute() == null) {
+            if (report.complete() && goal.caveRoute() == null && !isTeamGoal(goal)) {
                 // 这是既有的服务端调度入口：先冻结完成证据并停止旧行动，然后不再
                 // 产生下一轮规划快照，避免对已完成目标继续请求模型。
                 markCompleted(server, state, goal, report, ctx.maid(), ctx.now());
@@ -2472,8 +3611,23 @@ public final class AgentGoalService {
         if (!AgentNavigation.isChunkLoaded(level, target)) {
             return "target_chunk_unloaded";
         }
+        if (isTeamGoal(state.goals.get(maid.getUUID()))
+                && resourceClaimedByPeer(level.getServer(), maid.getUUID(), level, target, null)) {
+            return "team_resource_claimed";
+        }
         // 本目标自己的导航与任何外部导航都必须先结束；采集不会替换或停止别人的路径。
         return actionExclusiveError(state, maid, batch);
+    }
+
+    static boolean resourceClaimedByPeer(MinecraftServer server, UUID maid, ServerLevel level,
+                                         BlockPos target, UUID entity) {
+        var state = existingState(server);
+        if (state == null) return false;
+        return state.materialRuns.entrySet().stream().anyMatch(e ->
+                    !maid.equals(e.getKey()) && e.getValue().claims(level, target))
+                || state.reachActions.values().stream().anyMatch(action ->
+                    !maid.equals(action.maidUuid()) && action.dimension().equals(level.dimension())
+                    && (target.equals(action.target()) || entity != null && entity.equals(action.entityId())));
     }
 
     /** 装备/采集都要求当前没有运行中的导航，保证后台每次只有一个动作。 */
@@ -2820,7 +3974,7 @@ public final class AgentGoalService {
             return;
         }
         if (HuhuTalkChatCallback.isPhoneChatActive(maid)
-                || com.huhutalk.core.voice.VoiceCallService.hasActiveCallForMaid(goal.stableId())) return;
+                || VoiceCallService.blocksAgentWork(server, goal.stableId())) return;
         if (run.landing != null) {
             settleProspectLeg(state, context, run);
             return;
@@ -3122,6 +4276,9 @@ public final class AgentGoalService {
                     AgentResourceAction.equip(context.maid(), goal, itemId);
             recordActionResult(state, maidId, goal, "equip", outcome.ok(), outcome.reason(),
                     null, null, outcome.json());
+            if (outcome.ok() && isTeamGoal(goal) && context.maid().getMainHandItem().is(net.minecraft.tags.ItemTags.AXES)) {
+                GroupTeamDelegation.recordReceipt(server, goal.id(), maidId, "equip", outcome.json());
+            }
             return new ResourceAttempt(outcome.ok(), outcome.reason(), outcome.json());
         }
     }
@@ -3169,6 +4326,9 @@ public final class AgentGoalService {
                     null, null, outcome.json());
             if (outcome.ok()) {
                 recordCraftOutput(context.level(), goal, UUID.randomUUID().toString(), outcome);
+                if (isTeamGoal(goal)) {
+                    GroupTeamDelegation.recordReceipt(server, goal.id(), maidId, "craft", outcome.json());
+                }
                 if (countBackpackItem(context.maid(), Items.WOODEN_PICKAXE) > woodenPickaxeBefore) {
                     recordFirstIngotMilestone(server, state, maidId, goal.id(),
                             AgentFirstIngotBudget.Milestone.WOODEN_PICKAXE);
@@ -3647,6 +4807,26 @@ public final class AgentGoalService {
         }
     }
 
+    static boolean drivingSearchNavigation(BackgroundContext ctx, String actionId) {
+        var state = state(ctx.level().getServer());
+        synchronized (state) {
+            var action = state.actions.get(ctx.maid().getUUID());
+            return action != null && action.running() && !action.yieldingExternal()
+                    && action.goalId().equals(ctx.goal().id()) && action.actionId().equals(actionId);
+        }
+    }
+
+    static boolean drivingSearchApproach(BackgroundContext ctx, String actionId) {
+        var state = state(ctx.level().getServer());
+        synchronized (state) {
+            var reach = state.reachActions.get(ctx.maid().getUUID());
+            if (reach == null || !reach.running() || !reach.goalId().equals(ctx.goal().id())
+                    || !reach.actionId().equals(actionId) || reach.interactionAttempted()) return false;
+            var walk = state.actions.get(ctx.maid().getUUID());
+            return reach.ownsNavigation(walk) && walk.running() && !walk.yieldingExternal();
+        }
+    }
+
     static boolean hasRunningNavigation(MinecraftServer server, UUID maidId, String goalId) {
         if (server == null || maidId == null || goalId == null || !server.isSameThread()) {
             return false;
@@ -3674,10 +4854,12 @@ public final class AgentGoalService {
         if (server == null || !server.isSameThread()) {
             return;
         }
-        tickMaterialTrips(server);
+        GroupTeamDelegation.tick(server);
+        tickMaterialTrips(server, state(server));
         tickIronReturns(server);
         tickScaffoldSteps(server);
         tickActions(server);
+        AgentLiveDelivery.trackSearch(server);
         tickProspectStairs(server);
         tickCaveRoutes(server);
         tickReachActions(server);
@@ -3685,6 +4867,7 @@ public final class AgentGoalService {
         // 完成/过期核验属于目标自身生命周期，独立于后台规划是否还能发下一次模型请求；
         // 每 tick 最多核验一个目标，按队列轮转，避免全目标/全库存扫描。
         tickGoalVerification(server);
+        AgentTaskReports.tick(server);
         // 即使没有运行中的导航，也要推进“目标已登记、等待普通手机回合结束/终态唤醒”的
         // 后台续跑状态；没有目标时该调用只做一次只读查表。
         AgentDecisionLoop.tick(server);
@@ -3697,9 +4880,7 @@ public final class AgentGoalService {
                 && "minecraft:raw_iron".equals(contract.requirements().get(0).itemId());
     }
 
-    private static void tickMaterialTrips(MinecraftServer server) {
-        PerServer state = existingState(server);
-        if (state == null) return;
+    private static void tickMaterialTrips(MinecraftServer server, PerServer state) {
         synchronized (state) {
             long now = server.overworld().getGameTime();
             for (var entry : new ArrayList<>(state.materialRuns.entrySet())) {
@@ -3714,6 +4895,41 @@ public final class AgentGoalService {
                 ServerPlayer owner = server.getPlayerList().getPlayer(goal.ownerUuid());
                 String invalid = maid == null ? "maid_unavailable" : invalidReasonForTick(goal, maid, server, now);
                 if (invalid == null && owner.level() != maid.level()) invalid = "dimension_mismatch";
+                if (run.teamProduction()) {
+                    if (invalid != null || !AgentMaterialRun.priorityClear(maid)) {
+                        if ("goal_expired".equals(invalid)) {
+                            markTerminal(server, state, goal, AgentGoal.Status.EXPIRED, invalid, maid, now);
+                        }
+                        continue;
+                    }
+                    if (HuhuTalkChatCallback.isPhoneChatActive(maid)
+                            || VoiceCallService.blocksAgentWork(server, goal.stableId())) continue;
+                    String result = run.tickTeamProduction(maid, owner, goal, now);
+                    if (result != null) {
+                        var failure = "production_batch_acquired".equals(result) ? null
+                                : run.production().failure(maid, goal, result);
+                        AgentGoalSavedData.get(server).putProductionFailure(goal, run.teamProductionItem(), failure);
+                        GroupTeamDelegation.recordReceipt(server, goal.id(), maid.getUUID(), "intent/production",
+                                failure == null ? result : failure.detail());
+                        closeMaterial(state, goal, maid, result);
+                    }
+                    continue;
+                }
+                if (isTeamGoal(goal) && (invalid != null || !AgentMaterialRun.priorityClear(maid))) {
+                    run.close(maid, invalid == null ? "material_movement_interrupted" : invalid);
+                    state.materialRuns.remove(entry.getKey(), run);
+                    continue;
+                }
+                if (run.locationOrder() && (invalid != null || !AgentMaterialRun.priorityClear(maid))) {
+                    if (maid != null) run.resetApproach(maid);
+                    if ("goal_expired".equals(invalid) || "owner_changed".equals(invalid)
+                            || "stable_id_mismatch".equals(invalid)
+                            || maid != null && !AgentAutonomousWork.ownsTask(maid, goal)) {
+                        String reason = invalid == null ? "maid_task_changed" : invalid;
+                        markTerminal(server, state, goal, terminalStatusFor(reason), reason, maid, now);
+                    }
+                    continue;
+                }
                 if (invalid != null) {
                     markTerminal(server, state, goal, terminalStatusFor(invalid), invalid, maid, now);
                     continue;
@@ -3725,6 +4941,28 @@ public final class AgentGoalService {
                 }
                 if (HuhuTalkChatCallback.isPhoneChatActive(maid) && !run.started()) continue;
                 AgentGoalProgress.Report report = evaluateProgress(goal, maid);
+                if (!isTeamGoal(goal) && report.verified()) {
+                    if ("craft".equals(run.phase())) {
+                        taskReport(server, goal, AgentTaskReports.Kind.CRAFTED, observedTaskCounts(report), now, maid);
+                    }
+                    if (!report.complete() && report.confirmedTotal() > 0) {
+                        taskReport(server, goal, AgentTaskReports.Kind.FIRST_MATERIAL, observedTaskCounts(report), now, maid);
+                        int halfway = (report.requiredTotal() + 1) / 2;
+                        if (halfway > 1 && report.confirmedTotal() >= halfway) {
+                            taskReport(server, goal, AgentTaskReports.Kind.HALFWAY, observedTaskCounts(report), now, maid);
+                        }
+                    }
+                    if ("approach".equals(run.phase()) && now - goal.createdGameTime() >= 40
+                            && goal.origin() != null && goal.origin().dimension().equals(maid.level().dimension())
+                            && goal.origin().position() != null
+                            && AgentScoutObservation.horizontalDistanceSquared(maid.blockPosition(),
+                                    goal.origin().position()) >= 64) {
+                        taskReport(server, goal, AgentTaskReports.Kind.TRAVEL, observedTaskCounts(report), now, maid);
+                    }
+                    if ("return".equals(run.phase()) && report.items().stream().anyMatch(item -> item.confirmed() > 0)) {
+                        taskReport(server, goal, AgentTaskReports.Kind.RETURN, observedTaskCounts(report), now, maid);
+                    }
+                }
                 String result = run.tick(maid, owner, goal, report, now);
                 if (result != null) {
                     markTerminal(server, state, goal, AgentGoal.Status.INVALIDATED, result, maid, now);
@@ -3742,8 +4980,20 @@ public final class AgentGoalService {
                                 "produced_ingot_progress_unverified", maid, now);
                     }
                 } else if (run.handoffReady(now)) {
+                    if (isTeamGoal(goal)) {
+                        deliverTeamWorker(server, state, goal, maid, owner, now);
+                        continue;
+                    }
+                    var requirement = goal.contract().requirements().getFirst();
+                    int ownerBefore = owner.getInventory().countItem(BuiltInRegistries.ITEM.get(ResourceLocation.parse(requirement.itemId())));
+                    int heldBefore = AgentGoalDelivery.count(maid, requirement.itemId());
                     AgentGoalDelivery.Result delivery = AgentGoalDelivery.claim(maid, owner, goal, report);
                     run.recordDelivery(delivery);
+                    if (run.locationOrder() && delivery.ok()) {
+                        int ownerAfter = owner.getInventory().countItem(BuiltInRegistries.ITEM.get(ResourceLocation.parse(requirement.itemId())));
+                        run.recordLocationDelivery(maid, owner, ownerBefore, ownerAfter, heldBefore,
+                                AgentGoalDelivery.count(maid, requirement.itemId()), delivery.totalCount());
+                    }
                     if (!delivery.ok()) continue;
                     AgentGoal updated = goal.withDeliveries(delivery.receipts());
                     state.goals.put(maid.getUUID(), updated);
@@ -3804,6 +5054,24 @@ public final class AgentGoalService {
                 && hasFirstIronReceipt(trip)
                 && bag != null && trip.hasBackpackGain(AgentIronProduction.countVanillaIngots(bag));
         return MaidTransferService.sendIronReturn(owner, maid, stableId, goal.id(), bag, eligible, turn);
+    }
+
+    public static String activeTeamCargoItem(ServerPlayer owner, EntityMaid maid) {
+        return AgentTeamCargo.activeItem(owner, maid);
+    }
+
+    public static MaidTransferService.IronReturnResult requestTeamCargoAttachment(
+            ServerPlayer owner, EntityMaid maid, String stableId, String item, ArchiveTurnContext turn) {
+        return AgentTeamCargo.requestAttachment(owner, maid, stableId, item, turn);
+    }
+
+    static AgentGoal teamCargoGoal(MinecraftServer server, UUID maid) {
+        return state(server).goals.get(maid);
+    }
+
+    static void recordTeamDelivery(MinecraftServer server, PerServer state, AgentGoal updated) {
+        state.goals.put(updated.maidUuid(), updated);
+        persist(server, updated);
     }
 
     static boolean hasFirstIronReceipt(AgentIronReturnState trip) {
@@ -3902,8 +5170,11 @@ public final class AgentGoalService {
                 .append(AgentGoalJson.escape(goal.requestText())).append("\"}");
         AgentGoalObservation.appendProgress(json, progress, goal.deliveries());
         AgentMaterialRun run = state.materialRuns.get(goal.maidUuid());
-        var receipt = goal.status().terminal() ? state.materialReceipts.get(goal.maidUuid())
-                : run != null && run.matches(goal) ? run.receipt() : null;
+        var receipt = run != null && run.matches(goal) ? run.receipt() : null;
+        if (receipt == null && (goal.status().terminal() || isTeamGoal(goal))) {
+            var previous = state.materialReceipts.get(goal.maidUuid());
+            if (previous != null && matchesReceipt(previous, "goal_id", goal.id())) receipt = previous;
+        }
         var trip = AgentGoalSavedData.get(server).ironReturn(goal.maidUuid());
         if (trip != null && trip.matches(goal)) {
             if (receipt == null) receipt = trip.productionReceipt();
@@ -4698,6 +5969,7 @@ public final class AgentGoalService {
                 // 取消/替换/完成后的旧队列项直接丢弃；当前活动目标由 begin/恢复重新入队。
                 return;
             }
+            if (!isTeamGoal(goal) && isPaused(server, maidId, goal.id())) return;
             if (scaffoldMatches(state, maidId, goal.id())) {
                 enqueueVerification(state, maidId);
                 return;
@@ -4705,7 +5977,7 @@ public final class AgentGoalService {
             // 期限只按绝对游戏刻判断，先于所有者/手机等在线条件收口；否则所有者长期
             // 离线时过期目标会一直滞留。查找女仆不加载区块。
             long age = now - goal.createdGameTime();
-            if (age < 0L || age > GOAL_TTL_TICKS) {
+            if (expired(server, goal, age)) {
                 markTerminal(server, state, goal, AgentGoal.Status.EXPIRED, "goal_expired",
                         findMaidForGoal(server, goal), now);
                 return;
@@ -4728,8 +6000,18 @@ public final class AgentGoalService {
                 }
                 return;
             }
+            if (AgentMaterialRun.isLocationOrder(goal)) {
+                if (!AgentAutonomousWork.ownsTask(maid, goal)) {
+                    markTerminal(server, state, goal, AgentGoal.Status.INVALIDATED, "maid_task_changed", maid, now);
+                    return;
+                }
+                var requirement = goal.contract().requirements().getFirst();
+                var order = AgentMaterialRun.Order.resolve(requirement.itemId(), requirement.count());
+                state.materialRuns.putIfAbsent(maidId, new AgentMaterialRun(goal, order, server.getLevel(goal.dimension()), maid));
+                return;
+            }
             AgentGoalProgress.Report report = evaluateProgress(goal, maid);
-            if (report.complete() && goal.caveRoute() == null) {
+            if (report.complete() && goal.caveRoute() == null && !isTeamGoal(goal)) {
                 markCompleted(server, state, goal, report, maid, now);
                 return;
             }
@@ -4746,8 +6028,20 @@ public final class AgentGoalService {
 
     private static void recordCraftOutput(ServerLevel level, AgentGoal goal, String reference,
                                           AgentCraftAction.Outcome outcome) {
-        var result = JsonParser.parseString(outcome.json()).getAsJsonObject().getAsJsonObject("result");
+        var receipt = JsonParser.parseString(outcome.json()).getAsJsonObject();
+        var result = receipt.getAsJsonObject("result");
         var item = new ItemCount(result.get("id").getAsString(), result.get("count").getAsInt());
+        if (requiresHuntedFertilizer(goal)) {
+            var data = AgentGoalSavedData.get(level.getServer());
+            int stage = data.fertilizerStage(goal);
+            if (stage == 0 && "minecraft:wooden_axe".equals(result.get("id").getAsString())) {
+                data.setFertilizerStage(goal, AgentHuntDemand.AXE_CRAFTED);
+            } else if (stage == AgentHuntDemand.BONE_PICKED_UP
+                    && "minecraft:bone_meal".equals(result.get("id").getAsString())
+                    && "minecraft:bone_meal".equals(receipt.get("recipe").getAsString())) {
+                data.setFertilizerStage(goal, AgentHuntDemand.MEAL_CRAFTED);
+            }
+        }
         SpaceService.recordMaidWorkOutput(level, goal.maidUuid(), goal.ownerUuid(), goal.stableId(),
                 Kind.CRAFT_OUTPUT, reference, List.of(item));
     }
@@ -4956,7 +6250,7 @@ public final class AgentGoalService {
             }
         }
         String invalid = sameGoal && maid != null
-                ? invalidReasonForTick(goal, maid, server, now) : null;
+                ? invalidReasonForTick(goal, maid, server, now, action.locationRecall(), action.privateRecall()) : null;
         NavigationDisposition disposition = navigationDisposition(
                 sameGoal, level != null, maid != null, invalid);
         switch (disposition) {
@@ -4998,7 +6292,7 @@ public final class AgentGoalService {
         }
         if (action.ownerFeet() != null) {
             ServerPlayer owner = server.getPlayerList().getPlayer(goal.ownerUuid());
-            if (owner == null || !owner.isAlive() || owner.level() != level || !owner.blockPosition().equals(action.ownerFeet())) {
+            if (owner == null || !owner.isAlive() || owner.level() != level || !action.keepsOwnerTarget(owner.blockPosition())) {
                 finishAction(state, action, AgentNavigation.Status.BLOCKED, "owner_moved_or_unavailable", now, maid);
                 return;
             }
@@ -5322,7 +6616,7 @@ public final class AgentGoalService {
                 && emptyWalkTarget && resumeCaveWaterLanding(server, state, level, maid, goal, action, cave, now)) return;
         Path currentPath = maid.getNavigation().getPath();
         if ((action.ownsWalkTarget(maid) || action.owns(maid.getNavigation()))
-                && !action.fluidEgress() && action.unsafeSurfacePath(level, currentPath) && action.stopAtInteractionRange(maid)) {
+                && !action.fluidEgress() && action.unsafeSurfacePath(level, maid, currentPath) && action.stopAtInteractionRange(maid)) {
             String reason = caveOwned ? "cave_path_unsafe" : "surface_path_unsafe";
             finishAction(state, action, AgentNavigation.Status.BLOCKED, reason, now, maid, !caveOwned, true);
             return;
@@ -5812,6 +7106,24 @@ public final class AgentGoalService {
 
     static String invalidReasonForTick(AgentGoal goal, EntityMaid maid,
                                        MinecraftServer server, long now) {
+        return invalidReasonForTick(goal, maid, server, now, false);
+    }
+
+    static String invalidReasonForTick(AgentGoal goal, EntityMaid maid,
+                                      MinecraftServer server, long now, boolean locationRecall) {
+        return invalidReasonForTick(goal, maid, server, now, locationRecall, false);
+    }
+
+    private static String invalidReasonForTick(AgentGoal goal, EntityMaid maid,
+                                               MinecraftServer server, long now, boolean locationRecall,
+                                               boolean privateRecall) {
+        String invalid = lifecycleInvalidReason(goal, maid, server, now, locationRecall);
+        if (invalid != null) return invalid;
+        return !privateRecall && isPaused(server, goal.maidUuid(), goal.id()) ? "goal_paused" : null;
+    }
+
+    private static String lifecycleInvalidReason(AgentGoal goal, EntityMaid maid,
+                                                  MinecraftServer server, long now, boolean locationRecall) {
         if (goal.status().terminal()) {
             return "goal_not_active";
         }
@@ -5834,8 +7146,13 @@ public final class AgentGoalService {
         if (!PhoneHelper.hasPhone(maid)) {
             return "phone_unavailable";
         }
+        if (isTeamGoal(goal) && (owner.isSpectator() || owner.level() != maid.level()
+                || !AgentAutonomousWork.ownsTask(maid, goal)
+                || !locationRecall && !GroupTeamDelegation.permits(server, goal.id(), maid.getUUID()))) {
+            return "team_authorization_unavailable";
+        }
         long age = now - goal.createdGameTime();
-        if (age < 0L || age > GOAL_TTL_TICKS) {
+        if (expired(server, goal, age)) {
             return "goal_expired";
         }
         return null;
@@ -6043,7 +7360,8 @@ public final class AgentGoalService {
         AgentSurfaceSwim.Result checked = AgentSurfaceSwim.inspect(level, path, target);
         if (checked.failure() != null) return checked.failure();
         if (ordinary && !checked.water())
-            return AgentScoutRoutes.safeSurfacePath(level, path) ? null : "native_recovery_unsafe_route";
+            return (action.villageReturn() ? AgentScoutRoutes.villageReturnLimit(level, maid, path) == path.getNodeCount()
+                    : AgentScoutRoutes.safeSurfacePath(level, path)) ? null : "native_recovery_unsafe_route";
         if (!path.canReach() || !AgentScoutObservation.endsAt(path, target)) return "surface_path_target_unreachable";
         if (action.surfaceDryContinuation() && !checked.water())
             return AgentScoutRoutes.safeSurfacePath(level, path) ? null : "surface_exit_unsafe";
@@ -6256,7 +7574,7 @@ public final class AgentGoalService {
         boolean currentGoal = active != null && active.id().equals(action.goalId());
         AgentReachInteract reach = state.reachActions.get(action.maidUuid());
         boolean internalReachSegment = reach != null && reach.ownsNavigation(action);
-        if (currentGoal && maid != null) {
+        if (currentGoal && maid != null && !action.privateRecall()) {
             if (status == AgentNavigation.Status.ARRIVED) {
                 BlockPos feet = maid.blockPosition();
                 rememberArrival(state, active, maid, feet);
@@ -6292,7 +7610,8 @@ public final class AgentGoalService {
         // 只有动作仍属于当前活动目标时才产生可消费回执；临时不可用等路径明确不发布
         // 旧回执，恢复前不会被下一次续跑重放。
         AgentProspectStairs descent = state.prospectStairs.get(action.maidUuid());
-        if (publishOutcome && currentGoal && !internalReachSegment && (descent == null || !descent.owns(action))) {
+        if (publishOutcome && currentGoal && !action.privateRecall() && !internalReachSegment
+                && (descent == null || !descent.owns(action))) {
             state.outcomes.add(action.outcome());
         }
         var terminalSnapshot = maid == null ? null : AgentNativePathBinding.before(maid.getNavigation());
@@ -6314,6 +7633,15 @@ public final class AgentGoalService {
                 && AgentNativePathBinding.allowWalkTargetFallback(currentGoal, cavePhase) && action.usesWalkTarget()) {
             // 复用动作对工作目标身份及路径归属的检查。
             action.stopAtInteractionRange(maid);
+        }
+        if (currentGoal && action.privateRecall() && status == AgentNavigation.Status.ARRIVED
+                && maid != null && maid.level() instanceof ServerLevel level
+                && isPaused(level.getServer(), active.maidUuid(), active.id())) {
+            var owner = level.getServer().getPlayerList().getPlayer(active.ownerUuid());
+            if (owner != null && owner.level() == level && maid.distanceToSqr(owner) > 4
+                    && AgentScoutObservation.horizontalDistanceSquared(maid.blockPosition(), owner.blockPosition()) > 4) {
+                returnToOwnerLocked(state, level, maid, owner, active, now, true);
+            }
         }
     }
 
@@ -6350,6 +7678,8 @@ public final class AgentGoalService {
             return;
         }
         AgentDecisionLoop.onServerStopping(server);
+        AgentLiveDelivery.stop(server);
+        AgentNativeFishing.stop(server);
         HuhuTalkChatCallback.onServerStopping(server);
         PerServer state = existingState(server);
         if (state != null) {
@@ -6358,6 +7688,10 @@ public final class AgentGoalService {
                 for (UUID maidId : new ArrayList<>(state.materialRuns.keySet())) {
                     AgentGoal goal = state.goals.get(maidId);
                     if (goal != null) {
+                        if (isTeamGoal(goal) || AgentMaterialRun.isLocationOrder(goal)) {
+                            closeMaterial(state, goal, findMaidForGoal(server, goal), "server_stopping");
+                            continue;
+                        }
                         markTerminal(server, state, goal, AgentGoal.Status.INVALIDATED,
                                 "material_server_stopping", findMaidForGoal(server, goal),
                                 server.overworld().getGameTime());
@@ -6382,7 +7716,7 @@ public final class AgentGoalService {
                 continue;
             }
             long age = now - goal.createdGameTime();
-            if (age < 0L || age > GOAL_TTL_TICKS) {
+            if (expired(server, goal, age)) {
                 markTerminal(server, state, goal, AgentGoal.Status.EXPIRED, "goal_expired",
                         findMaidForGoal(server, goal), now);
             }
@@ -6406,7 +7740,8 @@ public final class AgentGoalService {
             for (AgentGoal stored : saved.all()) {
                 AgentGoal goal = stored;
                 if (goal.maidUuid() != null) {
-                    if (!goal.status().terminal() && goal.perceptionMode() == AgentGoal.PerceptionMode.UNLIMITED) {
+                    if (!goal.status().terminal() && (usesPrivateMaterialRun(goal) && !AgentMaterialRun.isLocationOrder(goal)
+                            || isTeamGoal(goal) && !GroupTeamDelegation.hasAssignment(server, goal.id(), goal.maidUuid()))) {
                         goal = goal.withStatus(AgentGoal.Status.INVALIDATED, "material_interrupted_on_reload",
                                 server.overworld().getGameTime());
                         saved.put(goal);
@@ -6417,7 +7752,7 @@ public final class AgentGoalService {
                         state.ironWalks.put(goal.maidUuid(), new AgentIronReturnWalk());
                     }
                     // 恢复只登记状态并交给服务端生命周期核验；不重放动作、不启动后台规划。
-                    if (!goal.status().terminal()) {
+                    if (!goal.status().terminal() && !isTeamGoal(goal)) {
                         enqueueVerification(state, goal.maidUuid());
                     }
                 }
@@ -6738,6 +8073,36 @@ public final class AgentGoalService {
         var resource = new AgentResourceMemory.Resource(kind, id, position, maid.blockPosition(), now);
         state.resourceMemories.put(maid.getUUID(), mutableMemory(state, goal, maid.getUUID())
                 .observeResources(List.of(resource), now));
+        if ("station".equals(kind) && isTeamGoal(goal)) {
+            GroupTeamDelegation.publishStation(maid.level().getServer(), goal.id(), maid.getUUID(),
+                    goal.dimension().location().toString(), id, position);
+        }
+    }
+
+    static void rememberTeamProductionStation(EntityMaid maid, AgentGoal goal, BlockPos position, long now) {
+        if (!isTeamGoal(goal) || !(maid.level() instanceof ServerLevel level)) return;
+        var state = existingState(level.getServer());
+        if (state == null) return;
+        synchronized (state) {
+            if (state.goals.get(maid.getUUID()) == goal) rememberPlacedBlock(state, goal, maid, position, now);
+        }
+    }
+
+    static List<BlockPos> teamProductionStations(EntityMaid maid, AgentGoal goal, String block) {
+        if (!isTeamGoal(goal) || !(maid.level() instanceof ServerLevel level)) return List.of();
+        var server = level.getServer();
+        var state = existingState(server);
+        if (state == null) return List.of();
+        synchronized (state) {
+            var stations = GroupTeamDelegation.productionStations(server, goal.id(), maid.getUUID(),
+                    goal.dimension().location().toString(), block);
+            return java.util.stream.Stream.concat(stations.stream(), state.goals.values().stream()
+                    .filter(peer -> peer.dimension().equals(goal.dimension()) && peer.ownerUuid().equals(goal.ownerUuid()))
+                    .filter(peer -> GroupTeamDelegation.sameOrder(server, goal.id(), maid.getUUID(), peer.id(), peer.maidUuid()))
+                    .flatMap(peer -> mutableMemory(state, peer, peer.maidUuid()).matching("station").stream())
+                    .filter(station -> block.equals(station.id()))
+                    .map(AgentResourceMemory.Resource::position)).distinct().toList();
+        }
     }
 
     /** 当前女仆已真实抵达过的探索站位，用于对相近坐标去重。 */
@@ -6818,6 +8183,9 @@ public final class AgentGoalService {
         if (goal == null || goal.status().terminal()) {
             return goal;
         }
+        if (!isTeamGoal(goal) && status != AgentGoal.Status.CANCELLED
+                && isPaused(server, goal.maidUuid(), goal.id())) return goal;
+        if (AgentNativeFishing.applies(goal)) AgentNativeFishing.release(server, goal, reason);
         closeMaterial(state, goal, maid, reason);
         boolean scaffold = finishScaffold(state, goal.maidUuid(), goal.id(), "blocked", reason, maid);
         stopProspectStairs(state, goal, reason);
@@ -6836,6 +8204,10 @@ public final class AgentGoalService {
         AgentGoal terminal = goal.withStatus(status, reason, now);
         state.goals.put(terminal.maidUuid(), terminal);
         persist(server, terminal);
+        if (status == AgentGoal.Status.INVALIDATED || status == AgentGoal.Status.EXPIRED) {
+            taskReport(server, terminal, AgentTaskReports.Kind.BLOCKED, reason, now, maid);
+        }
+        if (maid != null && isTeamGoal(terminal)) AgentAutonomousWork.reconcile(maid);
         return terminal;
     }
 
@@ -6843,9 +8215,10 @@ public final class AgentGoalService {
      * 完成终态由服务端行动/调度入口提交：保存每项已验证进度并停止旧行动，
      * 之后观察/回读只读该证据，不再随库存变化重算。
      */
-    private static AgentGoal markCompleted(MinecraftServer server, PerServer state, AgentGoal goal,
+    static AgentGoal markCompleted(MinecraftServer server, PerServer state, AgentGoal goal,
                                            AgentGoalProgress.Report report, EntityMaid maid, long now) {
-        if (goal == null || goal.status().terminal() || report == null || !report.complete()) {
+        if (goal == null || goal.status().terminal() || report == null || !report.complete()
+                || !isTeamGoal(goal) && isPaused(server, goal.maidUuid(), goal.id())) {
             return goal;
         }
         closeMaterial(state, goal, maid, "requirements_met");
@@ -6862,7 +8235,23 @@ public final class AgentGoalService {
         AgentGoal terminal = goal.withCompletion(report.items(), "requirements_met", now);
         state.goals.put(terminal.maidUuid(), terminal);
         persist(server, terminal);
+        taskReport(server, terminal, AgentTaskReports.Kind.DELIVERED, observedTaskCounts(report), now, maid);
+        if (maid != null && isTeamGoal(terminal)) AgentAutonomousWork.reconcile(maid);
         return terminal;
+    }
+
+    private static String observedTaskCounts(AgentGoalProgress.Report report) {
+        return report.items().stream().map(item -> "%s %d/%d (delivered %d)".formatted(
+                item.itemId(), item.confirmed(), item.required(), item.delivered()))
+                .collect(java.util.stream.Collectors.joining("; "));
+    }
+
+    private static void taskReport(MinecraftServer server, AgentGoal goal, AgentTaskReports.Kind kind,
+                                   String detail, long now, EntityMaid maid) {
+        if (!isTeamGoal(goal) && goal.contract().isVerified()) {
+            AgentTaskReports.observe(server, goal.ownerUuid(), goal.maidUuid(), goal.stableId(), goal.id(),
+                    kind, goal.requestText(), detail, now, maid);
+        }
     }
 
     private static AgentGoal.Status terminalStatusFor(String reason) {
@@ -6874,7 +8263,25 @@ public final class AgentGoalService {
      * 只在明确范围内读取真实物品：女仆可用背包与已装备的主手/副手/护甲。
      * 背包处理器与装备槽不混用，聚合只看物品注册 ID，避免槽位别名重复。
      */
+    private static boolean isBookContract(AgentGoalProgress.Contract contract) {
+        return contract.requirements().size() == 1 && AgentBookOrder.ITEM.equals(contract.requirements().getFirst().itemId());
+    }
+
+    private static boolean usesPrivateMaterialRun(AgentGoal goal) {
+        return goal.perceptionMode() == AgentGoal.PerceptionMode.UNLIMITED && !isTeamGoal(goal)
+                && !isBookContract(goal.contract());
+    }
+
+    private static Map<String, Integer> bookLevels(AgentGoalProgress.Contract contract) {
+        return contract.requirements().stream().filter(requirement -> AgentBookOrder.ITEM.equals(requirement.itemId()))
+                .findFirst().map(AgentGoalProgress.Requirement::storedEnchantments).orElse(Map.of());
+    }
+
     private static AgentGoalProgress.Baseline inventorySnapshot(EntityMaid maid) {
+        return inventorySnapshot(maid, Map.of());
+    }
+
+    private static AgentGoalProgress.Baseline inventorySnapshot(EntityMaid maid, Map<String, Integer> bookLevels) {
         if (maid == null) {
             return AgentGoalProgress.Baseline.unavailable("maid_unavailable");
         }
@@ -6884,10 +8291,13 @@ public final class AgentGoalService {
         }
         Map<String, Integer> counts = new TreeMap<>();
         for (int slot = 0; slot < handler.getSlots(); slot++) {
-            addCount(counts, handler.getStackInSlot(slot));
+            var stack = handler.getStackInSlot(slot);
+            if (bookLevels.isEmpty() || !stack.is(net.minecraft.world.item.Items.ENCHANTED_BOOK)
+                    || AgentBookOrder.matches(stack, AgentBookOrder.ITEM, bookLevels)) addCount(counts, stack);
         }
         for (EquipmentSlot slot : EquipmentSlot.values()) {
-            addCount(counts, maid.getItemBySlot(slot));
+            var stack = maid.getItemBySlot(slot);
+            if (bookLevels.isEmpty() || !stack.is(net.minecraft.world.item.Items.ENCHANTED_BOOK)) addCount(counts, stack);
         }
         return AgentGoalProgress.Baseline.of(counts);
     }
@@ -6903,16 +8313,31 @@ public final class AgentGoalService {
         counts.merge(itemId.toString(), stack.getCount(), AgentGoalService::addCapped);
     }
 
-    private static int addCapped(int left, int right) {
+    static int addCapped(int left, int right) {
         long sum = (long) left + (long) right;
         return sum > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) sum;
     }
 
-    private static AgentGoalProgress.Report evaluateProgress(AgentGoal goal, EntityMaid maid) {
-        AgentGoalProgress.Baseline current = inventorySnapshot(maid);
+    static AgentGoalProgress.Report evaluateProgress(AgentGoal goal, EntityMaid maid) {
+        AgentGoalProgress.Baseline current = inventorySnapshot(maid, bookLevels(goal.contract()));
+        var counts = current.valid() ? current.counts() : null;
+        if (counts != null && isTeamGoal(goal) && !bookLevels(goal.contract()).isEmpty()) {
+            var requirement = goal.contract().requirements().getFirst();
+            String item = requirement.itemId();
+            counts = Map.of(item, addCapped(goal.baseline().counts().getOrDefault(item, 0),
+                    AgentExactBookCargo.available(maid, goal.id(), requirement)));
+        }
+        if (counts != null && AgentNativeFishing.applies(goal)
+                && AgentNativeFishing.fishItem(goal.contract().requirements().getFirst().itemId())
+                && !GroupTeamDelegation.isSupplyWorker(maid.getServer(), goal.id(), maid.getUUID())) {
+            String item = goal.contract().requirements().getFirst().itemId();
+            int delivered = goal.deliveries().stream().mapToInt(AgentGoalProgress.Delivery::count).sum();
+            int available = Math.max(0, AgentNativeFishing.credited(maid, goal.id()) - delivered);
+            int allowed = addCapped(goal.baseline().counts().getOrDefault(item, 0), available);
+            counts = Map.of(item, Math.min(counts.getOrDefault(item, 0), allowed));
+        }
         return AgentGoalProgress.evaluate(goal.contract(), goal.baseline(), goal.ownerUuid(),
-                goal.maidUuid(), goal.id(), current.valid() ? current.counts() : null,
-                goal.deliveries());
+                goal.maidUuid(), goal.id(), counts, goal.deliveries());
     }
 
     /**
@@ -6986,9 +8411,17 @@ public final class AgentGoalService {
         if (goal == null || validation == null || !validation.ok()) {
             return "invalid_callback";
         }
-        EntityMaid maid = validation.maid();
+        return goalBindingReason(goal, validation.owner(), validation.maid());
+    }
+
+    private static String goalBindingReason(AgentGoal goal, ServerPlayer owner, EntityMaid maid) {
+        if (isTeamGoal(goal)) return "team_goal_group_chat_only";
+        return goalIdentityReason(goal, owner, maid);
+    }
+
+    private static String goalIdentityReason(AgentGoal goal, ServerPlayer owner, EntityMaid maid) {
         if (goal.ownerUuid() == null
-                || !goal.ownerUuid().equals(validation.owner().getUUID())) {
+                || !goal.ownerUuid().equals(owner.getUUID())) {
             return "owner_changed";
         }
         if (goal.maidUuid() == null || !goal.maidUuid().equals(maid.getUUID())) {
@@ -7021,7 +8454,7 @@ public final class AgentGoalService {
             return "phone_unavailable";
         }
         long age = validation.server().overworld().getGameTime() - goal.createdGameTime();
-        if (age < 0L || age > GOAL_TTL_TICKS) {
+        if (expired(validation.server(), goal, age)) {
             return "goal_expired";
         }
         return null;
@@ -7163,7 +8596,7 @@ public final class AgentGoalService {
                     result = invalidReasonForTick(goal, maid, server, now);
                     if (result == null) result = run.tick(server.getLevel(goal.dimension()), maid, goal, now);
                 }
-                if (result == null) continue;
+                if (result == null || "goal_paused".equals(result)) continue;
                 boolean arrived = result.equals("arrived");
                 if (!finishScaffold(state, maidId, run.goalId(), arrived ? "arrived" : "blocked", result, maid)) continue;
                 if (goal != null && run.goalId().equals(goal.id()) && !goal.status().terminal()) {
@@ -7174,7 +8607,7 @@ public final class AgentGoalService {
         }
     }
 
-    private static final class PerServer {
+    static final class PerServer {
         /** 首次访问时从当前存档恢复目标；恢复只读数据，不重放任何动作。 */
         private boolean restored;
         private final Map<UUID, AgentGoal> goals = new HashMap<>();

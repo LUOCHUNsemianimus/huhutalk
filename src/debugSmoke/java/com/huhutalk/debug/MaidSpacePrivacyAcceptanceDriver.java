@@ -4,7 +4,11 @@ import com.google.gson.JsonObject;
 import com.huhutalk.HuhuTalk;
 import com.huhutalk.api.phone.ui.PhoneList;
 import com.huhutalk.api.phone.ui.PhoneText;
+import com.huhutalk.client.ArchiveHistoryClient;
 import com.huhutalk.client.ChatHistoryStorage;
+import com.huhutalk.core.archive.ArchiveEventKind;
+import com.huhutalk.core.archive.ArchiveHistoryStatus;
+import com.huhutalk.core.archive.ArchiveSource;
 import com.huhutalk.client.MaidOutingClient;
 import com.huhutalk.client.social.SocialSettingsClient;
 import com.huhutalk.client.space.SpaceClient;
@@ -25,6 +29,7 @@ import com.huhutalk.network.S2CSpacePacket.Failure;
 import com.huhutalk.network.S2CSpacePacket.Forwarded;
 import com.huhutalk.network.S2CSpacePacket.ImageData;
 import com.huhutalk.network.S2CSpacePacket.Posts;
+import com.huhutalk.network.S2CSpacePacket.Published;
 import com.huhutalk.network.S2CSpacePacket.Result;
 import com.huhutalk.network.SocialSettingsPayloads;
 import com.huhutalk.network.SocialSettingsPayloads.Receipt;
@@ -32,6 +37,7 @@ import com.huhutalk.network.SocialSettingsPayloads.Status;
 import com.huhutalk.phone.PhoneOverlay;
 import com.huhutalk.phone.pages.ChatPage;
 import com.huhutalk.phone.pages.FeedPage;
+import com.huhutalk.phone.pages.MaidInfoPage;
 import com.huhutalk.phone.pages.MainPage;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
@@ -110,13 +116,14 @@ public final class MaidSpacePrivacyAcceptanceDriver {
 
     private enum Step {
         JOIN, OPEN, TALK, FEED,
-        OWNER_LIST, OWNER_CONTACTS, OWNER_CONTACT_INFO, OWNER_CONTACT_SETTINGS,
+        OWNER_LIST, OWNER_CONTACTS, OWNER_CONTACT_INFO, OWNER_CONTACT_SETTINGS, OWNER_CONTACT_RETURN,
         OWNER_DEFAULT, OWNER_PUBLIC, OWNER_FIRST_POST, OWNER_OPEN, OWNER_NARROW,
         OWNER_REOPEN, OWNER_NEW_POLICY, OWNER_FUTURE, OWNER_HISTORY, OWNER_HISTORY_REPLY, OWNER_DONE,
         VISITOR_DEFAULT, VISITOR_FIRST_POST, VISITOR_OPEN, VISITOR_INTERACTIONS, VISITOR_IMAGE,
         VISITOR_PUBLIC, VISITOR_RACE, VISITOR_NARROW, VISITOR_DENIED, VISITOR_FUTURE,
         VISITOR_FUTURE_DENIED, VISITOR_HISTORY, VISITOR_HISTORY_DETAIL, VISITOR_HISTORY_IMAGE,
-        AUTO_COMMENT, COMMENT, FORWARD, SETTINGS, HOME_OUTING
+        AUTO_COMMENT, COMMENT, FORWARD, OWNER_FORWARD_PUBLISH, OWNER_FORWARD,
+        MISSING_FORWARD, FORWARD_FINISH, SETTINGS, HOME_OUTING
     }
 
     static final class Run {
@@ -128,8 +135,10 @@ public final class MaidSpacePrivacyAcceptanceDriver {
         final Map<String, Object> observations = new LinkedHashMap<>();
         private final Map<String, Object> checks = new LinkedHashMap<>();
         private final Map<String, CompletableFuture<Result>> requests = new LinkedHashMap<>();
-        private final long deadline = System.nanoTime()
-                + Duration.ofSeconds(SocialHomeOutingFixture.ENABLED ? 360 : 240).toNanos();
+        private final long joinStartedAt = System.nanoTime();
+        private final long joinBudget = Duration.ofSeconds(360).toNanos();
+        private final long businessBudgetSeconds = SocialHomeOutingFixture.ENABLED ? 360 : 240;
+        private long businessDeadline;
 
         private Step step = Step.JOIN;
         private long enteredAt = System.nanoTime();
@@ -138,6 +147,7 @@ public final class MaidSpacePrivacyAcceptanceDriver {
         private Post newPost;
         private String screenshot;
         private Object openedDetail;
+        private Object ownerContactInfo;
         private ResourceLocation originalTexture;
         private SpaceClient.Subscription updates;
         private int invalidations;
@@ -148,7 +158,10 @@ public final class MaidSpacePrivacyAcceptanceDriver {
         private MaidAutoCommentAcceptance automatic;
         private SpacePrivacySettingsAcceptance settings;
         private CompletableFuture<Result> forward;
-        private boolean forwardChecked;
+        private Post ownerPost;
+        private UUID missingPost;
+        private List<ChatHistoryStorage.ChatMessageEntry> beforeDenied;
+        private boolean archiveRequested;
         private SocialHomeOutingFixture.Subject outingSubject;
         private CompletableFuture<Receipt> socialRequest;
         private final Map<String, Receipt> socialReceipts = new LinkedHashMap<>();
@@ -166,7 +179,13 @@ public final class MaidSpacePrivacyAcceptanceDriver {
         }
 
         void tick(Minecraft mc) throws Exception {
-            require(System.nanoTime() < deadline, "Client timed out in " + step + " on " + pageName());
+            long now = System.nanoTime();
+            if (step == Step.JOIN) {
+                require(now - joinStartedAt < joinBudget,
+                        "Client JOIN timed out waiting for the dedicated scene and both space clients");
+            } else {
+                require(now - businessDeadline < 0, "Client business window timed out in " + step + " on " + pageName());
+            }
             require(!ready(sceneDir.resolve("failure.json")), "Dedicated fixture failed. See scene/failure.json.");
             Path peer = output.resolveSibling(alice ? "bob" : "alice").resolve("acceptance.json");
             if (ready(peer)) {
@@ -190,6 +209,12 @@ public final class MaidSpacePrivacyAcceptanceDriver {
                                     && other.getProfile().getName().equals(alice ? "HuhuBob" : "HuhuAlice"),
                             "Connected players do not match the dedicated fixture identities");
                     require(scene.tlmVersion().equals(observations.get("tlmVersion")), "Client and server TLM versions differ");
+                    long businessStartedAt = System.nanoTime();
+                    long joinElapsed = businessStartedAt - joinStartedAt;
+                    require(joinElapsed < joinBudget, "Client JOIN timed out verifying the dedicated scene");
+                    observations.put("joinElapsedMillis", Duration.ofNanos(joinElapsed).toMillis());
+                    observations.put("businessBudgetSeconds", businessBudgetSeconds);
+                    businessDeadline = businessStartedAt + Duration.ofSeconds(businessBudgetSeconds).toNanos();
                     observations.put("scene", scene);
                     observations.put("spaceChannelReady", true);
                     updates = SpaceClient.observe(update -> {
@@ -251,26 +276,40 @@ public final class MaidSpacePrivacyAcceptanceDriver {
                     }
                 }
                 case OWNER_CONTACT_INFO -> {
-                    if (!settled() || !isPage("ContactInfoPage")) return;
+                    if (!settled()) return;
+                    requireOwnerPage("ContactInfoPage");
                     require(MAID_NAME.equals(invoke(page(), "name")), "Contact info showed the wrong maid name");
+                    require(scene.author().equals(field(page(), "contact")), "Opened a different maid contact");
                     if (!ready(output.resolve("maid-contact-info.png"))) {
                         capture("maid-contact-info.png");
                         return;
                     }
+                    ownerContactInfo = page();
                     click(number(page(), "gearX") + 2, PhoneOverlay.getStatusBarHeight() + 2, "open maid contact settings");
                     advance(Step.OWNER_CONTACT_SETTINGS);
                 }
                 case OWNER_CONTACT_SETTINGS -> {
-                    if (!settled() || !isPage("ContactSettingsPage")) return;
+                    if (!settled()) return;
+                    requireOwnerPage("MaidInfoPage");
+                    require(page() instanceof MaidInfoPage info && scene.stableId().equals(info.getStableId()),
+                            "Contact settings opened a different maid");
                     if (!ready(output.resolve("maid-contact-settings.png"))) {
                         capture("maid-contact-settings.png");
                         return;
                     }
-                    var rows = List.class.cast(invoke(page(), "layout"));
-                    contentClick(midX(), number(rows.getLast(), "top") + 2, "open maid space from contact settings");
+                    click(2, PhoneOverlay.getStatusBarHeight() + 2, "return to maid contact info");
+                    advance(Step.OWNER_CONTACT_RETURN);
+                }
+                case OWNER_CONTACT_RETURN -> {
+                    if (!settled()) return;
+                    requireOwnerPage("ContactInfoPage");
+                    require(page() == ownerContactInfo, "Back did not restore the original maid contact page");
+                    contentClick(midX(), number(page(), "spaceTop") + 2, "open maid space from contact preview");
                     advance(Step.OWNER_DEFAULT);
                 }
                 case OWNER_DEFAULT -> {
+                    if (!settled()) return;
+                    requireOwnerPage("AuthorSpacePage");
                     if (!ownerPolicy(null) || !timelineReady()) return;
                     require(list(page(), "posts").isEmpty(), "The owner's initial space is not empty");
                     if (!peerSignal("bob", "private-checked")) return;
@@ -278,8 +317,10 @@ public final class MaidSpacePrivacyAcceptanceDriver {
                     capture("owner-default.png", Step.OWNER_PUBLIC);
                 }
                 case OWNER_PUBLIC -> {
+                    if (!settled()) return;
+                    requireOwnerPage("AuthorSpacePage");
                     if (ownerPolicy(null)) choosePolicy(MaidVisibilityChange.PUBLIC_NEW_POSTS);
-                    else if (ownerPolicy(MaidVisibility.PUBLIC)) {
+                    else if (ownerPolicy(MaidVisibility.PUBLIC) && timelineReady()) {
                         observations.put("ownerInitialPublic", field(page(), "visibility"));
                         capture("owner-initial-public.png", Step.OWNER_FIRST_POST);
                     }
@@ -361,10 +402,15 @@ public final class MaidSpacePrivacyAcceptanceDriver {
                     if (comment == null) comment = new MaidSpaceCommentAcceptance(this, scene);
                     if (comment.tick(mc)) {
                         addCheck(prefix + "-maid-space-comment", comment.screenshots());
+                        if (alice) addCheck("alice-d02-private-post-selector", List.of("d02-attachment-scope.png"));
                         completeBaseline(mc);
                     }
                 }
-                case FORWARD -> checkForward(mc);
+                case FORWARD -> checkForward();
+                case OWNER_FORWARD_PUBLISH -> publishOwnerPost();
+                case OWNER_FORWARD -> checkOwnerForward();
+                case MISSING_FORWARD -> checkMissingForward();
+                case FORWARD_FINISH -> finishForward(mc);
                 case SETTINGS -> {
                     if (settings == null) settings = new SpacePrivacySettingsAcceptance(this, scene);
                     if (settings.tick(mc)) {
@@ -531,35 +577,125 @@ public final class MaidSpacePrivacyAcceptanceDriver {
             advance(Step.FORWARD);
         }
 
-        private void checkForward(Minecraft mc) throws IOException {
+        private void checkForward() throws IOException {
             if (!ready(sceneDir.resolve("forward-ready.json")) || !loadNewPost()) return;
             if (forward == null) {
+                if (!alice) beforeDenied = List.copyOf(ChatHistoryStorage.getMessages(scene.stableId()));
                 forward = SpaceClient.forward(newPost.id(), scene.author());
                 return;
             }
             if (!forward.isDone()) return;
-            if (!forwardChecked) {
-                if (alice) {
-                    require(forward.join() instanceof Forwarded, "Owner could not send the private forward");
-                    var history = ChatHistoryStorage.getMessages(scene.stableId());
-                    var replies = history.stream().filter(entry -> MaidSpaceForwardFixture.REPLY.equals(entry.text())).toList();
-                    if (replies.isEmpty() || !ready(sceneDir.resolve("forward-server.json"))) return;
-                    long references = history.stream().filter(entry -> newPost.id().equals(entry.postId()) && entry.text().isEmpty()).count();
-                    require(references == 1 && replies.size() == 1
-                            && history.stream().noneMatch(entry -> entry.text().contains(newPost.text())),
-                            "Client did not record exactly one reference and private reaction");
-                    observations.put("privateForward", Map.of("postId", newPost.id(), "references", references,
-                            "replies", replies.size()));
-                } else {
-                    require(forward.join() instanceof Failure failure && failure.code() == ErrorCode.NOT_FOUND,
-                            "The visitor forwarded to a maid they do not own");
-                    observations.put("foreignMaidForwardRejected", true);
-                }
-                addCheck(prefix + "-space-forward", List.of());
+            if (alice) {
+                if (!verifyForward(newPost, MaidSpaceForwardFixture.REPLY, "forward-server.json", "privateForward")) return;
+                pass("forward");
+                advance(Step.OWNER_FORWARD_PUBLISH);
+            } else {
+                denied("foreignMaidForwardRejected", forward.join());
+                observations.put("foreignMaidForwardPostId", newPost.id());
                 signal("forward-checked");
-                forwardChecked = true;
+                advance(Step.FORWARD_FINISH);
             }
+        }
+
+        private void publishOwnerPost() throws IOException {
+            if (!gap()) return;
+            if (!requests.containsKey("publish")) {
+                requests.put("publish", SpaceClient.publish(SpaceClient.newDraft(), MaidSpaceForwardFixture.OWNER_TEXT, null));
+                return;
+            }
+            if (!repliesReady()) return;
+            if (!(reply("publish") instanceof Published published)) {
+                throw new IllegalStateException("Owner post publication failed: " + reply("publish"));
+            }
+            ownerPost = published.post();
+            require(ownerPost.author().equals(SpaceSubject.player(scene.owner()))
+                    && MaidSpaceForwardFixture.OWNER_TEXT.equals(ownerPost.text()), "Unexpected player publication");
+            observations.put("ownerPublication", published);
+            write(output.resolve("owner-forward-publication.json"), ownerPost);
+            forward = null;
+            advance(Step.OWNER_FORWARD);
+        }
+
+        private void checkOwnerForward() throws IOException {
+            if (!ready(sceneDir.resolve("owner-forward-ready.json")) || !gap()) return;
+            if (forward == null) {
+                forward = SpaceClient.forward(ownerPost.id(), scene.author());
+                return;
+            }
+            if (!forward.isDone()
+                    || !verifyForward(ownerPost, MaidSpaceForwardFixture.OWNER_REPLY, "owner-forward-server.json",
+                    "d04-owner-post-forward-model")) return;
+            addCheck("alice-d04-owner-post-forward-model", List.of());
+            beforeDenied = List.copyOf(ChatHistoryStorage.getMessages(scene.stableId()));
+            missingPost = UUID.randomUUID();
+            advance(Step.MISSING_FORWARD);
+        }
+
+        private boolean verifyForward(Post post, String replyText, String receiptFile, String label) throws IOException {
+            require(forward.join() instanceof Forwarded, "Owner could not send the private forward: " + forward.join());
+            var history = ChatHistoryStorage.getMessages(scene.stableId());
+            var replies = history.stream().filter(entry -> replyText.equals(entry.text())).toList();
+            Path receiptPath = sceneDir.resolve(receiptFile);
+            if (replies.isEmpty() || !ready(receiptPath)) return false;
+            var receipt = read(receiptPath, MaidSpaceForwardFixture.Receipt.class);
+            var references = history.stream().filter(entry -> post.id().equals(entry.postId())).toList();
+            require(post.id().toString().equals(receipt.postId()) && references.size() == 1
+                    && references.getFirst().isPlayer() && references.getFirst().text().isEmpty()
+                    && replies.size() == 1 && !replies.getFirst().isPlayer()
+                    && history.stream().noneMatch(entry -> entry.text().contains(post.text())),
+                    "Client did not record one typed reference and private reaction for " + post.id());
+            if (!archiveRequested) {
+                ArchiveHistoryClient.open(scene.stableId());
+                archiveRequested = true;
+                return false;
+            }
+            if (ArchiveHistoryClient.isLoading()) return false;
+            require(ArchiveHistoryClient.status() == ArchiveHistoryStatus.OK, "Could not read the client's archive");
+            var archive = ArchiveHistoryClient.records();
+            var quotes = archive.stream().filter(record -> record.event() != null
+                    && post.id().equals(record.event().postId())).toList();
+            var reactions = archive.stream().filter(record -> replyText.equals(record.text())).toList();
+            require(quotes.size() == 1 && reactions.size() == 1, "Client archive did not contain one forward pair");
+            var quote = quotes.getFirst();
+            var reaction = reactions.getFirst();
+            require(quote.event().kind() == ArchiveEventKind.SPACE_POST_FORWARDED && quote.isPlayer()
+                    && quote.text().isEmpty() && quote.source() == ArchiveSource.ONLINE_PHONE_SPACE_FORWARD
+                    && reaction.isMaid() && reaction.source() == ArchiveSource.ONLINE_PHONE_SPACE_FORWARD
+                    && receipt.referenceId().equals(quote.messageId()) && receipt.replyId().equals(reaction.messageId())
+                    && quote.messageId().equals(reaction.relatedMessageId()), "Client and server archive pairs differ");
+            observations.put(label, Map.of("post", post, "recipient", scene.author(), "forwardReceipt", forward.join(),
+                    "serverReceipt", receipt, "clientQuote", quote, "clientReply", reaction,
+                    "chatReference", references.getFirst(), "chatReply", replies.getFirst()));
+            ArchiveHistoryClient.close(scene.stableId());
+            archiveRequested = false;
+            return true;
+        }
+
+        private void checkMissingForward() throws IOException {
+            if (!gap()) return;
+            if (!requests.containsKey("detail")) {
+                requests.put("detail", SpaceClient.detail(missingPost));
+                requests.put("forward", SpaceClient.forward(missingPost, scene.author()));
+                return;
+            }
+            if (!repliesReady()) return;
+            denied("missingPostDetail", reply("detail"));
+            denied("missingPostForward", reply("forward"));
+            observations.put("missingPostId", missingPost);
+            write(output.resolve("missing-forward-checked.json"), new MissingPost(missingPost));
+            advance(Step.FORWARD_FINISH);
+        }
+
+        private void finishForward(Minecraft mc) throws IOException {
             if (!ready(sceneDir.resolve("forward-finished.json"))) return;
+            require(beforeDenied.equals(ChatHistoryStorage.getMessages(scene.stableId())),
+                    "A denied forward changed client private history");
+            if (alice) {
+                observations.put("missingPostServer", read(sceneDir.resolve("forward-denied-server.json"), JsonObject.class));
+                addCheck("alice-d04-missing-post-forward-denied", List.of());
+            } else {
+                pass("forward");
+            }
             if (Boolean.getBoolean("huhutalk.spacePrivacySettingsFixture")) advance(Step.SETTINGS);
             else afterSettings(mc);
         }
@@ -682,6 +818,11 @@ public final class MaidSpacePrivacyAcceptanceDriver {
                         "Fixture supplied an unexpected future post");
             }
             return newPost != null;
+        }
+
+        private void requireOwnerPage(String expected) {
+            observations.put(step.name(), pageName());
+            require(isPage(expected), step + " expected " + expected + " but found " + pageName());
         }
 
         private boolean ownerPolicy(MaidVisibility visibility) throws ReflectiveOperationException {

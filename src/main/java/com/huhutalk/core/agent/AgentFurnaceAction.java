@@ -22,13 +22,15 @@ import net.neoforged.neoforge.items.IItemHandler;
 import net.neoforged.neoforge.items.ItemHandlerHelper;
 
 import java.lang.ref.WeakReference;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
 
 /**
  * 一次真实熔炉烧炼的服务端任务。
  *
  * <p>开始前只接受完全空的普通熔炉，并从女仆普通背包真实取出一份矿物与一份燃料放进
- * 原版 0/1 槽。之后完全依赖服务端 tick 的原版熔炼；本类不等待、不加速、不直接生成产物。
+ * 原版 0/1 槽。批量任务一次装入多份输入和所需燃料。之后完全依赖服务端 tick 的原版熔炼。
  * 完成时只把炉内真实输出槽物品移入女仆背包，按同物品数量净增证明本次回收；满包时把
  * 余量留在炉内。任务被取消或目标失效时只丢弃跟踪，不修改炉内物品，因此不会重复发放。</p>
  */
@@ -63,7 +65,7 @@ final class AgentFurnaceAction {
     /** 跟踪当初接手的方块实体与投入槽，替换同坐标熔炉不能沿用旧任务。 */
     record Job(String goalId, UUID maidId, String actionId, ResourceKey<Level> dimension,
                BlockPos pos, String inputId, String fuelId, String expectedId,
-               int expectedCount, long startGameTime, int cookingTicks,
+               int expectedCount, int inputCount, long startGameTime, int cookingTicks,
                WeakReference<AbstractFurnaceBlockEntity> furnaceIdentity, ItemStack submittedInput) {
     }
 
@@ -73,6 +75,17 @@ final class AgentFurnaceAction {
      */
     static Start start(ServerLevel level, EntityMaid maid, AgentGoal goal, BlockPos target,
                        String itemId, String fuelId) {
+        return start(level, maid, goal, target, itemId, fuelId, 1, 1, null);
+    }
+
+    static Start startBatch(ServerLevel level, EntityMaid maid, AgentGoal goal, BlockPos target,
+                            String itemId, int inputCount, ItemStack fuel, int fuelCount) {
+        return start(level, maid, goal, target, itemId, BuiltInRegistries.ITEM.getKey(fuel.getItem()).toString(),
+                inputCount, fuelCount, fuel);
+    }
+
+    private static Start start(ServerLevel level, EntityMaid maid, AgentGoal goal, BlockPos target,
+                               String itemId, String fuelId, int inputCount, int fuelCount, ItemStack batchFuel) {
         if (itemId == null || itemId.isBlank()) {
             return Start.fail("smelt_item_required", goal.id());
         }
@@ -111,13 +124,19 @@ final class AgentFurnaceAction {
         if (fuelSlot < 0) {
             return Start.fail("fuel_not_in_backpack", goal.id());
         }
-        ItemStack fuelCandidate = handler.extractItem(fuelSlot, 1, true);
-        if (fuelCandidate.isEmpty() || !AbstractFurnaceBlockEntity.isFuel(fuelCandidate)) {
+        ItemStack fuelCandidate = batchFuel == null ? handler.extractItem(fuelSlot, 1, true) : batchFuel;
+        if (fuelCandidate.isEmpty() || !AbstractFurnaceBlockEntity.isFuel(fuelCandidate)
+                || fuelCount < 1 || fuelCount > fuelCandidate.getMaxStackSize()) {
             return Start.fail("invalid_fuel", goal.id());
         }
         ItemStack inputCandidate = handler.extractItem(inputSlot, 1, true);
-        if (inputCandidate.isEmpty()
-                || (inputSlot == fuelSlot && handler.getStackInSlot(inputSlot).getCount() < 2)) {
+        if (inputCandidate.isEmpty() || inputCount < 1 || inputCount > inputCandidate.getMaxStackSize()
+                || (batchFuel == null && inputSlot == fuelSlot && handler.getStackInSlot(inputSlot).getCount() < 2)) {
+            return Start.fail("insufficient_smelting_materials", goal.id());
+        }
+        var withdrawals = new ArrayList<Withdrawal>();
+        if (!planWithdrawal(handler, withdrawals, inputSlot, inputCandidate, inputCount)
+                || !planWithdrawal(handler, withdrawals, batchFuel == null ? fuelSlot : 0, fuelCandidate, fuelCount)) {
             return Start.fail("insufficient_smelting_materials", goal.id());
         }
         SingleRecipeInput single = new SingleRecipeInput(inputCandidate);
@@ -132,24 +151,18 @@ final class AgentFurnaceAction {
             return Start.fail("no_smelting_result", goal.id());
         }
 
-        ItemStack input = handler.extractItem(inputSlot, 1, false);
-        if (input.isEmpty()) {
-            return Start.fail("item_not_in_backpack", goal.id());
-        }
-        ItemStack fuel = handler.extractItem(fuelSlot, 1, false);
-        if (fuel.isEmpty()) {
-            handler.insertItem(inputSlot, input.copy(), false);
-            return Start.fail("fuel_not_in_backpack", goal.id());
+        if (!withdraw(handler, withdrawals)) {
+            return Start.fail("inventory_changed", goal.id());
         }
 
-        furnace.setItem(INPUT_SLOT, input);
-        furnace.setItem(FUEL_SLOT, fuel);
+        furnace.setItem(INPUT_SLOT, inputCandidate.copyWithCount(inputCount));
+        furnace.setItem(FUEL_SLOT, fuelCandidate.copyWithCount(fuelCount));
         furnace.setChanged();
 
         String actionId = UUID.randomUUID().toString();
         String expectedId = BuiltInRegistries.ITEM.getKey(expected.getItem()).toString();
         Job job = new Job(goal.id(), maid.getUUID(), actionId, goal.dimension(), target.immutable(),
-                wanted.toString(), wantedFuel.toString(), expectedId, expected.getCount(),
+                wanted.toString(), wantedFuel.toString(), expectedId, expected.getCount(), inputCount,
                 level.getGameTime(), recipe.getCookingTime(), new WeakReference<>(furnace),
                 furnace.getItem(INPUT_SLOT));
         StringBuilder json = new StringBuilder(640);
@@ -161,17 +174,57 @@ final class AgentFurnaceAction {
                 .append(",\"z\":").append(target.getZ())
                 .append("},\"input\":\"").append(AgentGoalJson.escape(wanted.toString()))
                 .append("\",\"fuel\":\"").append(AgentGoalJson.escape(wantedFuel.toString()))
-                .append("\",\"expected\":{\"id\":\"").append(AgentGoalJson.escape(expectedId))
+                .append("\",\"input_count\":").append(inputCount)
+                .append(",\"fuel_count\":").append(fuelCount)
+                .append(",\"expected\":{\"id\":\"").append(AgentGoalJson.escape(expectedId))
                 .append("\",\"count\":").append(expected.getCount())
-                .append("},\"semantics\":\"one real input and one real fuel item were placed in ")
+                .append("},\"semantics\":\"real inputs and fuel were placed in ")
                 .append("the empty vanilla furnace; no result exists yet\"}");
         return new Start(true, "", json.toString(), job);
+    }
+
+    private record Withdrawal(int slot, ItemStack stack) {}
+
+    private static boolean planWithdrawal(IItemHandler handler, List<Withdrawal> plan, int firstSlot,
+                                          ItemStack item, int count) {
+        for (int slot = firstSlot; slot < handler.getSlots() && count > 0; slot++) {
+            ItemStack available = handler.extractItem(slot, item.getMaxStackSize(), true);
+            if (!ItemStack.isSameItemSameComponents(available, item)) continue;
+            int reserved = 0;
+            for (var withdrawal : plan) {
+                if (withdrawal.slot() == slot) reserved += withdrawal.stack().getCount();
+            }
+            int amount = Math.min(count, available.getCount() - reserved);
+            if (amount <= 0) continue;
+            plan.add(new Withdrawal(slot, available.copyWithCount(amount)));
+            count -= amount;
+        }
+        return count == 0;
+    }
+
+    private static boolean withdraw(IItemHandler handler, List<Withdrawal> plan) {
+        var taken = new ArrayList<Withdrawal>();
+        for (var withdrawal : plan) {
+            ItemStack expected = withdrawal.stack();
+            ItemStack actual = handler.extractItem(withdrawal.slot(), expected.getCount(), false);
+            if (!actual.isEmpty()) taken.add(new Withdrawal(withdrawal.slot(), actual));
+            if (!ItemStack.matches(expected, actual)) {
+                for (var restore : taken.reversed()) handler.insertItem(restore.slot(), restore.stack(), false);
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
      * 服务端 tick 推进。输出槽出现真实预期产物时才尝试回收；任务本身不制造物品。
      */
     static TickResult tick(ServerLevel level, EntityMaid maid, Job job, long now) {
+        return tick(level, maid, job, now, 0);
+    }
+
+    /** Collect one recipe output, even if several finished while pickup was paused. */
+    static TickResult tick(ServerLevel level, EntityMaid maid, Job job, long now, int collected) {
         long elapsed = Math.max(0L, now - job.startGameTime());
         if (elapsed > MAX_WAIT_TICKS) {
             return new TickResult(true, "blocked", "smelt_timeout",
@@ -193,14 +246,17 @@ final class AgentFurnaceAction {
         }
         ItemStack input = furnace.getItem(INPUT_SLOT);
         ItemStack output = furnace.getItem(OUTPUT_SLOT);
+        int ready = output.getCount() / job.expectedCount();
+        if ((!input.isEmpty() && input != job.submittedInput())
+                || input.getCount() + ready != job.inputCount() - collected) {
+            String reason = output.isEmpty() ? "furnace_input_changed" : "unexpected_furnace_output";
+            return new TickResult(true, "blocked", reason, errorJson(job, reason, elapsed));
+        }
         if (output.isEmpty()) {
-            if (input != job.submittedInput() || input.isEmpty() || input.getCount() != 1) {
-                return new TickResult(true, "blocked", "furnace_input_changed",
-                        errorJson(job, "furnace_input_changed", elapsed));
-            }
             return new TickResult(false, "running", "smelting", null);
         }
-        if (!input.isEmpty() || elapsed < job.cookingTicks() || output.getCount() != job.expectedCount()
+        if (output.getCount() % job.expectedCount() != 0 || ready == 0
+                || elapsed < (long) (collected + ready) * job.cookingTicks()
                 || !output.is(BuiltInRegistries.ITEM.get(ResourceLocation.tryParse(job.expectedId())))) {
             return new TickResult(true, "blocked", "unexpected_furnace_output",
                     errorJson(job, "unexpected_furnace_output", elapsed));
@@ -218,16 +274,16 @@ final class AgentFurnaceAction {
         }
         Item outputItem = output.getItem();
         int before = countItem(handler, outputItem);
-        ItemStack proposed = output.copy();
+        ItemStack proposed = output.copyWithCount(job.expectedCount());
         ItemStack remainder = ItemHandlerHelper.insertItemStacked(handler, proposed, false);
-        int inserted = output.getCount() - remainder.getCount();
-        furnace.setItem(OUTPUT_SLOT, remainder.isEmpty() ? ItemStack.EMPTY : remainder);
+        int inserted = job.expectedCount() - remainder.getCount();
+        int left = output.getCount() - inserted;
+        furnace.setItem(OUTPUT_SLOT, left == 0 ? ItemStack.EMPTY : output.copyWithCount(left));
         furnace.setChanged();
         int after = countItem(handler, outputItem);
         int gained = Math.max(0, after - before);
         int proven = inserted > 0 && inserted == gained ? inserted : 0;
-        int left = remainder.getCount();
-        String pickupStatus = left == 0 && proven == output.getCount() ? "collected"
+        String pickupStatus = remainder.isEmpty() && proven == job.expectedCount() ? "collected"
                 : proven > 0 ? "partial" : "output_remaining";
 
         StringBuilder json = new StringBuilder(768);

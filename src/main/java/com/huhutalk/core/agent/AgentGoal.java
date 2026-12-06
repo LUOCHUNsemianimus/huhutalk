@@ -38,6 +38,17 @@ public record AgentGoal(
         AgentCaveRoute caveRoute,
         PerceptionMode perceptionMode
 ) {
+    static final long TTL_TICKS = 20L * 60L * 20L;
+    public static final long TEAM_TTL_TICKS = 20L * 60L * 45L;
+    public static final long MAX_TEAM_TTL_TICKS = 20L * 60L * 120L;
+
+    boolean isTeamOrder() {
+        return id != null && id.startsWith("team/");
+    }
+
+    String teamOrderPrefix() {
+        return id.substring(0, id.lastIndexOf('/') + 1);
+    }
 
     public AgentGoal(String id, UUID ownerUuid, String stableId, UUID maidUuid,
                      ResourceKey<Level> dimension, String requestText, long createdGameTime,
@@ -201,6 +212,12 @@ public record AgentGoal(
     }
 
     /** 同一目标进入非完成终态；不刷新开始时间，也不改写冻结契约。 */
+    AgentGoal afterPause(long pausedTicks) {
+        return new AgentGoal(id, ownerUuid, stableId, maidUuid, dimension, requestText,
+                createdGameTime + pausedTicks, contract, baseline, deliveries, completionEvidence,
+                status, statusReason, endedGameTime, planningBudget, prospectStair, origin, caveRoute, perceptionMode);
+    }
+
     public AgentGoal withStatus(Status terminalStatus, String reason, long gameTime) {
         return new AgentGoal(id, ownerUuid, stableId, maidUuid, dimension, requestText,
                 createdGameTime, contract, baseline, deliveries, List.of(),

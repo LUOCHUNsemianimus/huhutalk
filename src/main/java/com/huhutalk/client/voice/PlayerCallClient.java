@@ -37,6 +37,10 @@ public final class PlayerCallClient {
                 && NetworkRegistry.hasChannel(connection, C2SPlayerCallPacket.TYPE.id())
                 && NetworkRegistry.hasChannel(connection, S2CPlayerCallPacket.TYPE.id());
     }
+    private static CallEndSnapshot lastEnd;
+
+    public static CallEndSnapshot lastEnd() { return lastEnd; }
+
     public static PlayerCallState snapshot() { return state; }
     public static Pending pending() { return pending; }
     public static Code lastCode() { return lastCode; }
@@ -97,10 +101,12 @@ public final class PlayerCallClient {
         }
     }
     public static void onConnectionReset() {
+        lastEnd = null;
         canceled.clear(); retired.clear(); state = null; pending = null; lastCode = null; timedOut = false;
         connectedAt = 0L;
         VoiceAudioFocus.releasePlayer();
         PlayerCallMediaClient.reset();
+        GroupVideoClient.reset();
     }
     private static void retire(UUID id) {
         retired.add(id);
@@ -156,6 +162,11 @@ public final class PlayerCallClient {
         }
         connectedAt = incoming.phase() == PlayerCallState.Phase.CONNECTED ? System.nanoTime() : 0L;
         state = incoming;
+        lastEnd = incoming.phase() == PlayerCallState.Phase.ENDED
+                ? new CallEndSnapshot(CallEndSnapshot.Session.player(incoming.callId()),
+                        incoming.callId().toString(), System.nanoTime(),
+                        "gui.huhutalk.player_call." + incoming.endReason().name().toLowerCase(java.util.Locale.ROOT))
+                : null;
         if (audio) PlayerIncomingCallUi.onPlayerSnapshot();
         if (incoming.phase() == PlayerCallState.Phase.CONNECTED && audio) {
             UUID peer = incoming.caller().uuid().equals(self) ? incoming.recipient().uuid() : incoming.caller().uuid();
@@ -189,5 +200,5 @@ public final class PlayerCallClient {
         };
     }
     static void setPendingForTest(Pending value) { pending = value; }
-    static void resetForTest() { canceled.clear(); retired.clear(); state = null; pending = null; lastCode = null; timedOut = false; connectedAt = 0L; }
+    static void resetForTest() { lastEnd = null; canceled.clear(); retired.clear(); state = null; pending = null; lastCode = null; timedOut = false; connectedAt = 0L; }
 }

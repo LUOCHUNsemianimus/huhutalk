@@ -39,6 +39,58 @@ public class SocialPolicyTest {
 
     @Rule public TemporaryFolder temporary = new TemporaryFolder();
 
+    @Test public void releasedGroupOpeningCanRetryAfterReopenWithFreshOperation() throws Exception {
+        var world = temporary.newFolder().toPath();
+        var store = new SocialPolicyStore(world);
+        var group = UUID.randomUUID();
+        var turn = UUID.randomUUID();
+        var originalId = UUID.randomUUID();
+        var retryId = UUID.randomUUID();
+        var stage = Stage.GROUP_OPENING;
+        long retryAt = NOW + DAY;
+
+        var original = store.reserveGroupModel(maid, stage, group, turn, originalId, retryAt - 1).request();
+        assertEquals(Admission.DUPLICATE, store.reserveGroupModel(maid, stage, group, turn, retryId, retryAt - 1).admission());
+        assertTrue(store.releaseKnownUnsentGroupModel(original));
+        assertEquals(0, store.usedToday(retryAt - 1));
+
+        store = new SocialPolicyStore(world);
+        var released = store.receipt(originalId).orElseThrow();
+        assertEquals(SocialPolicyStore.DispatchState.RELEASED, released.dispatch().state());
+        assertFalse(store.groupCoolingDown(maid, retryAt, 60_000));
+        assertFalse(store.groupOpeningCoolingDown(retryAt, 60_000));
+        assertEquals(Admission.DUPLICATE, store.reserveGroupModel(maid, stage, group, turn, originalId, retryAt).admission());
+        store.setWorld(new WorldPolicy(Activity.OFF, 1));
+        assertEquals(Admission.DISABLED, store.reserveGroupModel(maid, stage, group, turn, retryId, retryAt).admission());
+        store.setWorld(new WorldPolicy(Activity.DAILY, 0));
+        assertEquals(Admission.LIMIT, store.reserveGroupModel(maid, stage, group, turn, retryId, retryAt).admission());
+        store.setWorld(new WorldPolicy(Activity.DAILY, 3));
+
+        var retry = store.reserveGroupModel(maid, stage, group, turn, retryId, retryAt).request();
+        assertEquals(original.reference(), retry.reference());
+        assertEquals(original.day() + 1, retry.day());
+        assertEquals(released, store.receipt(originalId).orElseThrow());
+        assertFalse(store.groupCoolingDown(maid, retryAt, 60_000, retryId));
+        assertTrue(store.groupOpeningCoolingDown(retryAt, 60_000));
+        var otherOwner = new Scope(UUID.randomUUID(), maid.maidId());
+        var other = store.reserveGroupModel(otherOwner, Stage.GROUP_AUTONOMOUS_REPLY, group, UUID.randomUUID(),
+                UUID.randomUUID(), retryAt).request();
+        assertTrue(store.groupCoolingDown(maid, retryAt, 60_000, retryId));
+        assertEquals(2, store.usedToday(retryAt));
+
+        assertTrue(store.beginGroupModelDispatch(retry, retryAt, "provider", "model"));
+        assertFalse(store.releaseKnownUnsentGroupModel(retry));
+        assertEquals(SocialPolicyStore.DispatchState.UNKNOWN, store.receipt(retryId).orElseThrow().dispatch().state());
+        assertEquals(Admission.DUPLICATE, store.reserveGroupModel(maid, stage, group, turn, UUID.randomUUID(), retryAt).admission());
+        store.observeGroupModelResponse(retry, 503, null);
+        assertEquals(SocialPolicyStore.DispatchState.RESPONDED, store.receipt(retryId).orElseThrow().dispatch().state());
+        assertEquals(Admission.DUPLICATE, store.reserveGroupModel(maid, stage, group, turn, UUID.randomUUID(), retryAt).admission());
+        assertTrue(store.releaseKnownUnsentGroupModel(other));
+        assertTrue(store.groupCoolingDown(maid, retryAt, 60_000));
+        assertTrue(store.groupOpeningCoolingDown(retryAt, 60_000));
+        assertEquals(1, store.usedToday(retryAt));
+    }
+
     @Test public void hierarchyPersistsAndNeverGrantsOverrideAcrossOwnersOrWorlds() throws Exception {
         var world = temporary.newFolder().toPath();
         var policy = new SocialPolicyStore(world);
@@ -61,6 +113,75 @@ public class SocialPolicyTest {
         restarted.setWorld(new WorldPolicy(Activity.OFF, 3));
         assertFalse(restarted.effective(new Scope(UUID.randomUUID(), maid.maidId())).social());
         assertTrue(new SocialPolicyStore(temporary.newFolder().toPath()).effective(maid).social());
+    }
+
+    @Test public void legacyWorldBudgetRemainsFinite() throws Exception {
+        var world = temporary.newFolder().toPath();
+        var file = world.resolve("huhutalk_social/policy.json");
+        Files.createDirectories(file.getParent());
+        Files.writeString(file, """
+                {"schema":1,"world":{"activity":"ACTIVE","dailyLimit":0,"blockSpacePost":true},
+                 "restrictions":{},"requests":{},"personas":{},"lastOuting":{},"outings":{},
+                 "day":12,"used":2}
+                """);
+        var store = new SocialPolicyStore(world);
+        assertEquals(0, store.world().dailyLimit());
+        assertTrue(store.world().blockSpacePost());
+        assertFalse(store.world().unlimited());
+        assertFalse(store.world().budgetPaused());
+        assertEquals(2, store.usedToday(NOW));
+        assertEquals(Admission.LIMIT, store.reservePersona(maid, FINGERPRINT, NOW).admission());
+    }
+
+    @Test public void worldBudgetModesPreserveReservationsAndDailyCount() throws Exception {
+        var world = temporary.newFolder().toPath();
+        var store = new SocialPolicyStore(world);
+        UUID group = UUID.randomUUID();
+        store.setWorld(store.world().withBudget(0, false, false));
+        assertEquals(Admission.LIMIT, store.reserveGroup(maid, Stage.GROUP_OPENING, group,
+                UUID.randomUUID(), NOW).admission());
+
+        store.setWorld(store.world().withBudget(13, false, false));
+        SocialPolicyStore.Request last = null;
+        for (int i = 0; i < 13; i++) {
+            var reserved = store.reserveGroup(maid, Stage.GROUP_OPENING, group, UUID.randomUUID(), NOW);
+            assertEquals(Admission.RESERVED, reserved.admission());
+            last = reserved.request();
+        }
+        assertFalse(store.hasBudgetForNewRequest(NOW));
+        assertTrue(store.canDeliverRequest(last, NOW));
+        store.setWorld(store.world().withBudget(12, false, false));
+        assertFalse(store.canDeliverRequest(last, NOW));
+
+        store.setWorld(store.world().withBudget(12, true, false));
+        assertTrue(store.canDeliverRequest(last, NOW));
+        assertEquals(Admission.RESERVED, store.reserveGroup(maid, Stage.GROUP_OPENING, group,
+                UUID.randomUUID(), NOW).admission());
+        store.setWorld(store.world().withBudget(12, true, true).withFriendlyResources(false));
+        assertFalse(store.canDeliverRequest(last, NOW));
+        assertFalse(store.hasBudgetForNewRequest(NOW));
+        assertTrue(store.settle(last.id(), Status.SUCCEEDED, "sent", null, null));
+        var explicit = store.reserveGroup(maid, Stage.GROUP_PLAYER, group, UUID.randomUUID(), NOW);
+        assertEquals(Admission.RESERVED, explicit.admission());
+        assertTrue(store.canDeliverRequest(explicit.request(), NOW));
+        store.setWorld(store.world().withActivity(Activity.OFF));
+        assertFalse(store.canDeliverRequest(explicit.request(), NOW));
+        store.setWorld(store.world().withActivity(Activity.DAILY));
+
+        var reopened = new SocialPolicyStore(world);
+        assertEquals(store.world(), reopened.world());
+        assertTrue(reopened.world().budgetPaused());
+        assertTrue(reopened.world().unlimited());
+        assertEquals(12, reopened.world().dailyLimit());
+        assertEquals(14, reopened.usedToday(NOW));
+        assertFalse(reopened.hasBudgetForNewRequest(NOW + DAY));
+        reopened.setWorld(reopened.world().withBudget(12, true, false));
+        assertTrue(reopened.hasBudgetForNewRequest(NOW));
+        reopened.setWorld(reopened.world().withBudget(12, false, false));
+        assertFalse(reopened.hasBudgetForNewRequest(NOW));
+        assertEquals(Admission.RESERVED, reopened.reserveGroup(maid, Stage.GROUP_OPENING, group,
+                UUID.randomUUID(), NOW + DAY).admission());
+        assertEquals(1, reopened.usedToday(NOW + DAY));
     }
 
     @Test public void concurrentStagesShareOneDailyLimitAndInterruptionKeepsTheCharge() throws Exception {

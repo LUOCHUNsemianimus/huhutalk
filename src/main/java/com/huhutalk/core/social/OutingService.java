@@ -84,8 +84,8 @@ public final class OutingService {
                          BooleanSupplier worldActive, Supplier<Why> deliveryGate, Delivery delivery) throws IOException {
         Why why = decide(input);
         if (why == Why.CHOSEN) why = deliveryGate.get();
-        if (why == Why.CHOSEN && policy.world().dailyLimit() == 0) why = Why.DISABLED;
-        if (why == Why.CHOSEN && policy.usedToday(now) >= policy.world().dailyLimit()) why = Why.BUDGET;
+        if (why == Why.CHOSEN && !policy.budgetEnabled()) why = Why.DISABLED;
+        if (why == Why.CHOSEN && !policy.hasBudgetForNewRequest(now)) why = Why.BUDGET;
         if (why == Why.CHOSEN && (active.size() >= MAX_PENDING || active.contains(scope.maidId()))) why = Why.CAPACITY;
         if (why != Why.CHOSEN) {
             trace(scope, now, input, why, null, null);

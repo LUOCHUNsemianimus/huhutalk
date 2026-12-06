@@ -4,6 +4,7 @@ import com.huhutalk.api.phone.ui.PhoneImages;
 import com.huhutalk.api.phone.ui.PhoneShapes;
 import com.huhutalk.api.phone.ui.PhoneText;
 import com.huhutalk.client.PhotoLibrary;
+import com.huhutalk.client.render.LandscapePhoneViewfinder;
 import com.huhutalk.client.render.SelfieCameraTarget;
 import com.huhutalk.event.ClientModEvents;
 import com.huhutalk.phone.PhoneOverlay;
@@ -289,6 +290,10 @@ public class PhoneCameraPage implements PhoneCameraHost {
         Font font = Minecraft.getInstance().font;
         int w = PhoneOverlay.getPhoneWidth();
         int h = PhoneOverlay.getPhoneHeight();
+        if (PhoneOverlay.isModelScreen() && PhoneOverlay.isLandscapeCameraPreview()) {
+            LandscapePhoneViewfinder.render(graphics, font, baseX, baseY, w, h, frontCamera, lastShotKey);
+            return;
+        }
         int navH = navH();
 
         // ---- 顶栏：与聊天内相机同款，左「< 返回 <返回键名>」、右「拍照」----

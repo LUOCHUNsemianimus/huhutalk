@@ -11,13 +11,16 @@ public final class VoiceAudioFocus {
 
     private static volatile boolean callActive;
     private static volatile boolean playerCallActive;
+    private static volatile boolean groupVideoActive;
 
     private VoiceAudioFocus() {
     }
 
     public static boolean isCallActive() {
-        return callActive || playerCallActive;
+        return callActive || playerCallActive || groupVideoActive;
     }
+
+    static void setGroupVideoActive(boolean active) { groupVideoActive = active; }
 
     static void acquire() {
         callActive = true;

@@ -1,7 +1,6 @@
 package com.huhutalk.phone.pages;
 
 import com.huhutalk.api.phone.ui.PhoneImages;
-import com.huhutalk.api.phone.ui.PhoneShapes;
 import com.huhutalk.api.phone.ui.PhoneText;
 import com.huhutalk.client.PhotoLibrary;
 import com.huhutalk.client.chat.GroupMediaClient;
@@ -13,28 +12,40 @@ import com.huhutalk.common.voice.VoiceMessageRef;
 import com.huhutalk.common.voice.VoicePlaybackSession;
 import com.huhutalk.common.voice.VoiceUploadProtocol;
 import com.huhutalk.core.archive.ArchiveAssetStore;
-import com.huhutalk.core.archive.ArchiveException;
 import com.huhutalk.core.voice.VoiceAudioInfo;
 import com.huhutalk.core.voice.VoiceException;
+import net.minecraft.Util;
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphics;
 
 import java.util.LinkedHashMap;
-import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 
-/** Page-owned, bounded display cache for resources read through group history. */
+/** Page-owned previews and original bytes, read through group history permissions. */
 final class GroupChatMedia {
-    private static final int MAX_THUMBNAILS = 8;
+    private static final int MAX_PREVIEWS = 16;
+    private static final long READ_INTERVAL = TimeUnit.MILLISECONDS.toNanos(300);
+    private static final long RETRY_DELAY = TimeUnit.SECONDS.toNanos(5);
+    private static final int[] LOADING_SIZE = {96, 76};
+
+    private record Preview(String key, byte[] original, int[] size) {}
+
     private final GroupChatPage page;
     private final UUID group;
     private final PhoneVoicePlayer voice;
-    private final Map<Long, String> images = new LinkedHashMap<>(MAX_THUMBNAILS, 0.75f, true);
+    private final LinkedHashMap<UUID, Preview> images = new LinkedHashMap<>(MAX_PREVIEWS, 0.75f, true);
+    private final LinkedHashMap<Long, Message> visible = new LinkedHashMap<>();
+    private final LinkedHashMap<Long, Long> retryAt = new LinkedHashMap<>();
     private CompletableFuture<byte[]> read;
+    private long nextReadAt;
+    private Message queuedVoice;
     private Message playing;
     private VoiceMessageRef voiceRef;
     private byte[] voiceBytes;
+    private String originalKey;
 
     GroupChatMedia(GroupChatPage page, UUID group) {
         this.page = page;
@@ -42,34 +53,39 @@ final class GroupChatMedia {
         this.voice = new PhoneVoicePlayer(page, ref -> GroupMediaClient.read(group, playing));
     }
 
+    static boolean isImage(Message message) {
+        return message.type() == MessageType.IMAGE || message.type() == MessageType.STICKER;
+    }
+
     static int height(Message message) {
-        return message.type() == MessageType.IMAGE || message.type() == MessageType.STICKER ? PhoneText.px(58) : 0;
+        return isImage(message) ? ChatImageLayout.rowHeight(message.type() == MessageType.STICKER) : 0;
     }
 
-    private static int imageWidth(int width) {
-        return Math.min(Math.max(1, width / 2), PhoneText.px(92));
+    void beginFrame() { visible.clear(); }
+
+    boolean hitImage(Message message, double x, double y, int width, boolean own) {
+        return isImage(message) && imageLayout(message, 0, 0, width, own).contains(x, y);
     }
 
-    static boolean hitImage(Message message, double x, double y, int width, boolean own) {
-        int size = imageWidth(width);
-        int left = ChatPage.textBubbleLeft(0, width, size, own);
-        return y >= 0 && y < height(message) && x >= left && x < left + size;
+    private ChatImageLayout imageLayout(Message message, int x, int y, int width, boolean own) {
+        var preview = images.get(message.attachment());
+        return ChatImageLayout.fit(x, y, width, own, message.type() == MessageType.STICKER,
+                preview == null ? LOADING_SIZE : preview.size());
     }
 
-    void draw(GuiGraphics g, Font font, Message message, int x, int y, int width, boolean own) {
-        int h = height(message);
-        if (h > 0) {
-            int w = imageWidth(width);
-            int left = ChatPage.textBubbleLeft(x, width, w, own);
-            String key = images.get(message.sequence());
-            var texture = key == null ? null : PhotoLibrary.getOrLoadTexture(key);
-            PhoneShapes.fillRoundedRect(g, left, y, w, h, PhoneText.px(4), 0xFFF5E9EF);
-            if (texture != null) {
-                int[] dimensions = PhotoLibrary.getTextureSize(key);
-                PhoneImages.drawFit(g, texture, left, y, w, h, dimensions[0], dimensions[1]);
+    void draw(GuiGraphics g, Font font, Message message, int x, int y, int width, boolean own,
+              int clipTop, int clipBottom) {
+        if (isImage(message)) {
+            if (y >= clipBottom || y + height(message) <= clipTop) return;
+            var preview = images.get(message.attachment());
+            var box = imageLayout(message, x, y, width, own);
+            if (preview != null) {
+                box.draw(g, PhotoLibrary.getOrLoadTexture(preview.key()), preview.size());
             } else {
-                PhoneText.drawCenteredIn(g, font, GroupChatPage.tr("media.load"), left, y, w, h,
-                        0xFF6D5963, PhoneText.scale(0.78f));
+                visible.put(message.sequence(), message);
+                String label = retryAt.containsKey(message.sequence()) ? "media.retry" : "loading";
+                PhoneText.drawCenteredIn(g, font, GroupChatPage.tr(label), box.left(), box.top(),
+                        box.width(), box.height(), 0xFF6D5963, PhoneText.scale(0.78f));
             }
         } else if (message.equals(playing)) {
             var state = voice.stateFor(voiceRef);
@@ -81,13 +97,68 @@ final class GroupChatMedia {
         }
     }
 
-    void open(Message message) {
-        if (message.equals(playing)) {
-            voice.togglePreview(voiceRef, voiceBytes);
-            PhoneScreenTarget.markDirty();
+    void tick() {
+        long now = System.nanoTime();
+        if (read != null || viewing() || now < nextReadAt || !GroupMediaClient.available()) return;
+        if (queuedVoice != null) {
+            var message = queuedVoice;
+            queuedVoice = null;
+            if (page.canShowMedia(message)) readVoice(message);
             return;
         }
-        if (images.containsKey(message.sequence()) || read != null) return;
+        for (var message : visible.reversed().values()) {
+            Long retry = retryAt.get(message.sequence());
+            if (retry != null && now < retry) continue;
+            if (!images.containsKey(message.attachment()) && page.canShowMedia(message)) {
+                loadImage(message);
+                return;
+            }
+        }
+    }
+
+    void open(Message message) {
+        if (isImage(message)) {
+            var preview = images.get(message.attachment());
+            if (preview == null) {
+                retryAt.remove(message.sequence());
+            } else {
+                originalKey = PhotoLibrary.registerCaptured(preview.original());
+                if (originalKey != null && PhotoLibrary.getOrLoadTexture(originalKey) == null) {
+                    closeViewer();
+                    page.groupMediaFailed();
+                }
+            }
+        } else if (message.equals(playing)) {
+            voice.togglePreview(voiceRef, voiceBytes);
+        } else {
+            queuedVoice = message;
+        }
+        PhoneScreenTarget.markDirty();
+    }
+
+    private void loadImage(Message message) {
+        nextReadAt = System.nanoTime() + READ_INTERVAL;
+        var request = GroupMediaClient.read(group, message);
+        read = request;
+        request.thenApplyAsync(bytes -> {
+            ArchiveAssetStore.validatePngBytes(bytes);
+            return PhotoLibrary.downscalePng(bytes, 256);
+        }, Util.backgroundExecutor()).whenComplete((thumbnail, failure) -> Minecraft.getInstance().execute(() -> {
+            if (read != request) return;
+            read = null;
+            if (!page.canShowMedia(message)) return;
+            if (failure != null || !addImage(message.attachment(), request.join(), thumbnail)) {
+                retryAt.put(message.sequence(), System.nanoTime() + RETRY_DELAY);
+                if (retryAt.size() > MAX_PREVIEWS) retryAt.pollFirstEntry();
+            } else {
+                retryAt.remove(message.sequence());
+            }
+            PhoneScreenTarget.markDirty();
+        }));
+    }
+
+    private void readVoice(Message message) {
+        nextReadAt = System.nanoTime() + READ_INTERVAL;
         var request = GroupMediaClient.read(group, message);
         read = request;
         request.whenComplete((bytes, failure) -> {
@@ -96,9 +167,8 @@ final class GroupChatMedia {
             if (!page.canShowMedia(message)) return;
             try {
                 if (failure != null) page.groupMediaFailed();
-                else if (message.type() == MessageType.VOICE) play(message, bytes);
-                else addImage(message.sequence(), bytes);
-            } catch (IllegalArgumentException | ArchiveException | VoiceException invalid) {
+                else play(message, bytes);
+            } catch (IllegalArgumentException | VoiceException invalid) {
                 page.groupMediaFailed();
             }
             PhoneScreenTarget.markDirty();
@@ -106,7 +176,7 @@ final class GroupChatMedia {
     }
 
     private void play(Message message, byte[] bytes) {
-        var audio = VoiceAudioInfo.parseWav(bytes);
+        var audio = VoiceAudioInfo.parse(bytes);
         voiceRef = new VoiceMessageRef(message.attachment().toString(), VoiceUploadProtocol.sha256Hex(bytes),
                 bytes.length, audio.durationMillis(), group.toString());
         playing = message;
@@ -114,28 +184,47 @@ final class GroupChatMedia {
         voice.togglePreview(voiceRef, bytes);
     }
 
-    private void addImage(long sequence, byte[] bytes) {
-        ArchiveAssetStore.validatePngBytes(bytes);
-        String key = PhotoLibrary.registerCaptured(PhotoLibrary.downscalePng(bytes, 512));
+    private boolean addImage(UUID attachment, byte[] original, byte[] thumbnail) {
+        String key = PhotoLibrary.registerCaptured(thumbnail);
         if (key == null || PhotoLibrary.getOrLoadTexture(key) == null) {
             if (key != null) PhotoLibrary.releaseCaptured(key);
-            page.groupMediaFailed();
-            return;
+            return false;
         }
-        images.put(sequence, key);
-        if (images.size() > MAX_THUMBNAILS) {
-            var oldest = images.entrySet().iterator();
-            PhotoLibrary.releaseCaptured(oldest.next().getValue());
-            oldest.remove();
-        }
+        images.put(attachment, new Preview(key, original, PhotoLibrary.getTextureSize(key)));
+        if (images.size() > MAX_PREVIEWS) PhotoLibrary.releaseCaptured(images.pollFirstEntry().getValue().key());
+        return true;
+    }
+
+    boolean viewing() { return originalKey != null; }
+
+    void drawViewer(GuiGraphics g, Font font, int x, int y, int w, int h, int closeHeight) {
+        g.fill(x, y, x + w, y + h, 0xFF231D25);
+        int[] size = PhotoLibrary.getTextureSize(originalKey);
+        int inset = PhoneText.px(5);
+        PhoneImages.drawFit(g, PhotoLibrary.getOrLoadTexture(originalKey), x + inset, y + inset,
+                w - 2 * inset, h - closeHeight - 2 * inset, size[0], size[1]);
+        PhoneText.drawCenteredIn(g, font, PhoneText.tr("gui.huhutalk.space.profile.close_image"),
+                x, y + h - closeHeight, w, closeHeight, 0xFFFFFFFF, PhoneText.scale(0.9f));
+    }
+
+    boolean closeViewer() {
+        if (!viewing()) return false;
+        PhotoLibrary.releaseCaptured(originalKey);
+        originalKey = null;
+        PhoneScreenTarget.markDirty();
+        return true;
     }
 
     void clear() {
         var pending = read;
         read = null;
         if (pending != null) pending.cancel(false);
-        images.values().forEach(PhotoLibrary::releaseCaptured);
+        closeViewer();
+        images.values().forEach(preview -> PhotoLibrary.releaseCaptured(preview.key()));
         images.clear();
+        visible.clear();
+        retryAt.clear();
+        queuedVoice = null;
         voice.reset();
         playing = null;
         voiceBytes = null;

@@ -1,6 +1,10 @@
 package com.huhutalk.client.render;
 
+import com.mojang.blaze3d.systems.RenderSystem;
+import org.joml.Matrix4f;
+
 import com.huhutalk.init.HuhuTalkItems;
+import com.huhutalk.client.voice.GroupVideoClient;
 import com.huhutalk.client.voice.PlayerCallClient;
 import com.huhutalk.common.voice.PlayerCallState;
 import com.huhutalk.integration.maid.client.MaidCallClientHooks;
@@ -181,6 +185,9 @@ public final class ProPhoneHandRenderer {
 
     // ==================== 入口 ====================
 
+    // Installed only by the handheld debug fixture.
+    private static java.util.function.Consumer<org.joml.Matrix4f> screenPoseProbe;
+
     private ProPhoneHandRenderer() {
     }
 
@@ -195,12 +202,16 @@ public final class ProPhoneHandRenderer {
         ItemStack stack = event.getItemStack();
         boolean camera = PhoneOverlay.isCameraMode();
         PlayerCallState call = PlayerCallClient.snapshot();
-        boolean videoHold = !camera && ((call != null
+        // A joined group video remains active while its page is minimized.
+        boolean connectedVideo = !camera && ((call != null
                 && call.phase() == PlayerCallState.Phase.CONNECTED
                 && call.kind() == PlayerCallState.Kind.VIDEO)
-                || MaidCallClientHooks.isConnectedVideoPage());
-        // NeoForge dispatches the vanilla offhand separately from the custom phone pose.
-        if (videoHold && phoneHand == InteractionHand.MAIN_HAND && event.getHand() == InteractionHand.OFF_HAND) {
+                || MaidCallClientHooks.isConnectedVideoPage()
+                || GroupVideoClient.callId() != null && !GroupVideoClient.isActiveVoice());
+        boolean videoMainHold = connectedVideo && phoneHand == InteractionHand.MAIN_HAND;
+        // The event stack can still contain the previous phone during the equip transition.
+        if (connectedVideo && event.getHand() != phoneHand
+                && (isPhone(stack) || (videoMainHold && stack.isEmpty()))) {
             event.setCanceled(true);
             return;
         }
@@ -211,8 +222,8 @@ public final class ProPhoneHandRenderer {
         PoseStack poseStack = event.getPoseStack();
         MultiBufferSource buffer = event.getMultiBufferSource();
         int packedLight = event.getPackedLight();
-        boolean singleHand = videoHold || PhoneOverlay.isSelfieMode();
-        boolean raisedPose = videoHold || (camera && !PhoneOverlay.cameraUseDefaultHoldPose());
+        boolean singleHand = videoMainHold || PhoneOverlay.isSelfieMode();
+        boolean raisedPose = videoMainHold || (camera && !PhoneOverlay.cameraUseDefaultHoldPose());
 
         poseStack.pushPose();
         try {
@@ -222,7 +233,7 @@ public final class ProPhoneHandRenderer {
             } else {
                 renderTwoHandedPhone(mc, player, poseStack, buffer, packedLight,
                         event.getInterpolatedPitch(), event.getEquipProgress(), event.getSwingProgress(), stack,
-                        phoneHand, raisedPose, singleHand);
+                        phoneHand, raisedPose, singleHand, videoMainHold);
             }
         } finally {
             poseStack.popPose();
@@ -284,7 +295,8 @@ public final class ProPhoneHandRenderer {
     private static void renderTwoHandedPhone(Minecraft mc, AbstractClientPlayer player, PoseStack poseStack,
                                              MultiBufferSource buffer, int packedLight, float pitch,
                                              float equippedProgress, float swingProgress, ItemStack stack,
-                                             InteractionHand phoneHand, boolean raisedPose, boolean singleHand) {
+                                             InteractionHand phoneHand, boolean raisedPose, boolean singleHand,
+                                             boolean videoMainHold) {
         // 静止参考矩阵：复刻 base 位移 / tilt / 相机姿态，但不参与 equip/swing 动画。
         // 投影对齐只用它求局部 Y 补偿，实际绘制仍保留原动画。
         PoseStack referencePose = new PoseStack();
@@ -332,7 +344,9 @@ public final class ProPhoneHandRenderer {
         float f4 = Mth.sin(f * (float) Math.PI);
         poseStack.mulPose(Axis.XP.rotationDegrees(f4 * 20.0F));
 
-        if (raisedPose) {
+        if (videoMainHold) {
+            alignVideoBodyToView(poseStack);
+        } else if (raisedPose) {
             applyCameraPose(poseStack, tilt);
             applyCameraPose(referencePose, tilt);
             camDiag(player.getXRot(), pitch, tilt);
@@ -340,10 +354,19 @@ public final class ProPhoneHandRenderer {
 
         // 相机取景姿态需要完整对齐；地图姿态从 30° 到 40° 平滑启用，
         // 40° 及更深全部生效，30° 及更浅保持原放平姿态，避免阈值突跳。
-        float alignWeight = raisedPose
+        float alignWeight = videoMainHold ? 0.0F : raisedPose
                 ? 1.0F
                 : Mth.clamp((pitch - 30.0F) / 10.0F, 0.0F, 1.0F);
         renderPhoneBody(mc, player, poseStack, referencePose, buffer, packedLight, stack, alignWeight);
+    }
+
+    private static void alignVideoBodyToView(PoseStack poseStack) {
+        // GameRenderer 把一部分手部变换放在全局 ModelView，提交的顶点还会乘上它。
+        // 保留抬手机身在观察空间的位置，使共用的机身和贴屏坐标轴对齐观察空间。
+        var modelView = RenderSystem.getModelViewMatrix();
+        var view = new Matrix4f(modelView).mul(poseStack.last().pose());
+        poseStack.setIdentity();
+        poseStack.mulPose(new Matrix4f(modelView).invert().translate(view.m30(), view.m31(), view.m32()));
     }
 
     /**
@@ -422,13 +445,14 @@ public final class ProPhoneHandRenderer {
     private static void renderPhoneBody(Minecraft mc, AbstractClientPlayer player, PoseStack poseStack,
                                         PoseStack referencePose, MultiBufferSource buffer, int packedLight,
                                         ItemStack stack, float alignWeight) {
+        boolean landscape = PhoneOverlay.isLandscapeCameraPreview();
         poseStack.pushPose();
-        applyPhoneBodyTransform(poseStack);
+        applyPhoneBodyTransform(poseStack, landscape);
 
         // 参考姿态施加同一 body transform，但不含实际 equip/swing 运动：
         // 用它求屏幕底边中心对齐到原版生命/饱食度首行上沿所需的局部 Y 位移。
-        if (referencePose != null && alignWeight > 0.0F) {
-            applyPhoneBodyTransform(referencePose);
+        if (!landscape && referencePose != null && alignWeight > 0.0F) {
+            applyPhoneBodyTransform(referencePose, false);
             float alignDelta = PhoneScreenTarget.localYCompensation(referencePose);
             poseStack.translate(0.0F, alignDelta * alignWeight, 0.0F);
         }
@@ -451,6 +475,9 @@ public final class ProPhoneHandRenderer {
         if (buffer instanceof MultiBufferSource.BufferSource bufferSource) {
             bufferSource.endBatch();
         }
+        if (screenPoseProbe != null) {
+            screenPoseProbe.accept(poseStack.last().pose());
+        }
         PhoneScreenTarget.renderScreen(poseStack, buffer, packedLight);
 
         poseStack.popPose();
@@ -460,11 +487,11 @@ public final class ProPhoneHandRenderer {
      * 机身与离屏屏幕共享的最终局部变换（基础 offset、出厂旋转、缩放、居中）。
      * 正常绘制与静止参考姿态必须调用本方法，避免两套变换漂移。
      */
-    private static void applyPhoneBodyTransform(PoseStack poseStack) {
+    private static void applyPhoneBodyTransform(PoseStack poseStack, boolean landscape) {
         poseStack.translate(0.0F, PHONE_OFFSET_Y, PHONE_OFFSET_Z);
         poseStack.mulPose(Axis.XP.rotationDegrees(PHONE_ROT_X));
         poseStack.mulPose(Axis.YP.rotationDegrees(PHONE_ROT_Y));
-        poseStack.mulPose(Axis.ZP.rotationDegrees(PHONE_ROT_Z));
+        poseStack.mulPose(Axis.ZP.rotationDegrees(PHONE_ROT_Z + (landscape ? 90.0F : 0.0F)));
         poseStack.scale(PHONE_SCALE, PHONE_SCALE, PHONE_SCALE);
         // 0~1 空间 → 以模型中心为原点（与 ItemRenderer.render 的 "-0.5" 同理）
         poseStack.translate(-0.5F, -0.5F, -0.5F);

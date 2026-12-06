@@ -1,6 +1,8 @@
 package com.huhutalk.core.chat;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -11,7 +13,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * <h2>两类条目，语义完全不同（别混用）</h2>
  * <ul>
  *   <li>{@link #queue(String, String) <b>可播报</b>}：需要在女仆"重新上线 / 复活"时
- *       <b>主动开口</b>说给主人听的事实。{@code OfflineMessageDeliverer} 会把它 drain 出来，
+ *       <b>主动开口</b>说给主人听的事实。{@code OfflineMessageDeliverer} 会把它 snapshot 出来，
  *       拼一句"你刚刚苏醒…"的提示词，**发起一次 LLM 调用**。</li>
  *   <li>{@link #queueSilent(String, String) <b>静默事实</b>}：只作为上下文，
  *       在<b>下一次自然聊天</b>时随系统提示一起带上，<b>不会</b>触发任何 LLM 调用。</li>
@@ -56,7 +58,11 @@ public class PendingSystemMessageBus {
         if (stableId == null || stableId.isBlank() || message == null || message.isBlank()) {
             return;
         }
-        PENDING.computeIfAbsent(stableId, k -> new ArrayList<>()).add(new Entry(message, silent));
+        PENDING.compute(stableId, (k, list) -> {
+            List<Entry> entries = list == null ? new ArrayList<>() : list;
+            entries.add(new Entry(message, silent));
+            return entries;
+        });
     }
 
     /**
@@ -73,6 +79,27 @@ public class PendingSystemMessageBus {
             out.add(entry.text());
         }
         return out;
+    }
+
+    static List<Entry> snapshotBroadcastable(String stableId) {
+        if (stableId == null) return List.of();
+        List<Entry> snapshot = new ArrayList<>();
+        PENDING.computeIfPresent(stableId, (k, list) -> {
+            for (Entry entry : list) {
+                if (!entry.silent()) snapshot.add(entry);
+            }
+            return list;
+        });
+        return List.copyOf(snapshot);
+    }
+
+    static void acknowledgeBroadcastable(String stableId, List<Entry> snapshot) {
+        var confirmed = Collections.newSetFromMap(new IdentityHashMap<Entry, Boolean>());
+        confirmed.addAll(snapshot);
+        PENDING.computeIfPresent(stableId, (k, list) -> {
+            list.removeIf(entry -> !entry.silent() && confirmed.contains(entry));
+            return list.isEmpty() ? null : list;
+        });
     }
 
     /**
@@ -105,16 +132,7 @@ public class PendingSystemMessageBus {
      * 没有积压就不该为了空队列去打扰她。
      */
     public static boolean hasBroadcastable(String stableId) {
-        List<Entry> list = stableId == null ? null : PENDING.get(stableId);
-        if (list == null) {
-            return false;
-        }
-        for (Entry entry : list) {
-            if (!entry.silent()) {
-                return true;
-            }
-        }
-        return false;
+        return !snapshotBroadcastable(stableId).isEmpty();
     }
 
     /** 清空全部（服务器关闭/世界退出时可调用，防御内存泄漏） */

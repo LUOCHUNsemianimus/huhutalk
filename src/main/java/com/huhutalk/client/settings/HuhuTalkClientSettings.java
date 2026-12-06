@@ -168,6 +168,19 @@ public final class HuhuTalkClientSettings {
         save();
     }
 
+    private static final Map<String, String> playerNicknames = new HashMap<>();
+
+    public static String getPlayerNickname(String owner, String contact) {
+        return playerNicknames.getOrDefault(contactKey(owner, "PLAYER", contact), "");
+    }
+
+    public static void setPlayerNickname(String owner, String contact, String nickname) {
+        String key = contactKey(owner, "PLAYER", contact);
+        if (nickname.isBlank()) playerNicknames.remove(key);
+        else playerNicknames.put(key, nickname);
+        save();
+    }
+
     private static String contactKey(String owner, String type, String contact) {
         return owner + "/" + type + "/" + contact;
     }
@@ -817,6 +830,8 @@ public final class HuhuTalkClientSettings {
             // 外貌描述：老配置没有这两个字段 → 保持空（= 未填写），识图行为与改造前一致。
             // 这里同样走一遍 clean：设置文件是玩家可以手改的，超长/带换行的文本不该流进提示词。
             playerAppearance = VisionAppearance.clean(data.playerAppearance);
+            playerNicknames.clear();
+            if (data.playerNicknames != null) playerNicknames.putAll(data.playerNicknames);
             contactPreferences.clear();
             if (data.contactPreferences != null) contactPreferences.putAll(data.contactPreferences);
 
@@ -946,6 +961,7 @@ public final class HuhuTalkClientSettings {
             data.playerAppearance = playerAppearance;
             data.maidAppearance = maidAppearance;
             data.contactPreferences = contactPreferences;
+            data.playerNicknames = playerNicknames;
             data.desktopSlots = desktopSlots;
             data.desktopHidden = desktopHidden;
             Path file = settingsFile();
@@ -1010,6 +1026,7 @@ public final class HuhuTalkClientSettings {
         /** 「女仆的样貌」：stableId -> 描述（可空：缺失 = 全部未填写） */
         Map<String, String> maidAppearance;
         Map<String, ContactPreferences> contactPreferences;
+        Map<String, String> playerNicknames;
         /**
          * 桌面图标布局覆盖：appKey -> 槽位（可空：缺失 = 出厂布局，老配置天然兼容）。
          * <p>稀疏覆盖：只记玩家在「桌面图标管理」里动过的图标。

@@ -1,6 +1,7 @@
 package com.huhutalk.core.agent;
 
 import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
+import com.huhutalk.core.social.GroupTeamDelegation;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceLocation;
@@ -15,6 +16,7 @@ import net.minecraft.world.item.crafting.CraftingRecipe;
 import net.minecraft.world.item.crafting.Ingredient;
 import net.minecraft.world.item.crafting.Recipe;
 import net.minecraft.world.item.crafting.RecipeHolder;
+import net.minecraft.world.item.crafting.RecipeType;
 import net.minecraft.world.item.crafting.ShapedRecipe;
 import net.minecraft.world.item.crafting.ShapelessRecipe;
 import net.minecraft.world.level.block.Blocks;
@@ -26,6 +28,8 @@ import net.neoforged.neoforge.items.IItemHandler;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
+import java.util.function.Predicate;
 
 /**
  * 首铁所需的生产动作：按真实配方合成，以及用 TLM 真实放置工作台/熔炉。
@@ -92,6 +96,11 @@ final class AgentCraftAction {
 
     /** 当前附近是否有一个真实、已加载且在触及范围内的工作台。 */
     static boolean hasCraftingTable(ServerLevel level, EntityMaid maid) {
+        return nearbyCraftingTable(level, maid, pos -> true) != null;
+    }
+
+    static BlockPos nearbyCraftingTable(ServerLevel level, EntityMaid maid,
+                                       java.util.function.Predicate<BlockPos> permitted) {
         BlockPos origin = maid.blockPosition();
         for (int dx = -TABLE_RADIUS; dx <= TABLE_RADIUS; dx++) {
             for (int dy = -2; dy <= 2; dy++) {
@@ -101,17 +110,13 @@ final class AgentCraftAction {
                             * AgentResourceAction.MAX_REACH) {
                         continue;
                     }
-                    if (!level.hasChunkAt(pos)) {
-                        continue;
-                    }
-                    if (level.getBlockState(pos).is(Blocks.CRAFTING_TABLE)
-                            && AgentOreObservation.isVisibleTarget(level, maid.getEyePosition(), pos)) {
-                        return true;
+                    if (hasCraftingTableAt(level, maid, pos) && permitted.test(pos)) {
+                        return pos;
                     }
                 }
             }
         }
-        return false;
+        return null;
     }
 
     /** 提交时绑定的那一张工作台是否仍是已加载、可见且在真实触及内的真实方块。 */
@@ -141,6 +146,21 @@ final class AgentCraftAction {
         }
         Plan plan = plan(handler, recipe);
         return plan != null && recipe.matches(plan.input(), level);
+    }
+
+    /** The same inputs, result and remainders used by the actual crafting transaction. */
+    static Map<String, Integer> stockChange(ServerLevel level, IItemHandler handler, CraftingRecipe recipe) {
+        Plan plan = plan(handler, recipe);
+        if (plan == null || !recipe.matches(plan.input(), level)) return Map.of();
+        ItemStack result = recipe.assemble(plan.input(), level.registryAccess());
+        if (result.isEmpty()) return Map.of();
+        var change = new java.util.HashMap<String, Integer>();
+        for (int slot : plan.takeSlots()) change.merge(itemId(handler.getStackInSlot(slot)), -1, Integer::sum);
+        for (ItemStack remainder : recipe.getRemainingItems(plan.input())) {
+            if (!remainder.isEmpty()) change.merge(itemId(remainder), remainder.getCount(), Integer::sum);
+        }
+        change.merge(itemId(result), result.getCount(), Integer::sum);
+        return change;
     }
 
     /**
@@ -213,6 +233,11 @@ final class AgentCraftAction {
         }
 
         int resultBefore = countItem(handler, result.getItem());
+        var inputStockBefore = new java.util.LinkedHashMap<String, Integer>();
+        for (int slot : plan.takeSlots()) {
+            var input = handler.getStackInSlot(slot);
+            inputStockBefore.computeIfAbsent(itemId(input), ignored -> countItem(handler, input.getItem()));
+        }
         List<Crafted> taken = new ArrayList<>();
         for (int slot : plan.takeSlots()) {
             ItemStack stack = handler.extractItem(slot, 1, false);
@@ -257,7 +282,14 @@ final class AgentCraftAction {
                             craft.stack().getItem()).toString()))
                     .append("\",\"count\":").append(craft.stack().getCount()).append('}');
         }
-        json.append("],\"remaining\":[");
+        json.append("],\"input_stock_before\":{");
+        boolean firstInput = true;
+        for (var entry : inputStockBefore.entrySet()) {
+            if (!firstInput) json.append(',');
+            firstInput = false;
+            json.append('"').append(AgentGoalJson.escape(entry.getKey())).append("\":").append(entry.getValue());
+        }
+        json.append("},\"remaining\":[");
         boolean firstRemaining = true;
         for (ItemStack leftover : leftovers) {
             if (leftover.isEmpty()) {
@@ -366,7 +398,7 @@ final class AgentCraftAction {
     static String recoverySupportItem(EntityMaid maid) {
         IItemHandler handler = backpack(maid);
         if (handler == null) return null;
-        for (Item item : new Item[]{Items.COBBLESTONE, Items.WHITE_WOOL}) {
+        for (Item item : new Item[]{Items.COBBLESTONE, Items.COBBLED_DEEPSLATE, Items.STONE, Items.WHITE_WOOL}) {
             int slot = AgentResourceAction.findItemSlot(handler, BuiltInRegistries.ITEM.getKey(item));
             if (slot >= 0 && !handler.extractItem(slot, 1, true).isEmpty())
                 return BuiltInRegistries.ITEM.getKey(item).toString();
@@ -443,6 +475,11 @@ final class AgentCraftAction {
      */
     static PlaceScan scanPlaceCandidates(ServerLevel level, EntityMaid maid,
                                          java.util.TreeSet<String> unknown) {
+        return scanPlaceCandidates(level, maid, unknown, pos -> true);
+    }
+
+    static PlaceScan scanPlaceCandidates(ServerLevel level, EntityMaid maid,
+                                         java.util.TreeSet<String> unknown, Predicate<BlockPos> available) {
         if (!hasPlaceableWorkstationItem(maid)) {
             return new PlaceScan(List.of(), 0, true);
         }
@@ -465,7 +502,7 @@ final class AgentCraftAction {
                     if (!level.getWorldBorder().isWithinBounds(pos)) {
                         continue;
                     }
-                    if (placementRejection(level, maid, pos, tableState) != null
+                    if (!available.test(pos) || placementRejection(level, maid, pos, tableState) != null
                             || placementRejection(level, maid, pos, furnaceState) != null) {
                         continue;
                     }
@@ -537,7 +574,7 @@ final class AgentCraftAction {
         return support.isSolid() && support.getFluidState().isEmpty();
     }
 
-    static void appendCraftable(StringBuilder json, ServerLevel level, EntityMaid maid,
+    static void appendCraftable(StringBuilder json, ServerLevel level, EntityMaid maid, AgentGoal goal,
                                 java.util.TreeSet<String> unknown) {
         IItemHandler handler = backpack(maid);
         if (handler == null) {
@@ -547,14 +584,16 @@ final class AgentCraftAction {
         }
         boolean tableAvailable = hasCraftingTable(level, maid);
         List<Entry> entries = new ArrayList<>();
-        for (String path : STARTER_RECIPES) {
-            ResourceLocation id = ResourceLocation.withDefaultNamespace(path);
-            RecipeHolder<?> holder = level.getRecipeManager().byKey(id).orElse(null);
-            if (holder == null || !(holder.value() instanceof CraftingRecipe recipe)) {
-                continue;
-            }
+        var production = AgentGoalService.isTeamGoal(goal) ? productionRecipes(level, goal,
+                GroupTeamDelegation.requestedMaterials(level.getServer(), goal.id(), maid.getUUID())) : null;
+        var recipes = production != null
+                ? production.recipes()
+                : STARTER_RECIPES.stream().map(ResourceLocation::withDefaultNamespace)
+                        .map(level.getRecipeManager()::byKey).flatMap(java.util.Optional::stream).toList();
+        for (RecipeHolder<?> holder : recipes) {
+            if (!(holder.value() instanceof CraftingRecipe recipe)) continue;
             ItemStack result = recipe.getResultItem(level.registryAccess());
-            if (result.isEmpty() || !relevantResult(result)) {
+            if (result.isEmpty() || !AgentGoalService.isTeamGoal(goal) && !relevantResult(result)) {
                 continue;
             }
             Plan plan = plan(handler, recipe);
@@ -584,9 +623,152 @@ final class AgentCraftAction {
                     .append("\",\"count\":").append(entry.count())
                     .append(",\"needs_table\":").append(entry.needsTable()).append('}');
         }
-        json.append("],\"semantics\":\"real recipe-manager crafting recipes currently matching the ")
-                .append("maid backpack, restricted to first-ingot planks/sticks/table/pickaxes/")
-                .append("furnace; ingredients are not yet consumed\"}");
+        json.append("],\"semantics\":\"server recipes matching the maid backpack; ingredients are not yet consumed\"}");
+        if (production != null) appendProductionRecipes(json, level, maid, production.recipes());
+    }
+
+    private record ProductionRecipes(java.util.Set<String> items, List<RecipeHolder<?>> recipes) {}
+
+    static boolean acceptsHuntIngredient(ServerLevel level, RecipeHolder<?> holder, String output, String input) {
+        if (!holder.id().getNamespace().equals("minecraft")
+                || !(holder.value() instanceof net.minecraft.world.item.crafting.ShapedRecipe
+                || holder.value() instanceof net.minecraft.world.item.crafting.ShapelessRecipe)
+                || !output.equals(itemId(holder.value().getResultItem(level.registryAccess())))) return false;
+        return holder.value().getIngredients().stream().flatMap(ingredient -> java.util.Arrays.stream(ingredient.getItems()))
+                .anyMatch(stack -> input.equals(itemId(stack)));
+    }
+
+    static java.util.Set<String> productionItems(ServerLevel level, AgentGoal goal) {
+        return productionRecipes(level, goal, List.of()).items();
+    }
+
+    static boolean authorizesMaterial(ServerLevel level, AgentGoal goal, String item) {
+        if (AgentGoalService.requiresHuntedFertilizer(goal)
+                && ("minecraft:bone_meal".equals(item)
+                    || "minecraft:wooden_axe".equals(item))) return false;
+        boolean milk = AgentAnimalAction.isMilkGoal(goal.contract()) || AgentGoalService.isTeamGoal(goal)
+                && goal.contract().requirements().stream().anyMatch(req -> "minecraft:milk_bucket".equals(req.itemId()));
+        if ("minecraft:bucket".equals(item) && milk) return true;
+        if (AgentGoalService.isTeamGoal(goal) && AgentTeamMaterials.farmSupply(item)
+                && goal.contract().requirements().stream().anyMatch(req -> "minecraft:wheat".equals(req.itemId()))) {
+            return true;
+        }
+        if (("minecraft:bone".equals(item) || "minecraft:bone_meal".equals(item))
+                && AgentGoalService.isTeamGoal(goal)
+                && goal.contract().requirements().stream().anyMatch(req -> AgentCropAction.seedFor(req.itemId()) != null
+                    && AgentGoalSavedData.get(level.getServer()).teamField(goal, req.itemId()) != null)) return true;
+        if (AgentGoalService.isTeamGoal(goal)) {
+            var production = productionRecipes(level, goal, List.of());
+            if (production.items().contains(item)) return true;
+            if ("minecraft:crafting_table".equals(item) && production.recipes().stream()
+                    .anyMatch(holder -> holder.value() instanceof CraftingRecipe craft
+                            && needsTable(craft)
+                            && production.items().contains(itemId(craft.getResultItem(level.registryAccess()))))) {
+                return true;
+            }
+        }
+        return productionRecipes(level, goal, List.of()).recipes().stream()
+                .filter(holder -> goal.contract().requirements().stream().anyMatch(requirement ->
+                        requirement.itemId().equals(itemId(holder.value().getResultItem(level.registryAccess()))))
+                        || milk && "minecraft:bucket".equals(
+                                itemId(holder.value().getResultItem(level.registryAccess()))))
+                .anyMatch(holder -> holder.value().getIngredients().stream().anyMatch(ingredient ->
+                        java.util.Arrays.stream(ingredient.getItems()).anyMatch(option -> item.equals(itemId(option)))));
+    }
+
+    private static ProductionRecipes productionRecipes(ServerLevel level, AgentGoal goal, List<String> teamMaterials) {
+        var items = new java.util.LinkedHashSet<String>();
+        goal.contract().requirements().forEach(requirement -> items.add(requirement.itemId()));
+        if (items.contains("minecraft:milk_bucket") || AgentGoalService.isTeamGoal(goal) && items.contains("minecraft:wheat")) {
+            items.add("minecraft:bucket");
+        }
+        if (AgentGoalService.requiresHuntedFertilizer(goal)) items.add("minecraft:wooden_axe");
+        if (AgentGoalService.isTeamGoal(goal)) {
+            var fields = AgentGoalSavedData.get(level.getServer());
+            AgentCropAction.CULTIVATED_PRODUCTS.stream().filter(crop -> fields.teamField(goal, crop) != null)
+                    .forEach(items::add);
+        }
+        // A diamond expedition can build the tool needed to mine it from its observed resources.
+        if (AgentGoalService.isTeamGoal(goal) && items.contains("minecraft:diamond")) {
+            items.add("minecraft:iron_pickaxe");
+            items.add("minecraft:stone_pickaxe");
+        }
+        items.addAll(teamMaterials);
+        var index = new java.util.HashMap<String, List<RecipeHolder<?>>>();
+        var recipes = level.getRecipeManager().getRecipes().stream()
+                .sorted(Comparator.comparing(RecipeHolder::id)).toList();
+        for (var holder : recipes) {
+            var recipe = holder.value();
+            if (!(recipe instanceof CraftingRecipe) && recipe.getType() != RecipeType.SMELTING) continue;
+            var result = recipe.getResultItem(level.registryAccess());
+            if (!result.isEmpty() && !recipe.getIngredients().isEmpty()) {
+                index.computeIfAbsent(itemId(result), key -> new ArrayList<>()).add(holder);
+            }
+        }
+        var selected = new java.util.LinkedHashMap<ResourceLocation, RecipeHolder<?>>();
+        var frontier = List.copyOf(items);
+        for (int depth = 0; depth < 3 && !frontier.isEmpty(); depth++) {
+            var next = new ArrayList<String>();
+            for (String item : frontier) {
+                for (var holder : index.getOrDefault(item, List.of()).stream().limit(12).toList()) {
+                    if (selected.size() >= 64 || selected.putIfAbsent(holder.id(), holder) != null) continue;
+                    for (var ingredient : holder.value().getIngredients()) {
+                        for (var option : ingredient.getItems()) {
+                            if (items.size() >= 128) break;
+                            String input = itemId(option);
+                            if (items.add(input)) next.add(input);
+                        }
+                    }
+                }
+            }
+            frontier = next;
+        }
+        for (var path : STARTER_RECIPES) {
+            level.getRecipeManager().byKey(ResourceLocation.withDefaultNamespace(path))
+                    .ifPresent(holder -> selected.putIfAbsent(holder.id(), holder));
+        }
+        return new ProductionRecipes(items, List.copyOf(selected.values()));
+    }
+
+    private static String itemId(ItemStack stack) {
+        return BuiltInRegistries.ITEM.getKey(stack.getItem()).toString();
+    }
+
+    private static void appendProductionRecipes(StringBuilder json, ServerLevel level, EntityMaid maid,
+                                                List<RecipeHolder<?>> recipes) {
+        var rows = new com.google.gson.JsonArray();
+        for (var holder : recipes.stream().limit(12).toList()) {
+            var recipe = holder.value();
+            var output = recipe.getResultItem(level.registryAccess());
+            var row = new com.google.gson.JsonObject();
+            row.addProperty("recipe", holder.id().toString());
+            row.addProperty("result", itemId(output));
+            row.addProperty("count", output.getCount());
+            row.addProperty("station", recipe instanceof CraftingRecipe
+                    ? needsTable(recipe) ? "crafting_table" : "inventory" : "furnace");
+            var inputs = new java.util.LinkedHashMap<List<String>, Integer>();
+            for (var ingredient : recipe.getIngredients()) {
+                if (ingredient.isEmpty()) continue;
+                var choices = java.util.Arrays.stream(ingredient.getItems()).map(AgentCraftAction::itemId)
+                        .distinct().sorted().toList();
+                inputs.merge(choices, 1, Integer::sum);
+            }
+            var ingredients = new com.google.gson.JsonArray();
+            inputs.forEach((choices, count) -> {
+                var input = new com.google.gson.JsonObject();
+                var alternatives = new com.google.gson.JsonArray();
+                choices.stream().sorted(Comparator.comparing((String item) ->
+                                !AgentAnimalAction.hasItem(maid, ResourceLocation.parse(item))).thenComparing(item -> item))
+                        .limit(8).forEach(alternatives::add);
+                input.add("any_of", alternatives);
+                input.addProperty("per_craft", count);
+                if (choices.size() > 8) input.addProperty("more_alternatives", true);
+                ingredients.add(input);
+            });
+            row.add("ingredients", ingredients);
+            rows.add(row);
+        }
+        json.append(",\"production_recipes\":").append(rows);
     }
 
     private record Entry(String recipe, String result, int count, boolean needsTable) {
@@ -631,36 +813,52 @@ final class AgentCraftAction {
         for (int i = 0; i < width * height; i++) {
             grid.add(ItemStack.EMPTY);
         }
-        int[] used = new int[handler.getSlots()];
-        List<Integer> takeSlots = new ArrayList<>();
-        for (int i = 0; i < ingredients.size() && i < grid.size(); i++) {
-            Ingredient ingredient = ingredients.get(i);
-            if (ingredient.isEmpty()) {
-                continue;
-            }
-            int matched = -1;
-            for (int slot = 0; slot < handler.getSlots(); slot++) {
-                ItemStack stack = handler.getStackInSlot(slot);
-                if (stack.isEmpty() || used[slot] >= stack.getCount()
-                        || !ingredient.test(stack)) {
-                    continue;
-                }
-                matched = slot;
-                break;
-            }
-            if (matched < 0) {
-                return null;
-            }
-            used[matched]++;
-            takeSlots.add(matched);
-            grid.set(i, handler.getStackInSlot(matched).copyWithCount(1));
+        List<Integer> units = new ArrayList<>();
+        for (int slot = 0; slot < handler.getSlots(); slot++) {
+            int count = Math.min(grid.size(), handler.getStackInSlot(slot).getCount());
+            for (int unit = 0; unit < count; unit++) units.add(slot);
         }
+        int[] assigned = new int[units.size()];
+        java.util.Arrays.fill(assigned, -1);
+        for (int i = 0; i < ingredients.size() && i < grid.size(); i++) {
+            if (!ingredients.get(i).isEmpty()
+                    && !assignIngredient(handler, ingredients, i, units, assigned, new boolean[units.size()])) return null;
+        }
+        int[] slotByIngredient = new int[grid.size()];
+        java.util.Arrays.fill(slotByIngredient, -1);
+        for (int unit = 0; unit < assigned.length; unit++) {
+            if (assigned[unit] < 0) continue;
+            int slot = units.get(unit);
+            grid.set(assigned[unit], handler.getStackInSlot(slot).copyWithCount(1));
+            slotByIngredient[assigned[unit]] = slot;
+        }
+        var takeSlots = java.util.Arrays.stream(slotByIngredient).filter(slot -> slot >= 0).boxed().toList();
         if (takeSlots.isEmpty()) {
             return null;
         }
         return new Plan(CraftingInput.of(width, height, grid), takeSlots);
     }
 
+    private static boolean assignIngredient(IItemHandler handler, List<Ingredient> ingredients, int index,
+                                            List<Integer> units, int[] assigned, boolean[] searched) {
+        Ingredient ingredient = ingredients.get(index);
+        for (int unit = 0; unit < assigned.length; unit++) {
+            if (!searched[unit] && assigned[unit] < 0 && ingredient.test(handler.getStackInSlot(units.get(unit)))) {
+                assigned[unit] = index;
+                return true;
+            }
+        }
+        for (int unit = 0; unit < assigned.length; unit++) {
+            if (searched[unit] || !ingredient.test(handler.getStackInSlot(units.get(unit)))) continue;
+            searched[unit] = true;
+            // Move a previously matched flexible ingredient when the current one has fewer choices.
+            if (assignIngredient(handler, ingredients, assigned[unit], units, assigned, searched)) {
+                assigned[unit] = index;
+                return true;
+            }
+        }
+        return false;
+    }
     /**
      * 在背包快照上模拟扣除投入并放入结果/余料，返回可实际提交的槽位计划。
      * 任一条目放不下时返回 null，调用方不消耗任何物品。

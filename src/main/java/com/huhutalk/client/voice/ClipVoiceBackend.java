@@ -65,37 +65,60 @@ final class ClipVoiceBackend {
     static void openAsync(byte[] mp3, float gain,
                           CompletableFuture<VoicePlaybackSession.AudioHandle> output, BooleanSupplier muted) {
         try {
-            DECODER.execute(() -> decode(mp3, gain, output, muted));
+            DECODER.execute(() -> decode(mp3, gain, output, muted, null, false));
         } catch (RejectedExecutionException exception) {
             output.completeExceptionally(exception);
         }
     }
 
+    enum Terminal { PLAYED, FAILED, UNCONFIRMED }
+
+    static void openTracked(byte[] audio, float gain,
+                            CompletableFuture<VoicePlaybackSession.AudioHandle> output,
+                            BooleanSupplier muted, CompletableFuture<Terminal> terminal) {
+        openObserved(audio, gain, output, muted, terminal, true);
+    }
+
+    static void openObserved(byte[] audio, float gain,
+                             CompletableFuture<VoicePlaybackSession.AudioHandle> output,
+                             BooleanSupplier muted, CompletableFuture<Terminal> terminal, boolean tracked) {
+        try {
+            DECODER.execute(() -> decode(audio, gain, output, muted, terminal, tracked));
+        } catch (RejectedExecutionException exception) {
+            output.completeExceptionally(exception);
+            terminal.complete(Terminal.FAILED);
+        }
+    }
+
     private static void decode(byte[] mp3, float gain,
-                               CompletableFuture<VoicePlaybackSession.AudioHandle> output, BooleanSupplier muted) {
+                               CompletableFuture<VoicePlaybackSession.AudioHandle> output, BooleanSupplier muted,
+                               CompletableFuture<Terminal> terminal, boolean tracked) {
         if (output.isDone()) {
+            if (terminal != null) terminal.complete(Terminal.FAILED);
             // 尚未开始就已取消：不打开流、不占解码时间。
             return;
         }
         if (!DEVICE_SLOTS.tryAcquire()) {
             output.completeExceptionally(new RejectedExecutionException("voice device limit reached"));
+            if (terminal != null) terminal.complete(Terminal.FAILED);
             return;
         }
         Clip clip = null;
         boolean transferred = false;
         try {
-            DecodedClip decoded = decodeToClip(mp3, gain, output);
+            DecodedClip decoded = decodeToClip(mp3, gain, output, terminal);
             clip = decoded.clip();
-            ClipHandle handle = new ClipHandle(clip, decoded.envelope(), gain, ClipVoiceBackend::currentGain, DEVICE_SLOTS::release, muted);
+            ClipHandle handle = new ClipHandle(clip, decoded.envelope(), gain, ClipVoiceBackend::currentGain, DEVICE_SLOTS::release, muted, terminal, tracked);
             transferred = true;
             if (!output.complete(handle)) {
                 handle.close();
             }
         } catch (Throwable failure) {
             if (clip != null && !transferred) {
-                closeQuietly(clip);
+                closeDuringOpen(clip, terminal);
             }
             output.completeExceptionally(failure);
+            if (terminal != null && !transferred) terminal.complete(Terminal.FAILED);
         } finally {
             if (!transferred) {
                 DEVICE_SLOTS.release();
@@ -104,10 +127,10 @@ final class ClipVoiceBackend {
     }
 
     private static DecodedClip decodeToClip(byte[] audio, float gain,
-                                            CompletableFuture<VoicePlaybackSession.AudioHandle> output)
+                                            CompletableFuture<VoicePlaybackSession.AudioHandle> output, CompletableFuture<Terminal> terminal)
             throws Exception {
         if (VoiceAudioInfo.looksLikeWav(audio)) {
-            return decodeWavToClip(audio, gain, output);
+            return decodeWavToClip(audio, gain, output, terminal);
         }
         Mp3AudioStream stream = null;
         try {
@@ -153,17 +176,17 @@ final class ClipVoiceBackend {
             try {
                 clip.open(format, pcm, 0, length);
             } catch (Exception exception) {
-                closeQuietly(clip);
+                closeDuringOpen(clip, terminal);
                 throw exception;
             }
             try {
                 applyGain(clip, gain);
             } catch (RuntimeException exception) {
-                closeQuietly(clip);
+                closeDuringOpen(clip, terminal);
                 throw exception;
             }
             if (output.isDone()) {
-                closeQuietly(clip);
+                closeDuringOpen(clip, terminal);
                 throw new CancellationException("voice playback cancelled");
             }
             return new DecodedClip(clip, envelope);
@@ -184,7 +207,7 @@ final class ClipVoiceBackend {
      * 不重新采样、不伪造编码。取消检查与音量/释放语义和 MP3 路径一致。
      */
     private static DecodedClip decodeWavToClip(byte[] wav, float gain,
-                                               CompletableFuture<VoicePlaybackSession.AudioHandle> output)
+                                               CompletableFuture<VoicePlaybackSession.AudioHandle> output, CompletableFuture<Terminal> terminal)
             throws Exception {
         checkCancelled(output);
         VoiceAudioInfo info = VoiceAudioInfo.parseWav(wav);
@@ -205,17 +228,17 @@ final class ClipVoiceBackend {
         try {
             clip.open(format, wav, info.pcmOffset(), info.pcmLength());
         } catch (Exception exception) {
-            closeQuietly(clip);
+            closeDuringOpen(clip, terminal);
             throw exception;
         }
         try {
             applyGain(clip, gain);
         } catch (RuntimeException exception) {
-            closeQuietly(clip);
+            closeDuringOpen(clip, terminal);
             throw exception;
         }
         if (output.isDone()) {
-            closeQuietly(clip);
+            closeDuringOpen(clip, terminal);
             throw new CancellationException("voice playback cancelled");
         }
         return new DecodedClip(clip, envelope);
@@ -268,6 +291,24 @@ final class ClipVoiceBackend {
         }
     }
 
+    private static void closeDuringOpen(Clip clip, CompletableFuture<Terminal> terminal) {
+        if (terminal == null) {
+            closeQuietly(clip);
+        } else if (!closeConfirmed(clip)) {
+            terminal.complete(Terminal.UNCONFIRMED);
+        }
+    }
+
+    private static boolean closeConfirmed(Clip clip) {
+        try {
+            clip.close();
+            return !clip.isOpen();
+        } catch (RuntimeException failure) {
+            HuhuTalk.LOGGER.warn("Could not confirm voice device closure", failure);
+            return false;
+        }
+    }
+
     private static void closeQuietly(Clip clip) {
         try {
             clip.close();
@@ -297,19 +338,28 @@ final class ClipVoiceBackend {
         private final Supplier<Float> gainSupplier;
         private final Runnable release;
         private final BooleanSupplier muted;
+        private final CompletableFuture<Terminal> terminal;
+        private final boolean tracked;
 
         ClipHandle(Clip clip, PcmEnvelope envelope, float gain, Supplier<Float> gainSupplier, Runnable release) {
-            this(clip, envelope, gain, gainSupplier, release, () -> false);
+            this(clip, envelope, gain, gainSupplier, release, () -> false, null);
         }
 
-        private ClipHandle(Clip clip, PcmEnvelope envelope, float gain, Supplier<Float> gainSupplier,
-                           Runnable release, BooleanSupplier muted) {
+        ClipHandle(Clip clip, PcmEnvelope envelope, float gain, Supplier<Float> gainSupplier,
+                           Runnable release, BooleanSupplier muted, CompletableFuture<Terminal> terminal) {
+            this(clip, envelope, gain, gainSupplier, release, muted, terminal, terminal != null);
+        }
+
+        ClipHandle(Clip clip, PcmEnvelope envelope, float gain, Supplier<Float> gainSupplier,
+                   Runnable release, BooleanSupplier muted, CompletableFuture<Terminal> terminal, boolean tracked) {
             this.clip = clip;
             this.envelope = envelope;
             this.requestedGain = clampGain(gain);
             this.gainSupplier = gainSupplier;
             this.release = release;
             this.muted = muted;
+            this.terminal = terminal;
+            this.tracked = tracked;
             Thread worker = new Thread(this::run, "huhutalk-voice-device-" + THREAD_SEQUENCE.incrementAndGet());
             worker.setDaemon(true);
             worker.start();
@@ -384,6 +434,7 @@ final class ClipVoiceBackend {
             long appliedRevision = -1L;
             float gain = requestedGain;
             boolean wasMuted = false;
+            boolean natural = false;
             try {
                 while (true) {
                     boolean nextPlaying;
@@ -399,6 +450,7 @@ final class ClipVoiceBackend {
                         applyGain(clip, mutedNow ? 0.0F : gain);
                     }
                     wasMuted = mutedNow;
+                    if (tracked && (mutedNow || nextPlaying && gain <= 0.0001F)) break;
                     if (nextRevision != appliedRevision) {
                         if (nextPlaying) {
                             synchronized (commands) {
@@ -424,7 +476,13 @@ final class ClipVoiceBackend {
                             }
                         }
                     }
+                    boolean atEnd = tracked && playing && clip.getFrameLength() > 0
+                            && clip.getLongFramePosition() >= clip.getFrameLength() && !clip.isRunning();
                     synchronized (commands) {
+                        if (atEnd && !closed && revision == appliedRevision) {
+                            natural = true;
+                            break;
+                        }
                         if (!closed && revision == appliedRevision) {
                             sample = new Sample(position, duration, level, System.nanoTime());
                         }
@@ -442,7 +500,15 @@ final class ClipVoiceBackend {
                 }
             } finally {
                 try {
-                    closeQuietly(clip);
+                    if (terminal == null) {
+                        closeQuietly(clip);
+                    } else {
+                        boolean confirmed = closeConfirmed(clip);
+                        synchronized (commands) {
+                            terminal.complete(!confirmed ? Terminal.UNCONFIRMED
+                                    : natural && !closed && !muted.getAsBoolean() ? Terminal.PLAYED : Terminal.FAILED);
+                        }
+                    }
                 } finally {
                     release.run();
                 }

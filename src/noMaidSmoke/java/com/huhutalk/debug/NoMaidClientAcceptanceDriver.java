@@ -30,6 +30,7 @@ import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.item.ItemStack;
 import net.neoforged.api.distmarker.Dist;
+import net.neoforged.bus.api.EventPriority;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.ModList;
 import net.neoforged.fml.common.EventBusSubscriber;
@@ -76,10 +77,21 @@ public final class NoMaidClientAcceptanceDriver {
     private static long frames;
     private static long frameBaseline;
     private static Object originalPage;
+    private static Object selfProfile;
+    private static Object idleFramePage;
+    private static long idleFrameRedraw;
+    private static Object settledPage;
+    private static long settledFrame;
     private static boolean originalDnd;
     private static boolean changedDnd;
     private static boolean leftTransition;
     private static Map<String, Object> drawerEvidence;
+    private static SettingsPage messageDrawer;
+    private static List<Map<String, Object>> dndFrames;
+    private static int dndScrollDirection;
+    private static int dndScrollStart;
+    private static int dndScrollAttempts;
+    private static boolean dndFlipped;
     private static Map<String, Object> feedEvidence;
     private static int cameraStep;
     private static String cameraWait = "desktop return";
@@ -95,7 +107,8 @@ public final class NoMaidClientAcceptanceDriver {
         if (started == 0) started = System.nanoTime();
         try {
             if (System.nanoTime() - started > TIMEOUT) {
-                failPending("timed out waiting for phase " + phase + (phase == 8 ? ", camera step " + cameraStep + ": " + cameraWait : ""));
+                failPending("timed out waiting for phase " + phase + (phase == 8 ? ", camera step " + cameraStep + ": " + cameraWait
+                        : phase == 5 || phase == 6 ? ", drawer step " + drawerStep : ""));
                 finish(mc);
                 return;
             }
@@ -150,11 +163,30 @@ public final class NoMaidClientAcceptanceDriver {
         }
     }
 
+    @SubscribeEvent(priority = EventPriority.HIGHEST)
+    public static void beforeFrame(RenderFrameEvent.Pre event) {
+        if (!Boolean.getBoolean("huhutalk.noMaidSmoke") || finished || (phase != 5 && phase != 6)) return;
+        try {
+            idleFramePage = idle() && PhoneOverlay.isVisible() ? PhoneOverlay.getCurrentPage() : null;
+            idleFrameRedraw = PhoneOverlay.isModelScreen() ? redrawTime() : 0;
+        } catch (ReflectiveOperationException error) {
+            failPending("render preparation error at drawer step " + drawerStep + ": " + error);
+            finish(Minecraft.getInstance());
+        }
+    }
+
     @SubscribeEvent
     public static void frame(RenderFrameEvent.Post event) {
         if (!Boolean.getBoolean("huhutalk.noMaidSmoke") || finished) return;
         try {
             frames++;
+            if ((phase == 5 || phase == 6) && idleFramePage != null
+                    && idleFramePage == PhoneOverlay.getCurrentPage() && idle()
+                    && (phase == 5 ? PhoneOverlay.isFloatingScreen()
+                            : PhoneOverlay.hasModelScreen() && redrawTime() > idleFrameRedraw)) {
+                settledPage = idleFramePage;
+                settledFrame = frames;
+            }
             if (phase == 5 && !RESULTS.containsKey("desktop-sticker")
                     && PhoneOverlay.getCurrentPage() instanceof MainPage page
                     && (Boolean) field(MainPage.class, "stickerChosen", page)) {
@@ -176,6 +208,12 @@ public final class NoMaidClientAcceptanceDriver {
                                 "imageWidth", imageWidth, "imageHeight", imageHeight, "frameCompleted", true));
             }
             if ((phase == 5 || phase == 6) && (drawerStep == 11 || drawerStep == 13 || drawerStep == 20 || drawerStep == 22 || drawerStep == 24) && idle()) {
+                if (!settled()) return;
+                if (drawerStep == 13) {
+                    if (!PhoneOverlay.isSettingsDrawer(PhoneOverlay.getCurrentPage()) || !leftTransition)
+                        throw new IllegalStateException("feed settings drawer left push was not rendered");
+                    feedEvidence.put("leftTransitionRendered", true);
+                }
                 if (drawerStep == 11) {
                     Object page = PhoneOverlay.getCurrentPage();
                     if (!(page instanceof FeedPage)) throw new IllegalStateException("feed missing before screenshot");
@@ -211,7 +249,10 @@ public final class NoMaidClientAcceptanceDriver {
                 screenshotStep = -1;
                 drawerStep++;
             }
-            if ((phase == 5 || phase == 6) && drawerStep == 2
+            if ((phase == 5 || phase == 6) && (drawerStep == 2 || drawerStep == 13)
+                    && PhoneOverlay.isSettingsDrawer(PhoneOverlay.getCurrentPage())
+                    && (phase == 5 ? PhoneOverlay.isFloatingScreen()
+                            : PhoneOverlay.hasModelScreen() && redrawTime() > idleFrameRedraw)
                     && field(PhoneOverlay.class, "transTween", null) != null
                     && (Boolean) field(PhoneOverlay.class, "transFromLeft", null)
                     && (Boolean) field(PhoneOverlay.class, "transIsPush", null)) {
@@ -288,6 +329,156 @@ public final class NoMaidClientAcceptanceDriver {
         PhoneOverlay.handlePhoneLocalMouse(x, y, button, GLFW.GLFW_RELEASE);
     }
 
+    private static boolean settled() {
+        return settledFrame > frameBaseline && settledPage == PhoneOverlay.getCurrentPage();
+    }
+
+    private static void observeProfileEntry(Minecraft mc, Map<String, Object> evidence, String route)
+            throws ReflectiveOperationException {
+        selfProfile = PhoneOverlay.getCurrentPage();
+        var subject = com.huhutalk.common.space.SpaceSubject.player(mc.player.getUUID());
+        if (selfProfile == null || !selfProfile.getClass().getSimpleName().equals("SelfProfilePage")
+                || !subject.equals(inheritedField(selfProfile, "subject"))) {
+            throw new IllegalStateException(route + " avatar did not open the local player's self profile");
+        }
+        evidence.put("profilePlayer", mc.player.getUUID().toString());
+        frameBaseline = frames;
+    }
+
+    private static void clickProfileSettings(Map<String, Object> evidence, String route)
+            throws ReflectiveOperationException {
+        if (PhoneOverlay.getCurrentPage() != selfProfile)
+            throw new IllegalStateException(route + " self profile changed before settings input");
+        int pad = (Integer) inheritedCall(selfProfile, "pad");
+        int half = (Integer) inheritedCall(selfProfile, "half");
+        int height = (Integer) inheritedCall(selfProfile, "controlHeight");
+        int settingsY = (Integer) inheritedCall(selfProfile, "settingsY");
+        int contentY = PhoneOverlay.getStatusBarHeight() + (Integer) inheritedCall(selfProfile, "contentTop");
+        double x = pad + half / 2.0;
+        double y = contentY + settingsY + height / 2.0;
+        evidence.put("profilePage", observations());
+        evidence.put("profileFrame", settledFrame);
+        evidence.put("settingsTileInput", List.of(x, y));
+        click(x, y, GLFW.GLFW_MOUSE_BUTTON_LEFT);
+        if (!(PhoneOverlay.getCurrentPage() instanceof SettingsPage)
+                || !PhoneOverlay.isSettingsDrawer(PhoneOverlay.getCurrentPage()))
+            throw new IllegalStateException(route + " profile settings tile did not open drawer");
+        if (!(Boolean) field(PhoneOverlay.class, "transFromLeft", null)
+                || !(Boolean) field(PhoneOverlay.class, "transIsPush", null)
+                || field(PhoneOverlay.class, "transTween", null) == null)
+            throw new IllegalStateException(route + " drawer left push transition did not start");
+        leftTransition = false;
+        frameBaseline = frames;
+    }
+
+    private static void backToProfile(Map<String, Object> evidence, String route) throws ReflectiveOperationException {
+        double y = PhoneOverlay.getStatusBarHeight() + topBar(PhoneOverlay.getCurrentPage()) / 2.0;
+        evidence.put("drawerBackInput", List.of(1, y));
+        click(1, y, GLFW.GLFW_MOUSE_BUTTON_LEFT);
+        if (PhoneOverlay.getCurrentPage() != selfProfile)
+            throw new IllegalStateException(route + " drawer Back did not restore original self profile");
+        frameBaseline = frames;
+    }
+
+    private static void backFromProfile(Map<String, Object> evidence, String route) throws ReflectiveOperationException {
+        if (PhoneOverlay.getCurrentPage() != selfProfile)
+            throw new IllegalStateException(route + " original self profile missing after return render");
+        evidence.put("returnedProfile", observations());
+        evidence.put("returnedProfileFrame", settledFrame);
+        double y = PhoneOverlay.getStatusBarHeight() + topBar(selfProfile) / 2.0;
+        int button = (Boolean) inheritedCall(selfProfile, "showBackButton")
+                ? GLFW.GLFW_MOUSE_BUTTON_LEFT : GLFW.GLFW_MOUSE_BUTTON_RIGHT;
+        evidence.put("profileBackInput", List.of(1, y, button));
+        click(1, y, button);
+        if (PhoneOverlay.getCurrentPage() != originalPage)
+            throw new IllegalStateException(route + " profile Back did not restore original root page");
+        frameBaseline = frames;
+    }
+
+    private static boolean exerciseDnd(boolean held) throws ReflectiveOperationException {
+        if (PhoneOverlay.getCurrentPage() != messageDrawer || !PhoneOverlay.isSettingsDrawer(messageDrawer))
+            throw new IllegalStateException("DND input lost the original settings drawer");
+        if (!settled()) return false;
+
+        int status = PhoneOverlay.getStatusBarHeight();
+        int top = status + (Integer) inheritedCall(messageDrawer, "contentTop");
+        int width = (Integer) inheritedCall(messageDrawer, "width");
+        int scissorBottom = status + (Integer) inheritedCall(messageDrawer, "height");
+        int bottom = scissorBottom - (Integer) inheritedCall(messageDrawer, "bottomInset");
+        int offset = (Integer) inheritedCall(messageDrawer, "scrollOffset");
+        PhoneSwitch control = (PhoneSwitch) field(SettingsPage.class, "dndSwitch", messageDrawer);
+        int left = control.x();
+        int switchTop = top + control.y();
+        int right = left + control.width();
+        int switchBottom = switchTop + control.height();
+        double x = left + control.width() / 2.0;
+        double y = switchTop + control.height() / 2.0;
+        boolean visible = width > 0 && bottom > top && control.width() > 0 && control.height() > 0
+                && left >= 0 && right <= width && switchTop >= top && switchBottom <= bottom
+                && control.enabled() && control.hit(x, y - top);
+        Map<String, Object> sample = new LinkedHashMap<>();
+        sample.put("frame", settledFrame);
+        sample.put("offset", offset);
+        sample.put("scissor", List.of(0, top, width, scissorBottom));
+        sample.put("viewport", List.of(0, top, width, bottom));
+        sample.put("switchRect", List.of(left, switchTop, right, switchBottom));
+        sample.put("visibleHit", visible);
+        dndFrames.add(sample);
+        if (dndScrollDirection != 0 && Integer.compare(offset, dndScrollStart) != dndScrollDirection)
+            throw new IllegalStateException("DND wheel did not move the rendered drawer in the intended direction");
+
+        if (!visible) {
+            if (dndFlipped || width <= 0 || bottom - top < control.height()
+                    || left < 0 || right > width || !control.enabled()
+                    || control.width() <= 0 || control.height() <= 0
+                    || (switchTop >= top && switchBottom <= bottom) || dndScrollAttempts >= 32)
+                throw new IllegalStateException("DND switch has no fully visible hit in the settings drawer");
+
+            dndScrollDirection = switchTop < top ? -1 : 1;
+            dndScrollStart = offset;
+            double wheelX = width / 2.0;
+            double wheelY = top + (bottom - top) / 2.0;
+            double delta = -dndScrollDirection;
+            sample.put("wheelAttempt", ++dndScrollAttempts);
+            sample.put("wheelInput", List.of(wheelX, wheelY, delta));
+            boolean handled;
+            if (held) {
+                var wheel = PhoneOverlay.class.getDeclaredMethod("handlePhoneLocalScroll",
+                        double.class, double.class, double.class);
+                wheel.setAccessible(true);
+                handled = Boolean.TRUE.equals(wheel.invoke(null, wheelX, wheelY, delta));
+            } else {
+                int renderedY = (Integer) field(PhoneOverlay.class, "renderedPhoneY", null);
+                handled = PhoneOverlay.handleMouseScroll(PhoneOverlay.getPhoneX() + wheelX, renderedY + wheelY, delta);
+            }
+            sample.put("wheelHandled", handled);
+            if (!handled || PhoneOverlay.getCurrentPage() != messageDrawer)
+                throw new IllegalStateException("DND wheel was not handled by the original settings drawer");
+            frameBaseline = frames;
+            return false;
+        }
+
+        dndScrollDirection = 0;
+        if (!dndFlipped) {
+            originalDnd = HuhuTalkClientSettings.isDndEnabled();
+            drawerEvidence.put("dndBefore", originalDnd);
+            drawerEvidence.put("switchInput", List.of(x, y));
+            click(x, y, GLFW.GLFW_MOUSE_BUTTON_LEFT);
+            changedDnd = HuhuTalkClientSettings.isDndEnabled();
+            drawerEvidence.put("dndChanged", changedDnd);
+            if (changedDnd == originalDnd) throw new IllegalStateException("DND switch did not change");
+            dndFlipped = true;
+            frameBaseline = frames;
+            return false;
+        }
+        drawerEvidence.put("restoreSwitchInput", List.of(x, y));
+        click(x, y, GLFW.GLFW_MOUSE_BUTTON_LEFT);
+        boolean restored = HuhuTalkClientSettings.isDndEnabled();
+        drawerEvidence.put("dndRestored", restored);
+        if (restored != originalDnd) throw new IllegalStateException("DND switch did not restore");
+        return true;
+    }
+
     private static void exerciseDrawer(Minecraft mc, boolean held) throws ReflectiveOperationException {
         if (!idle() && drawerStep != 2) return;
         if (drawerStep == 0) {
@@ -310,52 +501,42 @@ public final class NoMaidClientAcceptanceDriver {
             double y = PhoneOverlay.getStatusBarHeight() + bar / 2.0;
             drawerEvidence.put("avatarInput", List.of(x, y));
             click(x, y, GLFW.GLFW_MOUSE_BUTTON_LEFT);
-            if (!(PhoneOverlay.getCurrentPage() instanceof SettingsPage)
-                    || !PhoneOverlay.isSettingsDrawer(PhoneOverlay.getCurrentPage()))
-                throw new IllegalStateException("avatar did not open drawer");
-            if (!(Boolean) field(PhoneOverlay.class, "transFromLeft", null)
-                    || !(Boolean) field(PhoneOverlay.class, "transIsPush", null)
-                    || field(PhoneOverlay.class, "transTween", null) == null)
-                throw new IllegalStateException("left push transition did not start");
-            leftTransition = false;
-            frameBaseline = frames;
+            observeProfileEntry(mc, drawerEvidence, "messages");
+            drawerStep = 5;
+        } else if (drawerStep == 5) {
+            if (!settled()) return;
+            clickProfileSettings(drawerEvidence, "messages");
+            if (!(PhoneOverlay.getCurrentPage() instanceof SettingsPage page))
+                throw new IllegalStateException("message settings drawer missing at entry");
+            messageDrawer = page;
             drawerStep = 2;
         } else if (drawerStep == 2) {
-            if (!idle() || frames <= frameBaseline) return;
-            if (!leftTransition) throw new IllegalStateException("left transition was not observed in a rendered frame");
-            frameBaseline = frames;
-            drawerStep = 3;
-        } else if (drawerStep == 3) {
-            if (frames <= frameBaseline) return;
-            Object page = PhoneOverlay.getCurrentPage();
-            if (!(page instanceof SettingsPage) || !PhoneOverlay.isSettingsDrawer(PhoneOverlay.getCurrentPage()))
-                throw new IllegalStateException("drawer missing after render");
-            PhoneSwitch control = (PhoneSwitch) field(SettingsPage.class, "dndSwitch", page);
-            if (control.width() <= 0 || control.height() <= 0) throw new IllegalStateException("drawer switch was not laid out by rendering");
-            double x = control.x() + control.width() / 2.0;
-            double y = PhoneOverlay.getStatusBarHeight() + topBar(page) + control.y() + control.height() / 2.0;
-            originalDnd = HuhuTalkClientSettings.isDndEnabled();
+            if (!settled()) return;
+            if (!leftTransition) throw new IllegalStateException("messages drawer left push was not rendered");
+            if (PhoneOverlay.getCurrentPage() != messageDrawer || !PhoneOverlay.isSettingsDrawer(messageDrawer))
+                throw new IllegalStateException("original message drawer missing after render");
+            dndFrames = new ArrayList<>();
+            drawerEvidence.put("dndFrames", dndFrames);
             drawerEvidence.put("drawer", observations());
             drawerEvidence.put("leftTransitionRendered", leftTransition);
-            drawerEvidence.put("switchInput", List.of(x, y));
-            drawerEvidence.put("dndBefore", originalDnd);
-            click(x, y, GLFW.GLFW_MOUSE_BUTTON_LEFT);
-            changedDnd = HuhuTalkClientSettings.isDndEnabled();
-            if (changedDnd == originalDnd) throw new IllegalStateException("DND switch did not change");
-            drawerEvidence.put("dndChanged", changedDnd);
-            click(x, y, GLFW.GLFW_MOUSE_BUTTON_LEFT);
-            boolean restored = HuhuTalkClientSettings.isDndEnabled();
-            drawerEvidence.put("dndRestored", restored);
-            if (restored != originalDnd) throw new IllegalStateException("DND switch did not restore");
-            click(1, PhoneOverlay.getStatusBarHeight() + topBar(page) / 2.0, GLFW.GLFW_MOUSE_BUTTON_LEFT);
-            if (PhoneOverlay.getCurrentPage() != originalPage) throw new IllegalStateException("back input did not restore original page");
-            frameBaseline = frames;
+            dndScrollDirection = 0;
+            dndScrollAttempts = 0;
+            dndFlipped = false;
+            drawerStep = 3;
+        } else if (drawerStep == 3) {
+            if (!exerciseDnd(held)) return;
+            backToProfile(drawerEvidence, "messages");
+            drawerStep = 6;
+        } else if (drawerStep == 6) {
+            if (!settled()) return;
+            backFromProfile(drawerEvidence, "messages");
             drawerStep = 4;
         } else if (drawerStep == 4) {
-            if (frames <= frameBaseline) return;
+            if (!settled()) return;
             if (PhoneOverlay.getCurrentPage() != originalPage) throw new IllegalStateException("original page missing after return render");
+            drawerEvidence.put("returnedPageFrame", settledFrame);
             drawerEvidence.put("returnedPage", observations());
-            drawerEvidence.put("returnInput", "drawer top-bar back");
+            drawerEvidence.put("returnInput", "drawer top-bar back, then profile Back");
             drawerStep = 10;
         } else if (drawerStep == 10) {
             if (held) record("settings-drawer-held", true, "", drawerEvidence);
@@ -370,6 +551,7 @@ public final class NoMaidClientAcceptanceDriver {
             feedEvidence.put("phoneSize", List.of(PhoneOverlay.getPhoneWidth(), PhoneOverlay.getPhoneHeight()));
             feedEvidence.put("clickCoordinates", "phone-local pixels");
             navClick(2, "feedInput");
+            frameBaseline = frames;
             drawerStep = 11;
         } else if (drawerStep == 12) {
             if (!(PhoneOverlay.getCurrentPage() instanceof FeedPage)
@@ -383,9 +565,11 @@ public final class NoMaidClientAcceptanceDriver {
             double y = feedHeaderY(pad + size / 2.0);
             feedEvidence.put("avatarInput", List.of(x, y));
             click(x, y, GLFW.GLFW_MOUSE_BUTTON_LEFT);
-            if (!(PhoneOverlay.getCurrentPage() instanceof SettingsPage)
-                    || !PhoneOverlay.isSettingsDrawer(PhoneOverlay.getCurrentPage()))
-                throw new IllegalStateException("feed avatar did not open drawer");
+            observeProfileEntry(mc, feedEvidence, "feed");
+            drawerStep = 27;
+        } else if (drawerStep == 27) {
+            if (!settled()) return;
+            clickProfileSettings(feedEvidence, "feed");
             drawerStep = 13;
         } else if (drawerStep == 14) {
             Object drawer = PhoneOverlay.getCurrentPage();
@@ -393,13 +577,17 @@ public final class NoMaidClientAcceptanceDriver {
             if (PhoneOverlay.getCurrentPage() != drawer || field(PhoneOverlay.class, "activeTab", null) != PhoneOverlay.Tab.FEED)
                 throw new IllegalStateException("drawer did not intercept navigation");
             feedEvidence.put("drawerInterceptedNavigation", true);
-            double backY = PhoneOverlay.getStatusBarHeight() + topBar(drawer) / 2.0;
-            feedEvidence.put("drawerBackInput", List.of(1, backY));
-            click(1, backY, GLFW.GLFW_MOUSE_BUTTON_LEFT);
-            if (PhoneOverlay.getCurrentPage() != originalPage) throw new IllegalStateException("feed not restored");
+            backToProfile(feedEvidence, "feed");
+            drawerStep = 28;
+        } else if (drawerStep == 28) {
+            if (!settled()) return;
+            backFromProfile(feedEvidence, "feed");
             drawerStep = 20;
         } else if (drawerStep == 21) {
-            if (PhoneOverlay.getCurrentPage() != originalPage) throw new IllegalStateException("feed not retained after drawer render");
+            if (PhoneOverlay.getCurrentPage() != originalPage || PhoneOverlay.isInSubPage()
+                    || PhoneOverlay.getActiveTab() != PhoneOverlay.Tab.FEED)
+                throw new IllegalStateException("original feed root navigation not restored after render");
+            feedEvidence.put("returnedRootTab", PhoneOverlay.getActiveTab().name());
             feedEvidence.put("returnedPage", observations());
             int pad = (Integer) inheritedCall(originalPage, "pad");
             int half = (Integer) inheritedCall(originalPage, "headerButtonWidth");
@@ -411,6 +599,7 @@ public final class NoMaidClientAcceptanceDriver {
             if (!PhoneOverlay.getCurrentPage().getClass().getSimpleName().equals("ComposePostPage"))
                 throw new IllegalStateException("compose button did not open editor");
             feedEvidence.put("editor", observations());
+            frameBaseline = frames;
             drawerStep = 22;
         } else if (drawerStep == 23) {
             Object editor = PhoneOverlay.getCurrentPage();
@@ -419,6 +608,7 @@ public final class NoMaidClientAcceptanceDriver {
             click(1, y, GLFW.GLFW_MOUSE_BUTTON_LEFT);
             if (PhoneOverlay.getCurrentPage() != originalPage) throw new IllegalStateException("cancel did not restore feed");
             feedEvidence.put("cancelledPage", observations());
+            frameBaseline = frames;
             drawerStep = 24;
         } else if (drawerStep == 25) {
             int pad = (Integer) inheritedCall(originalPage, "pad");
@@ -562,6 +752,11 @@ public final class NoMaidClientAcceptanceDriver {
             if (cameraStep == 3) {
                 mc.player.setItemInHand(InteractionHand.MAIN_HAND, ItemStack.EMPTY);
                 mc.player.setItemInHand(InteractionHand.OFF_HAND, new ItemStack(HuhuTalkItems.PHONE_SMART.get()));
+                // A real second camera composition distinguishes the other hand from a duplicate frame.
+                float nextYaw = mc.player.getYRot() + 37.0F;
+                mc.player.setYRot(nextYaw);
+                mc.player.yRotO = nextYaw;
+                mc.player.setYHeadRot(nextYaw);
                 frameBaseline = frames; cameraStep = 5;
             } else if (cameraStep == 6) {
                 KeyMapping.click(ClientModEvents.PHONE_CAMERA_ORIENTATION.getKey());
@@ -613,7 +808,16 @@ public final class NoMaidClientAcceptanceDriver {
 
     private static void failPending(String reason) {
         for (String id : checkIds()) {
-            if (!RESULTS.containsKey(id)) record(id, false, reason, Map.of("phase", phase));
+            if (RESULTS.containsKey(id)) continue;
+            String activeDrawerCheck = phase == 6 ? "settings-drawer-held" : "settings-drawer-floating";
+            if ((phase == 5 || phase == 6 || phase == 7)
+                    && id.equals(activeDrawerCheck) && drawerEvidence != null) {
+                drawerEvidence.put("failurePhase", phase);
+                drawerEvidence.put("failureDrawerStep", drawerStep);
+                record(id, false, reason, drawerEvidence);
+            } else {
+                record(id, false, reason, Map.of("phase", phase));
+            }
         }
     }
 

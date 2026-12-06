@@ -48,8 +48,7 @@ public final class GroupReminderService {
         long now = System.currentTimeMillis();
         try {
             var policy = SpaceService.socialPolicy(server);
-            if (policy.usedToday(now) >= policy.world().dailyLimit()
-                    || server.getPlayerList().getPlayers().stream()
+            if (server.getPlayerList().getPlayers().stream()
                     .noneMatch(player -> policy.ownerRestrictions(player.getUUID()).groupReminder()
                             && policy.effectiveOwner(player.getUUID()).social())) return;
             var store = GroupChatService.store(server);

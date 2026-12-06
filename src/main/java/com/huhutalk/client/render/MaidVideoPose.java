@@ -49,7 +49,9 @@ public final class MaidVideoPose {
      * 手机层托底，直接保留原世界动画，不猜测手臂旋转。
      */
     public static void applyBedrock(EntityMaid maid, BedrockModel<?> model) {
-        if (!VideoCallView.isMaidCamera(maid)) {
+        var photo = VideoCallView.groupSnapshotPose();
+        var actor = photo == null ? null : photo.actors().get(maid);
+        if (!VideoCallView.isMaidCamera(maid) && actor == null) {
             return;
         }
         var bones = model.getModelMap();
@@ -57,15 +59,33 @@ public final class MaidVideoPose {
         if (arm == null) {
             arm = bones.get("RightArm");
         }
-        rotate(arm, ARM_FORWARD, ARM_INWARD, 0.0F);
+        if (actor == null || photo.photographer() == maid) {
+            rotate(arm, actor == null ? ARM_FORWARD : -0.7F, ARM_INWARD, 0.0F);
+        }
         BedrockPart head = bones.get("head");
         if (head == null) {
             head = bones.get("Head");
         }
-        rotate(head, 0.0F, 0.0F, 0.0F);
+        rotate(head, actor == null ? 0.0F : rad(actor.pitch()), 0.0F, 0.0F);
     }
 
     public static void applyGecko(EntityMaid maid, AnimatedGeoModel model) {
+        var photo = VideoCallView.groupSnapshotPose();
+        var actor = photo == null ? null : photo.actors().get(maid);
+        if (actor != null) {
+            var bones = model.bones();
+            rotate(bones.get("AllHead"), 0.0F, 0.0F, 0.0F);
+            rotate(bones.get("MHead"), 0.0F, 0.0F, 0.0F);
+            rotate(bones.get("Head"), -rad(actor.pitch()), 0.0F, 0.0F);
+            if (photo.photographer() == maid) {
+                setPosition(bones.get("RightArm"), 0.0F, 0.0F, GECKO_VIDEO_ARM_POSITION_Z);
+                setPosition(bones.get("RightForeArm"), 0.0F, 0.0F, GECKO_VIDEO_FOREARM_POSITION_Z);
+                rotate(bones.get("RightArm"), rad(55), 0.0F, rad(35));
+                rotate(bones.get("RightForeArm"), rad(20), 0.0F, 0.0F);
+                rotate(bones.get("RightHand"), rad(-20), 0.0F, 0.0F);
+            }
+            return;
+        }
         if (VideoCallView.isMaidCamera(maid)) {
             // 实时视频、离屏主体/探针与普通女仆自拍快照沿用同一套完整相机姿势。
             applyGeckoVideo(maid, model);

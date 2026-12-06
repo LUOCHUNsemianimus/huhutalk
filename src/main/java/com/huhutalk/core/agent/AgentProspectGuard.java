@@ -314,12 +314,22 @@ public final class AgentProspectGuard {
         return productionSiteClear(level, maid, target, null, ownFurnace);
     }
 
-    private static boolean productionSiteClear(ServerLevel level, EntityMaid maid, BlockPos target,
+    static boolean productionSiteClear(ServerLevel level, EntityMaid maid, BlockPos target,
                                                BlockPos ownTable, BlockPos ownFurnace) {
+        return siteClear(level, maid, target, ownTable, ownFurnace, false);
+    }
+
+    static boolean productionWorksiteClear(ServerLevel level, EntityMaid maid, BlockPos target,
+                                           BlockPos ownTable, BlockPos ownFurnace) {
+        return siteClear(level, maid, target, ownTable, ownFurnace, true);
+    }
+
+    private static boolean siteClear(ServerLevel level, EntityMaid maid, BlockPos target,
+                                     BlockPos ownTable, BlockPos ownFurnace, boolean checkWorkRay) {
         if (LEDGER.playerModifiedNear(level, new net.minecraft.world.level.ChunkPos(target).toLong(), 0)) {
             return false;
         }
-        HazardProbe probe = probeHazards(level, maid, target, ownTable, ownFurnace);
+        HazardProbe probe = probeHazards(level, maid, target, ownTable, ownFurnace, checkWorkRay);
         Hazards hazards = probe.hazards();
         return probe.surroundingsKnown() && !hazards.supportsMaid() && !hazards.ceilingOverMaid()
                 && !hazards.liquidNearby() && !hazards.fallingBlockAbove() && !hazards.deepDropBelow()
@@ -332,6 +342,11 @@ public final class AgentProspectGuard {
 
     private static HazardProbe probeHazards(ServerLevel level, EntityMaid maid, BlockPos target,
                                             BlockPos ownTable, BlockPos ownFurnace) {
+        return probeHazards(level, maid, target, ownTable, ownFurnace, false);
+    }
+
+    private static HazardProbe probeHazards(ServerLevel level, EntityMaid maid, BlockPos target,
+                                            BlockPos ownTable, BlockPos ownFurnace, boolean checkWorkRay) {
         boolean known = true;
         boolean liquid = false;
         boolean falling = false;
@@ -436,12 +451,26 @@ public final class AgentProspectGuard {
             }
         }
 
-        boolean entity = !level.getEntities((Entity) null,
-                new AABB(target).inflate(ENTITY_RADIUS),
-                entityInTheWay -> entityInTheWay != maid && isHazardEntity(entityInTheWay)).isEmpty();
+        boolean entity = checkWorkRay ? productionSupportOccupant(level, maid, target) != null
+                : productionEntityBlocks(level, maid, target);
 
         return new HazardProbe(known, new Hazards(supportsMaid, ceiling, liquid, falling, deep,
                 entity, facility));
+    }
+
+    private static boolean productionEntityBlocks(ServerLevel level, EntityMaid maid, BlockPos target) {
+        return !worksiteEntities(level, maid, new AABB(target).inflate(ENTITY_RADIUS)).isEmpty();
+    }
+
+    static Entity productionSupportOccupant(ServerLevel level, EntityMaid maid, BlockPos target) {
+        var volume = new AABB(target).expandTowards(0, 0.125D, 0);
+        return worksiteEntities(level, maid, volume).stream().filter(entity -> !entity.isSpectator())
+                .findFirst().orElse(null);
+    }
+
+    private static List<Entity> worksiteEntities(ServerLevel level, EntityMaid maid, AABB volume) {
+        return level.getEntities((Entity) null, volume,
+                entity -> entity != maid && isHazardEntity(entity));
     }
 
     /** 只读当前已加载区块；任何未加载位置返回 null，绝不调用会加载区块的 getBlockState。 */

@@ -254,6 +254,14 @@ final class AgentSurfaceSwim {
                 || level.getFluidState(feet.below()).is(FluidTags.WATER));
     }
 
+    static boolean safeShoreStart(ServerLevel level, BlockPos feet, net.minecraft.world.phys.Vec3 eye) {
+        if (safeBreathingBody(level, feet, eye)) return true;
+        if (!waterAtFeet(level, feet)) return false;
+        Grid grid = grid(level);
+        return !grid.falling(feet.below()) && !grid.falling(feet)
+                && body(grid.cell(feet), true) && body(grid.cell(feet.above()), false);
+    }
+
     static boolean safeBody(ServerLevel level, BlockPos feet) {
         if (!available(level, feet) || !available(level, feet.below()) || !available(level, feet.above())) return false;
         for (BlockPos p : new BlockPos[] {feet.below(), feet, feet.above()}) {

@@ -139,21 +139,34 @@ public final class VoiceCallService {
         if (call == null || !call.callId.equals(callId) || revision <= call.cameraRevision) return;
         call.cameraRevision = revision;
         call.videoCameraEnabled = enabled;
+        call.videoSession |= enabled;
         call.cameraAngles = VideoCameraAngles.ZERO;
         call.maidRearCamera = false;
     }
 
     private static Call videoCameraCall(CallToken token, ServerPlayer player) {
+        Call call = currentTurn(token, player);
+        if (call == null || !call.videoCameraEnabled) return null;
+        EntityMaid maid = MaidChatHandler.findMaidByStableId(player.getServer(), call.maidStableId);
+        if (maid == null || !maid.isAlive() || !maid.isOwnedBy(player) || !PhoneHelper.hasPhone(maid)) return null;
+        return call;
+    }
+
+    private static Call currentTurn(CallToken token, ServerPlayer player) {
         if (player == null || token == null) return null;
         MinecraftServer server = player.getServer();
         if (server == null || !server.isSameThread() || !isCurrentPlayer(server, player)) return null;
         State state = STATES.get(server);
         Call call = state == null ? null : state.byPlayer.get(player.getUUID());
         if (call == null || state.byCallId.get(token.callId()) != call || call.turn != token.turn()
-                || call.phase != VoiceCallState.Phase.THINKING || !call.videoCameraEnabled) return null;
-        EntityMaid maid = MaidChatHandler.findMaidByStableId(server, call.maidStableId);
-        if (maid == null || !maid.isAlive() || !maid.isOwnedBy(player) || !PhoneHelper.hasPhone(maid)) return null;
+                || call.phase != VoiceCallState.Phase.THINKING) return null;
         return call;
+    }
+
+    /** Recheck the authenticated participant and the current turn before reading private facts. */
+    public static boolean isCurrentVideoTurn(CallToken token, ServerPlayer player, String maidId) {
+        Call call = currentTurn(token, player);
+        return call != null && call.videoSession && call.maidStableId.equals(maidId);
     }
 
     public static boolean isVideoCall(CallToken token, ServerPlayer player) {
@@ -206,6 +219,13 @@ public final class VoiceCallService {
         return false;
     }
 
+    /** Existing audio calls retain priority over Agent work. A video session shares the tick. */
+    public static boolean blocksAgentWork(MinecraftServer server, String maidStableId) {
+        State state = STATES.get(server);
+        Call call = state == null ? null : state.byMaid.get(maidStableId);
+        return call != null && !call.videoSession;
+    }
+
     /** Server-scoped device occupancy query; call on that server's thread. */
     public static boolean hasActiveCallForPlayer(MinecraftServer server, UUID playerId) {
         State state = STATES.get(server);
@@ -216,11 +236,12 @@ public final class VoiceCallService {
     public static boolean hasReservedCall(MinecraftServer server, UUID playerId, String maidId) {
         State state = STATES.get(server);
         return PlayerCallSignalService.hasActiveCall(server, playerId) || occupiesPlayer(server, playerId)
+                || com.huhutalk.core.social.GroupVideoService.hasActiveCall(server, playerId)
                 || state != null && (state.byMaid.containsKey(maidId) || state.invitations.hasMaid(maidId));
     }
 
     /** Player-call signaling shares the device reservation with maid invitations and media. */
-    static boolean occupiesPlayer(MinecraftServer server, UUID playerId) {
+    public static boolean occupiesPlayer(MinecraftServer server, UUID playerId) {
         State state = STATES.get(server);
         return state != null && (state.byPlayer.containsKey(playerId) || state.invitations.hasPlayer(playerId));
     }
@@ -287,7 +308,7 @@ public final class VoiceCallService {
                 sendError(player, nonce, null, maidId, error);
                 return;
             }
-            startCall(state, player, maid, maidId, nonce);
+            startCall(state, player, maid, maidId, nonce, invitation.mode() == MaidCallInvitation.Mode.VIDEO);
         } finally {
             closeInvitation(player, invitation.id());
         }
@@ -479,7 +500,7 @@ public final class VoiceCallService {
             sendError(player, request.dialNonce(), null, request.maidStableId(), error);
             return;
         }
-        startCall(state, player, maid, request.maidStableId(), request.dialNonce());
+        startCall(state, player, maid, request.maidStableId(), request.dialNonce(), false);
     }
 
     private static boolean busy(State state, UUID playerId, String maidId) {
@@ -506,10 +527,12 @@ public final class VoiceCallService {
         return HuhuTalkChatCallback.isPhoneChatActive(maid) ? VoiceCallProtocol.ErrorCode.BUSY : null;
     }
 
-    private static void startCall(State state, ServerPlayer player, EntityMaid maid, String maidId, String nonce) {
+    private static void startCall(State state, ServerPlayer player, EntityMaid maid, String maidId, String nonce,
+                                  boolean videoSession) {
         MinecraftServer server = state.server;
         UUID callId = UUID.randomUUID();
         Call call = new Call(callId, player.getUUID(), nonce, maidId, maid, server.getTickCount());
+        call.videoSession = videoSession;
         state.byCallId.put(call.callId, call);
         state.byPlayer.put(call.playerId, call);
         state.byMaid.put(call.maidStableId, call);
@@ -977,6 +1000,7 @@ public final class VoiceCallService {
         private int part;
         private int cameraRevision;
         private boolean videoCameraEnabled;
+        private boolean videoSession;
         private boolean maidRearCamera;
         private VideoCameraAngles cameraAngles = VideoCameraAngles.ZERO;
         private boolean muted;

@@ -13,6 +13,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.PriorityQueue;
+import java.util.Set;
 import java.util.function.ToIntFunction;
 
 /** Plans supported walking steps, with optional clearance of natural soil or rock. */
@@ -43,28 +44,51 @@ final class AgentProductionRoute {
         return plan(start, stand -> distance(stand, target), terrain, false);
     }
 
+    static ArrayDeque<BlockPos> planPassage(BlockPos start, BlockPos target, Terrain terrain) {
+        return plan(start, stand -> distance(stand, target), terrain, true);
+    }
+
     static ArrayDeque<BlockPos> planToStand(BlockPos start, BlockPos target, Terrain terrain) {
         return plan(start, stand -> Math.max(horizontal(stand, target), Math.abs(stand.getY() - target.getY())), terrain, true);
     }
 
+    static ArrayDeque<BlockPos> planToward(BlockPos start, BlockPos target, Terrain terrain) {
+        return planToward(start, target, terrain, Set.of());
+    }
+
+    static ArrayDeque<BlockPos> planToward(BlockPos start, BlockPos target, Terrain terrain, Set<BlockPos> walked) {
+        int threshold = Math.max(0, mineDistance(start, target) - 24);
+        return plan(start, stand -> Math.max(0, mineDistance(stand, target) - threshold),
+                (from, to) -> walked.contains(to) ? null : terrain.step(from, to), true, true);
+    }
+
+    static int mineDistance(BlockPos stand, BlockPos target) {
+        int vertical = Math.max(0, Math.max(stand.getY() - target.getY(), target.getY() - stand.getY() - 1));
+        return Math.abs(horizontal(stand, target) - 1) + 2 * vertical;
+    }
+
     private static ArrayDeque<BlockPos> plan(BlockPos start, ToIntFunction<BlockPos> remaining, Terrain terrain,
                                             boolean singleVisitPerColumn) {
+        return plan(start, remaining, terrain, singleVisitPerColumn, false);
+    }
+
+    private static ArrayDeque<BlockPos> plan(BlockPos start, ToIntFunction<BlockPos> remaining, Terrain terrain,
+                                            boolean singleVisitPerColumn, boolean allowPartial) {
         var queue = new PriorityQueue<>(Comparator.comparingInt((Node node) ->
                         node.cost() + TARGET_WEIGHT * remaining.applyAsInt(node.stand()))
                 .thenComparingLong(node -> node.stand().asLong()));
         var best = new HashMap<BlockPos, Integer>();
         queue.add(new Node(start, 0, null));
         best.put(start, 0);
+        Node closest = queue.element();
         for (int visited = 0; visited < MAX_NODES && !queue.isEmpty(); visited++) {
             Node node = queue.remove();
             BlockPos from = node.stand();
             if (node.cost() != best.get(from)) continue;
-            if (node.previous() != null && remaining.applyAsInt(from) == 0) {
-                var route = new ArrayDeque<BlockPos>();
-                for (Node cursor = node; cursor.previous() != null; cursor = cursor.previous()) {
-                    route.addFirst(cursor.stand());
-                }
-                return route;
+            int distance = remaining.applyAsInt(from);
+            if (node.previous() != null && distance == 0) return route(node);
+            if (allowPartial && distance < remaining.applyAsInt(closest.stand())) {
+                closest = node;
             }
             for (Direction direction : Direction.Plane.HORIZONTAL) {
                 for (int dy : ELEVATIONS) {
@@ -82,7 +106,22 @@ final class AgentProductionRoute {
                 }
             }
         }
-        return new ArrayDeque<>();
+        return route(closest);
+    }
+
+    private static ArrayDeque<BlockPos> route(Node node) {
+        var route = new ArrayDeque<BlockPos>();
+        for (Node cursor = node; cursor.previous() != null; cursor = cursor.previous()) {
+            route.addFirst(cursor.stand());
+        }
+        return route;
+    }
+
+    static boolean blocksStep(BlockPos obstacle, BlockPos from, BlockPos to) {
+        if (obstacle.equals(from) || obstacle.equals(from.above())
+                || obstacle.equals(to) || obstacle.equals(to.above())) return true;
+        if (from.getY() == to.getY()) return false;
+        return obstacle.equals((from.getY() < to.getY() ? from : to).above(2));
     }
 
     // An egress route clears headroom in each tread's column. Do not reuse that cleared space as a later support.
@@ -103,16 +142,27 @@ final class AgentProductionRoute {
     }
 
     static Step step(ServerLevel level, BlockPos from, BlockPos to, BlockPos target) {
+        return step(level, from, to, target, false);
+    }
+
+    static Step step(ServerLevel level, BlockPos from, BlockPos to, BlockPos target, boolean hasSupportItem) {
         int dy = to.getY() - from.getY();
         if (horizontal(from, to) != 1 || Math.abs(dy) > 1 || to.below().equals(target)) return null;
-        if (!solidSupport(level, to.below())) return null;
         if (dy > 0 && !isClear(level, from.above(2))) return null;
 
+        BlockPos supportToPlace = null;
+        if (!solidSupport(level, to.below())) {
+            var support = loaded(level, to.below());
+            if (!hasSupportItem || support == null || !support.isAir() || !solidSupport(level, to.below(2))) return null;
+            supportToPlace = to.below();
+        }
         var clearance = new ArrayList<BlockPos>(3);
         if (dy < 0 && !requireClearance(level, to.above(2), target, clearance)) return null;
-        if (!requireClearance(level, to.above(), target, clearance)
-                || !requireClearance(level, to, target, clearance)) return null;
-        return new Step(to, List.copyOf(clearance));
+        var feet = loaded(level, to);
+        if (to.equals(target) || feet == null || !requireClearance(level, to.above(), target, clearance)
+                || (!AgentScoutObservation.isClearFeetCell(level, to, feet)
+                    && !requireClearance(level, to, target, clearance))) return null;
+        return new Step(to, List.copyOf(clearance), supportToPlace);
     }
 
     static Step egressStep(ServerLevel level, BlockPos from, BlockPos to, BlockPos exit,
@@ -122,9 +172,9 @@ final class AgentProductionRoute {
         if (dy > 0 && firstStep && !isClear(level, from.above(2))) return null;
 
         BlockPos supportToPlace = null;
-        if (!solidSupport(level, to.below())) {
+        if (!solidSupport(level, to.below()) && !AgentScoutObservation.isUsableStand(level, to)) {
             BlockState support = loaded(level, to.below());
-            if (dy != 1 || !hasSupportItem || support == null || !support.isAir()
+            if (!hasSupportItem || support == null || !support.isAir()
                     || !solidSupport(level, to.below(2))) return null;
             supportToPlace = to.below();
         }
@@ -133,11 +183,11 @@ final class AgentProductionRoute {
         // Open the launch space from the previous tread, outside the maid's overhead safety guard.
         if ((dy < 0 || !to.equals(exit)) && !requireClearance(level, to.above(2), null, clearance)) return null;
         if (!requireClearance(level, to.above(), null, clearance)
-                || !requireClearance(level, to, null, clearance)) return null;
+                || (!AgentScoutObservation.isUsableStand(level, to) && !requireClearance(level, to, null, clearance))) return null;
         return new Step(to, List.copyOf(clearance), supportToPlace);
     }
 
-    private static boolean solidSupport(ServerLevel level, BlockPos cell) {
+    static boolean solidSupport(ServerLevel level, BlockPos cell) {
         BlockState support = loaded(level, cell);
         return support != null && !(support.getBlock() instanceof FallingBlock) && support.getFluidState().isEmpty()
                 && !AgentScoutObservation.isDangerous(support) && support.isFaceSturdy(level, cell, Direction.UP);

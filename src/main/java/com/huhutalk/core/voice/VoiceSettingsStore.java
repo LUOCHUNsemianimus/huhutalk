@@ -110,6 +110,12 @@ public final class VoiceSettingsStore {
                 ? VoiceIds.DEFAULT_VOICE : configured;
     }
 
+    /** Resolves the world selection without constructing a credential-bearing store. */
+    static String selectionOnly(Path path, String ownerUuid, String maidStableId) {
+        SelectionKey key = new SelectionKey(normalizeOwner(ownerUuid), normalizeMaid(maidStableId));
+        return loadSelections(path).voices().getOrDefault(key, VoiceIds.DEFAULT_VOICE);
+    }
+
     /** 当前女仆的个人覆盖；没有则空串。 */
     public synchronized String maidVoice(String ownerUuid, String maidStableId) {
         SelectionKey key = new SelectionKey(normalizeOwner(ownerUuid), normalizeMaid(maidStableId));

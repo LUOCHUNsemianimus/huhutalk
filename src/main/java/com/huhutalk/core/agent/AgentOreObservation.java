@@ -98,6 +98,15 @@ final class AgentOreObservation {
     }
 
     static ResourceScan scanResources(ServerLevel level, BlockPos origin, Vec3 eye, Predicate<BlockPos> direction) {
+        return scanResources(level, origin, eye, direction, false);
+    }
+
+    static ResourceScan scanResources(ServerLevel level, BlockPos origin, Vec3 eye, boolean team) {
+        return scanResources(level, origin, eye, pos -> true, team);
+    }
+
+    private static ResourceScan scanResources(ServerLevel level, BlockPos origin, Vec3 eye,
+                                              Predicate<BlockPos> direction, boolean team) {
         // 先把本体积内所有可见候选收齐，再按与眼睛的距离为每类保留最近样本。这样
         // 扫描顺序不会让先遇到的远处样本占满配额、把更近的可用样本挤掉。
         List<Sample> allOres = new ArrayList<>();
@@ -151,6 +160,8 @@ final class AgentOreObservation {
                     String kind;
                     if (state.is(BlockTags.LOGS)) {
                         kind = "log";
+                    } else if (team && AgentResourceAction.isOre(state)) {
+                        kind = "ore";
                     } else if (isVanillaStone(state)) {
                         kind = "stone";
                     } else if (state.is(Blocks.CRAFTING_TABLE) || state.is(Blocks.FURNACE)) {
@@ -177,6 +188,8 @@ final class AgentOreObservation {
         resourcesTruncated |= appendNearest(resources, allResources, "log", MAX_LOGS, eye);
         resourcesTruncated |= appendNearest(resources, allResources, "stone", MAX_STONE, eye);
         resourcesTruncated |= appendNearest(resources, allResources, "station", MAX_STATIONS, eye);
+
+        if (team) resourcesTruncated |= appendNearest(resources, allResources, "ore", MAX_RESULTS, eye);
 
         return new ResourceScan(positions, chunks.size(), unloaded, scanTruncated, ironTruncated,
                 resourcesTruncated, ores, List.copyOf(resources), List.copyOf(visibleBeds));

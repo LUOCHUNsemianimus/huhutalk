@@ -1,12 +1,15 @@
 package com.huhutalk.integration.maid.client;
 
 import com.huhutalk.client.MaidSelfieClient;
+import com.huhutalk.core.social.AgentTaskReports;
+import com.huhutalk.network.AgentTaskSelfiePayloads;
 import com.huhutalk.network.S2CMaidFramedSelfiePacket;
 import com.huhutalk.network.S2CMaidSelfiePacket;
 import net.neoforged.api.distmarker.Dist;
 import net.neoforged.fml.loading.FMLEnvironment;
 import net.neoforged.neoforge.network.handling.IPayloadContext;
 import net.neoforged.neoforge.network.registration.PayloadRegistrar;
+import net.minecraft.server.level.ServerPlayer;
 
 public final class MaidSelfiePayloadRegistration {
     private MaidSelfiePayloadRegistration() {
@@ -25,6 +28,16 @@ public final class MaidSelfiePayloadRegistration {
                 (packet, context) -> {
                     if (FMLEnvironment.dist == Dist.CLIENT) handleMaidFramedSelfie(packet, context);
                 });
+        registrar.optional().playToClient(AgentTaskSelfiePayloads.Request.TYPE, AgentTaskSelfiePayloads.Request.CODEC,
+                (packet, context) -> {
+                    if (FMLEnvironment.dist == Dist.CLIENT) {
+                        context.enqueueWork(() -> MaidSelfieClient.onRequest(packet));
+                    }
+                });
+        registrar.optional().playToServer(AgentTaskSelfiePayloads.Receipt.TYPE, AgentTaskSelfiePayloads.Receipt.CODEC,
+                (packet, context) -> context.enqueueWork(() -> {
+                    if (context.player() instanceof ServerPlayer owner) AgentTaskReports.receipt(owner, packet);
+                }));
     }
 
     /** 女仆自拍请求：主线程登记；未通过当前世界/实体校验的在客户端明确失败。 */

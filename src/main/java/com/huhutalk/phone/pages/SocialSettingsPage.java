@@ -9,6 +9,7 @@ import com.huhutalk.api.phone.ui.PhoneTextInput;
 import com.huhutalk.client.render.PhoneScreenTarget;
 import com.huhutalk.client.social.SocialSettingsClient;
 import com.huhutalk.client.social.SocialSettingsClient.Session;
+import com.huhutalk.core.space.SpaceService.AutomaticSource;
 import com.huhutalk.core.social.SocialPolicyStore.Activity;
 import com.huhutalk.core.social.SocialPolicyStore.Interaction;
 import com.huhutalk.network.SocialSettingsPayloads.Field;
@@ -36,6 +37,9 @@ final class SocialSettingsPage extends PhonePage {
         }
     }
 
+    enum Scope { WORLD, OWNER, MAID }
+
+    private final Scope scope;
     private final String maidId;
     private final String maidName;
     private final PhoneSwitch toggle = new PhoneSwitch();
@@ -44,28 +48,47 @@ final class SocialSettingsPage extends PhonePage {
     private final PhoneSlider sharing = preferenceSlider(Field.SHARING);
     private final PhoneSlider outlet = preferenceSlider(Field.OUTLET);
     private Session session;
+    private Session openedIn;
     private CompletableFuture<Receipt> pending;
     private Snapshot snapshot;
+    private CompletableFuture<AutomaticSource> pendingSource;
+    private AutomaticSource automaticSource;
+    private boolean confirmingFriendlyResources;
+    private int settingsScroll;
     private String status = "";
 
     SocialSettingsPage() {
-        this("", "");
+        this(Scope.WORLD);
+    }
+
+    SocialSettingsPage(Scope scope) {
+        this(scope, "", "");
     }
 
     SocialSettingsPage(String maidId, String maidName) {
+        this(Scope.MAID, maidId, maidName);
+    }
+
+    private SocialSettingsPage(Scope scope, String maidId, String maidName) {
+        this.scope = scope;
         this.maidId = maidId;
         this.maidName = maidName;
     }
 
     @Override protected String title() {
-        return maidId.isEmpty() ? PhoneText.tr(TITLE_KEY) : tr("maid_title", maidName);
+        return switch (scope) {
+            case WORLD -> PhoneText.tr("gui.huhutalk.settings.autonomous.world");
+            case OWNER -> tr("owner_title");
+            case MAID -> tr("maid_title", maidName);
+        };
     }
 
     @Override protected int pageBackground() { return colors().pageBgList(); }
     @Override protected int topBarBackground() { return BRAND_TOPBAR_BG; }
 
     @Override public void onOpen() {
-        session = Session.current();
+        if (openedIn == null) openedIn = Session.current();
+        session = openedIn;
         send(Field.READ, 0);
     }
 
@@ -73,7 +96,9 @@ final class SocialSettingsPage extends PhonePage {
         var closing = pending;
         pending = null;
         if (closing != null) closing.cancel(false);
+        clearSource();
         snapshot = null;
+        confirmingFriendlyResources = false;
         sharing.mouseReleased(0, 0, GLFW.GLFW_MOUSE_BUTTON_LEFT);
         outlet.mouseReleased(0, 0, GLFW.GLFW_MOUSE_BUTTON_LEFT);
         status = "";
@@ -88,6 +113,7 @@ final class SocialSettingsPage extends PhonePage {
     private void send(Field field, int value) {
         if (!current() || pending != null) return;
         status = "";
+        if (field == Field.READ) clearSource();
         var response = SocialSettingsClient.request(session, maidId, field, value);
         pending = response;
         response.whenComplete((receipt, error) -> {
@@ -96,7 +122,8 @@ final class SocialSettingsPage extends PhonePage {
             if (!current()) return;
             if (error == null && receipt.status() == Status.OK) {
                 snapshot = receipt.snapshot();
-                if (field == Field.READ || field == Field.DAILY_LIMIT) {
+                if (field == Field.READ && !maidId.isEmpty() && session.supportsSource()) readSource();
+                if (field == Field.READ || field == Field.DAILY_LIMIT || field.requiresBudgetChannel()) {
                     limit.value(Integer.toString(snapshot.world().dailyLimit()));
                 }
             } else {
@@ -106,6 +133,41 @@ final class SocialSettingsPage extends PhonePage {
             PhoneScreenTarget.markDirty();
         });
         PhoneScreenTarget.markDirty();
+    }
+
+    private void clearSource() {
+        var closing = pendingSource;
+        pendingSource = null;
+        automaticSource = null;
+        if (closing != null) closing.cancel(false);
+    }
+
+    private void readSource() {
+        var response = SocialSettingsClient.requestSource(session, maidId);
+        pendingSource = response;
+        response.whenComplete((source, error) -> {
+            if (pendingSource != response) return;
+            pendingSource = null;
+            if (!current()) return;
+            automaticSource = source;
+            PhoneScreenTarget.markDirty();
+        });
+    }
+
+    private String sourceLabel() {
+        if (pendingSource != null) return tr("source_waiting");
+        if (automaticSource == null) return tr("source_no_receipt");
+        return switch (automaticSource.status()) {
+            case AVAILABLE -> tr("source_configured",
+                    automaticSource.provider().isEmpty() ? tr("source_undisclosed") : automaticSource.provider(),
+                    automaticSource.model().isEmpty() ? tr("source_undisclosed") : automaticSource.model());
+            case MAID_UNAVAILABLE -> tr("source_maid_unavailable");
+            case LLM_DISABLED -> tr("source_llm_disabled");
+            case SITE_MISSING -> tr("source_site_missing");
+            case SITE_DISABLED -> tr("source_site_disabled");
+            case MODEL_MISSING -> tr("source_model_missing");
+            case CREDENTIAL_MISSING -> tr("source_credential_missing");
+        };
     }
 
     private PhoneSlider preferenceSlider(Field field) {
@@ -141,10 +203,36 @@ final class SocialSettingsPage extends PhonePage {
         status = "invalid_limit";
     }
 
+    private void beginFriendlyResourcesConfirmation() {
+        settingsScroll = scrollOffset();
+        confirmingFriendlyResources = true;
+        setScrollOffset(0);
+    }
+
+    private void closeFriendlyResourcesConfirmation() {
+        confirmingFriendlyResources = false;
+        setScrollOffset(settingsScroll);
+        PhoneScreenTarget.markDirty();
+    }
+
+    @Override protected void onBack() {
+        if (confirmingFriendlyResources) closeFriendlyResourcesConfirmation();
+        else super.onBack();
+    }
+
     private List<Row> layout() {
         var rows = new ArrayList<Row>();
         if (!current()) {
             add(rows, tr("unavailable"), null, null);
+            return rows;
+        }
+        if (confirmingFriendlyResources) {
+            add(rows, tr("friendly_resources_confirm"), null, null);
+            add(rows, tr("friendly_resources_cancel"), null, this::closeFriendlyResourcesConfirmation);
+            add(rows, tr("friendly_resources_disable"), null, () -> {
+                closeFriendlyResourcesConfirmation();
+                send(Field.WORLD_FRIENDLY_RESOURCES, 0);
+            });
             return rows;
         }
         if (snapshot != null) {
@@ -152,16 +240,30 @@ final class SocialSettingsPage extends PhonePage {
             Activity[] activities = Activity.values();
             boolean editable = snapshot.canEditWorld() && pending == null;
             var next = activities[(activity.ordinal() + 1) % activities.length];
-            if (maidId.isEmpty()) {
+            if (scope == Scope.WORLD) {
                 String name = PhoneText.tr("message.huhutalk.social.activity." + activity.name().toLowerCase(Locale.ROOT));
                 add(rows, tr(snapshot.canEditWorld() ? "cycle_activity" : "activity", name), null,
                         editable ? () -> send(Field.ACTIVITY, next.ordinal()) : null);
-                add(rows, tr("quota", snapshot.usedToday(), snapshot.world().dailyLimit()), null, null);
                 var world = snapshot.world();
+                boolean budget = session.supportsBudget();
+                add(rows, tr("quota", snapshot.usedToday(), world.dailyLimit()), null, null);
+                add(rows, tr("quota_unit"), null, null);
+                if (budget) {
+                    add(rows, tr(world.unlimited() ? "budget_unlimited" : "budget_limited"), null, null);
+                    add(rows, tr(world.budgetPaused() ? "budget_paused" : "budget_active"), null, null);
+                }
                 if (activity == Activity.ACTIVE || world.freeWorld()) {
                     addChannel(rows, tr("free_world", effective(world.freeWorldActive())),
                             !world.freeWorld(), Field.FREE_WORLD, editable);
                 }
+                addChannel(rows, tr("team_recruitment", effective(world.teamRecruitment() && world.freeWorldActive())),
+                        !world.teamRecruitment(), Field.WORLD_TEAM_RECRUITMENT, editable);
+                boolean friendlyResources = world.friendlyResources();
+                add(rows, tr("friendly_resources"), friendlyResources, editable
+                        ? friendlyResources ? this::beginFriendlyResourcesConfirmation
+                                : () -> send(Field.WORLD_FRIENDLY_RESOURCES, 1)
+                        : null);
+                add(rows, tr("friendly_resources_hint"), null, null);
                 if (world.freeWorldActive()) {
                     addChannel(rows, tr("world_autonomous_outing"), !world.activities().autonomousOuting(),
                             Field.WORLD_AUTONOMOUS_OUTING, editable);
@@ -178,41 +280,61 @@ final class SocialSettingsPage extends PhonePage {
                     add(rows, tr("daily_limit"), null, null);
                     rows.add(new Row(List.of(), nextTop(rows), limit.preferredHeight(font()), null,
                             editable ? limit::startEditing : null));
-                    add(rows, tr("save_limit"), null, editable ? this::saveLimit : null);
+                    add(rows, tr(budget ? "budget_save_limited" : "save_limit"), null,
+                            editable ? this::saveLimit : null);
+                    if (budget) {
+                        add(rows, tr("budget_set_unlimited"), null, editable && !world.unlimited()
+                                ? () -> send(Field.WORLD_UNLIMITED, 0) : null);
+                        add(rows, tr(world.budgetPaused() ? "budget_resume" : "budget_pause"), null, editable
+                                ? () -> send(Field.WORLD_BUDGET_PAUSED, world.budgetPaused() ? 0 : 1) : null);
+                    }
                 } else {
                     add(rows, tr("read_only"), null, null);
                 }
             }
-            var rules = snapshot.restrictions();
-            var effective = snapshot.effective();
-            add(rows, tr(maidId.isEmpty() ? "owner_social" : "maid_social", effective(effective.social())),
-                    !rules.blockSocial(), pending == null ? () -> send(Field.SOCIAL, rules.blockSocial() ? 1 : 0) : null);
-            addChannel(rows, tr("private_chat", effective(effective.privateChat())),
-                    rules.blockPrivateChat(), Field.PRIVATE_CHAT, pending == null);
-            if (maidId.isEmpty()) {
-                addChannel(rows, tr("group_reminder"), !rules.groupReminder(), Field.GROUP_REMINDER, pending == null);
-                addChannel(rows, tr("world_greeting"), !rules.worldGreeting(), Field.WORLD_GREETING, pending == null);
-                addChannel(rows, tr("world_voice"), !rules.worldVoice(), Field.WORLD_VOICE,
-                        pending == null && rules.worldGreeting());
-                addChannel(rows, tr("world_video"), !rules.worldVideo(), Field.WORLD_VIDEO,
-                        pending == null && rules.worldGreeting());
+            if (scope != Scope.WORLD) {
+                var rules = snapshot.restrictions();
+                var effective = snapshot.effective();
+                add(rows, tr(scope == Scope.OWNER ? "owner_social" : "maid_social", effective(effective.social())),
+                        !rules.blockSocial(), pending == null ? () -> send(Field.SOCIAL, rules.blockSocial() ? 1 : 0) : null);
+                addChannel(rows, tr("private_chat", effective(effective.privateChat())),
+                        rules.blockPrivateChat(), Field.PRIVATE_CHAT, pending == null);
+                if (scope == Scope.OWNER) {
+                    var world = snapshot.world();
+                    boolean budgetAvailable = !world.budgetPaused()
+                            && (world.unlimited() || snapshot.usedToday() < world.dailyLimit());
+                    boolean contact = effective.social() && rules.worldGreeting() && budgetAvailable;
+                    addChannel(rows, tr("group_reminder", effective(rules.groupReminder()
+                                    && effective.social() && budgetAvailable)), !rules.groupReminder(), Field.GROUP_REMINDER, pending == null);
+                    addChannel(rows, tr("world_greeting", effective(contact && effective.privateChat())), !rules.worldGreeting(), Field.WORLD_GREETING, pending == null);
+                    addChannel(rows, tr("world_voice", effective(contact && rules.worldVoice())), !rules.worldVoice(), Field.WORLD_VOICE,
+                            pending == null && rules.worldGreeting());
+                    addChannel(rows, tr("world_video", effective(contact && rules.worldVideo())), !rules.worldVideo(), Field.WORLD_VIDEO,
+                            pending == null && rules.worldGreeting());
+                    add(rows, tr("owner_contact_hint"), null, null);
+                }
+                addChannel(rows, tr("space_post", effective(effective.spacePost())),
+                        rules.blockSpacePost(), Field.SPACE_POST, pending == null);
+                var interaction = effective.spaceReply() ? Interaction.COMMENT_AND_REPLY
+                        : effective.spaceComment() ? Interaction.COMMENT : Interaction.OFF;
+                addChannel(rows, tr("space_interaction", interactionLabel(interaction)),
+                        rules.blockSpaceInteraction(), Field.SPACE_INTERACTION, pending == null);
+                if (scope == Scope.MAID) {
+                    if (session.supportsSource() && (pending != null || automaticSource != null || status.isEmpty())) {
+                        add(rows, pending != null && pendingSource == null && automaticSource == null
+                                ? tr("source_waiting") : sourceLabel(), null, null);
+                        add(rows, tr("source_hint"), null, null);
+                    }
+                    var permissions = snapshot.activityPermissions();
+                    addChannel(rows, tr("maid_autonomous_outing", effective(permissions.autonomousOuting())),
+                            !rules.activities().autonomousOuting(), Field.MAID_AUTONOMOUS_OUTING, pending == null);
+                    addChannel(rows, tr("maid_pause_work", effective(permissions.pauseWork())),
+                            !rules.activities().pauseWork(), Field.MAID_PAUSE_WORK, pending == null);
+                    addPreference(rows, "sharing", sharing, snapshot.preferences().sharing());
+                    addPreference(rows, "outlet", outlet, snapshot.preferences().outlet());
+                }
+                add(rows, tr(scope == Scope.OWNER ? "owner_hint" : "maid_hint"), null, null);
             }
-            addChannel(rows, tr("space_post", effective(effective.spacePost())),
-                    rules.blockSpacePost(), Field.SPACE_POST, pending == null);
-            var interaction = effective.spaceReply() ? Interaction.COMMENT_AND_REPLY
-                    : effective.spaceComment() ? Interaction.COMMENT : Interaction.OFF;
-            addChannel(rows, tr("space_interaction", interactionLabel(interaction)),
-                    rules.blockSpaceInteraction(), Field.SPACE_INTERACTION, pending == null);
-            if (!maidId.isEmpty()) {
-                var permissions = snapshot.activityPermissions();
-                addChannel(rows, tr("maid_autonomous_outing", effective(permissions.autonomousOuting())),
-                        !rules.activities().autonomousOuting(), Field.MAID_AUTONOMOUS_OUTING, pending == null);
-                addChannel(rows, tr("maid_pause_work", effective(permissions.pauseWork())),
-                        !rules.activities().pauseWork(), Field.MAID_PAUSE_WORK, pending == null);
-                addPreference(rows, "sharing", sharing, snapshot.preferences().sharing());
-                addPreference(rows, "outlet", outlet, snapshot.preferences().outlet());
-            }
-            add(rows, tr(maidId.isEmpty() ? "owner_hint" : "maid_hint"), null, null);
         }
         if (!status.isEmpty()) add(rows, tr(status), null, null);
         if (pending != null) {

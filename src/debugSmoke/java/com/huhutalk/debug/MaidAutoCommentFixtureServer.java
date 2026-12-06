@@ -239,4 +239,61 @@ final class MaidAutoCommentFixtureServer implements AutoCloseable {
         http.stop(0);
         AvailableSites.LLM_SITES.remove(SITE, site);
     }
+    static final class Loopback implements AutoCloseable {
+        private final HttpServer server;
+        private volatile RuntimeException failure;
+
+        Loopback(java.util.function.Function<String, String> reply) throws IOException {
+            server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            server.createContext(ENDPOINT, exchange -> {
+                try (exchange) {
+                    byte[] response;
+                    int status;
+                    try {
+                        require("POST".equals(exchange.getRequestMethod())
+                                        && ENDPOINT.equals(exchange.getRequestURI().getPath())
+                                        && "Bearer synthetic-fixture".equals(exchange.getRequestHeaders().getFirst("Authorization")),
+                                "Unexpected D02 model endpoint or authorization");
+                        byte[] input = exchange.getRequestBody().readNBytes(256 * 1024 + 1);
+                        require(input.length <= 256 * 1024, "D02 model request exceeds fixture limit");
+                        response = reply.apply(new String(input, StandardCharsets.UTF_8)).getBytes(StandardCharsets.UTF_8);
+                        status = 200;
+                    } catch (RuntimeException invalid) {
+                        failure = invalid;
+                        response = "{\"error\":\"unexpected D02 request\"}".getBytes(StandardCharsets.UTF_8);
+                        status = 400;
+                    }
+                    exchange.getResponseHeaders().set("Content-Type", "application/json");
+                    exchange.sendResponseHeaders(status, response.length);
+                    exchange.getResponseBody().write(response);
+                }
+            });
+        }
+
+        LLMOpenAISite site(String model) {
+            return site(model, true);
+        }
+
+        LLMOpenAISite site(String model, boolean enabled) {
+            return new LLMOpenAISite(model,
+                    ResourceLocation.fromNamespaceAndPath("huhutalk", "textures/huhutalk_symbol_legacy.png"),
+                    "http://127.0.0.1:" + server.getAddress().getPort() + ENDPOINT,
+                    enabled, "synthetic-fixture", Map.of(), List.of(new LLMOpenAISite.ModelEntry(model)));
+        }
+
+        static String completion(String model, String response) {
+            return JSON.toJson(Map.of("id", model, "object", "chat.completion", "model", model,
+                    "choices", List.of(Map.of("index", 0, "finish_reason", "stop",
+                            "message", Map.of("role", "assistant", "content", response)))));
+        }
+
+        void start() { server.start(); }
+
+        void check() {
+            if (failure != null) throw failure;
+        }
+
+        @Override public void close() { server.stop(0); }
+    }
+
 }

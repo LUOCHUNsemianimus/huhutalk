@@ -1,6 +1,7 @@
 package com.huhutalk.network;
 
 import com.huhutalk.common.space.SpaceModels;
+import com.huhutalk.common.space.ProfileAlbum;
 import com.huhutalk.common.space.SpaceModels.Comment;
 import com.huhutalk.common.space.SpaceModels.Image;
 import com.huhutalk.common.space.SpaceModels.Liker;
@@ -28,6 +29,55 @@ final class SpaceWire {
 
     static SpaceSubject readSubject(FriendlyByteBuf buf) {
         return new SpaceSubject(buf.readEnum(SpaceSubject.Kind.class), buf.readUtf(128));
+    }
+
+    static void writeProfileDetails(FriendlyByteBuf buf, ProfileAlbum.Details details) {
+        buf.writeUtf(details.name(), ProfileAlbum.MAX_NAME);
+        buf.writeUtf(details.signature(), ProfileAlbum.MAX_SIGNATURE);
+        buf.writeBoolean(details.cover() != null);
+        if (details.cover() != null) buf.writeUUID(details.cover());
+        buf.writeVarInt(details.featured().size());
+        details.featured().forEach(buf::writeUUID);
+    }
+
+    static ProfileAlbum.Details readProfileDetails(FriendlyByteBuf buf) {
+        String name = buf.readUtf(ProfileAlbum.MAX_NAME);
+        String signature = buf.readUtf(ProfileAlbum.MAX_SIGNATURE);
+        UUID cover = buf.readBoolean() ? buf.readUUID() : null;
+        int count = boundedCount(buf, ProfileAlbum.MAX_FEATURED);
+        var featured = new ArrayList<UUID>(count);
+        for (int i = 0; i < count; i++) featured.add(buf.readUUID());
+        return new ProfileAlbum.Details(name, signature, cover, featured);
+    }
+
+    static void writeProfile(FriendlyByteBuf buf, ProfileAlbum.View view) {
+        writeSubject(buf, view.subject());
+        writeProfileDetails(buf, view.details());
+        buf.writeVarInt(view.photos().size());
+        for (var photo : view.photos()) {
+            buf.writeUUID(photo.id());
+            buf.writeUtf(photo.image().sha256(), 64);
+            buf.writeVarInt(photo.image().byteSize());
+        }
+        buf.writeBoolean(view.manageable());
+        buf.writeBoolean(view.maidPublishing());
+    }
+
+    static ProfileAlbum.View readProfile(FriendlyByteBuf buf) {
+        var subject = readSubject(buf);
+        var details = readProfileDetails(buf);
+        int count = boundedCount(buf, ProfileAlbum.MAX_PHOTOS);
+        var photos = new ArrayList<ProfileAlbum.Photo>(count);
+        for (int i = 0; i < count; i++) {
+            photos.add(new ProfileAlbum.Photo(buf.readUUID(), new Image(buf.readUtf(64), buf.readVarInt())));
+        }
+        return new ProfileAlbum.View(subject, details, photos, buf.readBoolean(), buf.readBoolean());
+    }
+
+    private static int boundedCount(FriendlyByteBuf buf, int max) {
+        int count = buf.readVarInt();
+        if (count < 0 || count > max) throw new IllegalArgumentException("Invalid profile list count");
+        return count;
     }
 
     static void writeText(FriendlyByteBuf buf, String value) {

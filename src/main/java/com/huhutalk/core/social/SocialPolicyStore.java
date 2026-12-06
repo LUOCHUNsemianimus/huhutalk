@@ -42,8 +42,17 @@ public final class SocialPolicyStore {
     public enum WorldContact { GREETING, VOICE, VIDEO }
     public enum Interaction { OFF, COMMENT, COMMENT_AND_REPLY }
     public enum Stage {
-        PERSONA, OUTING, LIFE_FACTS, STORAGE_NOTICE, AGREEMENT_PROGRESS, SPACE_COMMENT, SPACE_REPLY,
-        REQUESTED_SPACE_REPLY, GROUP_PLAYER, GROUP_OPENING, GROUP_AUTONOMOUS_REPLY, WORLD_EVENT, GROUP_REMINDER;
+        PERSONA, OUTING, LIFE_FACTS, STORAGE_NOTICE, AGREEMENT_PROGRESS, TASK_REPORT, SPACE_COMMENT, SPACE_REPLY,
+        REQUESTED_SPACE_REPLY, GROUP_PLAYER, GROUP_OPENING, GROUP_AUTONOMOUS_REPLY, WORLD_EVENT, GROUP_REMINDER,
+        GROUP_JUDGMENT, GROUP_SUMMARY, GROUP_MINING, AUTONOMOUS_NARRATION, TEAM_PLANNER;
+
+        boolean groupOnly() {
+            return this == GROUP_JUDGMENT || this == GROUP_SUMMARY;
+        }
+
+        boolean groupModel() {
+            return groupOnly() || this == GROUP_OPENING || this == GROUP_AUTONOMOUS_REPLY;
+        }
 
         boolean group() {
             return this == GROUP_PLAYER || this == GROUP_OPENING || this == GROUP_AUTONOMOUS_REPLY;
@@ -66,10 +75,25 @@ public final class SocialPolicyStore {
     }
 
     public record WorldPolicy(Activity activity, int dailyLimit, boolean blockPrivateChat, boolean blockSpacePost,
-                              Interaction interaction, boolean freeWorld, ActivityPermissions activities) {
+                              Interaction interaction, boolean freeWorld, ActivityPermissions activities,
+                              boolean teamRecruitment, Boolean friendlyResources,
+                              boolean unlimited, boolean budgetPaused) {
+        public WorldPolicy(Activity activity, int dailyLimit, boolean blockPrivateChat, boolean blockSpacePost,
+                           Interaction interaction, boolean freeWorld, ActivityPermissions activities,
+                           boolean teamRecruitment, Boolean friendlyResources) {
+            this(activity, dailyLimit, blockPrivateChat, blockSpacePost, interaction, freeWorld, activities,
+                    teamRecruitment, friendlyResources, false, false);
+        }
+
+        public WorldPolicy(Activity activity, int dailyLimit, boolean blockPrivateChat, boolean blockSpacePost,
+                           Interaction interaction, boolean freeWorld, ActivityPermissions activities,
+                           boolean teamRecruitment) {
+            this(activity, dailyLimit, blockPrivateChat, blockSpacePost, interaction, freeWorld, activities,
+                    teamRecruitment, true);
+        }
         public WorldPolicy(Activity activity, int dailyLimit, boolean blockPrivateChat, boolean blockSpacePost,
                            Interaction interaction) {
-            this(activity, dailyLimit, blockPrivateChat, blockSpacePost, interaction, false, ActivityPermissions.DISABLED);
+            this(activity, dailyLimit, blockPrivateChat, blockSpacePost, interaction, false, ActivityPermissions.DISABLED, false);
         }
 
         public WorldPolicy(Activity activity, int dailyLimit) {
@@ -77,23 +101,42 @@ public final class SocialPolicyStore {
         }
 
         public WorldPolicy withActivity(Activity value) {
-            return new WorldPolicy(value, dailyLimit, blockPrivateChat, blockSpacePost, interaction, freeWorld, activities);
+            return new WorldPolicy(value, dailyLimit, blockPrivateChat, blockSpacePost, interaction, freeWorld, activities, teamRecruitment, friendlyResources, unlimited, budgetPaused);
         }
 
         public WorldPolicy withDailyLimit(int value) {
-            return new WorldPolicy(activity, value, blockPrivateChat, blockSpacePost, interaction, freeWorld, activities);
+            return new WorldPolicy(activity, value, blockPrivateChat, blockSpacePost, interaction, freeWorld, activities, teamRecruitment, friendlyResources, unlimited, budgetPaused);
         }
 
         public WorldPolicy withChannels(boolean blockPrivate, boolean blockPost, Interaction value) {
-            return new WorldPolicy(activity, dailyLimit, blockPrivate, blockPost, value, freeWorld, activities);
+            return new WorldPolicy(activity, dailyLimit, blockPrivate, blockPost, value, freeWorld, activities, teamRecruitment, friendlyResources, unlimited, budgetPaused);
         }
 
         public WorldPolicy withFreeWorld(boolean enabled) {
-            return new WorldPolicy(activity, dailyLimit, blockPrivateChat, blockSpacePost, interaction, enabled, activities);
+            return new WorldPolicy(activity, dailyLimit, blockPrivateChat, blockSpacePost, interaction, enabled, activities, teamRecruitment, friendlyResources, unlimited, budgetPaused);
         }
 
         public WorldPolicy withActivityPermissions(ActivityPermissions permissions) {
-            return new WorldPolicy(activity, dailyLimit, blockPrivateChat, blockSpacePost, interaction, freeWorld, permissions);
+            return new WorldPolicy(activity, dailyLimit, blockPrivateChat, blockSpacePost, interaction, freeWorld, permissions, teamRecruitment, friendlyResources, unlimited, budgetPaused);
+        }
+
+        public WorldPolicy withTeamRecruitment(boolean enabled) {
+            return new WorldPolicy(activity, dailyLimit, blockPrivateChat, blockSpacePost, interaction,
+                    freeWorld, activities, enabled, friendlyResources, unlimited, budgetPaused);
+        }
+
+        public WorldPolicy withFriendlyResources(boolean enabled) {
+            return new WorldPolicy(activity, dailyLimit, blockPrivateChat, blockSpacePost, interaction,
+                    freeWorld, activities, teamRecruitment, enabled, unlimited, budgetPaused);
+        }
+
+        public WorldPolicy withBudget(int limit, boolean unlimited, boolean paused) {
+            return new WorldPolicy(activity, limit, blockPrivateChat, blockSpacePost, interaction,
+                    freeWorld, activities, teamRecruitment, friendlyResources, unlimited, paused);
+        }
+
+        private boolean hasBudget() {
+            return unlimited || dailyLimit > 0;
         }
 
         public boolean freeWorldActive() {
@@ -104,6 +147,7 @@ public final class SocialPolicyStore {
 
         public WorldPolicy {
             Objects.requireNonNull(activity);
+            if (friendlyResources == null) friendlyResources = true;
             if (interaction == null) interaction = Interaction.COMMENT_AND_REPLY;
             if (activities == null) activities = ActivityPermissions.DISABLED;
             if (dailyLimit < 0) throw new IllegalArgumentException("Negative social daily limit");
@@ -213,12 +257,13 @@ public final class SocialPolicyStore {
         boolean allows(Stage stage) {
             return switch (stage) {
                 case PERSONA, LIFE_FACTS -> privateChat || spacePost;
-                case OUTING, STORAGE_NOTICE, AGREEMENT_PROGRESS -> privateChat;
+                case OUTING, STORAGE_NOTICE, AGREEMENT_PROGRESS, TASK_REPORT -> privateChat;
+                case AUTONOMOUS_NARRATION -> privateChat && social;
                 case SPACE_COMMENT -> spaceComment;
                 case SPACE_REPLY -> spaceReply;
                 case REQUESTED_SPACE_REPLY -> true;
                 case GROUP_PLAYER, GROUP_OPENING, GROUP_AUTONOMOUS_REPLY -> social;
-                case WORLD_EVENT, GROUP_REMINDER -> social;
+                case WORLD_EVENT, GROUP_REMINDER, GROUP_JUDGMENT, GROUP_SUMMARY, GROUP_MINING, TEAM_PLANNER -> social;
             };
         }
     }
@@ -243,9 +288,38 @@ public final class SocialPolicyStore {
         }
     }
 
+    public enum DispatchState { NOT_ATTEMPTED, UNKNOWN, RESPONDED, RELEASED }
+
+    public record Dispatch(DispatchState state, String provider, String model, Integer httpStatus) {}
+
+    public record GroupScope(UUID groupId, UUID callId) {
+        public GroupScope {
+            Objects.requireNonNull(groupId);
+        }
+    }
+
     public record Request(UUID id, Scope scope, Stage stage, String reference, long day, long startedAt,
-                          Status status, String result, Usage usage, UsageStatus usageStatus, LifeResult lifeResult) {
+                          Status status, String result, Usage usage, UsageStatus usageStatus, LifeResult lifeResult,
+                          Dispatch dispatch, GroupScope groupScope) {
+        public Request(UUID id, Scope scope, Stage stage, String reference, long day, long startedAt,
+                       Status status, String result, Usage usage, UsageStatus usageStatus, LifeResult lifeResult,
+                       Dispatch dispatch) {
+            this(id, scope, stage, reference, day, startedAt, status, result, usage, usageStatus, lifeResult,
+                    dispatch, null);
+        }
+
+        public Request(UUID id, Scope scope, Stage stage, String reference, long day, long startedAt,
+                       Status status, String result, Usage usage, UsageStatus usageStatus, LifeResult lifeResult) {
+            this(id, scope, stage, reference, day, startedAt, status, result, usage, usageStatus, lifeResult, null);
+        }
+
         public Request {
+            if (stage.groupOnly() ? scope != null || groupScope == null : scope == null || groupScope != null) {
+                throw new IllegalArgumentException("Invalid social request scope");
+            }
+            if (stage == Stage.GROUP_SUMMARY && groupScope.callId() != null) {
+                throw new IllegalArgumentException("Group summary requires text scope");
+            }
             usageStatus = usage == null ? UsageStatus.UNKNOWN : UsageStatus.REPORTED;
         }
     }
@@ -304,7 +378,7 @@ public final class SocialPolicyStore {
     }
 
     public synchronized boolean canDeliver(Scope scope, Channel channel, OutingPermission permission) {
-        return effective(scope).allows(channel) && state.world().dailyLimit() > 0
+        return effective(scope).allows(channel) && budgetEnabled()
                 && channelPermission(scope, channel).equals(permission);
     }
 
@@ -330,7 +404,11 @@ public final class SocialPolicyStore {
         if (state.requests().values().stream().anyMatch(request -> request.status() == Status.RESERVED)) {
             Snapshot recovered = state.copy();
             recovered.requests().replaceAll((id, request) -> request.status() == Status.RESERVED
-                    ? finished(request, Status.UNKNOWN, "interrupted", null) : request);
+                    ? releasedIfUnattempted(finished(request, Status.UNKNOWN, "interrupted", request.usage())) : request);
+            int released = (int) recovered.requests().values().stream()
+                    .filter(request -> request.day() == state.day() && released(request)
+                            && !released(state.requests().get(request.id()))).count();
+            recovered = withUsed(recovered, recovered.used() - released);
             commit(recovered);
         }
     }
@@ -343,10 +421,19 @@ public final class SocialPolicyStore {
         return Math.floorDiv(now, DAY) > state.day() ? 0 : state.used();
     }
 
+    public synchronized boolean budgetEnabled() {
+        return !state.world().budgetPaused() && state.world().hasBudget();
+    }
+
+    public synchronized boolean hasBudgetForNewRequest(long now) {
+        return budgetEnabled() && (state.world().unlimited() || usedToday(now) < state.world().dailyLimit());
+    }
+
+    /** Counts daily stage records. GROUP_REMINDER records are local claims, including interrupted claims. */
     public synchronized long usedToday(Stage stage, long now) {
         long day = Math.max(state.day(), Math.floorDiv(now, DAY));
         return state.requests().values().stream()
-                .filter(request -> request.day() == day && request.stage() == stage).count();
+                .filter(request -> request.day() == day && request.stage() == stage && !released(request)).count();
     }
 
     public synchronized void setWorld(WorldPolicy world) throws IOException {
@@ -354,7 +441,8 @@ public final class SocialPolicyStore {
         if (previous.equals(world)) return;
         commit(new Snapshot(SCHEMA, world, state.restrictions(), state.requests(), state.personas(),
                 state.lastOuting(), state.outings(), state.lastLifeFacts(), state.preferences(), state.lastStorageNotice(), state.day(), state.used()));
-        boolean all = previous.activity() != world.activity() || previous.dailyLimit() != world.dailyLimit();
+        boolean all = previous.activity() != world.activity() || previous.dailyLimit() != world.dailyLimit()
+                || previous.unlimited() != world.unlimited() || previous.budgetPaused() != world.budgetPaused();
         for (Channel channel : Channel.values()) {
             boolean changed = switch (channel) {
                 case PRIVATE_CHAT -> previous.blockPrivateChat() != world.blockPrivateChat();
@@ -430,7 +518,7 @@ public final class SocialPolicyStore {
     public synchronized boolean allowsWorldContact(Scope scope, WorldContact contact) {
         var rules = ownerRestrictions(scope.owner());
         var effective = effective(scope);
-        if (!rules.worldGreeting() || !effective.social() || state.world().dailyLimit() == 0) return false;
+        if (!rules.worldGreeting() || !effective.social() || !budgetEnabled()) return false;
         return switch (contact) {
             case GREETING -> effective.privateChat();
             case VOICE -> rules.worldVoice();
@@ -462,6 +550,11 @@ public final class SocialPolicyStore {
     }
 
     public synchronized Reservation reservePersona(Scope scope, String fingerprint, long now) throws IOException {
+        return reservePersona(scope, fingerprint, now, false);
+    }
+
+    synchronized Reservation reservePersona(Scope scope, String fingerprint, long now, boolean tracked)
+            throws IOException {
         if (!effective(scope).allows(Stage.PERSONA)) return new Reservation(Admission.DISABLED, null);
         String key = personaKey(scope, fingerprint);
         var previous = state.personas().get(key);
@@ -469,7 +562,8 @@ public final class SocialPolicyStore {
             Admission reason = previous.persona() != null ? Admission.DUPLICATE : Admission.COOLDOWN;
             return new Reservation(reason, null);
         }
-        return reserve(scope, Stage.PERSONA, fingerprint, now, key, previous == null ? 1 : previous.count() + 1);
+        return reserve(scope, Stage.PERSONA, fingerprint, now, key, previous == null ? 1 : previous.count() + 1,
+                null, lifeDispatch(tracked));
     }
 
     /** One body generation per episode. Changing dates or restarting cannot reopen it. */
@@ -488,21 +582,26 @@ public final class SocialPolicyStore {
         String key = scope.key() + "/" + Objects.requireNonNull(batch);
         if (state.requests().containsKey(requestId(Stage.LIFE_FACTS, key, 1))) return Admission.DUPLICATE;
         if (!effective(scope).allows(Stage.LIFE_FACTS)) return Admission.DISABLED;
-        if (usedToday(now) >= state.world().dailyLimit()) return Admission.LIMIT;
+        if (!hasBudgetForNewRequest(now)) return Admission.LIMIT;
         Long previous = state.lastLifeFacts().get(scope.key());
         if (previous != null && now - previous < state.world().activity().outingInterval) return Admission.COOLDOWN;
         return Admission.RESERVED;
     }
 
     synchronized Reservation reserveLifeFacts(Scope scope, UUID batch, long now) throws IOException {
+        return reserveLifeFacts(scope, batch, now, false);
+    }
+
+    synchronized Reservation reserveLifeFacts(Scope scope, UUID batch, long now, boolean tracked)
+            throws IOException {
         Admission admission = lifeFactsAdmission(scope, batch, now);
         return admission == Admission.RESERVED
-                ? reserve(scope, Stage.LIFE_FACTS, batch.toString(), now, scope.key() + "/" + batch, 1)
+                ? reserve(scope, Stage.LIFE_FACTS, batch.toString(), now, scope.key() + "/" + batch, 1, null, lifeDispatch(tracked))
                 : new Reservation(admission, null);
     }
 
     synchronized int storageNoticeAttempt(Scope scope, UUID todo, long now) {
-        if (!effective(scope).allows(Stage.STORAGE_NOTICE) || usedToday(now) >= state.world().dailyLimit()) {
+        if (!effective(scope).allows(Stage.STORAGE_NOTICE) || !hasBudgetForNewRequest(now)) {
             return 0;
         }
         Long last = state.lastStorageNotice().get(scope.key());
@@ -518,26 +617,35 @@ public final class SocialPolicyStore {
     }
 
     synchronized Reservation reserveStorageNotice(Scope scope, UUID todo, long now) throws IOException {
+        return reserveStorageNotice(scope, todo, now, false);
+    }
+
+    synchronized Reservation reserveStorageNotice(Scope scope, UUID todo, long now, boolean tracked)
+            throws IOException {
         int attempt = storageNoticeAttempt(scope, todo, now);
         if (attempt == 0) return new Reservation(Admission.COOLDOWN, null);
-        return reserve(scope, Stage.STORAGE_NOTICE, todo.toString(), now, scope.key() + "/" + todo, attempt);
+        return reserve(scope, Stage.STORAGE_NOTICE, todo.toString(), now, scope.key() + "/" + todo, attempt,
+                null, lifeDispatch(tracked));
     }
 
     synchronized Reservation reserveAgreementProgress(Scope scope, UUID agreement, UUID milestone,
-                                                       String input, long now) throws IOException {
+                                                       String input, long now, boolean tracked) throws IOException {
         String reference = agreement + "/" + milestone;
         UUID id = requestId(Stage.AGREEMENT_PROGRESS, scope.key() + "/" + reference, 1);
         if (state.requests().containsKey(id)) return new Reservation(Admission.DUPLICATE, null);
         if (!effective(scope).allows(Stage.AGREEMENT_PROGRESS)) return new Reservation(Admission.DISABLED, null);
         int used = usedToday(now);
-        if (used >= state.world().dailyLimit()) return new Reservation(Admission.LIMIT, null);
+        if (!hasBudgetForNewRequest(now)) return new Reservation(Admission.LIMIT, null);
         long day = Math.max(state.day(), Math.floorDiv(now, DAY));
         var request = new Request(id, scope, Stage.AGREEMENT_PROGRESS, reference, day, now, Status.RESERVED,
-                "reserved", null, null, new LifeResult(null, null, null, null, null, null, input));
+                "reserved", null, null, new LifeResult(null, null, null, null, null, null, input),
+                lifeDispatch(tracked));
         Snapshot next = state.copy();
-        next.requests().values().removeIf(previous -> previous.stage() == Stage.AGREEMENT_PROGRESS
-                && previous.scope().maidId().equals(scope.maidId())
-                && !previous.reference().startsWith(agreement + "/"));
+        next.requests().replaceAll((key, previous) -> supersededAgreement(previous, scope, agreement)
+                ? new Request(previous.id(), previous.scope(), previous.stage(), previous.reference(),
+                        previous.day(), previous.startedAt(), previous.status(), previous.result(),
+                        previous.usage(), null, null, previous.dispatch())
+                : previous);
         next.requests().put(id, request);
         commit(new Snapshot(SCHEMA, next.world(), next.restrictions(), next.requests(), next.personas(),
                 next.lastOuting(), next.outings(), next.lastLifeFacts(), next.preferences(), next.lastStorageNotice(),
@@ -545,7 +653,8 @@ public final class SocialPolicyStore {
         return new Reservation(Admission.RESERVED, request);
     }
 
-    synchronized Reservation reserveWorldEvent(Scope scope, UUID fact, long now, LifeResult input) throws IOException {
+    synchronized Reservation reserveWorldEvent(Scope scope, UUID fact, long now, LifeResult input,
+                                               boolean tracked) throws IOException {
         String key = scope.owner() + "/" + fact;
         if (state.requests().containsKey(requestId(Stage.WORLD_EVENT, key, 1))) {
             return new Reservation(Admission.DUPLICATE, null);
@@ -557,7 +666,22 @@ public final class SocialPolicyStore {
                 .anyMatch(request -> request.stage() == Stage.WORLD_EVENT && request.scope().owner().equals(scope.owner())
                         && now - request.startedAt() < WORLD_EVENT_COOLDOWN);
         if (coolingDown) return new Reservation(Admission.COOLDOWN, null);
-        return reserve(scope, Stage.WORLD_EVENT, fact.toString(), now, key, 1, input);
+        return reserve(scope, Stage.WORLD_EVENT, fact.toString(), now, key, 1, input, tracked ? new Dispatch(DispatchState.NOT_ATTEMPTED, null, null, null) : null);
+    }
+
+    synchronized Reservation reserveTaskReport(Scope scope, UUID event, String input, long now) throws IOException {
+        if (!effective(scope).allows(Stage.TASK_REPORT)) return new Reservation(Admission.DISABLED, null);
+        String key = scope.key() + "/" + event;
+        if (state.requests().containsKey(requestId(Stage.TASK_REPORT, key, 1))) {
+            return new Reservation(Admission.DUPLICATE, null);
+        }
+        if (!hasBudgetForNewRequest(now)) return new Reservation(Admission.LIMIT, null);
+        boolean coolingDown = state.requests().values().stream().anyMatch(request -> request.stage() == Stage.TASK_REPORT
+                && request.scope().equals(scope) && now - request.startedAt() < 20_000);
+        if (coolingDown) return new Reservation(Admission.COOLDOWN, null);
+        return reserve(scope, Stage.TASK_REPORT, event.toString(), now, key, 1,
+                new LifeResult(null, null, null, null, null, null, input),
+                new Dispatch(DispatchState.NOT_ATTEMPTED, null, null, null));
     }
 
     public synchronized Optional<Request> worldEventReceipt(UUID owner, UUID fact) {
@@ -582,7 +706,7 @@ public final class SocialPolicyStore {
         } else if (state.requests().containsKey(requestId(stage, scope.key() + "/" + event, attempt))) {
             return Admission.DUPLICATE;
         }
-        return usedToday(now) < state.world().dailyLimit() ? Admission.RESERVED : Admission.LIMIT;
+        return hasBudgetForNewRequest(now) ? Admission.RESERVED : Admission.LIMIT;
     }
 
     public synchronized boolean spaceReplyCoolingDown(Scope scope, long now) {
@@ -603,20 +727,26 @@ public final class SocialPolicyStore {
 
     public synchronized Reservation reserveSpaceInteraction(Scope scope, Stage stage, UUID event, int attempt,
                                                              long now) throws IOException {
+        return reserveSpaceInteraction(scope, stage, event, attempt, now, false);
+    }
+
+    public synchronized Reservation reserveSpaceInteraction(Scope scope, Stage stage, UUID event, int attempt,
+                                                             long now, boolean tracked) throws IOException {
         var admission = spaceInteractionAdmission(scope, stage, event, attempt, now);
         return admission == Admission.RESERVED
-                ? reserve(scope, stage, event.toString(), now, scope.key() + "/" + event, attempt)
+                ? reserve(scope, stage, event.toString(), now, scope.key() + "/" + event, attempt, null,
+                        tracked ? new Dispatch(DispatchState.NOT_ATTEMPTED, null, null, null) : null)
                 : new Reservation(admission, null);
     }
 
     synchronized Reservation reserveGroupReminder(Scope speaker, UUID recipient, UUID group, long sequence,
                                                   long now, long cooldown) throws IOException {
         String key = recipient + "/" + group + "/" + sequence;
-        if (state.requests().containsKey(requestId(Stage.GROUP_REMINDER, key, 1))) {
+        UUID id = requestId(Stage.GROUP_REMINDER, key, 1);
+        if (state.requests().containsKey(id)) {
             return new Reservation(Admission.DUPLICATE, null);
         }
-        if (!ownerRestrictions(recipient).groupReminder() || !effectiveOwner(recipient).social()
-                || !effective(speaker).social()) {
+        if (!allowsGroupReminder(speaker, recipient)) {
             return new Reservation(Admission.DISABLED, null);
         }
         boolean coolingDown = state.requests().values().stream().anyMatch(request ->
@@ -624,18 +754,156 @@ public final class SocialPolicyStore {
                         && (request.reference().startsWith(recipient + "/")
                         || request.scope().maidId().equals(speaker.maidId())));
         if (coolingDown) return new Reservation(Admission.COOLDOWN, null);
-        return reserve(speaker, Stage.GROUP_REMINDER, key, now, key, 1);
+        long day = Math.max(state.day(), Math.floorDiv(now, DAY));
+        var request = new Request(id, speaker, Stage.GROUP_REMINDER, key, day, now, Status.RESERVED,
+                "reserved", null, null, null);
+        Snapshot next = state.copy();
+        next.requests().put(id, request);
+        commit(next);
+        return new Reservation(Admission.RESERVED, request);
+    }
+
+    private boolean allowsGroupReminder(Scope speaker, UUID recipient) {
+        return ownerRestrictions(recipient).groupReminder() && effectiveOwner(recipient).social()
+                && effective(speaker).social();
     }
 
     synchronized boolean groupCoolingDown(Scope scope, long now, long cooldown) {
+        return groupCoolingDown(scope, now, cooldown, null);
+    }
+
+    public synchronized boolean groupCoolingDown(Scope scope, long now, long cooldown, UUID ownOperation) {
         return state.requests().values().stream().anyMatch(request -> request.stage().group()
+                && !(request.stage().groupModel() && released(request))
+                && !(request.status() == Status.RESERVED && request.id().equals(ownOperation))
                 && request.scope().maidId().equals(scope.maidId())
                 && (request.status() == Status.RESERVED || (cooldown > 0 && now - request.startedAt() < cooldown)));
     }
 
     synchronized boolean groupOpeningCoolingDown(long now, long cooldown) {
         return state.requests().values().stream().anyMatch(request -> request.stage() == Stage.GROUP_OPENING
+                && !released(request)
                 && now - request.startedAt() < cooldown);
+    }
+
+    synchronized Reservation reserveVideoReply(Scope scope, Stage stage, UUID group, UUID turn, long now)
+            throws IOException {
+        return reserveVideoReply(scope, stage, group, turn, now, null);
+    }
+
+    synchronized Reservation reserveVideoReply(Scope scope, Stage stage, UUID group, UUID turn, long now,
+                                               UUID paymentOperation) throws IOException {
+        if (stage != Stage.GROUP_AUTONOMOUS_REPLY) return reserveGroup(scope, stage, group, turn, now);
+        if (!effective(scope).allows(stage)) return new Reservation(Admission.DISABLED, null);
+        String key = group + "/" + turn;
+        UUID id = paymentOperation == null ? requestId(stage, key, 1) : paymentOperation;
+        Request legacy = state.requests().get(requestId(stage, turn.toString(), 1));
+        if (state.requests().containsKey(id)
+                || legacy != null && group.toString().equals(legacy.reference())
+                || state.requests().values().stream().anyMatch(row -> row.stage() == stage && key.equals(row.reference()))) {
+            return new Reservation(Admission.DUPLICATE, null);
+        }
+        return reserve(scope, stage, key, now, key, 1, null,
+                new Dispatch(DispatchState.NOT_ATTEMPTED, null, null, null), id);
+    }
+
+    synchronized boolean canUseVideoReply(Request original, long now) {
+        if (original.dispatch() == null) return canDeliverRequest(original, now);
+        Request current = currentReceipt(original);
+        return original.stage() == Stage.GROUP_AUTONOMOUS_REPLY && current != null && !released(current)
+                && currentLifeDay(current, now) && canDeliverRequest(current, now);
+    }
+
+    synchronized boolean canDeliverVideoReply(Request original, long now) {
+        if (original.dispatch() == null) return canDeliverRequest(original, now);
+        Request current = currentReceipt(original);
+        return current != null && !unattempted(current) && !released(current) && canUseVideoReply(original, now);
+    }
+
+    synchronized boolean beginVideoReply(Request original, long now, String provider, String model) throws IOException {
+        return original.stage() == Stage.GROUP_AUTONOMOUS_REPLY && unattempted(original)
+                && canDeliverRequest(original, now) && currentLifeDay(original, now)
+                && beginDispatch(original, dispatchLabel(provider), dispatchLabel(model));
+    }
+
+    synchronized void observeVideoReply(Request original, int status, Usage usage) throws IOException {
+        if (original.stage() != Stage.GROUP_AUTONOMOUS_REPLY || !unattempted(original)) return;
+        Request current = currentReceipt(original);
+        if (current != null) observeResponse(current, status, usage);
+    }
+
+    public synchronized Reservation reserveGroupModel(Scope scope, Stage stage, UUID group, UUID turn,
+                                                      UUID operation, long now) throws IOException {
+        Objects.requireNonNull(scope);
+        Objects.requireNonNull(group);
+        Objects.requireNonNull(turn);
+        if (stage != Stage.GROUP_OPENING && stage != Stage.GROUP_AUTONOMOUS_REPLY) {
+            throw new IllegalArgumentException("Selected group model stage required");
+        }
+        if (!effective(scope).allows(stage)) return new Reservation(Admission.DISABLED, null);
+        Request legacy = state.requests().get(requestId(stage, turn.toString(), 1));
+        if (legacy != null && legacy.stage() == stage && group.toString().equals(legacy.reference())) {
+            return new Reservation(Admission.DUPLICATE, null);
+        }
+        return reserveGroupModel(scope, null, stage, group + "/" + turn, operation, now);
+    }
+
+    public synchronized Reservation reserveGroupModel(GroupScope scope, Stage stage, UUID turn,
+                                                      UUID operation, long now) throws IOException {
+        Objects.requireNonNull(scope);
+        Objects.requireNonNull(turn);
+        if (!stage.groupOnly() || (stage == Stage.GROUP_SUMMARY && scope.callId() != null)) {
+            throw new IllegalArgumentException("Group judgment or text summary required");
+        }
+        if (state.world().activity() == Activity.OFF) return new Reservation(Admission.DISABLED, null);
+        return reserveGroupModel(null, scope, stage, scope.groupId() + "/" + turn, operation, now);
+    }
+
+    private Reservation reserveGroupModel(Scope scope, GroupScope groupScope, Stage stage, String reference,
+                                          UUID operation, long now) throws IOException {
+        Objects.requireNonNull(operation);
+        if (state.requests().containsKey(operation) || state.requests().values().stream().anyMatch(row ->
+                row.stage() == stage && !released(row) && reference.equals(row.reference())
+                        && Objects.equals(groupScope, row.groupScope()))) {
+            return new Reservation(Admission.DUPLICATE, null);
+        }
+        return reserve(scope, stage, reference, now, reference, 1, null,
+                new Dispatch(DispatchState.NOT_ATTEMPTED, null, null, null), operation, groupScope);
+    }
+
+    public synchronized boolean canUseGroupModel(Request original, long now) {
+        if (!original.stage().groupModel() || !unattempted(original) || original.status() != Status.RESERVED) {
+            return false;
+        }
+        Request current = currentReceipt(original);
+        return current != null && !released(current) && currentLifeDay(current, now)
+                && canDeliverRequest(current, now);
+    }
+
+    public synchronized boolean beginGroupModelDispatch(Request original, long now, String provider, String model)
+            throws IOException {
+        return canUseGroupModel(original, now) && unattempted(state.requests().get(original.id()))
+                && beginDispatch(original, dispatchLabel(provider), dispatchLabel(model));
+    }
+
+    public synchronized boolean canDeliverGroupModel(Request original, long now) {
+        return canUseGroupModel(original, now) && !unattempted(state.requests().get(original.id()));
+    }
+
+    public synchronized void observeGroupModelResponse(Request original, int status, Usage usage) throws IOException {
+        if (!original.stage().groupModel() || !unattempted(original) || original.status() != Status.RESERVED) return;
+        Request current = currentReceipt(original);
+        if (current != null) observeResponse(current, status, usage);
+    }
+
+    public synchronized boolean releaseKnownUnsentGroupModel(Request original) throws IOException {
+        if (!original.stage().groupModel() || !unattempted(original) || original.status() != Status.RESERVED) {
+            return false;
+        }
+        Request current = currentReceipt(original);
+        if (current == null || current.status() != Status.RESERVED || !unattempted(current)) return false;
+        settle(current.id(), Status.UNKNOWN, "not_dispatched", null, null);
+        return true;
     }
 
     synchronized Reservation reserveGroup(Scope scope, Stage stage, UUID group, UUID turn, long now) throws IOException {
@@ -658,11 +926,26 @@ public final class SocialPolicyStore {
 
     private Reservation reserve(Scope scope, Stage stage, String reference, long now, String key, int attempt,
                                 LifeResult input) throws IOException {
+        return reserve(scope, stage, reference, now, key, attempt, input, null);
+    }
+
+    private Reservation reserve(Scope scope, Stage stage, String reference, long now, String key, int attempt,
+                                LifeResult input, Dispatch dispatch) throws IOException {
+        return reserve(scope, stage, reference, now, key, attempt, input, dispatch,
+                requestId(stage, key, attempt), null);
+    }
+
+    private Reservation reserve(Scope scope, Stage stage, String reference, long now, String key, int attempt,
+                                LifeResult input, Dispatch dispatch, UUID id) throws IOException {
+        return reserve(scope, stage, reference, now, key, attempt, input, dispatch, id, null);
+    }
+
+    private Reservation reserve(Scope scope, Stage stage, String reference, long now, String key, int attempt,
+                                LifeResult input, Dispatch dispatch, UUID id, GroupScope groupScope) throws IOException {
         int used = usedToday(now);
-        if (used >= state.world().dailyLimit()) return new Reservation(Admission.LIMIT, null);
+        if (!hasBudgetForNewRequest(now)) return new Reservation(Admission.LIMIT, null);
         long day = Math.max(state.day(), Math.floorDiv(now, DAY));
-        UUID id = requestId(stage, key, attempt);
-        var request = new Request(id, scope, stage, reference, day, now, Status.RESERVED, "reserved", null, null, input);
+        var request = new Request(id, scope, stage, reference, day, now, Status.RESERVED, "reserved", null, null, input, dispatch, groupScope);
         Snapshot next = state.copy();
         next.requests().put(id, request);
         switch (stage) {
@@ -673,7 +956,8 @@ public final class SocialPolicyStore {
             }
             case LIFE_FACTS -> next.lastLifeFacts().put(scope.key(), now);
             case STORAGE_NOTICE -> next.lastStorageNotice().put(scope.key(), now);
-            case SPACE_COMMENT, SPACE_REPLY, GROUP_OPENING, GROUP_AUTONOMOUS_REPLY, WORLD_EVENT, GROUP_REMINDER -> {}
+            case SPACE_COMMENT, SPACE_REPLY, GROUP_OPENING, GROUP_AUTONOMOUS_REPLY, WORLD_EVENT, GROUP_REMINDER,
+                    TASK_REPORT, GROUP_JUDGMENT, GROUP_SUMMARY, GROUP_MINING, AUTONOMOUS_NARRATION, TEAM_PLANNER -> {}
             case AGREEMENT_PROGRESS, REQUESTED_SPACE_REPLY, GROUP_PLAYER ->
                     throw new IllegalArgumentException("Use the dedicated reservation path");
         }
@@ -694,6 +978,10 @@ public final class SocialPolicyStore {
         return receipt(requestId(Stage.LIFE_FACTS, scope.key() + "/" + batch, 1));
     }
 
+    public synchronized Optional<Request> taskReportReceipt(Scope scope, UUID event) {
+        return receipt(requestId(Stage.TASK_REPORT, scope.key() + "/" + event, 1));
+    }
+
     synchronized boolean canDeliverLifeFacts(Request request, OutingPermission permission, long now) {
         return canDeliverRequest(request, now) && canDeliver(request.scope(), permission);
     }
@@ -701,9 +989,19 @@ public final class SocialPolicyStore {
     public synchronized boolean canDeliverRequest(Request request, long now) {
         return request.status() == Status.RESERVED
                 && request.equals(state.requests().get(request.id()))
-                && effective(request.scope()).allows(request.stage())
-                && (request.stage() == Stage.GROUP_PLAYER || (state.world().dailyLimit() > 0
-                && usedToday(now) <= state.world().dailyLimit()));
+                && allowsRequest(request)
+                && (request.stage() == Stage.GROUP_PLAYER || (budgetEnabled()
+                && (state.world().unlimited() || usedToday(now) <= state.world().dailyLimit())));
+    }
+
+    private static boolean supersededAgreement(Request previous, Scope scope, UUID agreement) {
+        return previous.stage() == Stage.AGREEMENT_PROGRESS && previous.scope().maidId().equals(scope.maidId())
+                && !previous.reference().startsWith(agreement + "/");
+    }
+
+    private boolean allowsRequest(Request request) {
+        return request.groupScope() == null ? effective(request.scope()).allows(request.stage())
+                : state.world().activity() != Activity.OFF;
     }
 
     /** Settlement never refunds calls. A duplicate callback cannot change a recorded result. */
@@ -714,6 +1012,12 @@ public final class SocialPolicyStore {
 
     synchronized boolean settleLifeFacts(Request request, Status status, String result, Usage usage, LifeResult lifeResult)
             throws IOException {
+        Request current = currentReceipt(request);
+        if (isLifeDispatch(request.stage()) && request.dispatch() != null && current == null) return false;
+        if (request.stage() == Stage.AGREEMENT_PROGRESS) {
+            if (current == null) return false;
+            if (current.lifeResult() == null) lifeResult = null;
+        }
         return settle(request.id(), status, result, usage, null, lifeResult);
     }
 
@@ -725,29 +1029,295 @@ public final class SocialPolicyStore {
         if (status == Status.RESERVED || (persona != null) != (request.stage() == Stage.PERSONA
                 && status == Status.SUCCEEDED)) throw new IllegalArgumentException("Invalid social settlement");
         String outcome = Objects.requireNonNull(result);
-        if (status == Status.SUCCEEDED && request.stage() != Stage.REQUESTED_SPACE_REPLY
-                && (!effective(request.scope()).allows(request.stage())
-                || (request.stage() != Stage.GROUP_PLAYER && state.world().dailyLimit() == 0))) {
+        if (status == Status.SUCCEEDED && !allowsSettlement(request)) {
             status = Status.FAILED;
             outcome = "disabled";
             persona = null;
         }
-        boolean accepted = status == Status.SUCCEEDED;
         Snapshot next = state.copy();
-        next.requests().put(id, new Request(id, request.scope(), request.stage(), request.reference(), request.day(),
-                request.startedAt(), status, outcome, usage, null, lifeResult));
-        if (persona != null) {
+        Request completed = releasedIfUnattempted(new Request(id, request.scope(), request.stage(),
+                request.reference(), request.day(), request.startedAt(), status, outcome,
+                request.usage() != null || ((isSpaceInteraction(request.stage()) || isLifeDispatch(request.stage())
+                        || request.stage().groupModel() || request.stage() == Stage.GROUP_MINING) && request.dispatch() != null)
+                        ? request.usage() : usage, null, lifeResult, request.dispatch(), request.groupScope()));
+        next.requests().put(id, completed);
+        if (released(completed) && completed.day() == next.day()) next = withUsed(next, next.used() - 1);
+        if (persona != null && !released(completed)) {
             String key = personaKey(request.scope(), request.reference());
             PersonaAttempt attempt = next.personas().get(key);
             next.personas().put(key, new PersonaAttempt(attempt.count(), attempt.startedAt(), id, persona));
         }
         commit(next);
-        return accepted;
+        return completed.status() == Status.SUCCEEDED;
+    }
+
+    private boolean allowsSettlement(Request request) {
+        return switch (request.stage()) {
+            case REQUESTED_SPACE_REPLY -> true;
+            case GROUP_REMINDER -> allowsGroupReminder(request.scope(),
+                    UUID.fromString(request.reference().substring(0, request.reference().indexOf('/'))));
+            default -> allowsRequest(request)
+                    && (request.stage() == Stage.GROUP_PLAYER || state.world().hasBudget());
+        };
+    }
+
+    private static Dispatch lifeDispatch(boolean tracked) {
+        return tracked ? new Dispatch(DispatchState.NOT_ATTEMPTED, null, null, null) : null;
+    }
+
+    private static boolean isLifeDispatch(Stage stage) {
+        return stage == Stage.PERSONA || stage == Stage.LIFE_FACTS || stage == Stage.STORAGE_NOTICE || stage == Stage.AGREEMENT_PROGRESS;
+    }
+
+    synchronized boolean beginLifeDispatch(Request original, long now, String provider, String model)
+            throws IOException {
+        return isLifeDispatch(original.stage()) && unattempted(original)
+                && currentLifeDay(original, now) && canDeliverRequest(original, now)
+                && beginDispatch(original, dispatchLabel(provider), dispatchLabel(model));
+    }
+
+    private static String dispatchLabel(String value) {
+        return value != null && value.length() <= 80 && value.matches("[A-Za-z0-9_.:@/-]+")
+                && !value.contains("://") && !value.startsWith("/") ? value : "";
+    }
+
+    synchronized boolean canDeliverLifeDispatch(Request original, long now) {
+        if (original.dispatch() == null) return canDeliverRequest(original, now);
+        Request current = currentLifeDispatch(original);
+        return current != null && currentLifeDay(current, now) && canDeliverRequest(current, now)
+                && (current.stage() != Stage.AGREEMENT_PROGRESS || current.lifeResult() != null);
+    }
+
+    synchronized void observeLifeResponse(Request original, int httpStatus, Usage usage) throws IOException {
+        Request current = currentLifeDispatch(original);
+        if (current != null) observeResponse(current, httpStatus, usage);
+    }
+
+    private Request currentLifeDispatch(Request original) {
+        if (!isLifeDispatch(original.stage()) || !unattempted(original)) return null;
+        Request current = currentReceipt(original);
+        return current != null && current.dispatch() != null
+                && (current.dispatch().state() == DispatchState.UNKNOWN
+                    || current.dispatch().state() == DispatchState.RESPONDED) ? current : null;
+    }
+
+    private boolean currentLifeDay(Request request, long now) {
+        return request.day() == Math.max(state.day(), Math.floorDiv(now, DAY));
+    }
+
+    synchronized boolean beginWorldDispatch(Request reserved, long now, String provider, String model)
+            throws IOException {
+        if (!canDeliverRequest(reserved, now) || reserved.day() != Math.max(state.day(), Math.floorDiv(now, DAY))
+                || !ownerRestrictions(reserved.scope().owner()).worldGreeting()
+                || !unattempted(reserved)) return false;
+        return beginDispatch(reserved, provider, model);
+    }
+
+    synchronized boolean beginTaskReportDispatch(Request reserved, OutingPermission permission, long now,
+                                                 String provider, String model) throws IOException {
+        if (reserved.stage() != Stage.TASK_REPORT || !unattempted(reserved)
+                || reserved.day() != Math.floorDiv(now, DAY)
+                || !canDeliverLifeFacts(reserved, permission, now)) return false;
+        return beginDispatch(reserved, provider, model);
+    }
+
+    synchronized boolean canDeliverTaskReport(Request original, OutingPermission permission, long now) {
+        Request current = currentTaskReport(original);
+        return current != null && current.dispatch() != null
+                && (current.dispatch().state() == DispatchState.UNKNOWN
+                || current.dispatch().state() == DispatchState.RESPONDED)
+                && canDeliverLifeFacts(current, permission, now);
+    }
+
+    synchronized void observeTaskReportResponse(Request original, int httpStatus, Usage usage) throws IOException {
+        Request current = currentTaskReport(original);
+        if (current != null) observeResponse(current, httpStatus, usage);
+    }
+
+    private Request currentTaskReport(Request original) {
+        return original.stage() == Stage.TASK_REPORT ? currentReceipt(original) : null;
+    }
+
+    public synchronized boolean beginSpaceDispatch(Request original, OutingPermission permission, long now,
+                                                   String provider, String model) throws IOException {
+        return isSpaceInteraction(original.stage()) && unattempted(original)
+                && canUseSpaceReservation(original, permission, now) && beginDispatch(original, provider, model);
+    }
+
+    public synchronized boolean canDeliverSpaceInteraction(Request original, OutingPermission permission, long now) {
+        if (!isSpaceInteraction(original.stage())) return false;
+        if (original.dispatch() == null) return canDeliverRequest(original, now)
+                && canDeliver(original.scope(), Channel.SPACE_INTERACTION, permission);
+        Request current = currentReceipt(original);
+        return current != null && current.dispatch() != null
+                && (current.dispatch().state() == DispatchState.UNKNOWN
+                    || current.dispatch().state() == DispatchState.RESPONDED)
+                && canUseSpaceReservation(current, permission, now);
+    }
+
+    private boolean canUseSpaceReservation(Request request, OutingPermission permission, long now) {
+        return request.day() == Math.max(state.day(), Math.floorDiv(now, DAY))
+                && canDeliverRequest(request, now)
+                && canDeliver(request.scope(), Channel.SPACE_INTERACTION, permission);
+    }
+
+    public synchronized void observeSpaceResponse(Request original, int httpStatus, Usage usage) throws IOException {
+        if (!isSpaceInteraction(original.stage()) || !unattempted(original)) return;
+        Request current = currentReceipt(original);
+        if (current != null) observeResponse(current, httpStatus, usage);
+    }
+
+    private static boolean isSpaceInteraction(Stage stage) {
+        return stage == Stage.SPACE_COMMENT || stage == Stage.SPACE_REPLY;
+    }
+
+    public synchronized Reservation beginAutonomousNarration(Scope scope, long now, String provider, String model)
+            throws IOException {
+        Stage stage = Stage.AUTONOMOUS_NARRATION;
+        if (!effective(scope).allows(stage)) return new Reservation(Admission.DISABLED, null);
+        UUID operation = UUID.randomUUID();
+        // Persist the hold and dispatch intent together at the send boundary.
+        return reserve(scope, stage, operation.toString(), now, scope.key(), 1, null,
+                new Dispatch(DispatchState.UNKNOWN, dispatchLabel(provider), dispatchLabel(model), null),
+                operation, null);
+    }
+
+    public synchronized void observeAutonomousNarration(Request original, int status, Usage usage) throws IOException {
+        Request current = currentReceipt(original);
+        if (current != null && current.stage() == Stage.AUTONOMOUS_NARRATION) observeResponse(current, status, usage);
+    }
+
+    synchronized Reservation beginTeamPlan(Scope scope, UUID operation, String reference,
+                                           long now, String provider, String model) throws IOException {
+        Stage stage = Stage.TEAM_PLANNER;
+        if (!effective(scope).allows(stage)) return new Reservation(Admission.DISABLED, null);
+        if (state.requests().containsKey(operation)) return new Reservation(Admission.DUPLICATE, null);
+        return reserve(scope, stage, reference, now, scope.key(), 1, null,
+                new Dispatch(DispatchState.UNKNOWN, dispatchLabel(provider), dispatchLabel(model), null),
+                operation, null);
+    }
+
+    public synchronized void observeTeamPlan(Request original, int status, Usage usage) throws IOException {
+        Request current = currentReceipt(original);
+        if (current != null && current.stage() == Stage.TEAM_PLANNER) observeResponse(current, status, usage);
+    }
+
+    synchronized Reservation reserveMining(Scope leader, String trigger, long now) throws IOException {
+        if (!effective(leader).allows(Stage.GROUP_MINING)) return new Reservation(Admission.DISABLED, null);
+        String key = leader.key() + "/" + trigger;
+        if (state.requests().containsKey(requestId(Stage.GROUP_MINING, key, 1))) {
+            return new Reservation(Admission.DUPLICATE, null);
+        }
+        return reserve(leader, Stage.GROUP_MINING, trigger, now, key, 1, null,
+                new Dispatch(DispatchState.NOT_ATTEMPTED, null, null, null));
+    }
+
+    synchronized boolean canBeginMining(Request original, long now) {
+        Request current = currentMining(original);
+        return current != null && unattempted(current) && currentLifeDay(current, now)
+                && canDeliverRequest(current, now);
+    }
+
+    synchronized boolean beginMining(Request original, long now, String provider, String model) throws IOException {
+        return canBeginMining(original, now)
+                && beginDispatch(original, dispatchLabel(provider), dispatchLabel(model));
+    }
+
+    synchronized boolean miningUnsent(Request original) {
+        Request current = currentMining(original);
+        return current != null && unattempted(current) && current.status() == Status.RESERVED;
+    }
+
+    synchronized boolean canDeliverMining(Request original, long now) {
+        Request current = currentMining(original);
+        return current != null && current.dispatch() != null && current.dispatch().state() == DispatchState.RESPONDED
+                && current.dispatch().httpStatus() >= 200 && current.dispatch().httpStatus() < 300 && currentLifeDay(current, now)
+                && canDeliverRequest(current, now);
+    }
+
+    synchronized void observeMining(Request original, int status, Usage usage) throws IOException {
+        Request current = currentMining(original);
+        if (current != null) observeResponse(current, status, usage);
+    }
+
+    synchronized void releaseMining(Request original) throws IOException {
+        if (miningUnsent(original)) settle(original.id(), Status.UNKNOWN, "not_dispatched", null, null);
+    }
+
+    private Request currentMining(Request original) {
+        return original.stage() == Stage.GROUP_MINING ? currentReceipt(original) : null;
+    }
+
+    private Request currentReceipt(Request original) {
+        Request current = state.requests().get(original.id());
+        return current != null && current.stage() == original.stage()
+                && Objects.equals(current.scope(), original.scope())
+                && Objects.equals(current.groupScope(), original.groupScope())
+                && current.reference().equals(original.reference())
+                && current.day() == original.day() && current.startedAt() == original.startedAt() ? current : null;
+    }
+
+    private boolean beginDispatch(Request reserved, String provider, String model) throws IOException {
+        Snapshot next = state.copy();
+        next.requests().put(reserved.id(), withDispatch(reserved,
+                new Dispatch(DispatchState.UNKNOWN, provider, model, null), null));
+        commit(next);
+        return true;
+    }
+
+    synchronized void observeWorldResponse(UUID id, int httpStatus, Usage usage) throws IOException {
+        Request request = state.requests().get(id);
+        if (request != null && request.stage() == Stage.WORLD_EVENT) observeResponse(request, httpStatus, usage);
+    }
+
+    private void observeResponse(Request request, int httpStatus, Usage usage) throws IOException {
+        if (request.dispatch() == null) return;
+        UUID id = request.id();
+        Dispatch dispatch = request.dispatch();
+        if (dispatch.state() != DispatchState.UNKNOWN
+                && (dispatch.state() != DispatchState.RESPONDED || dispatch.httpStatus() != httpStatus
+                || request.usage() != null || usage == null)) return;
+        Snapshot next = state.copy();
+        next.requests().put(id, withDispatch(request,
+                new Dispatch(DispatchState.RESPONDED, dispatch.provider(), dispatch.model(), httpStatus), usage));
+        commit(next);
+    }
+
+    private static boolean unattempted(Request request) {
+        return request.dispatch() != null && request.dispatch().state() == DispatchState.NOT_ATTEMPTED;
+    }
+
+    private static boolean released(Request request) {
+        return request.dispatch() != null && request.dispatch().state() == DispatchState.RELEASED;
+    }
+
+    private static Request releasedIfUnattempted(Request request) {
+        if (!unattempted(request)) return request;
+        if (isLifeDispatch(request.stage())) {
+            request = new Request(request.id(), request.scope(), request.stage(), request.reference(),
+                    request.day(), request.startedAt(), Status.UNKNOWN, "not_dispatched",
+                    null, null, null, request.dispatch());
+        } else if (request.stage() == Stage.TASK_REPORT || request.stage() == Stage.GROUP_MINING || request.stage() == Stage.GROUP_AUTONOMOUS_REPLY
+                || isSpaceInteraction(request.stage())) {
+            request = finished(request, Status.UNKNOWN, "not_dispatched", null);
+        }
+        return withDispatch(request, new Dispatch(DispatchState.RELEASED, null, null, null), request.usage());
+    }
+
+    private static Request withDispatch(Request request, Dispatch dispatch, Usage usage) {
+        return new Request(request.id(), request.scope(), request.stage(), request.reference(), request.day(),
+                request.startedAt(), request.status(), request.result(), usage, null, request.lifeResult(), dispatch, request.groupScope());
+    }
+
+    private static Snapshot withUsed(Snapshot snapshot, int used) {
+        return new Snapshot(SCHEMA, snapshot.world(), snapshot.restrictions(), snapshot.requests(), snapshot.personas(),
+                snapshot.lastOuting(), snapshot.outings(), snapshot.lastLifeFacts(), snapshot.preferences(),
+                snapshot.lastStorageNotice(), snapshot.day(), used);
     }
 
     private static Request finished(Request request, Status status, String result, Usage usage) {
         return new Request(request.id(), request.scope(), request.stage(), request.reference(),
-                request.day(), request.startedAt(), status, result, usage, null, request.lifeResult());
+                request.day(), request.startedAt(), status, result, usage, null, request.lifeResult(), request.dispatch(), request.groupScope());
     }
 
     private static String personaKey(Scope scope, String fingerprint) {

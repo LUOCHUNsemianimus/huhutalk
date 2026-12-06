@@ -5,6 +5,10 @@ import com.huhutalk.api.phone.ui.PhoneLayout;
 import com.huhutalk.api.phone.ui.PhonePage;
 import com.huhutalk.api.phone.ui.PhoneShapes;
 import com.huhutalk.api.phone.ui.PhoneText;
+import com.huhutalk.api.phone.ui.PhoneSwitch;
+import com.huhutalk.client.NotificationManager;
+import com.huhutalk.client.settings.HuhuTalkClientSettings.ContactPreferences;
+import com.huhutalk.common.chat.ConversationArchive;
 import com.huhutalk.api.phone.ui.PhoneTextArea;
 import com.huhutalk.api.phone.ui.PhoneTextInput;
 import com.huhutalk.client.ChatHistoryStorage;
@@ -36,6 +40,7 @@ import org.lwjgl.glfw.GLFW;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 
 /**
  * 联系人设置页（消息列表页 / 联系人列表页点击女仆统一进入）。
@@ -99,6 +104,8 @@ public class MaidInfoPage extends PhonePage {
 
     private final String stableId;
     private final String maidName;
+    private final Consumer<ConversationArchive.Quote> onQuote;
+    private final PhoneSwitch contactToggle = new PhoneSwitch();
 
     /** SOS 工作模式菜单的开合动画 + 高亮光标下标（自绘几何，复用公开动画状态） */
     private final PhoneDropdownAnimation modeDropdown = new PhoneDropdownAnimation();
@@ -178,6 +185,10 @@ public class MaidInfoPage extends PhonePage {
 
     // ==================== 缩放辅助（固定像素量） ====================
 
+    static int settingTextY(Font font, int top, int height, float scale) {
+        return top + (height - Math.max(1, PhoneText.height(font, scale))) / 2 + 1;
+    }
+
     private static int cardH() { return PhoneText.px(CARD_H); }
     private static int rectPad() { return PhoneText.px(RECT_PAD); }
     private static int groupTitleTop() { return PhoneText.px(GROUP_TITLE_TOP); }
@@ -185,6 +196,11 @@ public class MaidInfoPage extends PhonePage {
     private static int dropdownRowH() { return PhoneText.px(DROPDOWN_ROW_H); }
 
     public MaidInfoPage(String stableId, String maidName) {
+        this(stableId, maidName, null);
+    }
+
+    MaidInfoPage(String stableId, String maidName, Consumer<ConversationArchive.Quote> onQuote) {
+        this.onQuote = onQuote;
         this.stableId = stableId;
         this.maidName = maidName;
         this.appearanceInput = new PhoneTextArea()
@@ -358,7 +374,7 @@ public class MaidInfoPage extends PhonePage {
         int nameX, nameTop, statusTop;
         int manageTitleY;
         /** 管理组各行：发消息 / 删除记录 / 删除联系人 / 更新头像 / 聊天档案 / 音色设置 / 语音通话 / 女仆的样貌 */
-        int[] cardY = new int[7];
+        int[] cardY = new int[12];
         int manageRectY, manageRectH;
         /** 展开的「女仆的样貌」输入框（逻辑坐标；{@code -1} = 未展开，不渲染也不命中） */
         int appearanceBoxY = -1, appearanceBoxH = 0;
@@ -544,7 +560,6 @@ public class MaidInfoPage extends PhonePage {
 
     private void renderManageGroup(GuiGraphics g, Font font, ColorScheme c, Layout L, int originX, int originY) {
         float s = PhoneText.scale(1.0f);
-        int lineH = Math.max(1, PhoneText.height(font, s));
         int rectX = originX + PhoneText.px(10);
         int rectW = width() - PhoneText.px(20);
         PhoneText.draw(g, font, PhoneText.tr("gui.huhutalk.maid_info.manage"), originX + PhoneText.px(12),
@@ -558,14 +573,18 @@ public class MaidInfoPage extends PhonePage {
                 PhoneText.tr("gui.huhutalk.maid_info.action.update_avatar"),
                 PhoneText.tr("gui.huhutalk.maid_info.action.archive"),
                 PhoneText.tr("gui.huhutalk.voice_settings.maid.action"),
+                ContactInfoPage.label("call"),
+                PhoneText.tr(SocialSettingsPage.TITLE_KEY),
+                ContactInfoPage.label("mute"),
+                ContactInfoPage.label("pin"),
+                PhoneText.tr("gui.huhutalk.maid_info.action.event_archive"),
                 PhoneText.tr("gui.huhutalk.maid_info.action.appearance"),
         };
-        int[] labelColors = {c.textPrimary(), c.textPrimary(), c.dangerBg(), 0xFF2E7D32,
-                c.textPrimary(), c.textPrimary(), c.textPrimary()};
+        var preferences = NotificationManager.preferences(NotificationManager.ContactType.MAID, stableId);
         for (int i = 0; i < labels.length; i++) {
             int y = originY + scrollY(L.cardY[i]);
-            int textY = y + (cardH() - lineH) / 2 + 1;
-            PhoneText.draw(g, font, labels[i], rectX + PhoneText.px(12), textY, labelColors[i], s);
+            int textY = settingTextY(font, y, cardH(), s);
+            PhoneText.draw(g, font, labels[i], rectX + PhoneText.px(12), textY, i == 1 || i == 2 ? c.dangerBg() : i == 3 ? 0xFF2E7D32 : c.textPrimary(), s);
             if (i == labels.length - 1) {
                 // 最后一行不画「›」（它不跳转，只展开下面的输入框），改画展开箭头 + 填写状态
                 PhoneText.draw(g, font, maidAppearanceOpen ? "▲" : "▼",
@@ -581,6 +600,13 @@ public class MaidInfoPage extends PhonePage {
                 PhoneText.draw(g, font, stateShown,
                         stateRight - PhoneText.width(font, stateShown, s),
                         textY, c.textMuted(), s);
+            } else if (i == 8 || i == 9) {
+                int toggleW = contactToggle.preferredWidth(font);
+                int toggleH = contactToggle.preferredHeight(font);
+                contactToggle.setValue(i == 8 ? preferences.muted() : preferences.pinned());
+                contactToggle.bounds(rectX + rectW - originX - PhoneText.px(12) - toggleW,
+                        y - originY + (cardH() - toggleH) / 2, toggleW, toggleH);
+                contactToggle.render(g, originX, originY);
             } else {
                 PhoneText.draw(g, font, "›", rectX + rectW - PhoneText.px(16), textY, 0xFFB9AAB0, s);
             }
@@ -1045,7 +1071,15 @@ public class MaidInfoPage extends PhonePage {
         }
         // 第 5 行「聊天档案」：打开独立只读的服务端长期档案页（不走进实时聊天页）。
         if (PhoneLayout.hit(localX, logical, cardX, L.cardY[4], cardW, cardH())) {
-            PhoneOverlay.pushPage(new ArchiveHistoryPage(stableId, maidName));
+            if (ConversationArchivePage.available()) {
+                var scope = new ConversationArchive.Scope(ConversationArchive.Kind.MAID, stableId);
+                PhoneOverlay.pushPage(new ConversationArchivePage(scope, maidName, onQuote == null ? null : quote -> {
+                    onQuote.accept(quote);
+                    PhoneOverlay.popPage();
+                }));
+            } else {
+                PhoneOverlay.pushPage(new ArchiveHistoryPage(stableId, maidName));
+            }
             return true;
         }
         // 第 6 行「音色设置」：单独页面保存该女仆的 voice ID / 恢复默认 / 试听
@@ -1053,8 +1087,28 @@ public class MaidInfoPage extends PhonePage {
             PhoneOverlay.pushPage(new MaidVoiceSettingsPage(stableId, maidName));
             return true;
         }
-        // 第 7 行「女仆的样貌」
         if (PhoneLayout.hit(localX, logical, cardX, L.cardY[6], cardW, cardH())) {
+            PhoneOverlay.pushPage(new ChatPage(stableId, maidName).showCallTools());
+            return true;
+        }
+        if (PhoneLayout.hit(localX, logical, cardX, L.cardY[7], cardW, cardH())) {
+            PhoneOverlay.pushPage(new SocialSettingsPage(stableId, maidName));
+            return true;
+        }
+        for (int row = 8; row <= 9; row++) {
+            if (!PhoneLayout.hit(localX, logical, cardX, L.cardY[row], cardW, cardH())) continue;
+            var type = NotificationManager.ContactType.MAID;
+            var current = NotificationManager.preferences(type, stableId);
+            NotificationManager.setPreferences(type, stableId, row == 8
+                    ? new ContactPreferences(!current.muted(), current.pinned())
+                    : new ContactPreferences(current.muted(), !current.pinned()));
+            return true;
+        }
+        if (PhoneLayout.hit(localX, logical, cardX, L.cardY[10], cardW, cardH())) {
+            PhoneOverlay.pushPage(new ArchiveHistoryPage(stableId, maidName));
+            return true;
+        }
+        if (PhoneLayout.hit(localX, logical, cardX, L.cardY[11], cardW, cardH())) {
             maidAppearanceOpen = !maidAppearanceOpen;
             return true;
         }

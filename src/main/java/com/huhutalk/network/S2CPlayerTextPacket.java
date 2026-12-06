@@ -24,28 +24,48 @@ public record S2CPlayerTextPacket(Kind kind, Status status, UUID requestId, UUID
     public static final StreamCodec<RegistryFriendlyByteBuf, S2CPlayerTextPacket> STREAM_CODEC = StreamCodec.of((b, p) -> {
         b.writeEnum(p.kind); b.writeEnum(p.status); b.writeUUID(p.requestId); b.writeUUID(p.peer); b.writeVarInt(p.messages.size());
         for (var m : p.messages) {
-            b.writeUUID(m.messageId());
-            b.writeLong(m.sequence());
-            b.writeUUID(m.sender());
-            b.writeLong(m.timestampMillis());
-            b.writeBoolean(m.postId() != null);
-            if (m.postId() != null) b.writeUUID(m.postId());
-            else b.writeUtf(m.text(), 2048);
+            writeMessage(b, m);
+        }
+        if (p.messages.stream().anyMatch(m -> m.quote() != null)) {
+            for (var message : p.messages) {
+                b.writeNullable(message.quote(), (buf, quote) -> ConversationArchivePayloads.writeQuote(b, quote));
+            }
         }
     }, b -> {
         Kind kind = b.readEnum(Kind.class); Status status = b.readEnum(Status.class); UUID request = b.readUUID(); UUID peer = b.readUUID();
         int n = b.readVarInt(); if (n < 0 || n > 100) throw new IllegalArgumentException("Invalid message count");
         List<PlayerTextMessage> messages = new ArrayList<>(n);
         for (int i = 0; i < n; i++) {
-            UUID id = b.readUUID();
-            long sequence = b.readLong();
-            UUID sender = b.readUUID();
-            long timestamp = b.readLong();
-            messages.add(b.readBoolean()
-                    ? PlayerTextMessage.forwardedPost(id, sequence, sender, timestamp, b.readUUID())
-                    : new PlayerTextMessage(id, sequence, sender, b.readUtf(2048), timestamp));
+            messages.add(readMessage(b));
+        }
+        if (b.isReadable()) {
+            for (int i = 0; i < n; i++) {
+                var quote = b.readNullable(buf -> ConversationArchivePayloads.readQuote(b));
+                if (quote != null) messages.set(i, messages.get(i).withQuote(quote));
+            }
+            if (b.isReadable()) throw new IllegalArgumentException("Unexpected player quote data");
         }
         return new S2CPlayerTextPacket(kind, status, request, peer, messages);
     });
+    static void writeMessage(RegistryFriendlyByteBuf b, PlayerTextMessage m) {
+        b.writeUUID(m.messageId());
+        b.writeLong(m.sequence());
+        b.writeUUID(m.sender());
+        b.writeLong(m.timestampMillis());
+        b.writeBoolean(m.postId() != null);
+        if (m.postId() != null) b.writeUUID(m.postId());
+        else b.writeUtf(m.text(), 2048);
+    }
+
+    static PlayerTextMessage readMessage(RegistryFriendlyByteBuf b) {
+        UUID id = b.readUUID();
+        long sequence = b.readLong();
+        UUID sender = b.readUUID();
+        long timestamp = b.readLong();
+        return b.readBoolean()
+                ? PlayerTextMessage.forwardedPost(id, sequence, sender, timestamp, b.readUUID())
+                : new PlayerTextMessage(id, sequence, sender, b.readUtf(2048), timestamp);
+    }
+
     public Type<? extends CustomPacketPayload> type() { return TYPE; }
 }

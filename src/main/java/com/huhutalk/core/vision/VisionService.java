@@ -151,6 +151,11 @@ public final class VisionService {
             return CompletableFuture.failedFuture(new IllegalStateException(
                     SystemText.of("message.huhutalk.vision.no_api_key", siteName)));
         }
+        var configuredSite = AvailableSites.LLM_SITES.get(site.siteId());
+        if (configuredSite == null || !configuredSite.enabled()) {
+            return CompletableFuture.failedFuture(new IllegalStateException(
+                    SystemText.of("message.huhutalk.chat.ai_unavailable")));
+        }
 
         String useModel = resolveModel(site.siteId(), modelId);
         LOGGER.info("[HuhuTalk] 发起识图: site={}, model={}, imgBytes={}, headers={}",
@@ -225,26 +230,25 @@ public final class VisionService {
     private static String extractContent(HttpResponse<String> response) {
         int code = response.statusCode();
         if (code < 200 || code >= 300) {
-            LOGGER.error("[HuhuTalk] 识图 HTTP 错误 {}: {}", code, truncate(response.body()));
+            LOGGER.error("[HuhuTalk] 识图 HTTP 错误 {}", code);
             throw new IllegalStateException("HTTP %d: %s".formatted(code, truncate(response.body())));
         }
         try {
             JsonObject root = GSON.fromJson(response.body(), JsonObject.class);
             JsonArray choices = root.getAsJsonArray("choices");
             if (choices == null || choices.isEmpty()) {
-                LOGGER.warn("[HuhuTalk] 识图响应无 choices: {}", truncate(response.body()));
+                LOGGER.warn("[HuhuTalk] 识图响应无 choices");
                 return "";
             }
             JsonObject message = choices.get(0).getAsJsonObject().getAsJsonObject("message");
             if (message == null) {
-                LOGGER.warn("[HuhuTalk] 识图响应无 message: {}", truncate(response.body()));
+                LOGGER.warn("[HuhuTalk] 识图响应无 message");
                 return "";
             }
             String content = message.get("content") == null ? "" : message.get("content").getAsString();
             return content == null ? "" : content.trim();
         } catch (Exception e) {
-            LOGGER.error("[HuhuTalk] 解析识图响应失败: {}", truncate(response.body()), e);
-            // 固定说明本地化，外部 HTTP body 技术详情原样带出；保留 cause，日志不变
+            LOGGER.error("[HuhuTalk] 解析识图响应失败 ({})", e.getClass().getSimpleName());
             throw new IllegalStateException(
                     SystemText.of("message.huhutalk.vision.parse_failed", truncate(response.body())), e);
         }

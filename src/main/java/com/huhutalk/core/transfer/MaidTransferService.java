@@ -3,8 +3,6 @@ package com.huhutalk.core.transfer;
 import com.github.tartaricacid.touhoulittlemaid.ai.manager.entity.MaidAIChatManager;
 import com.github.tartaricacid.touhoulittlemaid.ai.service.llm.LLMSite;
 import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
-import com.github.tartaricacid.touhoulittlemaid.init.InitItems;
-import com.github.tartaricacid.touhoulittlemaid.item.ItemWirelessIO;
 import com.huhutalk.common.MaidStableIdHelper;
 import com.huhutalk.common.PhoneHelper;
 import com.huhutalk.common.SystemText;
@@ -13,8 +11,9 @@ import com.huhutalk.core.archive.ArchiveException;
 import com.huhutalk.core.archive.ArchiveTransferFacts;
 import com.huhutalk.core.archive.ArchiveTurnContext;
 import com.huhutalk.core.chat.MaidChatHandler;
+import com.huhutalk.common.StableIdProvider;
+import com.huhutalk.integration.maid.MaidGapAccess;
 import com.huhutalk.phone.ItemTransfer;
-import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
@@ -23,13 +22,13 @@ import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
-import net.minecraft.world.level.block.entity.BlockEntity;
 import net.neoforged.neoforge.capabilities.Capabilities;
 import net.neoforged.neoforge.items.IItemHandler;
 import net.neoforged.neoforge.items.ItemHandlerHelper;
 import net.neoforged.neoforge.network.PacketDistributor;
 
 import javax.annotation.Nullable;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -282,22 +281,8 @@ public final class MaidTransferService {
 
     /** 从女仆身上的隙间(wireless_io)饰品所绑定的箱子里取一份目标物品。 */
     private static ItemStack takeFromGap(EntityMaid maid, ItemStack want, int amount) {
-        net.neoforged.neoforge.items.IItemHandler baubles = maid.getMaidBauble();
-        for (int slot = 0; slot < baubles.getSlots(); slot++) {
-            ItemStack bauble = baubles.getStackInSlot(slot);
-            if (bauble.isEmpty() || !bauble.is(InitItems.WIRELESS_IO.get())) {
-                continue;
-            }
-            BlockPos binding = ItemWirelessIO.getBindingPos(bauble);
-            if (binding == null) {
-                continue;
-            }
-            BlockEntity be = maid.level().getBlockEntity(binding);
-            if (be == null) {
-                continue;
-            }
-            IItemHandler chest = maid.level().getCapability(Capabilities.ItemHandler.BLOCK, binding, null);
-            ItemStack got = extractFromHandler(chest, want, amount);
+        for (var binding : MaidGapAccess.bindings(maid)) {
+            ItemStack got = extractFromHandler(binding.inventory(), want, amount);
             if (!got.isEmpty()) {
                 return got;
             }
@@ -431,21 +416,7 @@ public final class MaidTransferService {
         if (backpack != null) {
             list.add(backpack);
         }
-        net.neoforged.neoforge.items.IItemHandler baubles = maid.getMaidBauble();
-        for (int slot = 0; slot < baubles.getSlots(); slot++) {
-            ItemStack bauble = baubles.getStackInSlot(slot);
-            if (bauble.isEmpty() || !bauble.is(InitItems.WIRELESS_IO.get())) {
-                continue;
-            }
-            BlockPos binding = ItemWirelessIO.getBindingPos(bauble);
-            if (binding == null) {
-                continue;
-            }
-            IItemHandler chest = maid.level().getCapability(Capabilities.ItemHandler.BLOCK, binding, null);
-            if (chest != null) {
-                list.add(chest);
-            }
-        }
+        MaidGapAccess.bindings(maid).forEach(binding -> list.add(binding.inventory()));
         return list;
     }
 
@@ -590,6 +561,39 @@ public final class MaidTransferService {
             return IronReturnResult.UNAVAILABLE;
         }
         return IronReturnAttachments.send(owner, maid, stableId, goal, bag, eligible, turn);
+    }
+
+    public record CargoReceipt(String id, UUID owner, UUID maid, String goal, String item, int count,
+                               boolean debited, boolean claimed, java.util.Map<String, Integer> storedEnchantments) {}
+
+    public static IronReturnResult sendTeamCargo(ServerPlayer owner, EntityMaid maid, String stableId,
+            UUID order, String goal, String item, ArchiveTurnContext turn) {
+        if (!owner.server.isSameThread() || !owner.isAlive() || owner.isSpectator() || !maid.isAlive()
+                || !maid.isOwnedBy(owner) || !PhoneHelper.hasPhone(maid) || owner.level() != maid.level()
+                || !(maid instanceof StableIdProvider identity) || !stableId.equals(identity.getStableId())
+                || owner.server.getPlayerList().getPlayer(owner.getUUID()) != owner
+                || !goal.startsWith("team/" + order + "/")) return IronReturnResult.UNAVAILABLE;
+        var key = teamCargoKey(owner, maid, order, goal, item);
+        int authorized = com.huhutalk.core.social.GroupTeamDelegation.earlyCargoLimit(owner, maid, order, goal, item);
+        return IronReturnAttachments.sendCargo(owner, maid, stableId, key, authorized, turn);
+    }
+
+    public static void recoverTeamCargo(ServerPlayer owner, EntityMaid maid, UUID order, String goal, String item) {
+        IronReturnAttachments.recoverDebit(owner, maid,
+                teamCargoKey(owner, maid, order, goal, item));
+    }
+
+    private static IronReturnTransferLedger.Key teamCargoKey(ServerPlayer owner, EntityMaid maid,
+                                                             UUID order, String goal, String item) {
+        var levels = com.huhutalk.core.social.GroupTeamDelegation.bookLevels(owner.server, goal, maid.getUUID(), item);
+        return new IronReturnTransferLedger.Key(goal, maid.getUUID(), owner.getUUID(), order, item, levels);
+    }
+
+    public static List<CargoReceipt> teamCargoReceipts(MinecraftServer server, UUID order) throws IOException {
+        return MaidTransferData.get(server).ironReturns().forOrder(order).stream().map(entry ->
+                new CargoReceipt(entry.id(), entry.key().owner(), entry.key().maid(), entry.key().goal(),
+                        entry.key().item(), entry.count(), entry.stage() != IronReturnTransferLedger.Stage.PREPARED,
+                        entry.stage() == IronReturnTransferLedger.Stage.CLAIMED, entry.key().storedEnchantments())).toList();
     }
 
     @Nullable

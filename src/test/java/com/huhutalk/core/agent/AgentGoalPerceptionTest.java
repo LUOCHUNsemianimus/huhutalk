@@ -77,6 +77,60 @@ public class AgentGoalPerceptionTest {
         assertEquals("unlimited", observation.getAsJsonObject("goal").get("perception_mode").getAsString());
     }
 
+    @Test
+    public void teamSurveyReloadsOnlyForItsActiveAssignment() {
+        var origin = new AgentGoal.Origin(Level.OVERWORLD, BlockPos.ZERO);
+        var goal = AgentGoal.begin("team/order/assignment", OWNER, "maid-stable", MAID, Level.OVERWORLD,
+                REQUEST, 100L, AgentGoalProgress.freeze(REQUEST), AgentGoalProgress.Baseline.of(Map.of()),
+                origin, UNLIMITED);
+        var replacement = AgentGoal.begin("team/order/replacement", OWNER, "maid-stable", MAID, Level.OVERWORLD,
+                REQUEST, 110L, AgentGoalProgress.freeze(REQUEST), AgentGoalProgress.Baseline.of(Map.of()),
+                origin, UNLIMITED);
+        var stands = List.of(new BlockPos(12, 67, 1), new BlockPos(20, 68, 4));
+        var data = new AgentGoalSavedData();
+        data.put(goal);
+        data.putTeamSurvey(goal, stands);
+        var loaded = AgentGoalSavedData.load(data.save(new CompoundTag(), null), null);
+        assertEquals(stands, loaded.teamSurvey(goal));
+        assertTrue(loaded.teamSurvey(replacement).isEmpty());
+
+        loaded.put(goal.withStatus(AgentGoal.Status.CANCELLED, "cancelled", 120L));
+        assertTrue(loaded.teamSurvey(goal).isEmpty());
+        data.put(replacement);
+        assertTrue(data.teamSurvey(replacement).isEmpty());
+    }
+
+    @Test
+    public void teamReturnTrailSurvivesReplacementAndClearsOnOrderEnd() {
+        var origin = new AgentGoal.Origin(Level.OVERWORLD, BlockPos.ZERO);
+        var contract = AgentGoalProgress.freeze(REQUEST);
+        var baseline = AgentGoalProgress.Baseline.of(Map.of());
+        var goal = AgentGoal.begin("team/order/assignment", OWNER, "maid-stable", MAID, Level.OVERWORLD,
+                REQUEST, 100L, contract, baseline, origin, UNLIMITED);
+        var replacement = AgentGoal.begin("team/order/replacement", OWNER, "maid-stable", MAID, Level.OVERWORLD,
+                REQUEST, 110L, contract, baseline, origin, UNLIMITED);
+        var differentDimension = AgentGoal.begin("team/order/nether", OWNER, "maid-stable", MAID, Level.NETHER,
+                REQUEST, 111L, contract, baseline, origin, UNLIMITED);
+        var differentMaid = AgentGoal.begin("team/order/other-maid", OWNER, "other-stable", UUID.randomUUID(),
+                Level.OVERWORLD, REQUEST, 111L, contract, baseline, origin, UNLIMITED);
+        var stands = List.of(new BlockPos(12, 67, 1), new BlockPos(20, 68, 4));
+        var data = new AgentGoalSavedData();
+        data.put(goal);
+        data.putTeamSurvey(goal, stands);
+        stands.forEach(stand -> data.recordTeamReturnStand(goal, stand));
+        data.put(goal.withStatus(AgentGoal.Status.CANCELLED, "released", 109L));
+        var loaded = AgentGoalSavedData.load(data.save(new CompoundTag(), null), null);
+        loaded.put(differentDimension);
+        loaded.put(differentMaid);
+        assertTrue(loaded.teamReturnTrail(differentDimension).isEmpty());
+        assertTrue(loaded.teamReturnTrail(differentMaid).isEmpty());
+        loaded.put(replacement);
+        assertTrue(loaded.teamSurvey(replacement).isEmpty());
+        assertEquals(stands, loaded.teamReturnTrail(replacement));
+        loaded.clearTeamReturnTrails(replacement.teamOrderPrefix());
+        assertTrue(loaded.teamReturnTrail(replacement).isEmpty());
+    }
+
     private static CompoundTag save(AgentGoal goal) {
         var data = new AgentGoalSavedData();
         data.put(goal);

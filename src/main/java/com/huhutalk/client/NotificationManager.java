@@ -43,6 +43,19 @@ public class NotificationManager {
         HuhuTalkClientSettings.setContactPreferences(preferencesOwner, type.name(), contactId, preferences);
     }
 
+    public static String playerNickname(String id) {
+        return HuhuTalkClientSettings.getPlayerNickname(preferencesOwner, id);
+    }
+
+    public static String playerDisplayName(UUID id, String fallback) {
+        String nickname = playerNickname(id.toString());
+        return nickname.isBlank() ? fallback : nickname;
+    }
+
+    public static void setPlayerNickname(String id, String nickname) {
+        HuhuTalkClientSettings.setPlayerNickname(preferencesOwner, id, nickname);
+    }
+
     private static Map<String, Integer> current() {
         return UNREAD_BY_WORLD.computeIfAbsent(currentWorldKey, k -> new HashMap<>());
     }

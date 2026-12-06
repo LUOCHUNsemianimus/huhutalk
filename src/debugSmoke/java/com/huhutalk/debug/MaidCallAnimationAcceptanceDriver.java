@@ -1034,15 +1034,11 @@ public final class MaidCallAnimationAcceptanceDriver {
             return;
         }
         recordTransition("videoFramingCaptured");
-        if ("1".equals(System.getenv("HUHUTALK_HANDHELD_VIDEO_CHECK"))) {
-            handheldVideo = new HandheldVideoAcceptance();
-            handheldVideo.prepare(mc, server, serverMaid);
-            handheldVideo.recordProgress(mc, outputDirectory(), "setup-requested");
-            phase = 24;
-            ticks = 0;
-            return;
-        }
-        startVideoIdleSampling();
+        handheldVideo = new HandheldVideoAcceptance();
+        handheldVideo.prepare(mc, server, serverMaid);
+        handheldVideo.recordProgress(mc, outputDirectory(), "setup-requested");
+        phase = 24;
+        ticks = 0;
     }
 
     private static void recordHandheldStop(Minecraft mc, String branch) {
@@ -4896,9 +4892,19 @@ public final class MaidCallAnimationAcceptanceDriver {
                 voiceBody() && videoBody(), "voice/video switch"));
         checks.put("hangup-disconnect-reset", hangupDisconnectCheck());
         checks.put("conflict-recovery", conflictRecoveryCheck());
-        checks.put("real-video-framing", realVideoFramingCheck());
+        Map<String, Object> handheldResult = handheldVideo == null
+                ? check("failed", List.of()) : handheldVideo.result(output);
+        Map<String, Object> framingResult = realVideoFramingCheck();
+        if (!"passed".equals(handheldResult.get("status"))) {
+            framingResult.put("status", "failed");
+            scenario("real-video-framing").put("ok", false);
+            scenario("real-video-framing").put("status", "failed");
+        }
+        checks.put("real-video-framing", framingResult);
         checks.put("video-idle-loop-stability", videoIdleLoopCheck());
-        if (handheldVideo != null) checks.put(HandheldVideoAcceptance.CHECK, handheldVideo.result(output));
+        checks.put(HandheldVideoAcceptance.CHECK, handheldResult);
+        checks.put(HandheldVideoAcceptance.FULL_SURFACE_CHECK, handheldVideo == null
+                ? check("failed", List.of()) : handheldVideo.fullSurfaceResult(output));
         if (holdDialogue() || (System.getenv("HUHUTALK_DIALOGUE_SAMPLE_MP3") != null
                 && !System.getenv("HUHUTALK_DIALOGUE_SAMPLE_MP3").isBlank())) {
             checks.put("dialogue-recording", dialogueRecordingCheck(output));

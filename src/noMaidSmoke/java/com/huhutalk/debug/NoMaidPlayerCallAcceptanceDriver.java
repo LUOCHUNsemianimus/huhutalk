@@ -34,6 +34,7 @@ import org.lwjgl.glfw.GLFW;
 @EventBusSubscriber(modid = "huhutalk", value = Dist.CLIENT)
 public final class NoMaidPlayerCallAcceptanceDriver {
     private static final String PROFILE = "no-maid-player-call";
+    private static long renderedFrames, panelClickFrame;
     private static final List<String> trace = new ArrayList<>();
     private static String role, lastState = "";
     private static UUID peer, voiceId, videoId, fullscreenId;
@@ -45,6 +46,7 @@ public final class NoMaidPlayerCallAcceptanceDriver {
     private static boolean voiceBannerCaptured, videoBannerCaptured, minimizedCaptured, restoredCaptured, minimizeOk;
     private static boolean captureReadyAtFrameStart;
     private static Object bubblePage;
+    private static TwoPlayerGroupCallAcceptance group;
     private NoMaidPlayerCallAcceptanceDriver() {}
 
     @SubscribeEvent public static void tick(ClientTickEvent.Post event) {
@@ -52,8 +54,8 @@ public final class NoMaidPlayerCallAcceptanceDriver {
         Minecraft mc = Minecraft.getInstance();
         if (started == 0) started = System.nanoTime();
         try {
-            require(System.nanoTime() - started < 245_000_000_000L, "overall timeout phase=" + phase);
-            require(phaseAt == 0 || System.nanoTime() - phaseAt < 60_000_000_000L, "phase timeout=" + phase);
+            require(System.nanoTime() - started < 245_000_000_000L, "overall timeout phase=" + phase + " group=" + group);
+            require(group != null || phaseAt == 0 || System.nanoTime() - phaseAt < 60_000_000_000L, "phase timeout=" + phase);
             if (role == null) {
                 role = System.getProperty("huhutalk.playerChatSmokeRole");
                 require("Alice".equals(role) || "Bob".equals(role), "invalid role=" + role);
@@ -66,6 +68,10 @@ public final class NoMaidPlayerCallAcceptanceDriver {
                 var info = mc.getConnection().getOnlinePlayers().stream().filter(p -> p.getProfile().getName().equals(name)).findFirst();
                 if (info.isEmpty()) return;
                 peer = info.get().getProfile().getId(); phaseAt = System.nanoTime(); trace.add("peer=" + name + " " + peer);
+            }
+            if (group != null) {
+                if (group.tick(mc)) finish(mc, "completed");
+                return;
             }
             PlayerCallState s = PlayerCallClient.snapshot();
             String now = String.valueOf(s) + " pending=" + PlayerCallClient.pending()
@@ -133,7 +139,7 @@ public final class NoMaidPlayerCallAcceptanceDriver {
             requireRequest(Operation.HANGUP);
             next("clicked hangup on connected layout");
         } else if (phase == 12 && ended(s, fullscreenId, PlayerCallState.EndReason.HUNG_UP)) {
-            finish(mc, "completed");
+            group = new TwoPlayerGroupCallAcceptance(mc, role, peer);
         }
     }
     private static void bob(Minecraft mc, PlayerCallState s) throws Exception {
@@ -150,9 +156,9 @@ public final class NoMaidPlayerCallAcceptanceDriver {
                 next("chat tool hangup clicked");
             }
         } else if (phase == 1 && voiceBannerCaptured && matches(s, PlayerCallState.Kind.VOICE, PlayerCallState.Phase.RINGING)
-                && voiceId == null && phoneReady(mc) && bannerReady(s.callId()) && callerObservedRinging(s)) {
+                && voiceId == null && phoneReady(mc) && bannerReady(s) && callerObservedRinging(s)) {
             voiceId = s.callId();
-            clickIncoming(true);
+            clickIncoming(s, true);
             requireRequest(Operation.ACCEPT);
             trace.add("ringtone playing; clicked accept " + voiceId);
             phaseAt = System.nanoTime();
@@ -167,9 +173,9 @@ public final class NoMaidPlayerCallAcceptanceDriver {
                     "video arrival interrupted the page Bob was operating");
             require(PlayerIncomingCallUi.fullscreenVideo() == null, "in-use phone showed fullscreen");
             require(PhoneOverlay.isOperatingPhone() && VoiceCallHud.hasIncomingCall(), "operating phone did not route the call to its bubble");
-            if (!phoneReady(mc) || !videoBannerCaptured || !bannerReady(s.callId()) || !callerObservedRinging(s)) return;
+            if (!phoneReady(mc) || !videoBannerCaptured || !bannerReady(s) || !callerObservedRinging(s)) return;
             videoId = s.callId();
-            clickIncoming(false);
+            clickIncoming(s, false);
             requireRequest(Operation.REJECT);
             next("banner rejected video " + videoId);
         } else if (phase == 4 && ended(s, videoId, PlayerCallState.EndReason.REJECTED)
@@ -220,7 +226,7 @@ public final class NoMaidPlayerCallAcceptanceDriver {
         } else if (phase == 9 && ended(s, fullscreenId, PlayerCallState.EndReason.HUNG_UP)) {
             require(!VoiceCallHud.hasIncomingCall() && PlayerIncomingCallUi.fullscreenVideo() == null,
                     "hangup retained incoming UI");
-            finish(mc, "completed");
+            group = new TwoPlayerGroupCallAcceptance(mc, role, peer);
         }
     }
     @SubscribeEvent public static void beforeFrame(RenderFrameEvent.Pre event) {
@@ -236,18 +242,23 @@ public final class NoMaidPlayerCallAcceptanceDriver {
     }
 
     @SubscribeEvent public static void frame(RenderFrameEvent.Post event) {
+        renderedFrames++;
         if (!captureReadyAtFrameStart || !activeFixture()) return;
         Minecraft mc = Minecraft.getInstance();
         try {
             if (!phoneReady(mc)) return;
+            if (group != null) {
+                group.frame(mc);
+                return;
+            }
             var state = PlayerCallClient.snapshot();
             if (role.equals("Bob")) {
                 if (phase == 1 && !voiceBannerCaptured && matches(state, PlayerCallState.Kind.VOICE, PlayerCallState.Phase.RINGING)
-                        && ringtonePlaying(mc) && bannerReady(state.callId())) {
+                        && ringtonePlaying(mc) && bannerReady(state)) {
                     capture(mc, "incoming-call-banner.png");
                     voiceBannerCaptured = true;
                 } else if (phase == 3 && !videoBannerCaptured && matches(state, PlayerCallState.Kind.VIDEO, PlayerCallState.Phase.RINGING)
-                        && PhoneOverlay.getCurrentPage() == bubblePage && bannerReady(state.callId())) {
+                        && PhoneOverlay.getCurrentPage() == bubblePage && bannerReady(state)) {
                     capture(mc, "bob-incoming-video-bubble.png");
                     videoBannerCaptured = true;
                 } else if (phase == 7 && !fullscreenCaptured) {
@@ -287,7 +298,7 @@ public final class NoMaidPlayerCallAcceptanceDriver {
         return true;
     }
 
-    private static void capture(Minecraft mc, String file) throws Exception {
+    static void capture(Minecraft mc, String file) throws Exception {
         Files.createDirectories(output());
         try (var image = Screenshot.takeScreenshot(mc.getMainRenderTarget())) {
             image.writeToFile(output().resolve(file));
@@ -322,7 +333,7 @@ public final class NoMaidPlayerCallAcceptanceDriver {
         return phoneReady(mc);
     }
 
-    private static boolean phoneReady(Minecraft mc) throws Exception {
+    static boolean phoneReady(Minecraft mc) throws Exception {
         return !mc.options.hideGui && PhoneOverlay.isFloatingScreen() && PhoneOverlay.isOperatingPhone()
                 && fullHeight() > 0 && ready();
     }
@@ -340,8 +351,8 @@ public final class NoMaidPlayerCallAcceptanceDriver {
     }
 
     private static Path output() { return Path.of(System.getProperty("huhutalk.playerChatSmokeOutput")); }
-    private static Path signal(String name) { return output().getParent().resolve("call-layout-" + name + ".signal"); }
-    private static void writeSignal(String name) throws Exception {
+    static Path signal(String name) { return output().getParent().resolve("call-layout-" + name + ".signal"); }
+    static void writeSignal(String name) throws Exception {
         Files.createDirectories(output().getParent());
         Files.writeString(signal(name), name);
     }
@@ -358,7 +369,7 @@ public final class NoMaidPlayerCallAcceptanceDriver {
         clickButton(method.invoke(null, PhoneOverlay.getPhoneWidth(), fullHeight(), true));
     }
 
-    private static java.lang.reflect.Method controlMethod(VideoCallPage page, String method) {
+    static java.lang.reflect.Method controlMethod(VideoCallPage page, String method) {
         return Arrays.stream(page.getClass().getDeclaredMethods()).filter(m -> m.getName().equals(method))
                 .findFirst().orElseThrow();
     }
@@ -406,7 +417,7 @@ public final class NoMaidPlayerCallAcceptanceDriver {
                 && (int) field(min, "x") <= mx && (int) field(flip, "x") > sx, "unexpected top control positions");
     }
 
-    private static Object staticField(Class<?> type, String name) throws Exception {
+    static Object staticField(Class<?> type, String name) throws Exception {
         Field field = type.getDeclaredField(name);
         field.setAccessible(true);
         return field.get(null);
@@ -422,11 +433,20 @@ public final class NoMaidPlayerCallAcceptanceDriver {
     private static boolean ended(PlayerCallState s, UUID id, PlayerCallState.EndReason reason) {
         return s != null && s.callId().equals(id) && s.phase() == PlayerCallState.Phase.ENDED && s.endReason() == reason;
     }
-    private static boolean bannerReady(UUID callId) throws Exception {
-        return VoiceCallHud.hasIncomingCall() && callId.equals(staticField(VoiceCallHud.class, "identity"))
-                && (int) staticField(VoiceCallHud.class, "visibleY") == PhoneStatusBanner.margin();
+    private static boolean bannerReady(PlayerCallState state) throws Exception {
+        Object banner = staticField(VoiceCallHud.class, "realBanner");
+        return bannerReady(state, banner, instanceField(banner, "y").getInt(banner));
     }
-    private static boolean suspendedBannerRendered() throws Exception {
+    private static boolean bannerReady(PlayerCallState state, Object banner, int top) throws Exception {
+        PlayerIncomingCallUi.IncomingCall bubble = PlayerIncomingCallUi.bubble();
+        UUID callId = state.callId();
+        return state.phase() == PlayerCallState.Phase.RINGING
+                && bubble != null && bubble.maid() == null && peer.equals(bubble.playerId())
+                && callId.equals(bubble.id()) && bubble.video() == (state.kind() == PlayerCallState.Kind.VIDEO)
+                && callId.equals(staticField(VoiceCallHud.class, "renderedIncoming"))
+                && callId.equals(field(banner, "identity")) && top == PhoneStatusBanner.margin();
+    }
+    static boolean suspendedBannerRendered() throws Exception {
         return Boolean.TRUE.equals(staticField(VoiceCallHud.class, "suspendedRendered"));
     }
     private static boolean ready() throws Exception {
@@ -437,30 +457,51 @@ public final class NoMaidPlayerCallAcceptanceDriver {
         }
         return true;
     }
-    private static void clickIncoming(boolean accept) throws Exception {
-        double x = PhoneOverlay.getPhoneWidth() - 2 * PhoneStatusBanner.margin() - PhoneStatusBanner.button() / 2.0;
-        if (accept) x -= PhoneStatusBanner.button() + PhoneStatusBanner.gap();
-        Field visible = VoiceCallHud.class.getDeclaredField("visibleY");
-        visible.setAccessible(true);
-        int top = visible.getInt(null) + (PhoneStatusBanner.height() - PhoneStatusBanner.button()) / 2;
-        click(x, top + PhoneStatusBanner.button() / 2.0);
+    private static void clickIncoming(PlayerCallState expected, boolean accept) throws Exception {
+        PlayerCallState current = PlayerCallClient.snapshot();
+        Object banner = staticField(VoiceCallHud.class, "realBanner");
+        int top = instanceField(banner, "y").getInt(banner);
+        require(matches(current, expected.kind(), PlayerCallState.Phase.RINGING)
+                        && expected.callId().equals(current.callId()) && bannerReady(current, banner, top),
+                "private ringing banner changed before click " + expected.callId() + " top=" + top);
+        int size = PhoneStatusBanner.button();
+        double x = PhoneOverlay.getPhoneWidth() - 2 * PhoneStatusBanner.margin() - size / 2.0;
+        if (accept) x -= size + PhoneStatusBanner.gap();
+        int buttonY = top + (PhoneStatusBanner.height() - size) / 2;
+        click(x, buttonY + size / 2.0);
     }
-    private static void click(double x, double y) {
+    static void click(double x, double y) {
         trace.add("phone click " + x + "," + y);
         PhoneOverlay.handlePhoneLocalMouse(x, y, GLFW.GLFW_MOUSE_BUTTON_LEFT, GLFW.GLFW_PRESS);
         PhoneOverlay.handlePhoneLocalMouse(x, y, GLFW.GLFW_MOUSE_BUTTON_LEFT, GLFW.GLFW_RELEASE);
     }
-    private static Object field(Object object, String name) throws Exception {
-        Field f = object.getClass().getDeclaredField(name); f.setAccessible(true); return f.get(object);
+    static Object field(Object object, String name) throws Exception {
+        return instanceField(object, name).get(object);
     }
-    private static Object invoke(Object object, String name, Class<?>[] types, Object... args) throws Exception {
+    private static Field instanceField(Object object, String name) throws Exception {
+        Field field = object.getClass().getDeclaredField(name);
+        field.setAccessible(true);
+        return field;
+    }
+    static Object invoke(Object object, String name, Class<?>[] types, Object... args) throws Exception {
         var m = object.getClass().getDeclaredMethod(name, types); m.setAccessible(true); return m.invoke(object, args);
     }
     private static boolean clickChatTool(int tool) throws Exception {
-        ChatPage page = (ChatPage) PhoneOverlay.getCurrentPage();
-        if (!(boolean) field(page, "bottomPanelOpen") || (int) field(page, "extPanelIcon") != 4) {
+        return clickChatTool((ChatPage) PhoneOverlay.getCurrentPage(), tool, 0);
+    }
+
+    static boolean clickChatTool(ChatPage page, int tool, int offset) throws Exception {
+        if ((int) field(page, "extPanelIcon") != 4) {
+            panelClickFrame = renderedFrames;
+            trace.add("Opening chat tools for tool " + tool + " in phase " + phase);
             int slot = Math.max(1, PhoneOverlay.getPhoneWidth() / 5);
-            click(4 * slot + slot / 2.0, PhoneOverlay.getPhoneHeight() - 3.0 + PhoneOverlay.getStatusBarHeight());
+            click(4 * slot + slot / 2.0, PhoneOverlay.getPhoneHeight() - 3.0 + PhoneOverlay.getStatusBarHeight() + offset);
+            return false;
+        }
+        int targetHeight = (int) invoke(page, "targetPanelHeight", new Class<?>[0]);
+        if (renderedFrames <= panelClickFrame || field(page, "panelTween") != null
+                || (int) field(page, "drawnPanelIcon") != 4
+                || targetHeight <= 0 || (int) field(page, "drawnPanelHeight") != targetHeight) {
             return false;
         }
         int[] tools = (int[]) invoke(page, "visibleExtraTools", new Class<?>[0]);
@@ -470,11 +511,14 @@ public final class NoMaidPlayerCallAcceptanceDriver {
         int x = (int) field(layout, "padX") + (index % cols) * (tile + (int) field(layout, "gap"));
         int y = (int) invoke(page, "panelTop", new Class<?>[]{int.class}, 0) + (int) field(layout, "padY")
                 + (index / cols) * (int) invoke(layout, "rowStep", new Class<?>[0]);
-        click(x + tile / 2.0, y + tile / 2.0 + PhoneOverlay.getStatusBarHeight());
+        double centerX = x + tile / 2.0, centerY = y + tile / 2.0;
+        require((int) invoke(page, "hitExtraTool", new Class<?>[]{double.class, double.class}, centerX, centerY) == tool,
+                "Tools panel center did not hit tool " + tool + " at " + centerX + "," + centerY);
+        click(centerX, centerY + PhoneOverlay.getStatusBarHeight() + offset);
         return true;
     }
     private static void next(String event) { trace.add(event); phase++; phaseAt = System.nanoTime(); }
-    private static void require(boolean ok, String reason) { if (!ok) throw new IllegalStateException(reason); }
+    static void require(boolean ok, String reason) { if (!ok) throw new IllegalStateException(reason); }
     private static void finish(Minecraft mc, String reason) {
         if (finished) return; finished = true;
         try {
@@ -499,6 +543,7 @@ public final class NoMaidPlayerCallAcceptanceDriver {
                 };
                 checks.put(entry.getKey(), Map.of("status", entry.getValue() ? "passed" : "failed", "evidence", evidence));
             }
+            TwoPlayerGroupCallAcceptance.publish(group, role, dir, gson, checks, reason);
             Files.writeString(dir.resolve("acceptance.json"), gson.toJson(Map.of(
                     "schema", 1, "profile", PROFILE, "completed", "completed".equals(reason), "checks", checks)));
         } catch (Throwable e) { System.err.println("call acceptance receipt failed: " + e); } finally { mc.stop(); }

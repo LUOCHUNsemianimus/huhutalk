@@ -67,6 +67,28 @@ final class AgentPickaxeReserve {
         return -1;
     }
 
+    // -1 keeps the current tool, -2 means no pick can make the cut within the reserve.
+    static int clearanceSlot(ItemStack held, IItemHandler inventory, BlockState cut, BlockState reservedOre) {
+        int best = clearanceRank(held, cut, reservedOre);
+        int slot = best == Integer.MAX_VALUE ? -2 : -1;
+        for (int i = 0; inventory != null && i < inventory.getSlots(); i++) {
+            int rank = clearanceRank(inventory.extractItem(i, 1, true), cut, reservedOre);
+            if (rank < best) {
+                best = rank;
+                slot = i;
+            }
+        }
+        return slot;
+    }
+
+    private static int clearanceRank(ItemStack stack, BlockState cut, BlockState reservedOre) {
+        int reserve = reservedOre != null && suitable(stack, reservedOre) ? 1 : 0;
+        if (!ready(stack, reserve, cut)) return Integer.MAX_VALUE;
+        if (suitable(stack, Blocks.OBSIDIAN.defaultBlockState())) return 3;
+        if (suitable(stack, Blocks.DIAMOND_ORE.defaultBlockState())) return 2;
+        return suitable(stack, Blocks.IRON_ORE.defaultBlockState()) ? 1 : 0;
+    }
+
     static String observation(ServerLevel level, EntityMaid maid, AgentFirstIngotOptions.Result options, int remainingBreaks) {
         StringBuilder out = new StringBuilder("{\"main_hand\":");
         if (maid.getMainHandItem().is(ItemTags.PICKAXES)) append(out, maid.getMainHandItem(), -1);

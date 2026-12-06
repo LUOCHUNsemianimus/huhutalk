@@ -21,6 +21,8 @@ import com.huhutalk.core.chat.PlayerTextMessageStore;
 import com.huhutalk.core.social.MaidLifeDecision;
 import com.huhutalk.core.social.MaidLifeFacts.Batch;
 import com.huhutalk.core.social.MaidLifeFacts.Reason;
+import com.huhutalk.core.social.MaidLifeProfile.Kind;
+import com.huhutalk.core.social.MaidLifeProfile.Terrain;
 import com.huhutalk.core.social.SocialPersona;
 import com.huhutalk.core.social.SocialPolicyStore;
 import com.huhutalk.core.social.SocialPolicyStore.Activity;
@@ -87,7 +89,7 @@ public final class SocialLifeFactsAcceptanceDriver {
                     "酒狐说话有些傲娇，偶尔会在自己的空间含蓄地分享田间生活，平时不爱直白地炫耀。"),
             new Scene("livestock-life", "青禾", "milk",
                     "青禾性格温和，对主人亲切，谈起日常更喜欢在两人私聊里慢慢说。"),
-            new Scene("quiet-life", "迟岚", "grass",
+            new Scene("quiet-life", "迟岚", "farm",
                     "迟岚寡言，喜欢独处。平常的杂务对她往往没什么特别意义。"));
     private static final List<String> CHECKS = List.of("farm-life", "livestock-life", "quiet-life", "unchanged-batch");
 
@@ -361,6 +363,7 @@ public final class SocialLifeFactsAcceptanceDriver {
                             && MaidSocialModel.lifeDecision(maid).isPresent(), "official_flash_unavailable");
             if (index == 0) {
                 SpaceService.setMaidVisibility(server, maid, MaidVisibilityChange.PUBLIC_NEW_POSTS);
+                maid.setOrderedToSit(true);
                 farmViewTick = server.getTickCount() + 25L;
             } else if (index == 1) {
                 var cow = EntityType.COW.create(level);
@@ -370,7 +373,6 @@ public final class SocialLifeFactsAcceptanceDriver {
                 require(level.addFreshEntity(cow), "cow_spawn_failed");
                 evidence.put("cowEntity", cow.getUUID());
             } else {
-                admitOne();
                 unchanged.put("lowThresholdBudget", policy.world().dailyLimit());
                 unchanged.put("lowThresholdRequestsBefore", counts());
             }
@@ -404,8 +406,16 @@ public final class SocialLifeFactsAcceptanceDriver {
                 evidence.put("scenePhotoUse", "real world frame for scene evidence; no existing eligible space photo was seeded");
                 evidence.put("observedFarmland", level.getBlockState(center.offset(1, -1, 0)).is(Blocks.FARMLAND));
                 evidence.put("observedWheat", level.getBlockState(center.offset(1, 0, 0)).is(Blocks.WHEAT));
+                maid.setOrderedToSit(false);
             }
             samples++;
+            if (index == 2 && samples == 3) {
+                level.setBlockAndUpdate(maid.blockPosition().below(), Blocks.FARMLAND.defaultBlockState());
+            }
+            if (index == 2 && samples == 5) {
+                level.setBlockAndUpdate(maid.blockPosition().below(), Blocks.GRASS_BLOCK.defaultBlockState());
+                maid.setHomeModeEnable(true);
+            }
             if (index == 1 && samples == 2) {
                 require(SpaceService.maidLifeProfile(owner, maid, scope.maidId()).orElseThrow().lastMeeting() != null,
                         "missing_observed_meeting");
@@ -421,25 +431,37 @@ public final class SocialLifeFactsAcceptanceDriver {
             }
             sample(index == 1 && samples == 2 ? 6_000 : POLL);
             batch = pending();
-            if (index == 2 && samples <= 3) {
-                require(batch == null, "below_threshold_batch");
-                if (samples == 3) {
-                    var profile = SpaceService.maidLifeProfile(owner, maid, scope.maidId()).orElseThrow();
-                    unchanged.put("lowThresholdSamples", samples);
-                    unchanged.put("lowThresholdObservation", profile.current());
-                    unchanged.put("lowThresholdRequestsAfter", counts());
-                    unchanged.put("lowThresholdRequestDelta", delta("lowThresholdRequestsBefore"));
-                    require(counts().equals(unchanged.get("lowThresholdRequestsBefore")), "below_threshold_request");
-                    write("unchanged-batch.json", unchanged);
+            if (index == 2) {
+                require(batch == null, "configured_work_created_batch");
+                var profile = SpaceService.maidLifeProfile(owner, maid, scope.maidId()).orElseThrow();
+                if (samples == 1) {
+                    require(profile.current().sample().followingOwner(), "nearby_follow_intent_missing");
+                    evidence.put("followingFarmMode", profile.current());
                 }
+                if (samples == 3) {
+                    require(profile.current().sample().situation().terrain() == Terrain.FARMLAND_NEARBY,
+                            "nearby_farmland_not_observed");
+                    evidence.put("farmlandWithoutWork", profile.current());
+                }
+                if (samples < 9) return;
+                require(profile.current().sample().homeMode() && profile.recentWorkOutputs().isEmpty(),
+                        "quiet_home_observation_missing");
+                evidence.put("quietHomeFarmMode", profile.current());
+                unchanged.put("lowThresholdSamples", samples);
+                unchanged.put("lowThresholdRequestsAfter", counts());
+                unchanged.put("lowThresholdRequestDelta", delta("lowThresholdRequestsBefore"));
+                require(counts().equals(unchanged.get("lowThresholdRequestsBefore")), "configured_work_sent_request");
+                completeScene("passed", "configured_work_without_activity");
+                return;
             }
             if (batch == null) return;
             if (index == 1) {
                 require(batch.reasons().containsAll(Set.of(Reason.RELATIONSHIP, Reason.STORAGE))
                         && !MaidLifeDecision.shareable(batch, false), "livestock_facts_not_private_only");
             } else {
-                require(batch.reasons().contains(Reason.SUSTAINED_WORK) && batch.work() != null
-                        && batch.work().taskId().equals(maid.getTask().getUid().toString()), "missing_observed_work");
+                require(batch.reasons().contains(Reason.VERIFIED_OUTPUT)
+                        && batch.outputs().stream().anyMatch(output -> output.kind() == Kind.HARVEST_OUTPUT),
+                        "missing_verified_harvest");
             }
             evidence.put("facts", batch);
             evidence.put("productionObservation", SpaceService.maidLifeProfile(owner, maid, scope.maidId()).orElseThrow());
@@ -448,7 +470,7 @@ public final class SocialLifeFactsAcceptanceDriver {
             evidence.put("privateGate", MaidSocialModel.phoneGate(owner, maid, scope.maidId()));
             evidence.put("spaceVisibilityPolicy", space.maidVisibility(ownerSubject, subject).orElseThrow());
             writeScene();
-            if (index != 2) admitOne();
+            admitOne();
             transition(Step.PERSONA);
         }
 
@@ -587,11 +609,11 @@ public final class SocialLifeFactsAcceptanceDriver {
             unchanged.put("repeatRequestDelta", delta("repeatRequestsBefore"));
             unchanged.put("deterministicCoverage", List.of(
                     "MaidLifeDecisionTest.oneCallProducesEachOutletAndPersistsItsReceipt",
-                    "MaidLifeFactsTest.sustainedWorkQualifiesWithoutHomeAndSameModeDoesNotReopenAfterRestart",
+                    "MaidLifeFactsTest.configuredFarmModeDoesNotTriggerAndRealHarvestSurvivesRegionChange",
                     "SpaceStoreTest reusable life photo visibility and publication",
                     "SocialHomeOutingFixture loopback space and private archive/client protocol"));
             write("unchanged-batch.json", unchanged);
-            boolean passed = pendingIds.isEmpty() && before.equals(counts()) && decision != null
+            boolean passed = pendingIds.isEmpty() && before.equals(counts())
                     && counts().get(Stage.OUTING.name()) == 0;
             checks.put("unchanged-batch", Map.of("status", passed ? "passed" : "failed",
                     "evidence", List.of("unchanged-batch.json")));

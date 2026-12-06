@@ -33,6 +33,7 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.MinecraftServer;
 
+import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -125,7 +126,7 @@ public final class MaidSocialModel {
                 || (DefaultLLMSite.DEEPSEEK.id().equals(site.id()) && site.secretKey().isBlank())) {
             return Optional.empty();
         }
-        return Optional.of(new DirectDecision(site.id(), model, (instruction, input) -> {
+        SocialModel.Tracked decision = (instruction, input, observer) -> {
             var payload = ChatCompletion.create().model(model);
             if (site.isReasoningModel(model)) payload.developerChat(instruction);
             else payload.systemChat(instruction);
@@ -137,9 +138,36 @@ public final class MaidSocialModel {
                     .header("Authorization", "Bearer " + site.secretKey())
                     .POST(HttpRequest.BodyPublishers.ofString(GSON.toJson(payload)));
             site.headers().forEach(request::header);
-            return LLMSite.LLM_HTTP_CLIENT.sendAsync(request.build(), HttpResponse.BodyHandlers.ofString())
-                    .thenApply(MaidSocialModel::lifeReply).orTimeout(65, TimeUnit.SECONDS);
-        }));
+            var built = request.build();
+            if (observer == null) {
+                return LLMSite.LLM_HTTP_CLIENT.sendAsync(built, HttpResponse.BodyHandlers.ofString())
+                        .thenApply(MaidSocialModel::lifeReply).orTimeout(65, TimeUnit.SECONDS);
+            }
+            try {
+                if (!observer.beforeSend(site.id(), model)) {
+                    return CompletableFuture.completedFuture(new Reply(Status.FAILED, null, "dispatch_denied", null));
+                }
+            } catch (java.io.IOException failure) {
+                return CompletableFuture.failedFuture(failure);
+            }
+            return LLMSite.LLM_HTTP_CLIENT.sendAsync(built, info -> {
+                observeResponse(observer, info.statusCode(), null);
+                return HttpResponse.BodyHandlers.ofString().apply(info);
+            }).thenApply(response -> {
+                Reply reply = lifeReply(response);
+                if (reply.usage() != null) observeResponse(observer, response.statusCode(), reply.usage());
+                return reply;
+            }).copy().orTimeout(65, TimeUnit.SECONDS);
+        };
+        return Optional.of(new DirectDecision(site.id(), model, decision));
+    }
+
+    private static void observeResponse(SocialModel.DispatchObserver observer, int status, Usage usage) {
+        try {
+            observer.response(status, usage);
+        } catch (java.io.IOException failure) {
+            throw new java.util.concurrent.CompletionException(failure);
+        }
     }
 
     private static Reply lifeReply(HttpResponse<String> response) {
@@ -181,11 +209,18 @@ public final class MaidSocialModel {
                 || (DefaultLLMSite.DEEPSEEK.id().equals(site.id()) && openAI.secretKey().isBlank())) {
             return Optional.empty();
         }
-        return Optional.of((instruction, input) -> {
+        SocialModel.Tracked decision = (instruction, input, observer) -> {
             if (agreement && (manager.getLLMSite() != site || !model.equals(manager.getLLMModel()))) {
                 return CompletableFuture.completedFuture(new Reply(Status.FAILED, null, "model_changed", null));
             }
-            var callback = new SocialCallback(manager, instruction, input, agreement);
+            var callback = new SocialCallback(manager, instruction, input, agreement,
+                    observer == null ? null : (provider, actualModel) ->
+                            MaidSpacePublishing.isEligible(maid) && AIConfig.LLM_ENABLED.get()
+                            && manager.getLLMSite() == site && site.enabled()
+                            && (!DefaultLLMSite.DEEPSEEK.id().equals(site.id()) || !openAI.secretKey().isBlank())
+                            && site.id().equals(provider) && model.equals(actualModel)
+                            && model.equals(manager.getLLMModel()) && observer.beforeSend(provider, actualModel),
+                    observer);
             try {
                 site.client().chat(callback);
             } catch (RuntimeException failure) {
@@ -194,7 +229,36 @@ public final class MaidSocialModel {
             }
             return callback.response.completeOnTimeout(new Reply(Status.UNKNOWN, null, "no_callback", null),
                     timeoutSeconds, TimeUnit.SECONDS);
-        });
+        };
+        // Only the exact site used by SPACE guarantees the mixin's transport.
+        if (!agreement && site.getClass() == LLMOpenAISite.class) return Optional.of(decision);
+        return Optional.of(decision::request);
+    }
+
+    @FunctionalInterface
+    private interface PersonaSend {
+        boolean begin(String provider, String model) throws IOException;
+    }
+
+    public static void capturePersonaModel(LLMCallback callback, String model) {
+        if (callback instanceof SocialCallback social && social.observer != null) {
+            social.transportModel = model;
+        }
+    }
+
+    public static SocialModel.DispatchObserver personaObserver(LLMCallback callback, String provider)
+            throws IOException {
+        if (!(callback instanceof SocialCallback social) || social.observer == null) return null;
+        if (social.transportModel == null || !social.send.begin(provider, social.transportModel)) {
+            throw new IllegalStateException("Persona dispatch no longer authorized");
+        }
+        return social.observer;
+    }
+
+    public static void observePersonaUsage(LLMCallback callback, int status, int totalTokens) throws IOException {
+        if (callback instanceof SocialCallback social && social.observer != null && totalTokens > 0) {
+            social.observer.response(status, new Usage(totalTokens));
+        }
     }
 
     public static void recordUsage(LLMCallback callback, int totalTokens) {
@@ -212,11 +276,18 @@ public final class MaidSocialModel {
         private final boolean agreement;
         private volatile Usage usage;
 
-        SocialCallback(MaidAIChatManager manager, String instruction, String input, boolean agreement) {
+        private final PersonaSend send;
+        private final SocialModel.DispatchObserver observer;
+        private String transportModel;
+
+        SocialCallback(MaidAIChatManager manager, String instruction, String input, boolean agreement,
+                       PersonaSend send, SocialModel.DispatchObserver observer) {
             super(manager, new ArrayList<>(List.of(LLMMessage.systemChat(manager.getMaid(), instruction),
                     LLMMessage.userChat(manager.getMaid(), input))), true);
             needAddTools = false;
             this.agreement = agreement;
+            this.send = send;
+            this.observer = observer;
         }
 
         @Override

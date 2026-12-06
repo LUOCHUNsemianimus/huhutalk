@@ -33,19 +33,20 @@ import java.util.function.Function;
 
 public final class GroupChatPayloads {
     private static final int ATTACHMENT_TAIL = 127;
+    private static final int QUOTE_TAIL = 126;
     private GroupChatPayloads() {}
 
     public enum Action {
         LIST, CANDIDATES, CREATE, ADD_MAIDS, HISTORY, SEND, SCHEDULING, UPDATE_SCHEDULING,
         INBOX, CONTACTS, CREATE_FROM_CONTACTS, NEARBY_OPEN, NEARBY_JOIN, NEARBY_FINISH,
         OPTIONS, SET_MUTED, CLEAR_HISTORY, INVITE_CANDIDATES, INVITE, LEAVE, KICK, SEND_MENTIONS,
-        RENAME, SET_NICKNAME
+        RENAME, SET_NICKNAME, SEND_QUOTE
     }
     public enum Status { OK, DENIED, INVALID, CONFLICT, ERROR, BUSY }
 
     /** Sender and maid owner are intentionally absent. */
     public record Request(UUID id, Action action, UUID group, long cursor, String text, List<Actor> selected,
-                          Scheduling expected, Scheduling scheduling, List<Mention> mentions)
+                          Scheduling expected, Scheduling scheduling, List<Mention> mentions, String quoteId)
             implements CustomPacketPayload {
         public static final Type<Request> TYPE = new Type<>(ResourceLocation.fromNamespaceAndPath("huhutalk", "group_chat_request"));
         public static final StreamCodec<RegistryFriendlyByteBuf, Request> CODEC =
@@ -60,6 +61,11 @@ public final class GroupChatPayloads {
         public Request(UUID id, Action action, UUID group, long cursor, String text, List<Actor> selected,
                        Scheduling expected, Scheduling scheduling) {
             this(id, action, group, cursor, text, selected, expected, scheduling, List.of());
+        }
+
+        public Request(UUID id, Action action, UUID group, long cursor, String text, List<Actor> selected,
+                       Scheduling expected, Scheduling scheduling, List<Mention> mentions) {
+            this(id, action, group, cursor, text, selected, expected, scheduling, mentions, null);
         }
 
         private boolean isOptionsAction() {
@@ -117,14 +123,17 @@ public final class GroupChatPayloads {
                     buf.writeUUID(packet.group);
                     buf.writeVarLong(packet.cursor);
                 }
-                case SEND, SEND_MENTIONS -> {
+                case SEND, SEND_MENTIONS, SEND_QUOTE -> {
                     buf.writeUUID(packet.group);
                     buf.writeUtf(packet.text, GroupChat.MAX_TEXT);
-                    if (packet.action == Action.SEND_MENTIONS) {
+                    if (packet.action != Action.SEND) {
                         writeList(buf, packet.mentions, GroupChat.MAX_MENTIONS, (b, mention) -> {
                             writeActor(b, mention.target());
                             b.writeVarInt(mention.start());
                         });
+                    }
+                    if (packet.action == Action.SEND_QUOTE) {
+                        buf.writeUtf(packet.quoteId, com.huhutalk.common.chat.ConversationArchive.ID_LIMIT);
                     }
                 }
                 case SCHEDULING -> buf.writeUUID(packet.group);
@@ -150,9 +159,14 @@ public final class GroupChatPayloads {
                 case ADD_MAIDS, INVITE, KICK -> new Request(id, action, buf.readUUID(), 0, "", readSelected(buf));
                 case HISTORY, INVITE_CANDIDATES, SET_MUTED, CLEAR_HISTORY -> new Request(id, action, buf.readUUID(), buf.readVarLong(), "", List.of());
                 case SEND -> new Request(id, action, buf.readUUID(), 0, buf.readUtf(GroupChat.MAX_TEXT), List.of());
-                case SEND_MENTIONS -> new Request(id, action, buf.readUUID(), 0, buf.readUtf(GroupChat.MAX_TEXT),
-                        List.of(), null, null, readList(buf, GroupChat.MAX_MENTIONS,
-                                b -> new Mention(readActor(b), b.readVarInt())));
+                case SEND_MENTIONS, SEND_QUOTE -> {
+                    UUID group = buf.readUUID();
+                    String text = buf.readUtf(GroupChat.MAX_TEXT);
+                    var mentions = readList(buf, GroupChat.MAX_MENTIONS, b -> new Mention(readActor(b), b.readVarInt()));
+                    String quote = action == Action.SEND_QUOTE
+                            ? buf.readUtf(com.huhutalk.common.chat.ConversationArchive.ID_LIMIT) : null;
+                    yield new Request(id, action, group, 0, text, List.of(), null, null, mentions, quote);
+                }
                 case SCHEDULING, OPTIONS, LEAVE -> new Request(id, action, buf.readUUID(), 0, "", List.of());
                 case RENAME, SET_NICKNAME ->
                         new Request(id, action, buf.readUUID(), 0, buf.readUtf(GroupChat.MAX_NAME), List.of());
@@ -213,6 +227,7 @@ public final class GroupChatPayloads {
             boolean more = b.readBoolean();
             if (!b.isReadable()) return new InboxResponse(request, rows, more);
             var messages = readAttachments(b, rows.stream().map(Summary::latest).toList());
+            if (b.isReadable()) throw new IllegalArgumentException("Unexpected group inbox attachment data");
             var restored = new ArrayList<Summary>(rows.size());
             for (int i = 0; i < rows.size(); i++) {
                 var row = rows.get(i);
@@ -305,6 +320,7 @@ public final class GroupChatPayloads {
                     b.writeBoolean(p.more);
                     if (p.scheduling != null) writeScheduling(b, p.scheduling);
                     writeAttachments(b, p.messages);
+                    writeQuotes(b, p.messages);
                 }, b -> {
                     UUID request = readId(b);
                     Status status = b.readEnum(Status.class);
@@ -312,9 +328,12 @@ public final class GroupChatPayloads {
                     var candidates = readList(b, GroupChat.PAGE_SIZE, GroupChatPayloads::readMember);
                     var messages = readList(b, GroupChat.PAGE_SIZE, GroupChatPayloads::readMessage);
                     boolean more = b.readBoolean();
-                    Scheduling scheduling = b.isReadable() && b.getUnsignedByte(b.readerIndex()) != ATTACHMENT_TAIL
+                    Scheduling scheduling = b.isReadable() && b.getUnsignedByte(b.readerIndex()) < QUOTE_TAIL
                             ? readScheduling(b) : null;
-                    if (b.isReadable()) messages = readAttachments(b, messages);
+                    if (b.isReadable() && b.getUnsignedByte(b.readerIndex()) == ATTACHMENT_TAIL) {
+                        messages = readAttachments(b, messages);
+                    }
+                    if (b.isReadable()) messages = readQuotes(b, messages);
                     return new Response(request, status, groups, candidates, messages, more, scheduling);
                 });
 
@@ -356,6 +375,10 @@ public final class GroupChatPayloads {
 
     public static void register(PayloadRegistrar registrar) {
         var optional = registrar.optional();
+        GroupSpaceForwardPayloads.register(registrar);
+        GroupAutonomyPayloads.register(registrar);
+        GroupTextSchedulingPayloads.register(registrar);
+        GoalControlPayloads.register(optional);
         GroupItemPayloads.register(optional);
         GroupMediaPayloads.register(optional);
         optional.playBidirectional(ReadThrough.TYPE, ReadThrough.CODEC, (packet, context) -> {
@@ -455,15 +478,30 @@ public final class GroupChatPayloads {
         return new Member(readActor(b), b.readUtf(GroupChat.MAX_NAME), readId(b));
     }
 
-    private static void writeGroup(RegistryFriendlyByteBuf b, Group group) {
+    static void writeGroup(RegistryFriendlyByteBuf b, Group group) {
         b.writeUUID(group.id());
         b.writeUtf(group.name(), GroupChat.MAX_NAME);
         writeList(b, group.members(), GroupChat.MAX_MEMBERS, GroupChatPayloads::writeMember);
     }
 
-    private static Group readGroup(RegistryFriendlyByteBuf b) {
+    static Group readGroup(RegistryFriendlyByteBuf b) {
         return new Group(b.readUUID(), b.readUtf(GroupChat.MAX_NAME),
                 readList(b, GroupChat.MAX_MEMBERS, GroupChatPayloads::readMember));
+    }
+
+    static void writeTimelineMessage(RegistryFriendlyByteBuf b, Message message) {
+        b.writeVarLong(message.sequence());
+        writeActor(b, message.sender());
+        b.writeUtf(message.text(), GroupChat.MAX_TEXT);
+        b.writeLong(message.timestampMillis());
+        b.writeEnum(message.type());
+        writeId(b, message.attachment());
+        b.writeNullable(message.quote(), (buf, quote) -> ConversationArchivePayloads.writeQuote(b, quote));
+    }
+
+    static Message readTimelineMessage(RegistryFriendlyByteBuf b) {
+        return new Message(b.readVarLong(), readActor(b), b.readUtf(GroupChat.MAX_TEXT), b.readLong(),
+                b.readEnum(MessageType.class), readId(b), b.readNullable(buf -> ConversationArchivePayloads.readQuote(b)));
     }
 
     private static void writeMessage(RegistryFriendlyByteBuf b, Message message) {
@@ -480,6 +518,7 @@ public final class GroupChatPayloads {
     public static Message legacyMessage(Message message) {
         if (message == null || message.type() == MessageType.TEXT) return message;
         return new Message(message.sequence(), message.sender(), message.text().isBlank() ? switch (message.type()) {
+            case SPACE_POST -> GroupChat.SPACE_POST_PLACEHOLDER;
             case ITEM -> "[Items]";
             case STICKER -> "[Sticker]";
             case IMAGE -> "[Image]";
@@ -522,7 +561,35 @@ public final class GroupChatPayloads {
             String caption = b.readBoolean() ? b.readUtf(GroupChat.MAX_TEXT) : base.text();
             restored.set(index, new Message(base.sequence(), base.sender(), caption, base.timestampMillis(), type, id));
         }
-        if (b.isReadable()) throw new IllegalArgumentException("Unexpected group attachment data");
+        return restored;
+    }
+
+    private static void writeQuotes(RegistryFriendlyByteBuf b, List<Message> messages) {
+        var quoted = messages.stream().filter(message -> message.quote() != null).toList();
+        if (quoted.isEmpty()) return;
+        b.writeByte(QUOTE_TAIL);
+        b.writeVarInt(quoted.size());
+        for (var message : quoted) {
+            b.writeVarInt(messages.indexOf(message));
+            ConversationArchivePayloads.writeQuote(b, message.quote());
+        }
+    }
+
+    private static List<Message> readQuotes(RegistryFriendlyByteBuf b, List<Message> messages) {
+        if (b.readUnsignedByte() != QUOTE_TAIL) throw new IllegalArgumentException("Invalid group quote tail");
+        int count = b.readVarInt();
+        if (count <= 0 || count > messages.size()) throw new IllegalArgumentException("Invalid group quote count");
+        var restored = new ArrayList<>(messages);
+        for (int i = 0; i < count; i++) {
+            int index = b.readVarInt();
+            if (index < 0 || index >= messages.size() || restored.get(index).quote() != null) {
+                throw new IllegalArgumentException("Invalid group quote index");
+            }
+            var message = restored.get(index);
+            restored.set(index, new Message(message.sequence(), message.sender(), message.text(), message.timestampMillis(),
+                    message.type(), message.attachment(), ConversationArchivePayloads.readQuote(b)));
+        }
+        if (b.isReadable()) throw new IllegalArgumentException("Unexpected group quote data");
         return restored;
     }
 

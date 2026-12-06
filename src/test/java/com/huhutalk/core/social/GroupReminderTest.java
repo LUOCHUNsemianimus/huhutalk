@@ -9,6 +9,7 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
+import java.nio.file.Files;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -60,7 +61,7 @@ public class GroupReminderTest {
         assertEquals(6, reopened.history(first, alice.actor(), null, 0).messages().size());
     }
 
-    @Test public void budgetCooldownAndAtMostOnceClaimSurviveReopening() throws Exception {
+    @Test public void localClaimsSurviveReopeningWithoutSpendingModelBudget() throws Exception {
         var root = temporary.newFolder().toPath();
         var policy = new SocialPolicyStore(root);
         UUID player = UUID.randomUUID();
@@ -73,19 +74,60 @@ public class GroupReminderTest {
         assertEquals(Admission.DISABLED, policy.reserveGroupReminder(scope, player, group, 1, now, cooldown).admission());
         policy.setOwnerRestrictions(player, policy.ownerRestrictions(player).withGroupReminder(true));
         policy.setOwnerRestrictions(other, policy.ownerRestrictions(other).withGroupReminder(true));
-        policy.setWorld(policy.world().withDailyLimit(2));
-        assertEquals(Admission.RESERVED, policy.reserveGroupReminder(scope, player, group, 1, now, cooldown).admission());
+        policy.setWorld(policy.world().withDailyLimit(1));
+        var modelStage = SocialPolicyStore.Stage.GROUP_OPENING;
+        var reminderStage = SocialPolicyStore.Stage.GROUP_REMINDER;
+        assertEquals(Admission.RESERVED, policy.reserveGroup(scope, modelStage, group, UUID.randomUUID(), now).admission());
+        assertFalse(policy.hasBudgetForNewRequest(now));
+        var delivered = policy.reserveGroupReminder(scope, player, group, 1, now, cooldown);
+        assertEquals(Admission.RESERVED, delivered.admission());
+        assertEquals(1, policy.usedToday(now));
+        assertTrue(policy.settle(delivered.request().id(), SocialPolicyStore.Status.SUCCEEDED, "in_person_reminder", null, null));
+        var pending = policy.reserveGroupReminder(nextMaid, other, group, 2, now, cooldown);
+        assertEquals(Admission.RESERVED, pending.admission());
+        assertEquals(1, policy.usedToday(now));
+        assertEquals(2, policy.usedToday(reminderStage, now));
+        assertEquals(1, policy.usedToday(modelStage, now));
+
+        // Simulate the prior writer charging both the successful and pending reminder.
+        var file = root.resolve("huhutalk_social/policy.json");
+        var legacy = com.google.gson.JsonParser.parseString(Files.readString(file)).getAsJsonObject();
+        legacy.addProperty("used", 3);
+        Files.writeString(file, legacy.toString());
 
         var reopened = new SocialPolicyStore(root);
+        assertEquals(3, reopened.usedToday(now));
+        assertEquals(2, reopened.usedToday(reminderStage, now));
+        assertEquals(1, reopened.usedToday(modelStage, now));
+        assertEquals(SocialPolicyStore.Status.SUCCEEDED, reopened.receipt(delivered.request().id()).orElseThrow().status());
+        assertEquals(SocialPolicyStore.Status.UNKNOWN, reopened.receipt(pending.request().id()).orElseThrow().status());
+        assertEquals(Admission.DUPLICATE,
+                reopened.reserveGroupReminder(scope, other, group, 2, now + cooldown, cooldown).admission());
         assertEquals(Admission.DUPLICATE,
                 reopened.reserveGroupReminder(nextMaid, player, group, 1, now + cooldown, cooldown).admission());
         assertEquals(Admission.COOLDOWN,
                 reopened.reserveGroupReminder(nextMaid, player, group, 2, now + 1, cooldown).admission());
         assertEquals(Admission.COOLDOWN,
-                reopened.reserveGroupReminder(scope, other, group, 2, now + 1, cooldown).admission());
-        assertEquals(Admission.RESERVED,
-                reopened.reserveGroupReminder(scope, player, group, 2, now + cooldown, cooldown).admission());
-        assertEquals(Admission.LIMIT,
-                reopened.reserveGroupReminder(nextMaid, other, group, 2, now + cooldown, cooldown).admission());
+                reopened.reserveGroupReminder(scope, other, group, 3, now + 1, cooldown).admission());
+        reopened.setWorld(reopened.world().withBudget(0, false, false));
+        var zeroLimit = reopened.reserveGroupReminder(scope, player, group, 3, now + cooldown, cooldown);
+        assertEquals(Admission.RESERVED, zeroLimit.admission());
+        assertTrue(reopened.settle(zeroLimit.request().id(), SocialPolicyStore.Status.SUCCEEDED, "in_person_reminder", null, null));
+
+        reopened.setWorld(reopened.world().withBudget(10, false, true));
+        var paused = reopened.reserveGroupReminder(nextMaid, other, group, 3, now + cooldown, cooldown);
+        assertEquals(Admission.RESERVED, paused.admission());
+        assertTrue(reopened.settle(paused.request().id(), SocialPolicyStore.Status.SUCCEEDED, "in_person_reminder", null, null));
+        long later = now + 2 * cooldown;
+        var revoked = reopened.reserveGroupReminder(nextMaid, other, group, 4, later, cooldown);
+        assertEquals(Admission.RESERVED, revoked.admission());
+        reopened.setOwnerRestrictions(other, reopened.ownerRestrictions(other).withGroupReminder(false));
+        assertFalse(reopened.settle(revoked.request().id(), SocialPolicyStore.Status.SUCCEEDED, "in_person_reminder", null, null));
+        assertEquals(Admission.DISABLED,
+                reopened.reserveGroupReminder(nextMaid, other, group, 5, later, cooldown).admission());
+        reopened.setWorld(reopened.world().withActivity(SocialPolicyStore.Activity.OFF));
+        assertEquals(Admission.DISABLED,
+                reopened.reserveGroupReminder(scope, player, group, 5, later, cooldown).admission());
+        assertEquals(3, new SocialPolicyStore(root).usedToday(now));
     }
 }

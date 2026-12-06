@@ -133,20 +133,28 @@ public class SendEmoteTool implements ITool<SendEmoteTool.Result> {
 
     @Override
     public LLMCallback onCall(String toolCallId, Result result, LLMCallback callback) {
-        String file = EMOTION_TO_EMOJI.get(result.emotion());
-        if (file == null) {
+        String path = resourceForEmotion(result.emotion());
+        if (path == null) {
             return callback.addToolResult(
                     ITool.invalidParam(EMOTION, EMOTION_TO_EMOJI.keySet(),
                             "Unknown emotion '" + result.emotion() + "'"),
                     toolCallId);
         }
-        String path = NAMESPACE + ":" + DIR + file;
         if (callback instanceof HuhuTalkChatCallback hc) {
             hc.attachEmote(path);
         }
         return callback.addToolResult(
                 "Emoji '" + result.emotion() + "' attached to your reply. Now continue with your short in-character text reply.",
                 toolCallId);
+    }
+
+    public static String resourceForEmotion(String emotion) {
+        String file = EMOTION_TO_EMOJI.get(emotion);
+        return file == null ? null : NAMESPACE + ":" + DIR + file;
+    }
+
+    public static String emotionOptions() {
+        return String.join(", ", EMOTION_TO_EMOJI.keySet());
     }
 
     private static String emotionDescriptions() {

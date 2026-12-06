@@ -38,6 +38,17 @@ public class AgentBackgroundPlannerTest {
         assertEquals(AgentDecisionLoop.GoalRun.Action.PROSPECT,
                 AgentBackgroundPlanner.parseDecision("{\"action\":\"prospect\",\"x\":1,\"y\":2,\"z\":3}").action());
     }
+    @Test public void huntBindsTheObservedAnimalAndCoordinates() {
+        var uuid = java.util.UUID.fromString("61b54896-a4d0-4a52-a30b-f0efd46d97ee");
+        String action = "{\"action\":\"reach_interact\",\"interaction\":\"hunt\",\"x\":1,\"y\":2,\"z\":3";
+        var decision = AgentBackgroundPlanner.parseDecision(action + ",\"entity_uuid\":\"" + uuid + "\"}");
+        assertEquals("hunt", decision.interaction());
+        assertEquals(uuid, decision.entityId());
+        assertEquals(Integer.valueOf(1), decision.x());
+        assertNull(AgentBackgroundPlanner.parseDecision(action + "}"));
+        assertNull(AgentBackgroundPlanner.parseDecision(action + ",\"entity_uuid\":\"not-an-id\"}"));
+    }
+
     @Test public void returnOwnerStrictShape() {
         assertEquals(AgentDecisionLoop.GoalRun.Action.RETURN_TO_OWNER,
                 AgentBackgroundPlanner.parseDecision("{\"action\":\"return_to_owner\"}").action());

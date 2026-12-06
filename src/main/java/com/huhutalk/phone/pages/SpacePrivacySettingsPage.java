@@ -10,6 +10,10 @@ import com.huhutalk.common.space.SpaceModels.PrivacySettings;
 import com.huhutalk.network.C2SSpacePacket;
 import com.huhutalk.network.C2SSpacePacket.WritePrivacy;
 import com.huhutalk.network.S2CSpacePacket.Preferences;
+import com.huhutalk.network.S2CSpacePacket.GroupSharing;
+import com.huhutalk.core.social.GroupPrivateSharing.Audience;
+import com.huhutalk.core.social.GroupPrivateSharing.Option;
+import com.huhutalk.core.social.GroupPrivateSharing.Options;
 import com.huhutalk.phone.PhoneOverlay;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.network.chat.Component;
@@ -18,6 +22,7 @@ import net.minecraft.util.FormattedCharSequence;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.UUID;
 import java.util.function.Function;
 
 /** Inline dropdowns use the page's scroll area so every wrapped option can be reached on short screens. */
@@ -48,6 +53,11 @@ final class SpacePrivacySettingsPage extends SpacePhonePage {
     private boolean pending;
     private String status = "";
     private Runnable retry;
+    private Options sharing;
+    private Option expandedShare;
+    private UUID sharingCursor;
+    private boolean showSharing;
+    private String sharingStatus = "";
 
     static void open() {
         PhoneOverlay.pushPage(new SpacePrivacySettingsPage());
@@ -69,6 +79,11 @@ final class SpacePrivacySettingsPage extends SpacePhonePage {
         pending = false;
         status = "";
         retry = null;
+        sharing = null;
+        expandedShare = null;
+        sharingCursor = null;
+        showSharing = false;
+        sharingStatus = "";
     }
 
     @Override void update(long now) {
@@ -112,14 +127,73 @@ final class SpacePrivacySettingsPage extends SpacePhonePage {
 
     private List<Row> layout() {
         var rows = new ArrayList<Row>();
+        add(rows, PhoneText.tr(SpaceParticipationSettingsPage.TITLE_KEY), "", SpaceParticipationSettingsPage::open);
         if (settings == null) {
             if (pending) add(rows, tr("loading"), "", null);
             else if (retry != null) add(rows, tr("retry", status), "", retry);
             else add(rows, tr("retry", tr("unavailable")), "", this::load);
         } else {
             for (var control : CONTROLS) addControl(rows, control);
+            addSharing(rows);
         }
         return rows;
+    }
+
+    private void addSharing(List<Row> rows) {
+        add(rows, tr("privacy.group_sharing"), showSharing ? "▴" : "▾", pending ? null : () -> {
+            showSharing = !showSharing;
+            if (showSharing && sharing == null) changeSharing(new C2SSpacePacket.ReadGroupSharing(null));
+        });
+        if (!showSharing) return;
+        add(rows, tr("privacy.group_sharing.help"), "", null);
+        if (!sharingStatus.isEmpty()) add(rows, sharingStatus, "", null);
+        if (sharing == null) {
+            if (!pending) add(rows, tr("retry", sharingStatus), "",
+                    () -> changeSharing(new C2SSpacePacket.ReadGroupSharing(sharingCursor)));
+            return;
+        }
+        if (sharing.rows().isEmpty()) add(rows, tr("privacy.group_sharing.empty"), "", null);
+        for (Option option : sharing.rows()) {
+            boolean open = option.equals(expandedShare);
+            add(rows, tr("privacy.group_sharing.scope", option.groupName(), option.maidName(),
+                    sharingLabel(option.audience())), open ? "▴" : "▾",
+                    pending ? null : () -> expandedShare = open ? null : option);
+            if (!open) continue;
+            for (Audience audience : Audience.values()) {
+                add(rows, sharingLabel(audience), audience == option.audience() ? "✓" : "",
+                        pending ? null : () -> changeSharing(new C2SSpacePacket.SetGroupSharing(
+                                option.group(), option.maid(), audience, sharingCursor)));
+            }
+        }
+        if (sharing.nextGroup() != null) {
+            add(rows, tr("privacy.group_sharing.more"), "", pending ? null
+                    : () -> changeSharing(new C2SSpacePacket.ReadGroupSharing(sharing.nextGroup())));
+        }
+        if (sharingCursor != null) {
+            add(rows, tr("privacy.group_sharing.first"), "", pending ? null
+                    : () -> changeSharing(new C2SSpacePacket.ReadGroupSharing(null)));
+        }
+    }
+
+    private static String sharingLabel(Audience audience) {
+        return tr("privacy.group_sharing." + audience.name().toLowerCase(Locale.ROOT));
+    }
+
+    private void changeSharing(C2SSpacePacket.PrivacyOperation operation) {
+        pending = true;
+        sharingStatus = tr("loading");
+        request(SpaceClient.groupSharing(operation), result -> {
+            pending = false;
+            if (result instanceof GroupSharing response) {
+                sharing = response.options();
+                if (operation instanceof C2SSpacePacket.ReadGroupSharing read) sharingCursor = read.after();
+                expandedShare = null;
+                sharingStatus = "";
+            } else {
+                sharingStatus = error(result);
+            }
+        });
+        dirty();
     }
 
     private <E extends Enum<E>> void addControl(List<Row> rows, Control<E> control) {

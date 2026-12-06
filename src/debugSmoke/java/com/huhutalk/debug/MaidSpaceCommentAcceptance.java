@@ -1,11 +1,15 @@
 package com.huhutalk.debug;
 
+import com.google.gson.JsonObject;
 import com.huhutalk.api.phone.ui.PhoneList;
 import com.huhutalk.api.phone.ui.PhoneText;
+import com.huhutalk.common.chat.ConversationArchive.Quote;
 import com.huhutalk.common.space.SpaceModels.Comment;
 import com.huhutalk.common.space.SpaceModels.PostView;
 import com.huhutalk.common.space.SpaceSubject;
 import com.huhutalk.debug.MaidSpaceCommentFixtureServer.Receipt;
+import com.huhutalk.debug.MaidSpaceCommentFixtureServer.SelectionReceipt;
+import com.huhutalk.debug.MaidSpaceCommentFixtureServer.Selector;
 import com.huhutalk.debug.MaidSpaceCommentFixtureServer.Targets;
 import com.huhutalk.debug.MaidSpaceCommentFixtureServer.Turn;
 import com.huhutalk.debug.MaidSpacePrivacyAcceptanceDriver.Run;
@@ -14,6 +18,7 @@ import com.huhutalk.network.S2CMaidListPacket.MaidDisplayInfo;
 import com.huhutalk.phone.PhoneInputScreen;
 import com.huhutalk.phone.PhoneOverlay;
 import com.huhutalk.phone.pages.ChatPage;
+import com.huhutalk.util.MessageSplitter;
 import net.minecraft.client.Minecraft;
 import org.lwjgl.glfw.GLFW;
 
@@ -30,7 +35,7 @@ import static com.huhutalk.debug.MaidSpacePrivacyFixtureServer.require;
 
 final class MaidSpaceCommentAcceptance {
     private enum Step { TARGET, OPEN_POST, COPY, CONTACTS, MAID, SEND, REPLY, WAIT_READER,
-        BOB_READY, FIRST_READ, WAIT_FINAL, REOPEN, FINAL_READ, DONE }
+        BOB_READY, FIRST_READ, WAIT_FINAL, REOPEN, FINAL_READ, SELECT_SEND, SELECT_REPLY, DONE }
 
     private final Run run;
     private final Scene scene;
@@ -41,6 +46,9 @@ final class MaidSpaceCommentAcceptance {
     private String invitation;
     private Comment firstComment;
     private int messagesBeforeSend;
+    private int exactSendIndex;
+    private Object exactSentMessage;
+    private int selectorIndex;
 
     MaidSpaceCommentAcceptance(Run run, Scene scene) {
         this.run = run;
@@ -50,7 +58,7 @@ final class MaidSpaceCommentAcceptance {
     List<String> screenshots() { return List.copyOf(screenshots); }
 
     boolean tick(Minecraft mc) throws Exception {
-        run.observations.put("commentStep", step.name() + "/" + turn.name());
+        run.observations.put("commentStep", step.name() + "/" + turn.name() + "/" + selectorIndex);
         if (!settled()) return false;
         switch (step) {
             case TARGET -> {
@@ -121,16 +129,8 @@ final class MaidSpaceCommentAcceptance {
                 step = Step.REPLY;
             }
             case REPLY -> {
-                boolean replied = false;
-                var messages = list(page(), "messages");
-                for (Object message : messages.subList(messagesBeforeSend, messages.size())) {
-                    String text = String.class.cast(invoke(message, "text"));
-                    require(!Boolean.TRUE.equals(invoke(message, "isError")),
-                            "Maid chat returned an error after " + turn + ": " + text);
-                    replied |= !Boolean.TRUE.equals(invoke(message, "isPlayer")) && turn.phoneReply.equals(text);
-                }
                 Receipt receipt = receipt(turn);
-                if (!replied || receipt == null) return false;
+                if (!hasReply(turn.phoneReply) || receipt == null) return false;
                 run.observations.put("commentPhone" + turn.name(), Map.of("sender", scene.owner(),
                         "receipt", receipt, "displayedReply", turn.phoneReply));
                 switch (turn) {
@@ -139,7 +139,7 @@ final class MaidSpaceCommentAcceptance {
                         turn = Turn.PRIVATE;
                         capture("maid-comment-duplicate.png", Step.SEND);
                     }
-                    case PRIVATE -> capture("maid-comment-private-denied.png", Step.DONE);
+                    case PRIVATE -> capture("maid-comment-private-denied.png", Step.SELECT_SEND);
                 }
             }
             case WAIT_READER -> {
@@ -188,6 +188,56 @@ final class MaidSpaceCommentAcceptance {
                 PhoneOverlay.switchTab(PhoneOverlay.Tab.FEED);
                 step = Step.REOPEN;
             }
+            case SELECT_SEND -> {
+                var file = run.sceneDir.resolve("d02-targets.json");
+                if (!run.peerSignal("bob", "comment-final-read") || !ready(file)) return false;
+                Selector selector = Selector.values()[selectorIndex];
+                String text = selector == Selector.IMAGE_ONLY
+                        ? "Please comment on space post " + read(file, JsonObject.class).get("imageOnlyId").getAsString()
+                        : selector.prompt;
+                require(page() instanceof ChatPage && scene.stableId().equals(field(page(), "stableId")),
+                        "Expected the fixture maid's normal phone chat for D02");
+                messagesBeforeSend = list(page(), "messages").size();
+                send(mc, ChatPage.class.cast(page()), text);
+                if (selector == Selector.EXACT) {
+                    var messages = list(page(), "messages");
+                    exactSendIndex = messages.size() - 1;
+                    require(exactSendIndex >= messagesBeforeSend, "EXACT send did not append a chat bubble");
+                    exactSentMessage = messages.get(exactSendIndex);
+                    require(Boolean.TRUE.equals(invoke(exactSentMessage, "isPlayer"))
+                                    && text.equals(invoke(exactSentMessage, "text")),
+                            "EXACT send did not append the expected player bubble");
+                }
+                run.observations.put(selector.id() + "-sent", Map.of("text", text, "sender", scene.owner(),
+                        "stableId", scene.stableId()));
+                step = Step.SELECT_REPLY;
+            }
+            case SELECT_REPLY -> {
+                Selector selector = Selector.values()[selectorIndex];
+                var file = run.sceneDir.resolve(selector.id() + ".json");
+                List<String> segments = selector == Selector.EXACT ? MessageSplitter.split(selector.reply()) : List.of();
+                Map<String, Object> displayed = Map.of();
+                if (segments.size() > 1) {
+                    displayed = exactReply(selector.reply(), segments);
+                    if (displayed.isEmpty()) return false;
+                } else if (!hasReply(selector.reply())) {
+                    return false;
+                }
+                if (!ready(file)) return false;
+                SelectionReceipt receipt = read(file, SelectionReceipt.class);
+                require(receipt.selector() == selector && !receipt.imageDataReceived()
+                                && receipt.generationInputs().size() == (selector.publishes() ? 1 : 0)
+                                && (receipt.persistedComment() == null) == (selector == Selector.IMAGE_ONLY),
+                        "Unexpected D02 receipt for " + selector);
+                run.observations.put(selector.id() + "-phone", Map.of("receipt", receipt,
+                        "displayedReply", selector.reply(), "serverEvidence", "scene/d02-server.json"));
+                if (!displayed.isEmpty()) run.observations.put(selector.id() + "-display", displayed);
+                selectorIndex++;
+                if (selector == Selector.EXACT) {
+                    run.capture("d02-attachment-scope.png");
+                }
+                step = selectorIndex == Selector.values().length ? Step.DONE : Step.SELECT_SEND;
+            }
             case DONE -> {
                 if (run.alice) return run.peerSignal("bob", "comment-final-read");
                 run.signal("comment-final-read");
@@ -195,6 +245,73 @@ final class MaidSpaceCommentAcceptance {
             }
         }
         return false;
+    }
+
+    private boolean hasReply(String expected) throws ReflectiveOperationException {
+        boolean replied = false;
+        var messages = list(page(), "messages");
+        for (Object message : messages.subList(messagesBeforeSend, messages.size())) {
+            String text = String.class.cast(invoke(message, "text"));
+            require(!Boolean.TRUE.equals(invoke(message, "isError")), "Maid chat returned an error: " + text);
+            replied |= !Boolean.TRUE.equals(invoke(message, "isPlayer")) && expected.equals(text);
+        }
+        return replied;
+    }
+
+    private Map<String, Object> exactReply(String expected, List<String> segments)
+            throws ReflectiveOperationException {
+        var chat = page();
+        if (!(chat instanceof ChatPage) || !scene.stableId().equals(field(chat, "stableId"))) return Map.of();
+        var messages = list(chat, "messages");
+        if (exactSendIndex >= messages.size() || messages.get(exactSendIndex) != exactSentMessage) return Map.of();
+        for (Object message : messages.subList(messagesBeforeSend, messages.size())) {
+            require(!Boolean.TRUE.equals(invoke(message, "isError")),
+                    "Maid chat returned an error: " + invoke(message, "text"));
+        }
+        if (Boolean.TRUE.equals(field(chat, "splitting"))) return Map.of();
+
+        Map<?, ?> originals = Map.class.cast(field(chat, "originals"));
+        if (!(originals.get(exactSentMessage) instanceof Quote sentOriginal)) return Map.of();
+        for (int start = exactSendIndex + 1; start < messages.size(); start++) {
+            Object first = messages.get(start);
+            if (!(originals.get(first) instanceof Quote original) || !MAID_NAME.equals(original.author())
+                    || original.sequence() <= sentOriginal.sequence()) continue;
+            long gameTime = Long.class.cast(invoke(first, "gameTime"));
+            boolean full = expected.equals(invoke(first, "text"));
+            List<String> wanted = full ? List.of(expected) : segments;
+            var visible = new ArrayList<String>();
+            int next = start;
+            boolean matches = true;
+            for (int index = 0; index < messages.size(); index++) {
+                Object bubble = messages.get(index);
+                if (!(originals.get(bubble) instanceof Quote source) || !original.id().equals(source.id())) continue;
+                String text = String.class.cast(invoke(bubble, "text"));
+                if (text.isEmpty() && invoke(bubble, "emote") != null && index == next
+                        && visible.size() == wanted.size() && !Boolean.TRUE.equals(invoke(bubble, "isPlayer"))
+                        && original.equals(source) && Long.valueOf(gameTime).equals(invoke(bubble, "gameTime"))) {
+                    next++;
+                    continue;
+                }
+                if (index != next || visible.size() >= wanted.size()
+                        || Boolean.TRUE.equals(invoke(bubble, "isPlayer"))
+                        || Boolean.TRUE.equals(invoke(bubble, "pending"))
+                        || !original.equals(source) || !Long.valueOf(gameTime).equals(invoke(bubble, "gameTime"))
+                        || !wanted.get(visible.size()).equals(text)) {
+                    matches = false;
+                    break;
+                }
+                visible.add(text);
+                next++;
+            }
+            if (matches && visible.size() == wanted.size()) {
+                return Map.of("originalId", original.id(), "sequence", original.sequence(), "author", original.author(),
+                        "gameTime", gameTime, "mode", full ? "full" : "split", "visibleTexts", visible,
+                        "firstReplyIndex", start, "send", Map.of("index", exactSendIndex,
+                                "originalId", sentOriginal.id(), "sequence", sentOriginal.sequence(),
+                                "text", invoke(exactSentMessage, "text"), "gameTime", invoke(exactSentMessage, "gameTime")));
+            }
+        }
+        return Map.of();
     }
 
     private Receipt receipt(Turn expected) throws IOException {

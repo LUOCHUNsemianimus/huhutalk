@@ -19,7 +19,10 @@ public final class PlayerCallMediaPayloadRegistration {
             if (FMLEnvironment.dist == Dist.CLIENT) {
                 var player = context.player();
                 context.enqueueWork(() -> {
-                    if (net.minecraft.client.Minecraft.getInstance().player == player) PlayerCallMediaClient.receive(packet);
+                    if (net.minecraft.client.Minecraft.getInstance().player == player
+                            && !com.huhutalk.client.voice.GroupVideoClient.receiveMedia(packet.frame())) {
+                        PlayerCallMediaClient.receive(packet);
+                    }
                 });
             }
         });

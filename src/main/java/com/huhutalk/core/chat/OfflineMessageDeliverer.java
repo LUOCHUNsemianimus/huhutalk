@@ -128,33 +128,48 @@ public class OfflineMessageDeliverer {
         if (!maid.isAlive() || !PhoneHelper.hasPhone(maid)) {
             return;
         }
-        if (!(maid.getOwner() instanceof ServerPlayer master) || !master.isAlive()) {
+        if (!(maid.getOwner() instanceof ServerPlayer master) || !master.isAlive()
+                || !master.connection.isAcceptingMessages()) {
             return; // 主人不在线：留着欠账，等他上线后的扫描再发
         }
-        if (!PendingSystemMessageBus.hasBroadcastable(stableId)
-                && OfflineMessageQueue.get(server).count(stableId) <= 0) {
-            DUE.remove(stableId); // 没积压：她只是回来了而已
-            return;
-        }
-
-        // 先取总线里"需要她开口"的条目；没有再从落盘的离线队列取（玩家真发的消息）
-        List<String> pending = PendingSystemMessageBus.drainBroadcastable(stableId);
-        if (pending.isEmpty()) {
-            List<OfflineMessageQueue.QueuedMessage> queued = OfflineMessageQueue.get(server).drain(stableId);
-            if (!queued.isEmpty()) {
-                pending = new ArrayList<>();
-                for (OfflineMessageQueue.QueuedMessage msg : queued) {
-                    pending.add(String.format("%s: %s", msg.playerName(), msg.message()));
+        var queue = OfflineMessageQueue.get(server);
+        boolean systemDue = nowTick(maid) - due.tick() < DUE_TTL;
+        if (systemDue) {
+            var snapshot = PendingSystemMessageBus.snapshotBroadcastable(stableId);
+            if (!snapshot.isEmpty()) {
+                var facts = snapshot.stream().map(PendingSystemMessageBus.Entry::text).toList();
+                if (MaidChatHandler.handleOfflineSystemBroadcast(master, stableId,
+                        buildSystemText(facts, due.kind()),
+                        () -> PendingSystemMessageBus.acknowledgeBroadcastable(stableId, snapshot))) {
+                    if (queue.count(stableId) == 0 && !PendingSystemMessageBus.hasBroadcastable(stableId)) {
+                        DUE.remove(stableId);
+                    }
+                    return;
                 }
-                LOGGER.info("[OfflineDeliverer] 从离线队列取出女仆 {} 的消息 {} 条", stableId, pending.size());
             }
         }
-        if (pending.isEmpty()) {
-            DUE.remove(stableId);
-            return;
-        }
 
-        DUE.remove(stableId);
+        List<String> pending = new ArrayList<>();
+
+        for (OfflineMessageQueue.QueuedMessage msg : queue.drain(stableId)) {
+            String text = String.format("%s: %s", msg.playerName(), msg.message());
+            if (msg.quoteId() != null) {
+                if (!master.getUUID().toString().equals(msg.playerUuid())) continue;
+                try {
+                    var original = com.huhutalk.integration.maid.MaidConversationArchive.quote(
+                            master, stableId, msg.quoteId());
+                    text += "\n" + com.huhutalk.integration.maid.MaidConversationArchive.modelContext(original);
+                } catch (com.huhutalk.core.archive.ArchiveException | IllegalArgumentException | SecurityException unavailable) {
+                    LOGGER.debug("Offline reply quote is unavailable for maid {}", stableId);
+                }
+            }
+            pending.add(text);
+        }
+        if (!systemDue || !PendingSystemMessageBus.hasBroadcastable(stableId)) {
+            DUE.remove(stableId);
+        }
+        if (pending.isEmpty()) return;
+
         LOGGER.info("[OfflineDeliverer] 主人 {} 在线，向女仆 {} 播报 {} 条（{}）",
                 master.getName().getString(), stableId, pending.size(), due.kind());
         // 消息已交给女仆 → 通知主人客户端清除未送达"!"（不等女仆回复）

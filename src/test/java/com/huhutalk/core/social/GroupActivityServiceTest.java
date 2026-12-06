@@ -5,6 +5,7 @@ import com.huhutalk.common.chat.GroupChat;
 import com.huhutalk.common.chat.GroupChat.Actor;
 import com.huhutalk.core.social.GroupActivity.Block;
 import com.huhutalk.core.social.GroupActivity.Consent;
+import com.huhutalk.core.social.GroupActivity.DiamondStage;
 import com.huhutalk.core.social.GroupActivity.End;
 import com.huhutalk.core.social.GroupActivity.Member;
 import com.huhutalk.core.social.GroupActivity.Original;
@@ -47,6 +48,38 @@ public class GroupActivityServiceTest {
 
     @Rule public final TemporaryFolder temporary = new TemporaryFolder();
 
+    @Test public void freshlyAssignedDiamondWorkerDoesNotNeedLeaderReview() {
+        assertNull(GroupMining.diamondReviewSignal(DiamondStage.ASSIGNED, 0, 2500, 0, 0, 0, false));
+        assertNull(GroupMining.diamondReviewSignal(DiamondStage.ASSIGNED, 0, 2481, 19, 4, 0, false));
+        assertEquals("verified_ingot_1", GroupMining.diamondReviewSignal(
+                DiamondStage.ASSIGNED, 1, 2400, 2, 0, 0, false));
+    }
+
+    @Test public void evidencedDiamondRetreatTriggersCanReviewWithZeroIngots() {
+        assertEquals("repeated_target_failures", GroupMining.diamondReviewSignal(
+                DiamondStage.ASSIGNED, 0, 2400, 20, 3, 0, false));
+        assertEquals("member_in_danger", GroupMining.diamondReviewSignal(
+                DiamondStage.ASSIGNED, 0, 2500, 0, 0, 0, true));
+        assertEquals("budget_running_low", GroupMining.diamondReviewSignal(
+                DiamondStage.ASSIGNED, 0, 179, 2, 0, 0, false));
+        assertEquals("prolonged_regroup", GroupMining.diamondReviewSignal(
+                DiamondStage.ASSIGNED, 0, 2400, 12, 0, 200, false));
+    }
+
+    @Test public void isolatedSnowFallAndRepeatedDamageProduceDifferentReviewSignals() {
+        var damage = new GroupMining.DamageTrend();
+        damage.observe(200, 1, "minecraft:fall");
+        assertTrue(damage.describe(201).contains("minecraft:fall"));
+        assertNull(GroupMining.diamondReviewSignal(DiamondStage.ASSIGNED, 0, 1700, 1, 0, 0,
+                damage.worsening(201, 20)));
+        damage.observe(220, 1, "minecraft:freeze");
+        assertEquals("member_in_danger", GroupMining.diamondReviewSignal(DiamondStage.ASSIGNED, 0, 1700, 1, 0, 0,
+                damage.worsening(221, 20)));
+        assertFalse(damage.worsening(320, 20));
+        damage.observe(320, 5, "minecraft:fall");
+        assertTrue(damage.worsening(320, 20));
+    }
+
     @Before public void setup() throws IOException {
         root = temporary.newFolder().toPath();
         for (Scope scope : List.of(organizer, guest, other)) {
@@ -75,6 +108,48 @@ public class GroupActivityServiceTest {
         assertFalse(service.consent(plan.id(), guest, Consent.ACCEPTED));
         assertTrue(service.consent(plan.id(), guest, Consent.DECLINED));
         assertFalse(service.consent(plan.id(), guest, Consent.ACCEPTED));
+    }
+
+    @Test public void autonomousOutingNeedsPersistedOwnerApprovalBeforeItsDepartureDelay() throws IOException {
+        var source = new GroupActivity.OutingOrigin(UUID.randomUUID(), 1, now);
+        var plan = new Plan(UUID.randomUUID(), Source.SIMULATED, UUID.randomUUID(), organizer,
+                List.of(organizer, guest), DESTINATION, now + 30, now + 180, source);
+        assertTrue(service.propose(plan));
+        now = plan.startsAt();
+        assertFalse(service.consent(plan.id(), organizer, Consent.ACCEPTED));
+        assertFalse(service.start(plan.id()));
+        assertFalse(service.approveOuting(plan.id(), guest, source.proposedAt(), 30));
+        assertFalse(service.approveOuting(plan.id(), organizer, source.proposedAt() + 1, 30));
+        reload();
+        assertTrue(activity(plan).plan().awaitingOwnerApproval());
+        assertTrue(activity(plan).members().stream().noneMatch(Member::occupied));
+        assertTrue(service.approveOuting(plan.id(), organizer, source.proposedAt(), 30));
+        var approved = activity(plan).plan();
+        assertEquals(Long.valueOf(now), approved.outingOrigin().ownerApprovedAt());
+        assertEquals(now + 30, approved.startsAt());
+        assertEquals(plan.endsAt() - plan.startsAt(), approved.endsAt() - approved.startsAt());
+        now++;
+        assertTrue(service.approveOuting(plan.id(), organizer, source.proposedAt(), 30));
+        reload();
+        assertEquals(approved, activity(plan).plan());
+        assertTrue(service.consent(plan.id(), organizer, Consent.ACCEPTED));
+        assertTrue(service.consent(plan.id(), guest, Consent.ACCEPTED));
+        assertFalse(service.start(plan.id()));
+        now = approved.startsAt();
+        assertTrue(service.start(plan.id()));
+        assertEquals(Phase.ACTIVE, activity(plan).phase());
+    }
+
+    @Test public void unapprovedAutonomousOutingExpiresWithoutOccupyingAnyone() throws IOException {
+        var source = new GroupActivity.OutingOrigin(UUID.randomUUID(), 1, now);
+        var plan = new Plan(UUID.randomUUID(), Source.SIMULATED, UUID.randomUUID(), organizer,
+                List.of(organizer, guest), DESTINATION, now + 30, now + 180, source);
+        assertTrue(service.propose(plan));
+        now = plan.endsAt();
+        assertFalse(service.approveOuting(plan.id(), organizer, source.proposedAt(), 30));
+        service.reconcile();
+        assertEquals(End.EXPIRED, activity(plan).end());
+        assertTrue(activity(plan).members().stream().noneMatch(Member::occupied));
     }
 
     @Test public void capturesOnlyConsentingMembersAndPrioritizesPlayerCommands() throws IOException {
@@ -292,6 +367,140 @@ public class GroupActivityServiceTest {
         now = plan.startsAt();
         assertTrue(service.start(plan.id()));
         return plan;
+    }
+
+    @Test public void miningBudgetAndPhysicalReceiptsSurviveReloadWithoutStartingAgain() throws IOException {
+        var plan = plan(Source.REAL_AGENT);
+        assertTrue(service.proposeMining(plan, 2, 3));
+        assertTrue(service.consent(plan.id(), organizer, Consent.ACCEPTED));
+        assertFalse(service.start(plan.id()));
+        assertTrue(service.consent(plan.id(), guest, Consent.ACCEPTED));
+        now = plan.startsAt();
+        assertTrue(service.start(plan.id()));
+        assertEquals(now, activity(plan).mining().startedAt());
+        assertFalse(service.debitMiningCall(plan.id(), guest));
+        assertTrue(service.debitMiningCall(plan.id(), organizer));
+        assertTrue(service.debitMiningCall(plan.id(), organizer));
+        assertFalse(service.debitMiningCall(plan.id(), organizer));
+        service.recordMining(plan.id(), Map.of(organizer.maidId(), 2), Map.of(organizer.maidId(), List.of(HOME.position())));
+        assertFalse(service.recordGathering(plan.id(), Map.of(organizer, DESTINATION, guest, DESTINATION)));
+
+        reload();
+        assertEquals(Phase.RETURNING, activity(plan).phase());
+        assertEquals(End.SERVER_RELOADED, activity(plan).end());
+        assertEquals(2, activity(plan).mining().used());
+        assertEquals(Map.of(organizer.maidId(), 2), activity(plan).mining().rawIron());
+        assertEquals(HOME, member(plan, organizer).original().position());
+        assertFalse(service.start(plan.id()));
+        assertFalse(service.debitMiningCall(plan.id(), organizer));
+        assertTrue(service.acknowledgeReturn(plan.id(), organizer, Participation.RESTORED, HOME));
+        assertTrue(service.acknowledgeReturn(plan.id(), guest, Participation.RESTORED, HOME));
+        assertEquals(Phase.CANCELLED, activity(plan).phase());
+    }
+
+    @Test public void diamondGroupTextRecognizesTheTwoRequests() {
+        assertTrue(GroupMining.isDiamondRequest("等找到第一颗钻石就带回来"));
+        assertTrue(GroupMining.isDiamondRequest(" 一起去找一颗钻石，找到后带回来。 "));
+        assertFalse(GroupMining.isDiamondRequest("上次说等找到第一颗钻石就带回来"));
+        assertFalse(GroupMining.isDiamondRequest("一起去找一颗钻石，然后丢掉"));
+    }
+
+    @Test public void trackedMiningDebitsOnlyActiveOrganizerAtWorldStart() throws IOException {
+        var plan = plan(Source.REAL_AGENT);
+        assertTrue(service.proposeMining(plan, 1, 3));
+        assertTrue(service.consent(plan.id(), organizer, Consent.ACCEPTED));
+        assertTrue(service.consent(plan.id(), guest, Consent.ACCEPTED));
+        now = plan.startsAt();
+        long wall = 86_400_000;
+        String trigger = plan.id() + "/iron/1";
+        var wrong = policy.reserveMining(guest, trigger, wall).request();
+        assertFalse(service.beginMiningCall(plan.id(), guest, policy, wrong, wall, "provider", "model"));
+        policy.releaseMining(wrong);
+        policy.releaseMining(wrong);
+        assertEquals(0, policy.usedToday(wall));
+        assertEquals(0, activity(plan).mining().used());
+
+        assertTrue(service.start(plan.id()));
+        assertTrue(service.canDebitMiningCall(plan.id(), organizer));
+        assertFalse(service.canDebitMiningCall(plan.id(), guest));
+        policy.setWorld(policy.world().withDailyLimit(1));
+        var held = policy.reserveMining(organizer, trigger, wall).request();
+        assertEquals(0, activity(plan).mining().used());
+        assertTrue(service.beginMiningCall(plan.id(), organizer, policy, held, wall, "provider", "model"));
+        assertFalse(service.beginMiningCall(plan.id(), organizer, policy, held, wall, "provider", "model"));
+        assertFalse(service.canDebitMiningCall(plan.id(), organizer));
+        assertEquals(1, activity(plan).mining().used());
+        assertEquals(1, policy.usedToday(wall));
+    }
+
+    @Test public void zeroMiningBudgetStartsNormallyAndRejectsLeaderDebit() throws IOException {
+        var plan = new Plan(UUID.randomUUID(), Source.REAL_AGENT, UUID.randomUUID(), organizer,
+                List.of(organizer, guest), HOME, 110, 200);
+        assertTrue(service.proposeMining(plan, 0, 1));
+        assertTrue(service.consent(plan.id(), organizer, Consent.ACCEPTED));
+        assertTrue(service.consent(plan.id(), guest, Consent.ACCEPTED));
+        now = plan.startsAt();
+        assertTrue(service.start(plan.id()));
+        assertFalse(service.debitMiningCall(plan.id(), organizer));
+        assertEquals(0, activity(plan).mining().reserved());
+        assertEquals(0, activity(plan).mining().used());
+    }
+
+    @Test public void diamondWorkKeepsAssignmentBudgetPartialHandoffAndTrailOnReload() throws IOException {
+        var worker = new Scope(organizer.owner(), guest.maidId());
+        live.put(worker, live.get(guest));
+        grant(worker, false);
+        var plan = new Plan(UUID.randomUUID(), Source.REAL_AGENT, UUID.randomUUID(), organizer,
+                List.of(organizer, worker), HOME, 110, 110 + GroupMining.DIAMOND_DURATION);
+        assertFalse(service.proposeDiamond(new Plan(UUID.randomUUID(), Source.REAL_AGENT, plan.groupId(), organizer,
+                List.of(organizer, guest), HOME, 110, plan.endsAt())));
+        assertTrue(service.proposeDiamond(plan));
+        assertTrue(service.consent(plan.id(), organizer, Consent.ACCEPTED));
+        assertTrue(service.consent(plan.id(), worker, Consent.ACCEPTED));
+        now = plan.startsAt();
+        assertTrue(service.start(plan.id()));
+        assertFalse(service.debitMiningCall(plan.id(), worker));
+        for (int i = 0; i < 12; i++) assertTrue(service.debitMiningCall(plan.id(), organizer));
+        assertFalse(service.debitMiningCall(plan.id(), organizer));
+
+        service.finishMining(plan.id(), End.MINING_COMPLETE);
+        assertEquals(Phase.ACTIVE, activity(plan).phase());
+        service.recordDiamond(plan.id(), new GroupActivity.Diamond(GroupActivity.DiamondStage.ASSIGNED, 0, 0, null, "assigned", ""));
+        for (int produced = 1; produced <= 3; produced++) {
+            var stage = produced < 3 ? GroupActivity.DiamondStage.ASSIGNED : GroupActivity.DiamondStage.HANDOFF;
+            service.recordDiamond(plan.id(), new GroupActivity.Diamond(stage, produced, 0, null, "smelted", ""));
+        }
+        var handoff = new GroupActivity.Diamond(GroupActivity.DiamondStage.HANDOFF, 3, 2, null, "iron_handoff", "");
+        service.recordDiamond(plan.id(), handoff);
+        var trail = List.of(HOME.position(), new Block(2, 62, 0));
+        service.recordMining(plan.id(), Map.of(), Map.of(worker.maidId(), trail));
+
+        reload();
+        assertEquals(Phase.RETURNING, activity(plan).phase());
+        assertEquals(handoff.failed("server_reloaded"), activity(plan).mining().diamond());
+        assertEquals(12, activity(plan).mining().used());
+        assertEquals(trail, activity(plan).mining().trails().get(worker.maidId()));
+        assertEquals(List.of(organizer, worker), activity(plan).plan().invitees());
+    }
+
+    @Test public void terminatedDiamondCommissionDoesNotReserveTheNextCommissionsBudget() throws IOException {
+        var worker = new Scope(organizer.owner(), guest.maidId());
+        live.put(worker, live.get(guest));
+        grant(worker, false);
+        var group = UUID.randomUUID();
+        var old = new Plan(UUID.randomUUID(), Source.REAL_AGENT, group, organizer,
+                List.of(organizer, worker), HOME, 110, 210);
+        var next = new Plan(UUID.randomUUID(), Source.REAL_AGENT, group, organizer,
+                old.invitees(), HOME, 120, 220);
+        assertTrue(service.proposeDiamond(old));
+        assertFalse(service.proposeDiamond(next));
+        service.recordDiamond(old.id(), activity(old).mining().diamond().failed("departure_admission_failed"));
+        service.finishMining(old.id(), End.MINING_STOPPED);
+        reload();
+        assertEquals("departure_admission_failed", activity(old).mining().diamond().failure());
+        assertTrue(service.proposeDiamond(next));
+        assertEquals(12, activity(next).mining().reserved());
+        assertEquals(0, activity(next).mining().used());
     }
 
     private void acceptPair(Plan plan) throws IOException {

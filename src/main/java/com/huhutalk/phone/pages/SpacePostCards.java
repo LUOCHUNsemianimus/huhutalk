@@ -66,12 +66,13 @@ final class SpacePostCards {
 
     SpacePostCards(SpacePhonePage page) {
         this.page = page;
-        player = new PhoneVoicePlayer(page, SpaceClient::voice);
+        player = page.demo == null ? new PhoneVoicePlayer(page, SpaceClient::voice) : null;
     }
 
     void beginFrame() { visibleImages.clear(); }
 
     void loadVisibleImage(long now) {
+        if (page.demo != null) return;
         State next = player.stateFor(playing);
         if (next != voiceState) {
             voiceState = next;
@@ -106,7 +107,7 @@ final class SpacePostCards {
     }
 
     void clear() {
-        player.reset();
+        if (player != null) player.reset();
         playing = null;
         voiceState = State.IDLE;
         visibleImages.clear();
@@ -125,7 +126,11 @@ final class SpacePostCards {
         return page.uiFont().split(text, Math.max(1, (int) (w / PhoneText.scale(1.0f))));
     }
 
-    record CommentRow(Comment comment, List<FormattedCharSequence> lines, int top, int height) {}
+    record CommentRow(Comment comment, List<FormattedCharSequence> lines, int top, int height, Image media, int mediaTop, int mediaSize) {
+        CommentRow(Comment comment, List<FormattedCharSequence> lines, int top, int height) {
+            this(comment, lines, top, height, null, height, 0);
+        }
+    }
 
     record Card(PostView view, List<FormattedCharSequence> body, int height, int actionTop,
                 int imageTop, SpaceImageGrid grid, VoiceMessageRef voice, Actions actions,
@@ -156,8 +161,8 @@ final class SpacePostCards {
         var rows = previewDiscussion ? commentRows(view.recentComments(), imageWidth, commentsTop)
                 : List.<CommentRow>of();
         int end = rows.isEmpty() ? commentsTop : rows.getLast().top() + rows.getLast().height();
-        int composerTop = previewDiscussion ? end + pad : -1;
-        int height = previewDiscussion ? composerTop + page.controlHeight() + pad : end + pad;
+        int composerTop = previewDiscussion && page.demo == null ? end + pad : -1;
+        int height = composerTop >= 0 ? composerTop + page.controlHeight() + pad : end + pad;
         return new Card(view, body, height, actions, imageTop, grid, voice, bounds, likerLines, rows, composerTop);
     }
 
@@ -176,21 +181,24 @@ final class SpacePostCards {
         var rows = new ArrayList<CommentRow>();
         for (Comment comment : comments) {
             var author = commentName(comment.author());
-            var body = Component.literal(comment.text());
+            var body = Component.literal(page.demo == null ? comment.text() : page.demo.source.commentText(comment.id()));
             var combined = comment.replyTo() == null
                     ? Component.translatable("gui.huhutalk.space.comment_inline", author, body)
                     : Component.translatable("gui.huhutalk.space.reply_inline", author,
                             commentName(comment.replyTo().author()), body);
             var lines = split(page, combined, innerWidth);
-            int height = page.pad() + lines.size() * page.lineHeight();
-            rows.add(new CommentRow(comment, lines, top, height));
+            Image media = page.demo == null ? null : page.demo.source.commentMedia(comment.id());
+            int mediaTop = lines.size() * page.lineHeight() + page.pad();
+            int mediaSize = media == null ? 0 : Math.min(innerWidth, PhoneText.px(78));
+            int height = mediaTop + mediaSize + (media == null ? 0 : page.pad());
+            rows.add(new CommentRow(comment, lines, top, height, media, mediaTop, mediaSize));
             top += height;
         }
         return List.copyOf(rows);
     }
 
     private Component commentName(SpaceSubject author) {
-        return Component.literal(SpaceDisplay.name(author)).withStyle(style -> style.withColor(page.spaceNameColor()));
+        return Component.literal(page.displayName(author)).withStyle(style -> style.withColor(page.spaceNameColor()));
     }
 
     static Comment commentAt(List<CommentRow> rows, int x, int y, int w, double mouseX, double mouseY) {
@@ -201,7 +209,7 @@ final class SpacePostCards {
         return null;
     }
 
-    void drawComment(GuiGraphics g, CommentRow row, int x, int y, int clipTop, int clipBottom) {
+    void drawComment(GuiGraphics g, UUID postId, CommentRow row, int x, int y, int clipTop, int clipBottom) {
         int top = y + row.top();
         if (top >= clipBottom || top + row.height() <= clipTop) return;
         var colors = page.uiColors();
@@ -212,6 +220,24 @@ final class SpacePostCards {
             }
             top += page.lineHeight();
         }
+        int imageTop = y + row.top() + row.mediaTop();
+        if (row.media() != null && imageTop < clipBottom && imageTop + row.mediaSize() > clipTop) {
+            var texture = page.demo.image(postId, row.media().sha256());
+            if (texture != null) texture.draw(g, x, imageTop, row.mediaSize(), row.mediaSize());
+        }
+    }
+
+    boolean clickCommentImage(UUID postId, List<CommentRow> rows, int x, int y, double mouseX, double mouseY) {
+        if (page.demo == null) return false;
+        for (var row : rows) {
+            int top = y + row.top() + row.mediaTop();
+            if (row.media() != null && mouseX >= x && mouseX < x + row.mediaSize()
+                    && mouseY >= top && mouseY < top + row.mediaSize()) {
+                PhoneOverlay.pushPage(new SpaceImageViewerPage(page.demo, postId, List.of(row.media()), 0));
+                return true;
+            }
+        }
+        return false;
     }
 
     void drawViewerAvatar(GuiGraphics g, int x, int y, int size) {
@@ -226,7 +252,8 @@ final class SpacePostCards {
         int index = card.grid().indexAt(mouseX - x, mouseY - y - card.imageTop());
         if (index < 0) return false;
         page.closeEditor(true);
-        PhoneOverlay.pushPage(new SpaceImageViewerPage(card.view().post(), index));
+        PhoneOverlay.pushPage(page.demo == null ? new SpaceImageViewerPage(card.view().post(), index)
+                : new SpaceImageViewerPage(page.demo, card.view().post().id(), card.view().post().images(), index));
         return true;
     }
 
@@ -247,7 +274,7 @@ final class SpacePostCards {
         if (mouseY < top || mouseY >= top + page.controlHeight()) return null;
         if (card.actions().like().contains(mouseX - x)) return Action.LIKE;
         if (card.actions().comments().contains(mouseX - x)) return Action.COMMENTS;
-        if (card.actions().forward().contains(mouseX - x)) return Action.FORWARD;
+        if (page.demo == null && card.actions().forward().contains(mouseX - x)) return Action.FORWARD;
         return null;
     }
 
@@ -272,10 +299,14 @@ final class SpacePostCards {
         int line = page.lineHeight();
         var colors = page.uiColors();
 
-        SpaceDisplay.avatar(g, post.author(), x + pad, y + pad, headerHeight(), colors.textMuted());
+        if (page.demo == null) {
+            SpaceDisplay.avatar(g, post.author(), x + pad, y + pad, headerHeight(), colors.textMuted());
+        } else {
+            page.demo.avatar(g, post.author(), x + pad, y + pad, headerHeight(), colors.textMuted());
+        }
         int labelX = x + 2 * pad + headerHeight();
         int labelW = Math.max(0, x + w - pad - labelX);
-        var name = SpaceDisplay.name(post.author());
+        var name = page.displayName(post.author());
         boolean privatePost = post.playerVisibility() == PlayerVisibility.PRIVATE;
         PhoneText.draw(g, page.uiFont(), PhoneText.truncate(page.uiFont(), name, labelW, PhoneText.scale(1.0f)),
                 labelX, y + pad + (privatePost ? 0 : (headerHeight() - line) / 2),
@@ -301,7 +332,7 @@ final class SpacePostCards {
             if (top >= clipBottom || top + tile.height() <= clipTop) continue;
             Image image = post.images().get(i);
             var key = new ImageKey(post.id(), image.sha256());
-            var texture = textures.get(key);
+            var texture = page.demo == null ? textures.get(key) : page.demo.image(post.id(), image.sha256());
             if (texture != null) {
                 if (tiles.size() == 1) texture.draw(g, left, top, tile.width(), tile.height());
                 else texture.drawCover(g, left, top, tile.width(), tile.height());
@@ -334,14 +365,14 @@ final class SpacePostCards {
         drawAction(g, Action.LIKE, card.actions().like(), x, actionY, view.likeCount(),
                 view.likedByViewer() ? colors.accent() : colors.textSecondary());
         drawAction(g, Action.COMMENTS, card.actions().comments(), x, actionY, view.commentCount(), colors.textSecondary());
-        drawAction(g, Action.FORWARD, card.actions().forward(), x, actionY, 0, colors.textSecondary());
+        if (page.demo == null) drawAction(g, Action.FORWARD, card.actions().forward(), x, actionY, 0, colors.textSecondary());
 
         int namesY = actionY + page.controlHeight();
         for (var names : card.likerLines()) {
             PhoneText.draw(g, page.uiFont(), names, x + pad, namesY, colors.textPrimary(), PhoneText.scale(1.0f));
             namesY += line;
         }
-        for (var row : card.commentRows()) drawComment(g, row, x + pad, y, clipTop, clipBottom);
+        for (var row : card.commentRows()) drawComment(g, post.id(), row, x + pad, y, clipTop, clipBottom);
         if (card.composerTop() >= 0) {
             int top = y + card.composerTop();
             PhoneShapes.fillRoundedRect(g, x + pad, top, w - 2 * pad, page.controlHeight(), pad, page.spaceComposerColor());
@@ -359,9 +390,9 @@ final class SpacePostCards {
         int pixel = Math.max(1, Math.min(PhoneText.px(1), bounds.width() / 7));
         int iconWidth = 7 * pixel;
         float scale = PhoneText.scale(0.7f);
-        String label = count == 0 ? "" : Integer.toString(count);
+        String label = count == 0 && !(page.demo != null && action == Action.LIKE) ? "" : Integer.toString(count);
         int labelWidth = PhoneText.width(page.uiFont(), label, scale);
-        boolean showCount = count > 0 && iconWidth + 1 + labelWidth <= bounds.width();
+        boolean showCount = !label.isEmpty() && iconWidth + 1 + labelWidth <= bounds.width();
         int left = x + bounds.center() - (iconWidth + (showCount ? 1 + labelWidth : 0)) / 2;
         int top = y + (page.controlHeight() - icon.length * pixel) / 2;
         for (int i = 0; i < icon.length; i++) {

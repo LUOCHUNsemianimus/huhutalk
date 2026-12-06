@@ -135,6 +135,8 @@ public final class PhoneMessageNotificationHud {
                 if (notification.contactId().equals(maid.stableId()) && maid.name() != null && !maid.name().isBlank()) return maid.name();
             }
         } else {
+            String nickname = NotificationManager.playerNickname(notification.contactId());
+            if (!nickname.isBlank()) return nickname;
             for (var player : PlayerConversationClient.conversations()) {
                 if (player.peer().toString().equals(notification.contactId()) && player.name() != null && !player.name().isBlank()) return player.name();
             }

@@ -24,6 +24,16 @@ import java.util.UUID;
  * 本类里发生，而由现有 {@link AgentCraftAction} / {@link AgentResourceAction} 入口完成。</p>
  */
 final class AgentReachInteract {
+    private BlockPos movingTargetAtDispatch;
+    BlockPos orderRouteOrigin;
+
+    void bindMovingTarget(BlockPos position) {
+        movingTargetAtDispatch = position.immutable();
+    }
+
+    boolean movingTargetChanged(BlockPos position) {
+        return movingTargetAtDispatch != null && movingTargetAtDispatch.distSqr(position) > 16;
+    }
 
     /** 单个动作最多尝试的交互站位；首站失败后允许改走备选。 */
     static final int MAX_STAND_ATTEMPTS = 3;
@@ -41,6 +51,8 @@ final class AgentReachInteract {
         GATHER_STONE("gather_stone"),
         SMELT("smelt"),
         MILK("milk"),
+        HUNT("hunt"),
+        HARVEST_CROP("harvest_crop"),
         PLACE_BLOCK("place_block"),
         BREAK_BLOCK("break_block"),
         USE_ITEM_ON_BLOCK("use_item_on_block");
@@ -64,7 +76,11 @@ final class AgentReachInteract {
         }
 
         boolean permitsUnboundRequest() {
-            return this != MILK && !singleBlockOrder();
+            return !animal() && !singleBlockOrder();
+        }
+
+        boolean animal() {
+            return this == MILK || this == HUNT;
         }
 
         static String unboundInteractionIds() {
@@ -539,6 +555,7 @@ final class AgentReachInteract {
                 .append("},\"dimension\":\"")
                 .append(AgentGoalJson.escape(dimension.location().toString())).append('"');
         appendTargetIdentity(json);
+        if (entityId != null) json.append(",\"entity_uuid\":\"").append(entityId).append('"');
         if (interaction.needsRecipe()) {
             json.append(",\"recipe\":\"").append(AgentGoalJson.escape(recipe)).append('"');
         }
@@ -603,6 +620,19 @@ final class AgentReachInteract {
         return interaction == Interaction.CRAFT && target.equals(rememberedTable) ? requiredId : null;
     }
 
+    static String knownOreId(BlockPos target, AgentOreObservation.ResourceScan visible,
+                             AgentResourceMemory.State memory) {
+        for (var sample : visible.resources()) {
+            if ("ore".equals(sample.kind()) && target.equals(sample.position())) return sample.id();
+        }
+        if (memory != null) {
+            for (var resource : memory.matching("ore")) {
+                if (target.equals(resource.position())) return resource.id();
+            }
+        }
+        return null;
+    }
+
     /** 终态回执附上真实生产动作 JSON；结果仍由现有合成/采集入口生成。 */
     String terminalJson(long now, String resultJson) {
         String base = toJson(now);
@@ -637,22 +667,24 @@ final class AgentReachInteract {
         }
         List<BlockPos> candidates = new ArrayList<>();
         double reachSqr = AgentResourceAction.MAX_REACH * AgentResourceAction.MAX_REACH;
-        for (int dy = -1; dy <= 1; dy++) {
+        for (int dy = -2; dy <= 1; dy++) {
             for (int dx = -STAND_RADIUS; dx <= STAND_RADIUS; dx++) {
                 for (int dz = -STAND_RADIUS; dz <= STAND_RADIUS; dz++) {
                     if (dx == 0 && dy == 0 && dz == 0) {
                         continue;
                     }
                     BlockPos stand = target.offset(dx, dy, dz);
-                    if (!AgentScoutObservation.isUsableStand(level, stand)) {
+                    double height = AgentScoutObservation.standHeight(level, stand);
+                    if (!Double.isFinite(height)) {
                         continue;
                     }
-                    Vec3 eye = new Vec3(stand.getX() + 0.5D, stand.getY() + eyeHeight,
+                    Vec3 eye = new Vec3(stand.getX() + 0.5D, height + eyeHeight,
                             stand.getZ() + 0.5D);
                     if (maid == null && eye.distanceToSqr(target.getCenter()) > reachSqr) {
                         continue;
                     }
-                    boolean visible = maid != null ? AgentToolUse.hit(level, maid, eye, target, face, AgentResourceAction.MAX_REACH) != null : resourceSight
+                    boolean visible = maid != null ? AgentToolUse.hit(level, maid, eye, target, face, AgentResourceAction.MAX_REACH) != null
+                            && (!resourceSight || AgentOreObservation.isVisibleResource(level, eye, target)) : resourceSight
                             ? AgentOreObservation.isVisibleResource(level, eye, target)
                             : AgentOreObservation.isVisibleTarget(level, eye, target);
                     if (visible) {

@@ -35,15 +35,19 @@ public class AgentGoalBeginTool implements ITool<AgentGoalBeginTool.Result> {
             The server already has the master's actual request text for this phone turn.
             For messages starting with %s or %s followed by a job, call this same tool.
             The server reads the mode marker directly from the player's message.
-            For %s, supported jobs are gathering a specific kind and quantity of logs or stems
-            (1-64), or producing one iron ingot (item minecraft:iron_ingot, count 1).
+            For %s, supported gathering orders (1-64) include specific logs, stems, wood, planks,
+            crops, sweet berries, sand, red sand, clay balls and clay blocks. One iron ingot
+            (item minecraft:iron_ingot, count 1) is also supported.
             Supply the exact requested item registry ID and count. Ask for clarification if the
             item or quantity is ambiguous. The server finds resources and runs the job.
             The maid walks back to the master with the iron ingot in her backpack for manual pickup.
             Use the iron_return status in goal observation to distinguish production from arrival.
+            For enchanted book orders, including named enchantments and levels in Chinese, call
+            this tool without item and count. The server validates the order from the master’s text.
             For other messages omit item and count.
             Only one goal per maid may be active. If a goal already exists this returns busy with its
-            goal_id; do not overwrite it. To change the goal, cancel the current one first.
+            goal_id. Only overwrite when the owner's message starts with 换任务： or replace task:,
+            followed by a new job. Otherwise the owner can clear the current task first.
             For an autonomous job, acknowledge a successful registration and finish this chat turn.
             The server starts background planning after your reply; do not repeatedly observe or
             try to complete the job inside this chat turn.

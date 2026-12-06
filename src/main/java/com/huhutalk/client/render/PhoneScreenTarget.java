@@ -143,6 +143,7 @@ public final class PhoneScreenTarget {
     /** 当前这轮离屏靶使用的画布逻辑尺寸（GUI 单位），随窗口 GUI 逻辑高变化 */
     private static int usedCanvasW = 1;
     private static int usedCanvasH = 1;
+    private static boolean landscape;
     private static boolean unavailable = false;
 
     private static boolean dirty = true;
@@ -274,6 +275,16 @@ public final class PhoneScreenTarget {
                 Math.max(MIN_CANVAS_H, Math.round(guiScaledHeight * CANVAS_HEIGHT_RATIO)));
         canvasH = Math.max(1, canvasH);
         int canvasW = Math.max(1, Math.round(canvasH * SCREEN_ASPECT));
+        boolean wide = PhoneOverlay.isLandscapeCameraPreview();
+        if (wide) {
+            int portraitWidth = canvasW;
+            canvasW = canvasH;
+            canvasH = portraitWidth;
+        }
+        if (wide != landscape) {
+            landscape = wide;
+            dirty = true;
+        }
         int pixelWidth = canvasW * guiScale;
         if (pixelWidth <= 0 || pixelHeight <= 0) {
             return false;
@@ -287,9 +298,14 @@ public final class PhoneScreenTarget {
             }
             fbo = new TextureTarget(pixelWidth, pixelHeight, true, Minecraft.ON_OSX);
             fbo.setClearColor(0.0F, 0.0F, 0.0F, 0.0F);
-            usedGuiScale = guiScale;
-            usedPixelHeight = pixelHeight;
         }
+        if (usedGuiScale != guiScale || usedPixelHeight != pixelHeight
+                || usedCanvasW != canvasW || usedCanvasH != canvasH) {
+            dirty = true;
+            pending = false;
+        }
+        usedGuiScale = guiScale;
+        usedPixelHeight = pixelHeight;
         usedCanvasW = canvasW;
         usedCanvasH = canvasH;
 
@@ -548,16 +564,16 @@ public final class PhoneScreenTarget {
     /** 排入一组四边形顶点（{@code frontCcw=true} = 按「从 +Z 看逆时针」的绕序） */
     private static void emitQuad(VertexConsumer consumer, Matrix4f matrix, int light,
                                  float u0, float u1, float vTop, float vBot, boolean frontCcw) {
-        if (frontCcw) {
-            consumer.addVertex(matrix, SCREEN_X0, SCREEN_Y0, SCREEN_Z).setColor(-1).setUv(u0, vBot).setLight(light);
-            consumer.addVertex(matrix, SCREEN_X1, SCREEN_Y0, SCREEN_Z).setColor(-1).setUv(u1, vBot).setLight(light);
-            consumer.addVertex(matrix, SCREEN_X1, SCREEN_Y1, SCREEN_Z).setColor(-1).setUv(u1, vTop).setLight(light);
-            consumer.addVertex(matrix, SCREEN_X0, SCREEN_Y1, SCREEN_Z).setColor(-1).setUv(u0, vTop).setLight(light);
-        } else {
-            consumer.addVertex(matrix, SCREEN_X0, SCREEN_Y1, SCREEN_Z).setColor(-1).setUv(u0, vTop).setLight(light);
-            consumer.addVertex(matrix, SCREEN_X1, SCREEN_Y1, SCREEN_Z).setColor(-1).setUv(u1, vTop).setLight(light);
-            consumer.addVertex(matrix, SCREEN_X1, SCREEN_Y0, SCREEN_Z).setColor(-1).setUv(u1, vBot).setLight(light);
-            consumer.addVertex(matrix, SCREEN_X0, SCREEN_Y0, SCREEN_Z).setColor(-1).setUv(u0, vBot).setLight(light);
+        for (int i = 0; i < 4; i++) {
+            int corner = frontCcw ? i : 3 - i;
+            boolean right = corner == 1 || corner == 2;
+            boolean top = corner >= 2;
+            // The body turns 90 degrees in model space. Sample the landscape canvas by its
+            // matching corners so the scene and controls stay upright on the rotated glass.
+            float u = (landscape ? !top : right) ? u1 : u0;
+            float v = (landscape ? right : top) ? vTop : vBot;
+            consumer.addVertex(matrix, right ? SCREEN_X1 : SCREEN_X0, top ? SCREEN_Y1 : SCREEN_Y0, SCREEN_Z)
+                    .setColor(-1).setUv(u, v).setLight(light);
         }
     }
 

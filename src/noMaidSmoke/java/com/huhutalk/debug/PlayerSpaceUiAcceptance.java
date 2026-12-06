@@ -201,10 +201,7 @@ final class PlayerSpaceUiAcceptance {
                 advance(Step.OPEN_GALLERY);
             }
             case OPEN_GALLERY -> {
-                int pad = pad();
-                int half = (PhoneOverlay.getPhoneWidth() - 3 * pad) / 2;
-                contentClick(pad + half / 2.0, number(page, "galleryTop") + number(page, "controlHeight") / 2.0,
-                        "open gallery");
+                editorClick("addImage", "open gallery");
                 advance(Step.PICK_IMAGES);
             }
             case PICK_IMAGES -> {
@@ -376,7 +373,7 @@ final class PlayerSpaceUiAcceptance {
                 advance(Step.PRIVATE_VISIBILITY);
             }
             case PRIVATE_VISIBILITY -> {
-                contentClick(PhoneOverlay.getPhoneWidth() / 2.0, number(page, "visibilityTop") + 2, "set private visibility");
+                editorClick("visibility", "set private visibility");
                 advance(Step.PUBLISH_PRIVATE);
             }
             case PUBLISH_PRIVATE -> {
@@ -817,12 +814,18 @@ final class PlayerSpaceUiAcceptance {
 
     private void edit(Minecraft mc, String editor, double x, double logicalY, String text) throws ReflectiveOperationException {
         if (editor.equals("input")) click(x, contentTop() + logicalY, "edit comment");
-        else contentClick(x, logicalY, "edit draft");
+        else editorClick("body", "edit draft");
         require(mc.screen instanceof PhoneTextCaptureScreen, "space text capture did not open");
         var input = mc.screen;
         for (char ch : text.toCharArray()) require(input.charTyped(ch, 0), "space input rejected " + ch);
         require(input.keyPressed(GLFW.GLFW_KEY_ENTER, 0, 0) && mc.screen == null && editor(editor).value().equals(text),
                 "space text was not committed");
+    }
+
+    private void editorClick(String part, String action) throws ReflectiveOperationException {
+        Object box = invoke(invoke(expect("ComposePostPage"), "editorLayout"), part);
+        contentClick(number(box, "x") + number(box, "width") / 2.0,
+                number(box, "y") + number(box, "height") / 2.0, action);
     }
 
     private void topAction(boolean right, String action) throws ReflectiveOperationException {

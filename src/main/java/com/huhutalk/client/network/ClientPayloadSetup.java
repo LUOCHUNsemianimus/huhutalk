@@ -162,7 +162,7 @@ public class ClientPayloadSetup {
     public static void handleResponse(S2CMaidChatResponsePacket packet, IPayloadContext context) {
         // AI 回复原文原样投递：绝不经过 SystemText，即使正文看起来像系统文案编码
         context.enqueueWork(() -> deliverResponse(packet.stableId(), packet.responseText(), packet.emote(),
-                packet.quote()));
+                packet.quote(), packet.original()));
     }
 
     /**
@@ -172,22 +172,23 @@ public class ClientPayloadSetup {
      * 因此两者的落盘/未读/音效行为完全一致；系统通知只在调用前把编码解析成当前语言。
      */
     private static void deliverResponse(String stableId, String text, String emote) {
-        deliverResponse(stableId, text, emote, null);
+        deliverResponse(stableId, text, emote, null, null);
     }
 
     /**
      * 带可选引用的女仆回复投递。只有正文那一条历史携带 quote；尾部表情是独立记录且不带引用。
      */
-    private static void deliverResponse(String stableId, String text, String emote, PhoneMessageQuote quote) {
+    private static void deliverResponse(String stableId, String text, String emote, PhoneMessageQuote quote,
+            com.huhutalk.common.chat.ConversationArchive.Quote original) {
         boolean hasEmote = emote != null && !emote.isEmpty();
         // 文本与附件表情分别落盘（同一 tick 写入 → 同 gameTime → 重进后仍同组）
-        ChatHistoryStorage.appendMessage(stableId, text, null, null, false, false, quote);
+        ChatHistoryStorage.appendMessage(stableId, text, null, null, false, false, quote, original, null);
         if (hasEmote) {
-            ChatHistoryStorage.appendMessage(stableId, "", emote, false, false);
+            ChatHistoryStorage.appendMessage(stableId, "", emote, null, false, false, null, original, null);
         }
         IPhonePage current = PhoneOverlay.getCurrentPage();
         if (current instanceof ChatPage chatPage && chatPage.matchesMaid(stableId)) {
-            chatPage.onReceiveMessage(text, false, hasEmote ? emote : null, quote);
+            chatPage.onReceiveMessage(text, false, hasEmote ? emote : null, quote, original);
         }
         if (!(PhoneOverlay.isVisible() && current instanceof ChatPage chatPage && chatPage.matchesMaid(stableId))) {
             // 未读按断句分段数累加，与聊天页逐条气泡显示保持一致；有附件表情再 +1

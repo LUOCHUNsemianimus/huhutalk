@@ -141,8 +141,10 @@ public final class PlayerIncomingCallUi {
         } else if (PhoneOverlay.isVisible() && PhoneOverlay.getCurrentPage() instanceof ChatPage chat
                 && chat.matchesMaid(invitation.maidId())) {
             chat.showCallTools();
+            PhoneOverlay.openIncomingCallPage(new VideoCallPage(invitation.maidId(), invitation.displayName(), true));
         } else {
             PhoneOverlay.openIncomingCallPage(new ChatPage(invitation.maidId(), invitation.displayName()).showCallTools());
+            PhoneOverlay.openIncomingCallPage(new VideoCallPage(invitation.maidId(), invitation.displayName(), true));
         }
     }
 
@@ -178,9 +180,7 @@ public final class PlayerIncomingCallUi {
                 } else {
                     PhoneOverlay.openIncomingCallPage(new ChatPage(peer, name).showCallTools());
                 }
-                if (state.kind() == PlayerCallState.Kind.VIDEO) {
-                    PhoneOverlay.openIncomingCallPage(new VideoCallPage(peer, name));
-                }
+                PhoneOverlay.openIncomingCallPage(new VideoCallPage(peer, name, state.kind() == PlayerCallState.Kind.VOICE));
             } else if (state == null || state.phase() == PlayerCallState.Phase.ENDED) presented = null;
             return;
         }

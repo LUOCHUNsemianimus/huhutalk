@@ -30,9 +30,11 @@ public class AgentReachInteractTest {
     @Test
     public void unboundInteractionsSharePhoneAndBackgroundEligibility() {
         for (var interaction : AgentReachInteract.Interaction.values()) {
-            boolean bound = interaction == AgentReachInteract.Interaction.MILK || interaction.singleBlockOrder();
+            boolean bound = interaction == AgentReachInteract.Interaction.MILK
+                    || interaction == AgentReachInteract.Interaction.HUNT || interaction.singleBlockOrder();
             assertEquals(!bound, interaction.permitsUnboundRequest());
-            assertEquals(!bound, AgentReachInteract.Interaction.unboundInteractionIds().contains(interaction.id()));
+            assertEquals(!bound, List.of(AgentReachInteract.Interaction.unboundInteractionIds().split(", "))
+                    .contains(interaction.id()));
         }
     }
     @Test

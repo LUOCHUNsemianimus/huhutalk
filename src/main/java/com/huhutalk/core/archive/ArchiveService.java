@@ -32,7 +32,6 @@ import java.util.logging.Logger;
  */
 public final class ArchiveService {
     private static final Logger LOG = Logger.getLogger("huhutalk.archive");
-    private static final String ARCHIVE_DIR = "huhutalk_archive";
     private static final String ORIGIN_WORLD_ID_FILE = "origin_world_id.txt";
     private static final int MAX_CAPTION_LENGTH = 2_000;
     private static final int MAX_OBSERVATION_LENGTH = 8_000;
@@ -44,7 +43,7 @@ public final class ArchiveService {
 
     public static ArchiveStore store(MinecraftServer server) {
         requireServerThread(server);
-        return new ArchiveStore(server.getWorldPath(LevelResource.ROOT).resolve(ARCHIVE_DIR));
+        return new ArchiveStore(server.getWorldPath(LevelResource.ROOT).resolve(ArchiveStore.WORLD_DIRECTORY));
     }
 
     /** 与快照同根的内容寻址 PNG 存储；附件目录为 {@code assets/}。 */
@@ -157,6 +156,11 @@ public final class ArchiveService {
 
     public static ArchiveTurnContext recordPlayerText(MinecraftServer server, ServerPlayer player,
             EntityMaid maid, String maidStableId, String text, UUID outingReply) {
+        return recordPlayerText(server, player, maid, maidStableId, text, outingReply, null);
+    }
+
+    public static ArchiveTurnContext recordPlayerText(MinecraftServer server, ServerPlayer player,
+            EntityMaid maid, String maidStableId, String text, UUID outingReply, String quoteId) {
         requireServerThread(server);
         requirePlayerMaidScope(server, player, maid, maidStableId);
 
@@ -166,11 +170,26 @@ public final class ArchiveService {
         ArchiveRecord draft = new ArchiveRecord(playerMessageId, turnId, outingReply == null ? null : outingReply.toString(),
                 ArchiveSource.ONLINE_PHONE_TEXT, ArchiveRole.PLAYER, text,
                 System.currentTimeMillis(), worldId, player.serverLevel().getGameTime(),
-                0L, List.of(), null);
+                0L, List.of(), null, null, quoteId);
         store(server).appendOrCreate(player.getUUID(), maidStableId, worldId,
                 ArchiveCoverage.ONLINE_PHONE_TEXT_PARTIAL, draft);
         return new ArchiveTurnContext(player.getUUID(), maidStableId, turnId, playerMessageId,
                 worldId, ArchiveSource.ONLINE_PHONE_TEXT);
+    }
+
+    public static ArchiveRecord recordQueuedPlayerText(MinecraftServer server, ServerPlayer player,
+            String maidStableId, String text, String quoteId) {
+        requireServerThread(server);
+        if (!ArchiveAccess.mayRead(server, player, maidStableId)) {
+            throw new ArchiveException(ArchiveException.Code.OWNERSHIP, "Expected the archive owner");
+        }
+        String worldId = originWorldId(server);
+        String turnId = UUID.randomUUID().toString();
+        var draft = new ArchiveRecord(UUID.randomUUID().toString(), turnId, null,
+                ArchiveSource.ONLINE_PHONE_TEXT, ArchiveRole.PLAYER, text, System.currentTimeMillis(), worldId,
+                player.serverLevel().getGameTime(), 0L, List.of(), null, null, quoteId);
+        return store(server).appendOrCreate(player.getUUID(), maidStableId, worldId,
+                ArchiveCoverage.ONLINE_PHONE_TEXT_PARTIAL, draft);
     }
 
     /** Uses the outing episode as a stable message ID in the normal owner/maid archive. */
@@ -184,6 +203,12 @@ public final class ArchiveService {
                                                 String maidStableId, UUID batch, String text) {
         return recordMaidInitiated(server, owner, maid, maidStableId, batch, text,
                 ArchiveSource.MAID_INITIATED_LIFE, "maid_initiated_life");
+    }
+
+    public static boolean recordGroupPrivateReply(ServerPlayer owner, EntityMaid maid, String maidStableId,
+                                                  UUID request, String text) {
+        return recordMaidInitiated(owner.getServer(), owner, maid, maidStableId, request, text,
+                ArchiveSource.GROUP_PRIVATE_REPLY, "group_private_reply");
     }
 
     /** Server-only replay of an observed picnic, using the owner and maid scope committed in its journal. */

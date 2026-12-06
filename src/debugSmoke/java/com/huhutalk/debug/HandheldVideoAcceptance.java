@@ -9,6 +9,7 @@ import com.huhutalk.event.ClientModEvents;
 import com.huhutalk.init.HuhuTalkItems;
 import com.huhutalk.network.S2CMaidVideoCameraFacingPacket;
 import com.huhutalk.phone.PhoneOverlay;
+import com.huhutalk.phone.IPhonePage;
 import com.huhutalk.phone.pages.VideoCallPage;
 import com.mojang.blaze3d.pipeline.TextureTarget;
 import net.minecraft.client.Minecraft;
@@ -36,7 +37,12 @@ import net.neoforged.neoforge.client.event.RenderPlayerEvent;
 import net.neoforged.neoforge.client.event.ViewportEvent;
 import net.neoforged.neoforge.network.PacketDistributor;
 import org.lwjgl.glfw.GLFW;
+import com.mojang.blaze3d.systems.RenderSystem;
+import com.huhutalk.client.render.PhoneScreenTarget;
+import org.joml.Matrix4f;
 import org.joml.Quaternionf;
+import org.joml.Vector4f;
+import java.util.function.Consumer;
 import org.joml.Vector3f;
 
 import java.lang.reflect.Field;
@@ -48,16 +54,29 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.Objects;
+import java.util.function.BiConsumer;
+import java.util.function.BooleanSupplier;
 
 /** Opt-in checks using the real video feeds of the local animation fixture. */
 final class HandheldVideoAcceptance {
     static final String CHECK = "handheld-video-cameras";
+    static final String FULL_SURFACE_CHECK = "handheld-video-full-surface";
+    private static final int MODEL_FRAME_LIMIT = 20;
     private static final List<FrontScene> FRONT_SCENES = List.of(
             new FrontScene("frontDefault", HumanoidArm.RIGHT, InteractionHand.MAIN_HAND, false, false),
             new FrontScene("frontOffhand", HumanoidArm.RIGHT, InteractionHand.OFF_HAND, false, false),
             new FrontScene("frontOffhandWithItem", HumanoidArm.RIGHT, InteractionHand.OFF_HAND, true, false),
             new FrontScene("frontLeftMain", HumanoidArm.LEFT, InteractionHand.MAIN_HAND, false, false),
             new FrontScene("frontLeftOffhand", HumanoidArm.LEFT, InteractionHand.OFF_HAND, false, false),
+            new FrontScene("frontRightMainUp", HumanoidArm.RIGHT, InteractionHand.MAIN_HAND, false, true, -60.0F),
+            new FrontScene("frontRightMainDown", HumanoidArm.RIGHT, InteractionHand.MAIN_HAND, false, true, 60.0F),
+            new FrontScene("frontRightOffUp", HumanoidArm.RIGHT, InteractionHand.OFF_HAND, false, false, -60.0F),
+            new FrontScene("frontRightOffDown", HumanoidArm.RIGHT, InteractionHand.OFF_HAND, false, false, 60.0F),
+            new FrontScene("frontLeftMainUp", HumanoidArm.LEFT, InteractionHand.MAIN_HAND, false, true, -60.0F),
+            new FrontScene("frontLeftMainDown", HumanoidArm.LEFT, InteractionHand.MAIN_HAND, false, true, 60.0F),
+            new FrontScene("frontLeftOffUp", HumanoidArm.LEFT, InteractionHand.OFF_HAND, false, false, -60.0F),
+            new FrontScene("frontLeftOffDown", HumanoidArm.LEFT, InteractionHand.OFF_HAND, false, false, 60.0F),
             new FrontScene("frontAdjusted", HumanoidArm.RIGHT, InteractionHand.MAIN_HAND, false, true));
     private static final int REAR_OPEN = FRONT_SCENES.size();
     private static final int REAR_NEAR_WALL = REAR_OPEN + 1;
@@ -67,6 +86,31 @@ final class HandheldVideoAcceptance {
     private final List<String> evidence = new ArrayList<>();
     private final Map<InteractionHand, HandFrame> hands = new EnumMap<>(InteractionHand.class);
     private final Map<HumanoidArm, Integer> arms = new EnumMap<>(HumanoidArm.class);
+    private final Map<String, Object> modelScenes = new LinkedHashMap<>();
+    private final List<String> modelEvidence = new ArrayList<>();
+    private Object previousSurfaceObserver;
+    private boolean surfaceObserverInstalled;
+    private String originalCall;
+    private VoiceCallClient.OutgoingDial originalDial;
+    private IPhonePage originalPage;
+    private static final int HOLDER_TRANSITION_TICKS = 60;
+    private enum HolderStage { CLOSE, AWAY, REEQUIP, CAPTURE, RETURN }
+
+    private HolderStage holderStage;
+    private int holderStartTick;
+    private int awayObservedTick;
+    private int returnStartTick;
+    private List<Map<String, Object>> holderObservations;
+    private Map<String, Object> modelSample;
+    private int modelFrames;
+    private int frameNumber;
+    private int modelPassed;
+    private SurfaceDraw surfaceDraw;
+    private int modelDraws;
+
+    private record SurfaceDraw(IPhonePage page, IPhonePage top, String callId,
+                               VoiceCallClient.OutgoingDial dial, int[] bounds) {}
+
     private int step;
     private int frames;
     private int playerPasses;
@@ -100,7 +144,11 @@ final class HandheldVideoAcceptance {
     private volatile Map<String, Object> serverState = Map.of("branch", "waiting-for-server");
 
     private record FrontScene(String name, HumanoidArm mainArm, InteractionHand phoneHand,
-                              boolean mainItem, boolean dualPhone) {
+                              boolean mainItem, boolean dualPhone, float pitch) {
+        FrontScene(String name, HumanoidArm mainArm, InteractionHand phoneHand, boolean mainItem, boolean dualPhone) {
+            this(name, mainArm, phoneHand, mainItem, dualPhone, 0.0F);
+        }
+
         ItemStack mainStack() {
             if (phoneHand == InteractionHand.MAIN_HAND) return new ItemStack(HuhuTalkItems.PHONE_SMART.get());
             return mainItem ? new ItemStack(Items.DIAMOND_SWORD) : ItemStack.EMPTY;
@@ -116,12 +164,41 @@ final class HandheldVideoAcceptance {
         }
     }
 
-    private record HandFrame(String item, boolean canceled, float equip) {}
+    private record HandFrame(String item, boolean canceled, float equip, float pitch) {}
 
     private record ArmGeometry(HumanoidArm arm, boolean visible, double liftFromHead,
                                double wristOutward, double oldWristOutward) {}
 
-    void prepare(Minecraft mc, MinecraftServer server, EntityMaid maid) {
+    private int screenDraws;
+    private ScreenGeometry screenGeometry;
+    private float mainScreenWidth;
+
+    private record ScreenGeometry(float normalDot, float viewWidth, float pixelWidth,
+                                  float pixelHeight, List<List<Float>> ndcCorners) {}
+
+    void prepare(Minecraft mc, MinecraftServer server, EntityMaid maid) throws ReflectiveOperationException {
+        float x0 = field(PhoneScreenTarget.class, "SCREEN_X0").getFloat(null);
+        float x1 = field(PhoneScreenTarget.class, "SCREEN_X1").getFloat(null);
+        float y0 = field(PhoneScreenTarget.class, "SCREEN_Y0").getFloat(null);
+        float y1 = field(PhoneScreenTarget.class, "SCREEN_Y1").getFloat(null);
+        float z = field(PhoneScreenTarget.class, "SCREEN_Z").getFloat(null);
+        Consumer<Matrix4f> probe = pose -> sampleScreen(mc, pose, x0, x1, y0, y1, z);
+        field(ProPhoneHandRenderer.class, "screenPoseProbe").set(null, probe);
+        originalCall = VoiceCallClient.connectedCallId();
+        originalDial = VoiceCallClient.outgoingDial(VoiceCallClient.maidId());
+        originalPage = PhoneOverlay.getCurrentPage();
+        var observer = field(PhoneOverlay.class, "callSurfaceObserver");
+        previousSurfaceObserver = observer.get(null);
+        BiConsumer<IPhonePage, int[]> surface = (page, bounds) -> {
+            if (PhoneOverlay.hasModelScreen()) {
+                modelDraws++;
+                surfaceDraw = new SurfaceDraw(page, PhoneOverlay.getCurrentPage(),
+                        VoiceCallClient.connectedCallId(),
+                        VoiceCallClient.outgoingDial(VoiceCallClient.maidId()), bounds.clone());
+            }
+        };
+        observer.set(null, surface);
+        surfaceObserverInstalled = true;
         UUID playerId = mc.player.getUUID();
         observerPosition = mc.player.position();
         observerYaw = mc.player.getYRot();
@@ -161,16 +238,20 @@ final class HandheldVideoAcceptance {
     }
 
     private static void equip(ServerPlayer player, FrontScene scene) {
+        equip(player, scene, scene.mainStack(), scene.offStack());
+    }
+
+    private static void equip(ServerPlayer player, FrontScene scene, ItemStack main, ItemStack off) {
         player.setMainArm(scene.mainArm());
-        player.setItemSlot(EquipmentSlot.MAINHAND, scene.mainStack());
-        player.setItemSlot(EquipmentSlot.OFFHAND, scene.offStack());
+        player.setItemSlot(EquipmentSlot.MAINHAND, main);
+        player.setItemSlot(EquipmentSlot.OFFHAND, off);
         player.containerMenu.broadcastChanges();
     }
 
     void handRendered(RenderHandEvent event) {
         if (!SelfieCameraTarget.isRendering()) {
             hands.put(event.getHand(), new HandFrame(itemId(event.getItemStack()),
-                    event.isCanceled(), event.getEquipProgress()));
+                    event.isCanceled(), event.getEquipProgress(), event.getInterpolatedPitch()));
         }
     }
 
@@ -288,18 +369,57 @@ final class HandheldVideoAcceptance {
                 ClipContext.Fluid.NONE, maid)).getLocation().distanceTo(eye);
     }
 
+    private void sampleScreen(Minecraft mc, Matrix4f pose, float x0, float x1, float y0, float y1, float z) {
+        screenDraws++;
+        Matrix4f view = new Matrix4f(RenderSystem.getModelViewMatrix()).mul(pose);
+        Vector3f right = view.transformDirection(new Vector3f(x1 - x0, 0, 0));
+        Vector3f up = view.transformDirection(new Vector3f(0, y1 - y0, 0));
+        float width = right.length();
+        float normalDot = right.cross(up).normalize().z;
+        Matrix4f clip = new Matrix4f(RenderSystem.getProjectionMatrix()).mul(view);
+        List<List<Float>> corners = new ArrayList<>();
+        float minX = Float.POSITIVE_INFINITY;
+        float minY = Float.POSITIVE_INFINITY;
+        float maxX = Float.NEGATIVE_INFINITY;
+        float maxY = Float.NEGATIVE_INFINITY;
+        for (float y : new float[]{y0, y1}) {
+            for (float x : new float[]{x0, x1}) {
+                Vector4f p = clip.transform(new Vector4f(x, y, z, 1));
+                float ndcX = p.x / p.w;
+                float ndcY = p.y / p.w;
+                corners.add(List.of(ndcX, ndcY, p.w));
+                minX = Math.min(minX, ndcX);
+                minY = Math.min(minY, ndcY);
+                maxX = Math.max(maxX, ndcX);
+                maxY = Math.max(maxY, ndcY);
+            }
+        }
+        screenGeometry = new ScreenGeometry(normalDot, width,
+                (maxX - minX) * mc.getMainRenderTarget().width / 2,
+                (maxY - minY) * mc.getMainRenderTarget().height / 2, corners);
+    }
+
     boolean afterFrame(Minecraft mc, MinecraftServer server, EntityMaid maid, Path output) throws Exception {
         frames++;
+        frameNumber++;
         maxMaidPasses = Math.max(maxMaidPasses, maidPasses);
         if (frames == 1 || frames % 30 == 0 || maidPasses > 1) recordProgress(mc, output, "waiting");
         if (maidPasses > 1) throw new IllegalStateException("Extra maid world pass: " + maidPasses);
         try {
+            if (holderStage != null) {
+                advanceHolderWitness(mc, server, output);
+                return false;
+            }
             return captureFrame(mc, server, maid, output);
         } finally {
             frontCamera = null;
             maidCamera = null;
             fov = null;
             frontArm = null;
+            screenDraws = 0;
+            screenGeometry = null;
+            surfaceDraw = null;
+            modelDraws = 0;
             hands.clear();
             arms.clear();
             playerPasses = 0;
@@ -318,7 +438,15 @@ final class HandheldVideoAcceptance {
             frontFrames = 0;
             return false;
         }
-        if (camera == null) return false;
+        if (camera == null) {
+            return false;
+        }
+        String feedName = front ? "PLAYER" : "MAID";
+        Object feed = get(VideoCallView.class, null, feedName);
+        if (!feedReady(feed, !front) || !(get(feed.getClass(), feed, "target") instanceof TextureTarget target)) {
+            frontFrames = 0;
+            return false;
+        }
         if (front) {
             FrontScene scene = FRONT_SCENES.get(step);
             boolean adjusted = step == REAR_OPEN - 1;
@@ -332,16 +460,45 @@ final class HandheldVideoAcceptance {
                     && geometry.wristOutward() > geometry.oldWristOutward() + 0.02
                     && camera.get("eyeDistance") instanceof Double distance && distance > 0.3 && distance < 1.1
                     && Double.valueOf(adjusted ? 84.5 : 82.0).equals(camera.get("fov"))
-                    && Math.abs(mc.player.getXRot()) < 0.1
+                    && Math.abs(mc.gameRenderer.getMainCamera().getXRot() - scene.pitch()) < 0.1
+                    && hands.containsKey(scene.phoneHand())
+                    && Math.abs(hands.get(scene.phoneHand()).pitch() - scene.pitch()) < 0.1
                     && (step == 0 || (Math.abs(Mth.wrapDegrees(bodyYaw - frontBodyYaw)) < 1.0F
                         && Math.abs(Mth.wrapDegrees(headYaw - frontHeadYaw)) < 1.0F))
-                    && matchesFirstPerson(mc, scene);
+                    && matchesFirstPerson(mc, scene) && matchesScreen(scene);
             frontFrames = visibleFront ? frontFrames + 1 : 0;
             if (frontFrames < 2) return false;
+            if (scene.mainArm() == HumanoidArm.RIGHT && scene.pitch() == 60.0F
+                    && !modelScenes.containsKey(scene.name())) {
+                holderStage = HolderStage.CLOSE;
+                holderStartTick = mc.player.tickCount;
+                holderObservations = new ArrayList<>();
+                modelSample = new LinkedHashMap<>();
+                modelSample.put("holderEntry", holderObservations);
+                modelSample.put("status", "failed");
+                modelSample.put("reason", "fixture ended during holder witness");
+                modelScenes.put(scene.name(), modelSample);
+                observeHolder(mc, "floating");
+                frontFrames = 0;
+                modelFrames = 0;
+                PhoneOverlay.toggle();
+                return false;
+            }
             camera.put("consecutiveRenderedFrontFrames", frontFrames);
+            camera.put("firstPersonScreen", screenGeometry);
+            camera.put("firstPersonScreenDraws", screenDraws);
+            camera.put("firstPersonModelPageDrawn", PhoneOverlay.hasModelScreen());
             camera.put("firstPersonHands", new EnumMap<>(hands));
             camera.put("firstPersonArms", new EnumMap<>(arms));
+            camera.put("firstPersonPhoneHand", scene.phoneHand());
+            camera.put("firstPersonDominantArm", mc.player.getMainArm());
+            camera.put("firstPersonCameraPitch", mc.gameRenderer.getMainCamera().getXRot());
+            camera.put("firstPersonDisplay", Map.of(
+                    "width", mc.getMainRenderTarget().width, "height", mc.getMainRenderTarget().height,
+                    "guiScale", mc.getWindow().getGuiScale(), "fovSetting", mc.options.fov().get()));
+            camera.put("callId", VoiceCallClient.connectedCallId());
             if (step == 0) {
+                mainScreenWidth = screenGeometry.viewWidth();
                 frontBodyYaw = bodyYaw;
                 frontHeadYaw = headYaw;
             }
@@ -349,11 +506,6 @@ final class HandheldVideoAcceptance {
             return false;
         }
         String sample = sampleName();
-        String feedName = front ? "PLAYER" : "MAID";
-        Object feed = get(VideoCallView.class, null, feedName);
-        if (!feedReady(feed, !front) || !(get(feed.getClass(), feed, "target") instanceof TextureTarget target)) {
-            return false;
-        }
         saveImage(output, "handheld-" + sample + ".png", target);
         report.put(sample, camera);
         if (front) saveImage(output, "handheld-" + sample + "-page.png", mc.getMainRenderTarget());
@@ -363,10 +515,17 @@ final class HandheldVideoAcceptance {
                 report.put("inputPassed", inputPassed);
             }
             UUID playerId = mc.player.getUUID();
+            float scenePitch = FRONT_SCENES.get(step).pitch();
             FrontScene next = FRONT_SCENES.get(step + 1);
             server.execute(() -> {
                 var player = server.getPlayerList().getPlayer(playerId);
-                if (player != null) equip(player, next);
+                if (player != null) {
+                    equip(player, next);
+                    if (next.pitch() != scenePitch) {
+                        player.teleportTo(player.serverLevel(), player.getX(), player.getY(), player.getZ(),
+                                player.getYRot(), next.pitch());
+                    }
+                }
             });
         } else if (step == REAR_OPEN - 1) {
             wheel(true, -0.5);
@@ -383,6 +542,316 @@ final class HandheldVideoAcceptance {
         frames = 0;
         frontFrames = 0;
         return false;
+    }
+
+    private void advanceHolderWitness(Minecraft mc, MinecraftServer server, Path output) throws Exception {
+        FrontScene scene = FRONT_SCENES.get(step);
+        int tick = mc.player.tickCount;
+        boolean sameCall = hasOriginalVideo();
+        boolean matchingEquipment = mc.player.getMainArm() == scene.mainArm()
+                && ProPhoneHandRenderer.heldPhoneHand(mc.player) == scene.phoneHand()
+                && ItemStack.isSameItem(mc.player.getMainHandItem(), scene.mainStack())
+                && ItemStack.isSameItem(mc.player.getOffhandItem(), scene.offStack());
+        if (holderStage == HolderStage.RETURN) {
+            if (sameCall && matchingEquipment && PhoneOverlay.isFloatingScreen() && PhoneOverlay.isOperatingPhone()) {
+                observeHolder(mc, "floating-restored");
+                if ("passed".equals(modelSample.get("status"))) modelPassed++;
+                holderStage = null;
+            } else if (tick - returnStartTick >= HOLDER_TRANSITION_TICKS) {
+                failHolder(mc, "FLOATING restoration timed out");
+                throw new IllegalStateException("Handheld MODEL witness could not restore FLOATING");
+            } else if (PhoneOverlay.getRenderMode() == PhoneOverlay.RenderMode.NONE) {
+                restoreFloating();
+            }
+            return;
+        }
+
+        if (!sameCall || (holderStage != HolderStage.CAPTURE && tick - holderStartTick >= HOLDER_TRANSITION_TICKS)) {
+            failHolder(mc, sameCall ? "holder entry timed out" : "original call or page changed");
+            if (holderStage == HolderStage.AWAY) sendHolderEquipment(mc, server, scene, true);
+            returnToFloating(mc);
+            return;
+        }
+
+        switch (holderStage) {
+            case CLOSE -> {
+                if (!PhoneOverlay.isVisible() && PhoneOverlay.getRenderMode() == PhoneOverlay.RenderMode.NONE) {
+                    observeHolder(mc, "closed");
+                    holderStage = HolderStage.AWAY;
+                    awayObservedTick = -1;
+                    sendHolderEquipment(mc, server, scene, false);
+                }
+            }
+            case AWAY -> {
+                if (!PhoneOverlay.isHoldingPhone() && !ProPhoneHandRenderer.isActive()
+                        && ProPhoneHandRenderer.heldPhoneHand(mc.player) == null) {
+                    if (awayObservedTick < 0) {
+                        awayObservedTick = tick;
+                        observeHolder(mc, "no-holder");
+                    } else if (tick - awayObservedTick >= 2) {
+                        observeHolder(mc, "no-holder-settled");
+                        holderStage = HolderStage.REEQUIP;
+                        sendHolderEquipment(mc, server, scene, true);
+                    }
+                } else {
+                    awayObservedTick = -1;
+                }
+            }
+            case REEQUIP -> {
+                if (matchingEquipment && PhoneOverlay.isHoldingPhone() && ProPhoneHandRenderer.isActive()) {
+                    if (!modelSample.containsKey("reequippedTick")) {
+                        modelSample.put("reequippedTick", tick - holderStartTick);
+                        observeHolder(mc, "re-equipped");
+                    }
+                    if (PhoneOverlay.getRenderMode() == PhoneOverlay.RenderMode.MODEL && PhoneOverlay.isVisible()) {
+                        observeHolder(mc, "natural-model");
+                        holderStage = HolderStage.CAPTURE;
+                        captureModelFrame(mc, output);
+                    }
+                }
+            }
+            case CAPTURE -> captureModelFrame(mc, output);
+            case RETURN -> throw new IllegalStateException("Unexpected holder return stage");
+        }
+    }
+
+    private void sendHolderEquipment(Minecraft mc, MinecraftServer server, FrontScene scene, boolean held) {
+        UUID playerId = mc.player.getUUID();
+        server.execute(() -> {
+            var player = server.getPlayerList().getPlayer(playerId);
+            if (player != null) {
+                if (held) equip(player, scene);
+                else equip(player, scene, scene.mainItem() ? scene.mainStack() : ItemStack.EMPTY, ItemStack.EMPTY);
+                serverState = Map.of("branch", held ? "holder-re-equipped" : "holder-away",
+                        "mainHand", itemId(player.getMainHandItem()), "offHand", itemId(player.getOffhandItem()));
+            }
+        });
+    }
+
+    private boolean hasOriginalVideo() {
+        return isOriginalCall(PhoneOverlay.getCurrentPage(), VoiceCallClient.connectedCallId(),
+                VoiceCallClient.outgoingDial(VoiceCallClient.maidId()));
+    }
+
+    private void observeHolder(Minecraft mc, String observation) {
+        holderObservations.add(Map.of("observation", observation, "tick", mc.player.tickCount - holderStartTick,
+                "frame", frameNumber, "mode", PhoneOverlay.getRenderMode(), "visible", PhoneOverlay.isVisible(),
+                "mainHand", itemId(mc.player.getMainHandItem()), "offHand", itemId(mc.player.getOffhandItem()),
+                "holderActive", ProPhoneHandRenderer.isActive(), "sameCall", hasOriginalVideo(), "server", serverState));
+    }
+
+    private void failHolder(Minecraft mc, String reason) {
+        observeHolder(mc, "failed-" + holderStage);
+        modelSample.put("status", "failed");
+        modelSample.put("reason", reason);
+        modelSample.put("failedStage", holderStage);
+    }
+
+    private void returnToFloating(Minecraft mc) {
+        restoreFloating();
+        holderStage = HolderStage.RETURN;
+        returnStartTick = mc.player.tickCount;
+    }
+
+    private static void restoreFloating() {
+        if (!PhoneOverlay.isFloatingScreen()) PhoneOverlay.toggle();
+    }
+
+    private void captureModelFrame(Minecraft mc, Path output) throws Exception {
+        modelFrames++;
+        FrontScene scene = FRONT_SCENES.get(step);
+        String rejection = modelFrameRejection(mc, scene);
+        if (rejection != null) {
+            if (modelFrames >= MODEL_FRAME_LIMIT) {
+                failHolder(mc, rejection);
+                modelSample.put("framesWaited", modelFrames);
+                returnToFloating(mc);
+            }
+            return;
+        }
+
+        var draw = surfaceDraw;
+        var page = (VideoCallPage) draw.page();
+        int width = draw.bounds()[3];
+        int height = draw.bounds()[4];
+        Map<String, List<Integer>> controls = visibleControls(page, width, height);
+        Map<String, Object> sample = modelSample;
+        sample.put("frame", frameNumber);
+        sample.put("framesWaited", modelFrames);
+        sample.put("callId", draw.callId());
+        sample.put("outgoingDial", draw.dial());
+        sample.put("pageIdentity", System.identityHashCode(draw.page()));
+        sample.put("topIdentity", System.identityHashCode(draw.top()));
+        sample.put("pageType", page.getClass().getName());
+        sample.put("mode", PhoneOverlay.getRenderMode());
+        sample.put("surfaceDraw", draw.bounds());
+        sample.put("modelCanvas", List.of(0, 0, width, height));
+        sample.put("screenDrawCount", screenDraws);
+        sample.put("physicalScreen", screenGeometry);
+        sample.put("hand", ProPhoneHandRenderer.heldPhoneHand(mc.player));
+        sample.put("dominantArm", mc.player.getMainArm());
+        sample.put("pitch", mc.gameRenderer.getMainCamera().getXRot());
+        sample.put("fovSetting", mc.options.fov().get());
+        sample.put("window", List.of(mc.getWindow().getScreenWidth(), mc.getWindow().getScreenHeight()));
+        sample.put("guiWindow", List.of(mc.getWindow().getGuiScaledWidth(), mc.getWindow().getGuiScaledHeight()));
+        sample.put("framebuffer", List.of(mc.getMainRenderTarget().width, mc.getMainRenderTarget().height));
+        sample.put("configuredGuiScale", mc.options.guiScale().get());
+        sample.put("guiScale", mc.getWindow().getGuiScale());
+        var texture = (TextureTarget) get(PhoneScreenTarget.class, null, "fbo");
+        sample.put("texturePixels", List.of(texture.width, texture.height));
+        sample.put("controls", controls);
+        sample.put("status", "failed");
+        sample.put("reason", "evidence capture or input did not complete");
+
+        String prefix = FULL_SURFACE_CHECK + "-" + scene.name();
+        saveModelImage(output, prefix + ".png", mc.getMainRenderTarget());
+        saveModelImage(output, prefix + "-texture.png", texture);
+        sample.put("screenshots", List.of(prefix + ".png", prefix + "-texture.png"));
+
+        boolean binding = ClientModEvents.isPhoneClickButton(GLFW.GLFW_MOUSE_BUTTON_4);
+        sample.put("confirmBinding", binding);
+        if (binding && controls.keySet().containsAll(List.of("MINIMIZE", "FLIP", "MIC", "SPEAKER", "HANGUP"))) {
+            var flip = hitModelControl(controls.get("FLIP"), width, height, page::playerRearCamera);
+            // Keep the fixture microphone muted during the active call.
+            var speaker = hitModelControl(controls.get("SPEAKER"), width, height, VoiceCallClient::isPlaybackMuted);
+            sample.put("flip", flip);
+            sample.put("speaker", speaker);
+            boolean sameCall = isOriginalCall(page, VoiceCallClient.connectedCallId(),
+                    VoiceCallClient.outgoingDial(VoiceCallClient.maidId()));
+            sample.put("sameCallAfterInput", sameCall);
+            if (flip.changedAndRestored() && speaker.changedAndRestored() && sameCall) {
+                sample.put("status", "passed");
+                sample.remove("reason");
+            } else {
+                sample.put("reason", "side-button state change, restoration, or call continuity failed");
+            }
+        } else {
+            sample.put("reason", "confirmation binding or in-bounds visible controls missing");
+        }
+        returnToFloating(mc);
+    }
+
+    private String modelFrameRejection(Minecraft mc, FrontScene scene) throws ReflectiveOperationException {
+        if (modelDraws != 1 || surfaceDraw == null) return "no unique MODEL surface draw in this frame";
+        var draw = surfaceDraw;
+        if (draw.page() != draw.top() || !isOriginalCall(draw.page(), draw.callId(), draw.dial())) {
+            return "MODEL draw did not use the original accepted outgoing call and top video page";
+        }
+        int[] b = draw.bounds();
+        if (b[0] != 0 || b[1] != 0 || b[2] != 0 || b[5] != 0 || b[6] != 0
+                || b[3] <= 0 || b[4] <= 0 || b[3] != b[7] || b[4] != b[8]
+                || b[3] != field(PhoneScreenTarget.class, "usedCanvasW").getInt(null)
+                || b[4] != field(PhoneScreenTarget.class, "usedCanvasH").getInt(null)) {
+            return "steady draw does not cover the model canvas at its origin";
+        }
+        if (!PhoneOverlay.hasModelScreen() || !PhoneOverlay.isOperatingPhone()
+                || !matchesFirstPerson(mc, scene) || !matchesScreen(scene)
+                || screenGeometry.ndcCorners().stream().anyMatch(corner ->
+                        !(Math.abs(corner.get(0)) <= 1 && Math.abs(corner.get(1)) <= 1))
+                || Math.abs(mc.gameRenderer.getMainCamera().getXRot() - scene.pitch()) >= 0.1) {
+            return "physical screen, hand, pitch, or MODEL input did not settle";
+        }
+        return null;
+    }
+
+    private boolean isOriginalCall(IPhonePage page, String callId, VoiceCallClient.OutgoingDial dial) {
+        return originalCall != null && !originalCall.isBlank() && originalCall.equals(callId)
+                && originalDial != null && originalDial.acceptedAtNanos() > 0 && originalDial.equals(dial)
+                && page == originalPage && page == PhoneOverlay.getCurrentPage()
+                && page instanceof VideoCallPage video && video.hasActiveVideo() && !video.isDemoCall()
+                && !video.isGroupCall() && !video.isPlayerCall()
+                && Objects.equals(video.callMaidId(), VoiceCallClient.maidId());
+    }
+
+    private static Map<String, List<Integer>> visibleControls(VideoCallPage page, int width, int height)
+            throws ReflectiveOperationException {
+        var iconType = Class.forName("com.huhutalk.phone.pages.VideoCallControls$Icon");
+        var hasControl = VideoCallPage.class.getDeclaredMethod("hasControl", iconType);
+        var controlButton = VideoCallPage.class.getDeclaredMethod("controlButton", iconType, int.class, int.class);
+        hasControl.setAccessible(true);
+        controlButton.setAccessible(true);
+        Map<String, List<Integer>> controls = new LinkedHashMap<>();
+        for (Object icon : iconType.getEnumConstants()) {
+            if (!Boolean.TRUE.equals(hasControl.invoke(page, icon))) continue;
+            Object button = controlButton.invoke(page, icon, width, height);
+            var type = button.getClass();
+            int x = field(type, "x").getInt(button);
+            int y = field(type, "y").getInt(button);
+            int size = field(type, "size").getInt(button);
+            if (size > 0 && x >= 0 && y >= 0 && x + size <= width && y + size <= height) {
+                controls.put(icon.toString(), List.of(x, y, size));
+            }
+        }
+        return controls;
+    }
+
+    private record ControlHit(List<Float> cursor, boolean before, boolean afterTap, boolean afterRestore) {
+        boolean changedAndRestored() {
+            return before != afterTap && before == afterRestore;
+        }
+    }
+
+    private static ControlHit hitModelControl(List<Integer> bounds, int width, int height, BooleanSupplier state)
+            throws ReflectiveOperationException {
+        var cursorX = field(PhoneOverlay.class, "cursorNX");
+        var cursorY = field(PhoneOverlay.class, "cursorNY");
+        float previousX = cursorX.getFloat(null);
+        float previousY = cursorY.getFloat(null);
+        float nx = (bounds.get(0) + bounds.get(2) / 2f) / width;
+        float ny = (bounds.get(1) + bounds.get(2) / 2f) / height;
+        boolean before = state.getAsBoolean();
+        try {
+            cursorX.setFloat(null, nx);
+            cursorY.setFloat(null, ny);
+            sideTap();
+            boolean after = state.getAsBoolean();
+            if (after != before) sideTap();
+            return new ControlHit(List.of(nx, ny), before, after, state.getAsBoolean());
+        } finally {
+            try {
+                if (state.getAsBoolean() != before) sideTap();
+            } finally {
+                cursorX.setFloat(null, previousX);
+                cursorY.setFloat(null, previousY);
+            }
+        }
+    }
+
+    private void saveModelImage(Path output, String file, com.mojang.blaze3d.pipeline.RenderTarget target)
+            throws Exception {
+        writeImage(output, file, target);
+        modelEvidence.add(file);
+    }
+
+    Map<String, Object> fullSurfaceResult(Path output) throws Exception {
+        for (String name : List.of("frontRightMainDown", "frontRightOffDown")) {
+            modelScenes.putIfAbsent(name, Map.of("status", "failed",
+                    "reason", "fixture ended before this MODEL witness completed"));
+        }
+        boolean passed = modelPassed == 2;
+        Map<String, Object> result = Map.of("status", passed ? "passed" : "failed", "scenes", modelScenes,
+                "minimizeResume", Map.of("status", "not_observed",
+                        "reason", "Minimize pops the verified page; this holder window preserves the original page and the fixed camera sequence."));
+        Files.writeString(output.resolve(FULL_SURFACE_CHECK + ".json"), JSON.toJson(result));
+        List<String> files = new ArrayList<>(modelEvidence);
+        files.add(FULL_SURFACE_CHECK + ".json");
+        return Map.of("status", result.get("status"), "evidence", files);
+    }
+
+    private boolean matchesScreen(FrontScene scene) {
+        if (screenDraws != 1 || screenGeometry == null
+                || !Float.isFinite(screenGeometry.pixelWidth()) || screenGeometry.pixelWidth() <= 0
+                || !Float.isFinite(screenGeometry.pixelHeight()) || screenGeometry.pixelHeight() <= 0
+                || screenGeometry.ndcCorners().stream().anyMatch(corner -> !(corner.get(2) > 0))) {
+            return false;
+        }
+        if (scene.phoneHand() == InteractionHand.MAIN_HAND) {
+            return screenGeometry.normalDot() > 0.9999F
+                    && screenGeometry.ndcCorners().stream().allMatch(corner ->
+                        Math.abs(corner.get(0)) <= 1.0F && Math.abs(corner.get(1)) <= 1.0F)
+                    && (step == 0 || Math.abs(screenGeometry.viewWidth() - mainScreenWidth) < 0.001F);
+        }
+        return screenGeometry.normalDot() > 0 && screenGeometry.viewWidth() < mainScreenWidth;
     }
 
     private boolean matchesFirstPerson(Minecraft mc, FrontScene scene) {
@@ -459,6 +928,8 @@ final class HandheldVideoAcceptance {
         entry.put("firstPersonArms", new EnumMap<>(arms));
         entry.put("lastMaidCamera", lastMaidCamera);
         entry.put("consecutiveRenderedFrontFrames", frontFrames);
+        entry.put("firstPersonScreenDraws", screenDraws);
+        if (screenGeometry != null) entry.put("firstPersonScreen", screenGeometry);
         progress.add(entry);
         writeReport(output);
     }
@@ -522,8 +993,11 @@ final class HandheldVideoAcceptance {
     }
 
     private static void sideTap() {
-        PhoneOverlay.onPhoneSideButton(true, GLFW.GLFW_PRESS);
-        PhoneOverlay.onPhoneSideButton(true, GLFW.GLFW_RELEASE);
+        try {
+            PhoneOverlay.onPhoneSideButton(true, GLFW.GLFW_PRESS);
+        } finally {
+            PhoneOverlay.onPhoneSideButton(true, GLFW.GLFW_RELEASE);
+        }
     }
 
     private static boolean wheel(boolean held, double vertical) throws ReflectiveOperationException {
@@ -568,6 +1042,18 @@ final class HandheldVideoAcceptance {
     }
 
     void restore(MinecraftServer server, EntityMaid maid, UUID playerId) throws ReflectiveOperationException {
+        if (surfaceObserverInstalled) {
+            field(PhoneOverlay.class, "callSurfaceObserver").set(null, previousSurfaceObserver);
+            surfaceObserverInstalled = false;
+        }
+        if (holderStage != null) {
+            modelSample.put("status", "failed");
+            modelSample.putIfAbsent("reason", "fixture ended during holder witness");
+            modelSample.put("failedStage", holderStage);
+            restoreFloating();
+            holderStage = null;
+        }
+        field(ProPhoneHandRenderer.class, "screenPoseProbe").set(null, null);
         String connectedCall = VoiceCallClient.connectedCallId();
         UUID callId = connectedCall == null || connectedCall.isBlank() ? null : UUID.fromString(connectedCall);
         int revision = (int) get(VoiceCallClient.class, null, "cameraRevision");
@@ -607,10 +1093,15 @@ final class HandheldVideoAcceptance {
     }
 
     private void saveImage(Path output, String file, com.mojang.blaze3d.pipeline.RenderTarget target) throws Exception {
+        writeImage(output, file, target);
+        evidence.add(file);
+    }
+
+    private static void writeImage(Path output, String file, com.mojang.blaze3d.pipeline.RenderTarget target)
+            throws Exception {
         try (var image = Screenshot.takeScreenshot(target)) {
             image.writeToFile(output.resolve(file).toFile());
         }
-        evidence.add(file);
     }
 
     private static Object get(Class<?> type, Object instance, String name) throws ReflectiveOperationException {

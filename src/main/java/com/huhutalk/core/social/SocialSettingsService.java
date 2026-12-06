@@ -10,11 +10,15 @@ import com.huhutalk.core.social.SocialPolicyStore.Scope;
 import com.huhutalk.core.social.SocialPolicyStore.WorldPolicy;
 import com.huhutalk.core.social.SocialPolicyStore.WorldContact;
 import com.huhutalk.core.space.SpaceService;
+import com.huhutalk.network.SocialSettingsPayloads.BudgetReceipt;
+import com.huhutalk.network.SocialSettingsPayloads.BudgetRequest;
 import com.huhutalk.network.SocialSettingsPayloads.Field;
 import com.huhutalk.network.SocialSettingsPayloads.Receipt;
 import com.huhutalk.network.SocialSettingsPayloads.Request;
 import com.huhutalk.network.SocialSettingsPayloads.Snapshot;
 import com.huhutalk.network.SocialSettingsPayloads.Status;
+import com.huhutalk.network.SocialSettingsPayloads.SourceRequest;
+import com.huhutalk.network.SocialSettingsPayloads.SourceReceipt;
 import net.minecraft.server.level.ServerPlayer;
 import net.neoforged.neoforge.network.PacketDistributor;
 import net.neoforged.neoforge.network.registration.NetworkRegistry;
@@ -28,9 +32,35 @@ public final class SocialSettingsService {
     private SocialSettingsService() {}
 
     public static void handle(ServerPlayer player, Request request) {
+        handle(player, request, false);
+    }
+
+    public static void handleBudget(ServerPlayer player, BudgetRequest packet) {
+        handle(player, packet.request(), true);
+    }
+
+    public static void handleSource(ServerPlayer player, SourceRequest request) {
+        if (!authenticated(player, SourceRequest.TYPE.id(), SourceReceipt.TYPE.id())) return;
+        String id = request.maidId();
+        var source = player.level().dimension().location().equals(request.dimension()) && !id.isBlank() && !id.contains("/")
+                ? SpaceService.automaticSource(player, id)
+                : SpaceService.AutomaticSource.unavailable(SpaceService.SourceStatus.MAID_UNAVAILABLE);
+        PacketDistributor.sendToPlayer(player, new SourceReceipt(request, source));
+    }
+
+    private static boolean authenticated(ServerPlayer player, net.minecraft.resources.ResourceLocation requestChannel,
+                                         net.minecraft.resources.ResourceLocation receiptChannel) {
         var server = player.getServer();
-        if (server == null || !server.isSameThread() || server.getPlayerList().getPlayer(player.getUUID()) != player
-                || !NetworkRegistry.hasChannel(player.connection, Receipt.TYPE.id())) {
+        return server != null && server.isSameThread() && server.getPlayerList().getPlayer(player.getUUID()) == player
+                && !player.hasDisconnected() && player.connection.getConnection().isConnected()
+                && NetworkRegistry.hasChannel(player.connection, receiptChannel)
+                && NetworkRegistry.hasChannel(player.connection, requestChannel);
+    }
+
+    private static void handle(ServerPlayer player, Request request, boolean extended) {
+        var server = player.getServer();
+        if (!authenticated(player, extended ? BudgetRequest.TYPE.id() : Request.TYPE.id(),
+                extended ? BudgetReceipt.TYPE.id() : Receipt.TYPE.id())) {
             return;
         }
         Receipt receipt;
@@ -39,23 +69,30 @@ public final class SocialSettingsService {
                 receipt = reject(request, Status.UNAVAILABLE);
             } else {
                 receipt = apply(SpaceService.socialPolicy(server), player.getUUID(), player.hasPermissions(2),
-                        id -> SpaceService.ownedSocialMaid(player, id), request, System.currentTimeMillis());
+                        id -> SpaceService.ownedSocialMaid(player, id), request, System.currentTimeMillis(), extended);
             }
         } catch (IOException error) {
             HuhuTalk.LOGGER.warn("Could not access social settings", error);
             receipt = reject(request, Status.STORAGE_ERROR);
         }
-        PacketDistributor.sendToPlayer(player, receipt);
+        PacketDistributor.sendToPlayer(player, extended ? new BudgetReceipt(receipt) : receipt);
     }
 
     static Receipt apply(SocialPolicyStore store, UUID actor, boolean admin, Function<String, Optional<Scope>> ownedMaid,
                          Request request, long now) throws IOException {
+        return apply(store, actor, admin, ownedMaid, request, now, false);
+    }
+
+    static Receipt apply(SocialPolicyStore store, UUID actor, boolean admin, Function<String, Optional<Scope>> ownedMaid,
+                         Request request, long now, boolean extended) throws IOException {
+        if (!extended && request.field().requiresBudgetChannel()) return reject(request, Status.INVALID);
         String id = request.maidId();
         boolean ownerSettings = id.isEmpty();
         boolean canEditWorld = ownerSettings && admin;
         boolean worldChange = switch (request.field()) {
             case ACTIVITY, DAILY_LIMIT, WORLD_PRIVATE_CHAT, WORLD_SPACE_POST, WORLD_SPACE_INTERACTION,
-                    FREE_WORLD, WORLD_AUTONOMOUS_OUTING, WORLD_PAUSE_WORK -> true;
+                    FREE_WORLD, WORLD_AUTONOMOUS_OUTING, WORLD_PAUSE_WORK, WORLD_TEAM_RECRUITMENT,
+                    WORLD_FRIENDLY_RESOURCES, WORLD_UNLIMITED, WORLD_BUDGET_PAUSED -> true;
             default -> false;
         };
         if (worldChange && !canEditWorld) return reject(request, Status.FORBIDDEN);
@@ -83,12 +120,21 @@ public final class SocialSettingsService {
             switch (request.field()) {
                 case READ -> {}
                 case ACTIVITY -> store.setWorld(world.withActivity(Activity.values()[value]));
-                case DAILY_LIMIT -> store.setWorld(world.withDailyLimit(value));
+                case DAILY_LIMIT -> {
+                    if (!extended && (world.unlimited() || world.budgetPaused())) {
+                        return reject(request, Status.UNAVAILABLE);
+                    }
+                    store.setWorld(world.withBudget(value, false, world.budgetPaused()));
+                }
+                case WORLD_UNLIMITED -> store.setWorld(world.withBudget(world.dailyLimit(), true, world.budgetPaused()));
+                case WORLD_BUDGET_PAUSED -> store.setWorld(world.withBudget(world.dailyLimit(), world.unlimited(), value == 1));
                 case WORLD_PRIVATE_CHAT -> store.setWorld(world.withChannels(value == 0, world.blockSpacePost(), world.interaction()));
                 case WORLD_SPACE_POST -> store.setWorld(world.withChannels(world.blockPrivateChat(), value == 0, world.interaction()));
                 case WORLD_SPACE_INTERACTION -> store.setWorld(world.withChannels(world.blockPrivateChat(),
                         world.blockSpacePost(), Interaction.values()[value]));
                 case FREE_WORLD -> store.setWorld(world.withFreeWorld(value == 1));
+                case WORLD_TEAM_RECRUITMENT -> store.setWorld(world.withTeamRecruitment(value == 1));
+                case WORLD_FRIENDLY_RESOURCES -> store.setWorld(world.withFriendlyResources(value == 1));
                 case WORLD_AUTONOMOUS_OUTING -> store.setWorld(world.withActivityPermissions(world.activities().withOuting(value == 1)));
                 case WORLD_PAUSE_WORK -> store.setWorld(world.withActivityPermissions(world.activities().withPauseWork(value == 1)));
                 case SOCIAL -> setRestrictions(store, actor, scope, rules.withSocialBlocked(value == 0));
@@ -116,12 +162,13 @@ public final class SocialSettingsService {
 
     private static boolean validValue(Field field, int value) {
         return switch (field) {
-            case READ -> value == 0;
+            case READ, WORLD_UNLIMITED -> value == 0;
             case ACTIVITY -> value >= 0 && value < Activity.values().length;
             case DAILY_LIMIT -> value >= 0;
             case SOCIAL, PRIVATE_CHAT, SPACE_POST, SPACE_INTERACTION, WORLD_PRIVATE_CHAT, WORLD_SPACE_POST,
                     WORLD_GREETING, WORLD_VOICE, WORLD_VIDEO, GROUP_REMINDER, FREE_WORLD,
-                    WORLD_AUTONOMOUS_OUTING, WORLD_PAUSE_WORK, MAID_AUTONOMOUS_OUTING, MAID_PAUSE_WORK ->
+                    WORLD_AUTONOMOUS_OUTING, WORLD_PAUSE_WORK, MAID_AUTONOMOUS_OUTING, MAID_PAUSE_WORK,
+                    WORLD_TEAM_RECRUITMENT, WORLD_FRIENDLY_RESOURCES, WORLD_BUDGET_PAUSED ->
                     value == 0 || value == 1;
             case WORLD_SPACE_INTERACTION -> value >= 0 && value < Interaction.values().length;
             case SHARING, OUTLET -> value >= -1 && value <= 1;

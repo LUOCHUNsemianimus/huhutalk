@@ -29,6 +29,13 @@ final class SpaceDisplay {
     }
 
     static String name(SpaceSubject subject, String savedName) {
+        String known = knownName(subject);
+        if (!known.isEmpty()) return known;
+        if (savedName != null && !savedName.isBlank()) return savedName;
+        return SpacePhonePage.tr(subject.kind() == SpaceSubject.Kind.PLAYER ? "player" : "maid");
+    }
+
+    static String knownName(SpaceSubject subject) {
         var mc = Minecraft.getInstance();
         if (subject.kind() == SpaceSubject.Kind.PLAYER) {
             UUID id = UUID.fromString(subject.id());
@@ -40,7 +47,7 @@ final class SpaceDisplay {
             for (var conversation : PlayerConversationClient.conversations()) {
                 if (conversation.peer().equals(id) && !conversation.name().isBlank()) return conversation.name();
             }
-            return savedName == null || savedName.isBlank() ? SpacePhonePage.tr("player") : savedName;
+            return "";
         }
         for (var maid : MaidListCache.getList()) {
             if (maid.stableId().equals(subject.id()) && !maid.name().isBlank()) return maid.name();
@@ -52,7 +59,7 @@ final class SpaceDisplay {
                 }
             }
         }
-        return savedName == null || savedName.isBlank() ? SpacePhonePage.tr("maid") : savedName;
+        return "";
     }
 
     static void avatar(GuiGraphics g, SpaceSubject subject, int x, int y, int size, int fallback) {

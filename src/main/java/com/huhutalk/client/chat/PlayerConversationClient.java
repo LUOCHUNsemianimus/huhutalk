@@ -1,5 +1,7 @@
 package com.huhutalk.client.chat;
 
+import com.huhutalk.common.chat.ConversationArchive.Quote;
+
 import com.huhutalk.common.chat.PlayerTextMessage;
 import com.huhutalk.common.chat.PlayerItemMessage;
 import com.huhutalk.network.S2CPlayerItemTransferPacket;
@@ -25,6 +27,7 @@ public final class PlayerConversationClient {
     public record TimelineRow(long sequence, PlayerTextMessage text, PlayerVoiceMessage voice, PlayerImageMessage image, PlayerItemMessage item) {}
     public enum SendState { IDLE, SENDING, FAILED }
     private static final class State {
+        Quote quote;
         String name = "", draft = "", error = "", historyError = "";
         long generation;
         final Map<UUID, Send> sends = new LinkedHashMap<>();
@@ -97,7 +100,25 @@ public final class PlayerConversationClient {
     private static final long TIMEOUT = 10000;
     private PlayerConversationClient() {}
     private static State state(UUID peer) { return states.computeIfAbsent(peer, k -> new State()); }
-    public static void open(UUID peer, String name) { active = peer; NotificationManager.clearPlayerUnread(peer); State s = state(peer); if (name != null && !name.isEmpty()) s.name = name; requestHistory(peer, s); queueVoice(peer, s); queueImage(peer, s); requestItemHistory(peer, s); }
+    public static void open(UUID peer, String name) {
+        openWindow(peer, name);
+        State s = state(peer);
+        requestHistory(peer, s);
+        queueVoice(peer, s);
+        queueImage(peer, s);
+        requestItemHistory(peer, s);
+    }
+
+    public static void openWindow(UUID peer, String name) {
+        active = peer;
+        NotificationManager.clearPlayerUnread(peer);
+        State s = state(peer);
+        if (name != null && !name.isEmpty()) s.name = name;
+    }
+
+    public static void rememberWindowItem(UUID peer, PlayerItemMessage item) {
+        state(peer).items.putIfAbsent(item.messageId(), item);
+    }
     public static void close(UUID peer) { if (peer.equals(active)) active = null; if (peer.equals(voicePeer) && voiceState == VoiceState.RECORDING) cancelVoice(peer); }
     public static UUID activePeer() {
         return com.huhutalk.phone.PhoneOverlay.isVisible()
@@ -240,6 +261,12 @@ public final class PlayerConversationClient {
     }
     public static String draft(UUID peer) { return state(peer).draft; }
     public static void draft(UUID peer, String value) { State s = state(peer); s.draft = value; s.generation++; }
+    public static Quote quote(UUID peer) { return state(peer).quote; }
+    public static void quote(UUID peer, Quote quote) {
+        State state = state(peer);
+        state.quote = quote;
+        state.generation++;
+    }
     public static SendState sendState(UUID peer) { return state(peer).sendState; }
     public static String error(UUID peer) { State s = state(peer); return s.error.isEmpty() ? s.historyError : s.error; }
     public static void send(UUID peer) {
@@ -250,7 +277,8 @@ public final class PlayerConversationClient {
         UUID id = previous != null && previous.generation() == s.generation && previous.text().equals(text) ? s.request : UUID.randomUUID();
         s.request = id;
         s.sends.put(id, new Send(text, s.generation, System.currentTimeMillis()));
-        s.sendState = PlayerTextMessageClient.send(id, peer, text) ? SendState.SENDING : SendState.FAILED;
+        UUID quotedId = s.quote == null ? null : UUID.fromString(s.quote.id());
+        s.sendState = PlayerTextMessageClient.send(id, peer, text, quotedId) ? SendState.SENDING : SendState.FAILED;
         s.error = s.sendState == SendState.FAILED ? "gui.huhutalk.player_chat.send_failed" : "";
     }
 
@@ -375,7 +403,11 @@ public final class PlayerConversationClient {
         State s = state(peer); Send sent = s.sends.get(id);
         if (sent == null) return;
         if (status == S2CPlayerTextPacket.Status.OK) {
-            if (s.generation == sent.generation() && s.draft.equals(sent.text())) { s.draft = ""; s.generation++; }
+            if (s.generation == sent.generation() && s.draft.equals(sent.text())) {
+                s.draft = "";
+                s.quote = null;
+                s.generation++;
+            }
             s.sends.remove(id);
             if (id.equals(s.request)) { s.request = null; s.sendState = SendState.IDLE; s.error = ""; }
         } else if (id.equals(s.request)) { s.sendState = SendState.FAILED; s.error = "gui.huhutalk.player_chat.send_failed"; }

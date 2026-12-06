@@ -34,6 +34,37 @@ public class MaidLifeDecisionTest {
     private static final Options BOTH = new Options(true, true, false, false);
     @Rule public TemporaryFolder temporary = new TemporaryFolder();
 
+    @Test public void revokedOfferedOutletRejectsTrackedSendAndConsumesBatchOnce() throws Exception {
+        var world = temporary.newFolder().toPath();
+        var scope = new Scope(UUID.randomUUID(), "maid");
+        var archive = new MaidLifeStore(world);
+        var policy = new SocialPolicyStore(world);
+        var service = new MaidLifeDecision(policy);
+        var batch = outputBatch(archive, scope);
+        var calls = new AtomicInteger();
+        SocialModel.Tracked model = (instruction, input, observer) -> {
+            calls.incrementAndGet();
+            try {
+                assertFalse(observer.beforeSend("provider", "model"));
+            } catch (java.io.IOException failure) {
+                return CompletableFuture.failedFuture(failure);
+            }
+            return CompletableFuture.completedFuture(reply("{\"outlet\":\"space\",\"body\":\"fixture\"}"));
+        };
+        for (int attempt = 0; attempt < 2; attempt++) {
+            service.consider(archive, scope, batch, BOTH, "Character", PERSONA, "zh_cn",
+                    () -> Optional.of(model), Runnable::run, () -> true, () -> 1,
+                    decision -> decision.outlet() != MaidLifeDecision.Outlet.PRIVATE,
+                    (id, decision) -> { throw new AssertionError("Unexpected delivery"); });
+        }
+        var receipt = policy.lifeFactsReceipt(scope, batch.id()).orElseThrow();
+        assertEquals("not_dispatched", receipt.result());
+        assertNull(receipt.lifeResult());
+        assertTrue(new MaidLifeStore(world).pending(scope).isEmpty());
+        assertEquals(1, calls.get());
+        assertEquals(0, policy.usedToday(1));
+    }
+
     @Test public void oneCallProducesEachOutletAndPersistsItsReceipt() throws Exception {
         for (String outlet : List.of("private", "space", "silent")) {
             var world = temporary.newFolder().toPath();

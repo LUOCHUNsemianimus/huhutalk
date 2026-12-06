@@ -53,7 +53,45 @@ public final class PlayerTextMessageService {
         return new PlayerTextMessageStore(player.getServer().getWorldPath(LevelResource.ROOT));
     }
     private static void reply(ServerPlayer player, S2CPlayerTextPacket packet) {
-        if (NetworkRegistry.hasChannel(player.connection, S2CPlayerTextPacket.TYPE.id())) PacketDistributor.sendToPlayer(player, packet);
+        if (!NetworkRegistry.hasChannel(player.connection, S2CPlayerTextPacket.TYPE.id())) return;
+        if (!NetworkRegistry.hasChannel(player.connection,
+                com.huhutalk.network.ConversationArchivePayloads.Result.TYPE.id())
+                && packet.messages().stream().anyMatch(message -> message.quote() != null)) {
+            packet = new S2CPlayerTextPacket(packet.kind(), packet.status(), packet.requestId(), packet.peer(),
+                    packet.messages().stream().map(message -> message.withQuote(null)).toList());
+        }
+        PacketDistributor.sendToPlayer(player, packet);
+    }
+
+    public static com.huhutalk.common.chat.ConversationArchive.Window<com.huhutalk.common.chat.PlayerTimelineEntry>
+            timeline(ServerPlayer player, UUID peer, com.huhutalk.common.chat.ConversationArchive.Direction direction,
+                     long sequence, String target) throws IOException {
+        requireConversation(player, peer);
+        return store(player).timeline(player.getUUID(), peer, direction, sequence, target);
+    }
+
+    public static List<com.huhutalk.common.chat.ConversationArchive.Row> archive(ServerPlayer player, UUID peer)
+            throws IOException {
+        requireConversation(player, peer);
+        String own = player.getGameProfile().getName();
+        String their = authorName(player, peer);
+        return store(player).archive(player.getUUID(), peer, sender -> sender.equals(peer) ? their : own);
+    }
+
+    private static void requireConversation(ServerPlayer player, UUID peer) throws IOException {
+        if (peer.equals(player.getUUID()) || (!known(player, peer) && !related(player, peer))) {
+            throw new SecurityException("Player conversation unavailable");
+        }
+    }
+
+    private static String authorName(ServerPlayer player, UUID peer) {
+        var server = player.getServer();
+        var online = server.getPlayerList().getPlayer(peer);
+        if (online != null) return online.getGameProfile().getName();
+        return server.getProfileCache().get(peer).map(com.mojang.authlib.GameProfile::getName)
+                .orElseGet(() -> com.huhutalk.core.contact.PlayerContactBook.get(server)
+                        .list(new com.huhutalk.common.contact.PlayerIdentity(player.getUUID()))
+                        .getOrDefault(new com.huhutalk.common.contact.PlayerIdentity(peer), peer.toString()));
     }
 
     /** SpaceService has already checked current read access for both participants. */
@@ -74,13 +112,15 @@ public final class PlayerTextMessageService {
             if (p.peer().equals(player.getUUID()) || p.text().isBlank() || p.text().length() > 2048) status = S2CPlayerTextPacket.Status.INVALID_REQUEST;
             else if (!known(player, p.peer()) && !related(player, p.peer())) status = S2CPlayerTextPacket.Status.UNKNOWN_PLAYER;
             else {
-                var message = store(player).send(player.getUUID(), p.peer(), p.requestId(), p.text());
+                var message = store(player).send(player.getUUID(), p.peer(), p.requestId(), p.text(), p.quoteId(),
+                        sender -> sender.equals(p.peer()) ? authorName(player, sender) : player.getGameProfile().getName());
                 reply(player, new S2CPlayerTextPacket(kind, status, p.requestId(), p.peer(), List.of(message)));
                 var target = player.getServer().getPlayerList().getPlayer(p.peer());
                 if (target != null) reply(target, new S2CPlayerTextPacket(S2CPlayerTextPacket.Kind.DELIVERY, status, p.requestId(), player.getUUID(), List.of(message)));
                 return;
             }
-        } catch (IllegalStateException e) { status = S2CPlayerTextPacket.Status.CONFLICT; }
+        } catch (SecurityException e) { status = S2CPlayerTextPacket.Status.INVALID_REQUEST; }
+        catch (IllegalStateException e) { status = S2CPlayerTextPacket.Status.CONFLICT; }
         catch (IOException | RuntimeException e) { status = S2CPlayerTextPacket.Status.ERROR; }
         reply(player, new S2CPlayerTextPacket(kind, status, p.requestId(), p.peer(), List.of()));
     }

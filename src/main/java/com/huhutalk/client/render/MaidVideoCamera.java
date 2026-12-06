@@ -62,6 +62,11 @@ public final class MaidVideoCamera {
     private static final double MAX_HAND_HEAD_DISTANCE = 4.0D;
     private static final long LIVE_POSE_HOLD_NANOS = 250_000_000L;
 
+    // The observed turn spikes reached 350–400 deg/s. Limit catch-up to 10 degrees
+    // after a stalled render while passing through slower, continuous aiming.
+    private static final float LIVE_PITCH_RATE = 100.0F;
+    private static final long LIVE_PITCH_MAX_STEP_NANOS = 100_000_000L;
+
     private static final Logger LOGGER = LogUtils.getLogger();
     private static final MaidRearCameraAvoidance REAR = new MaidRearCameraAvoidance();
 
@@ -78,6 +83,9 @@ public final class MaidVideoCamera {
     private static Object lastLiveLevel;
     private static VideoCameraAngles lastLiveAngles;
     private static long lastLiveAt;
+    private static String lastLiveCall;
+    private static Pose rawLivePose;
+    private static float lastRelativePitch;
 
     private MaidVideoCamera() {}
 
@@ -101,15 +109,40 @@ public final class MaidVideoCamera {
                 && WINE_FOX_MODEL_ID.equals(maid.getModelId());
         String stableId = maid instanceof StableIdProvider provider ? provider.getStableId() : null;
         VideoCameraAngles angles = liveWineFox ? VoiceCallClient.videoCameraAngles(stableId) : null;
-        long now = System.nanoTime();
+        String call = VoiceCallClient.connectedCallId();
+        boolean trackPitch = liveWineFox && call != null && stableId != null
+                && stableId.equals(VoiceCallClient.maidId()) && VideoCameraAngles.ZERO.equals(angles)
+                && !VoiceCallClient.maidRearCamera();
+        if (!java.util.Objects.equals(trackPitch ? call : null, lastLiveCall)) clearLivePose();
+        rawLivePose = null;
         if (!liveWineFox || maid != lastLiveSubject || maid.level() != lastLiveLevel
                 || !angles.equals(lastLiveAngles)) {
             clearLivePose();
         }
         probeCurrent(mc, maid, deltaTracker);
+        long now = System.nanoTime();
         if (liveWineFox && mc != null && mc.level != null && maid.level() == mc.level
                 && !maid.isRemoved() && maid.isAlive()) {
             if (pose != null) {
+                if (trackPitch) {
+                    rawLivePose = pose;
+                    float entityPitch = maid.getViewXRot(deltaTracker.getGameTimeDeltaPartialTick(false));
+                    float relative = Mth.wrapDegrees(pose.pitch() - entityPitch);
+                    long elapsed = now - lastLiveAt;
+                    if (lastLivePose != null && elapsed >= 0 && elapsed <= LIVE_POSE_HOLD_NANOS) {
+                        float limit = LIVE_PITCH_RATE * Math.min(elapsed, LIVE_PITCH_MAX_STEP_NANOS) / 1.0E9F;
+                        float step = Mth.wrapDegrees(relative - lastRelativePitch);
+                        if (Math.abs(step) > limit) {
+                            relative = lastRelativePitch + Mth.clamp(step, -limit, limit);
+                            float pitch = Mth.clamp(relative + entityPitch, -90.0F, 90.0F);
+                            pose = new Pose(pose.x(), pose.y(), pose.z(), pose.yaw(), pitch, pose.roll(),
+                                    pose.defaultYaw(), pose.defaultPitch(), pose.nearPlane(),
+                                    pose.opticalFaceDistance(), pose.faceAlignmentCosine());
+                        }
+                    }
+                    lastRelativePitch = Mth.wrapDegrees(pose.pitch() - entityPitch);
+                }
+                lastLiveCall = trackPitch ? call : null;
                 lastLivePose = pose;
                 lastLiveSubject = maid;
                 lastLiveLevel = maid.level();
@@ -369,6 +402,8 @@ public final class MaidVideoCamera {
         lastLiveLevel = null;
         lastLiveAngles = null;
         lastLiveAt = 0L;
+        lastLiveCall = null;
+        rawLivePose = null;
     }
 
     private static void invalidate() {

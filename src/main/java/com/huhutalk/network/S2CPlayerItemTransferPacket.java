@@ -27,23 +27,31 @@ public record S2CPlayerItemTransferPacket(UUID requestId, UUID peer, Operation o
         b.writeBoolean(p.requestId != null); if (p.requestId != null) b.writeUUID(p.requestId);
         b.writeUUID(p.peer); b.writeEnum(p.operation); b.writeEnum(p.result); b.writeVarInt(p.messages.size());
         for (var m : p.messages) {
-            b.writeUUID(m.messageId()); b.writeLong(m.sequence()); b.writeUUID(m.sender()); b.writeUUID(m.recipient()); b.writeUUID(m.requestId()); b.writeLong(m.timestampMillis());
-            b.writeBoolean(m.claimRequestId() != null); if (m.claimRequestId() != null) b.writeUUID(m.claimRequestId());
-            b.writeVarInt(m.stacks().size()); for (var s : m.stacks()) { b.writeUtf(s.itemId(), MAX_ID); b.writeVarInt(s.count()); b.writeUtf(s.stackNbt(), MAX_SNBT); }
+            writeMessage(b, m);
         }
     }, b -> {
         UUID request = b.readBoolean() ? b.readUUID() : null, peer = b.readUUID(); Operation op = b.readEnum(Operation.class); Result result = b.readEnum(Result.class);
         int n = b.readVarInt(); if (n < 0 || n > MAX_HISTORY) throw new IllegalArgumentException("Invalid message count");
         List<PlayerItemMessage> messages = new ArrayList<>(n);
         for (int i = 0; i < n; i++) {
-            UUID id = b.readUUID(); long seq = b.readLong(); UUID sender = b.readUUID(), recipient = b.readUUID(), sent = b.readUUID(); long time = b.readLong();
-            UUID claim = b.readBoolean() ? b.readUUID() : null; int count = b.readVarInt();
-            if (count < 1 || count > MAX_STACKS) throw new IllegalArgumentException("Invalid stack count");
-            List<PlayerItemMessage.Stack> stacks = new ArrayList<>(count);
-            for (int j = 0; j < count; j++) stacks.add(new PlayerItemMessage.Stack(b.readUtf(MAX_ID), b.readVarInt(), b.readUtf(MAX_SNBT)));
-            messages.add(new PlayerItemMessage(id, seq, sender, recipient, sent, time, stacks, claim));
+            messages.add(readMessage(b));
         }
         return new S2CPlayerItemTransferPacket(request, peer, op, result, messages);
     });
+    static void writeMessage(RegistryFriendlyByteBuf b, PlayerItemMessage m) {
+        b.writeUUID(m.messageId()); b.writeLong(m.sequence()); b.writeUUID(m.sender()); b.writeUUID(m.recipient()); b.writeUUID(m.requestId()); b.writeLong(m.timestampMillis());
+        b.writeBoolean(m.claimRequestId() != null); if (m.claimRequestId() != null) b.writeUUID(m.claimRequestId());
+        b.writeVarInt(m.stacks().size()); for (var s : m.stacks()) { b.writeUtf(s.itemId(), MAX_ID); b.writeVarInt(s.count()); b.writeUtf(s.stackNbt(), MAX_SNBT); }
+    }
+
+    static PlayerItemMessage readMessage(RegistryFriendlyByteBuf b) {
+        UUID id = b.readUUID(); long seq = b.readLong(); UUID sender = b.readUUID(), recipient = b.readUUID(), sent = b.readUUID(); long time = b.readLong();
+        UUID claim = b.readBoolean() ? b.readUUID() : null; int count = b.readVarInt();
+        if (count < 1 || count > MAX_STACKS) throw new IllegalArgumentException("Invalid stack count");
+        List<PlayerItemMessage.Stack> stacks = new ArrayList<>(count);
+        for (int j = 0; j < count; j++) stacks.add(new PlayerItemMessage.Stack(b.readUtf(MAX_ID), b.readVarInt(), b.readUtf(MAX_SNBT)));
+        return new PlayerItemMessage(id, seq, sender, recipient, sent, time, stacks, claim);
+    }
+
     public Type<? extends CustomPacketPayload> type() { return TYPE; }
 }

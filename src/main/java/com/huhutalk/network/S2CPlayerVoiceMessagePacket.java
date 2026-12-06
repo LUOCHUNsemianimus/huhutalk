@@ -56,10 +56,10 @@ public record S2CPlayerVoiceMessagePacket(UUID requestId, UUID peer, Result resu
         };
         return new S2CPlayerVoiceMessagePacket(request, peer, result);
     });
-    private static void writeMessage(RegistryFriendlyByteBuf b, PlayerVoiceMessage m) {
+    static void writeMessage(RegistryFriendlyByteBuf b, PlayerVoiceMessage m) {
         b.writeUUID(m.messageId()); b.writeLong(m.sequence()); b.writeUUID(m.sender()); b.writeLong(m.timestampMillis()); b.writeInt(m.byteSize()); b.writeLong(m.durationMillis()); b.writeUtf(m.contentHash(), 64);
     }
-    private static PlayerVoiceMessage readMessage(RegistryFriendlyByteBuf b) {
+    static PlayerVoiceMessage readMessage(RegistryFriendlyByteBuf b) {
         return new PlayerVoiceMessage(b.readUUID(), b.readLong(), b.readUUID(), b.readLong(), b.readInt(), b.readLong(), b.readUtf(64));
     }
     @Override public Type<? extends CustomPacketPayload> type() { return TYPE; }

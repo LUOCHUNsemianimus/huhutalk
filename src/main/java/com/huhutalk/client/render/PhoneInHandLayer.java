@@ -267,7 +267,7 @@ public class PhoneInHandLayer<T extends Mob, R extends IGeoEntityRenderer<T>> ex
     static boolean isCallVideoPose(Entity entity) {
         return isCallPose(entity)
                 && PhoneOverlay.getCurrentPage() instanceof VideoCallPage page
-                && page.callMaidId().equals(VoiceCallClient.maidId());
+                && !page.isVoiceCall() && page.callMaidId().equals(VoiceCallClient.maidId());
     }
 
     /** 已接通通话且当前不是视频页 → 语音贴耳姿势。 */

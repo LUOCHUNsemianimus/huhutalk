@@ -183,8 +183,12 @@ public final class MaidCallExpression {
         if (model == null || MaidVideoCamera.isProbeSubject(maid)) {
             return;
         }
-        // 普通女仆自拍快照：只对该快照主体定格既有 Wink（一眼闭合 + 笑嘴），
-        // 不读取通话 token/cue，也不推进实时手势时间轴。
+        var photo = VideoCallView.groupSnapshotPose();
+        if (photo != null && photo.actors().containsKey(maid)) {
+            MaidMouthRenderer.applyModelMouth(maid, model, MouthPose.OPEN_SMILE1);
+            return;
+        }
+        // 普通自拍定格既有 Wink，不读取通话 token/cue，也不推进实时手势时间轴。
         if (VideoCallView.isMaidSnapshot(maid)) {
             applyWink(maid, model, model.bones(), SELFIE_WINK_ELAPSED_NANOS);
             return;

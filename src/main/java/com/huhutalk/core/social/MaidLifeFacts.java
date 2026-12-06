@@ -3,6 +3,7 @@ package com.huhutalk.core.social;
 import com.huhutalk.core.social.MaidLifeProfile.Audience;
 import com.huhutalk.core.social.MaidLifeProfile.Kind;
 import com.huhutalk.core.social.MaidLifeProfile.Presence;
+import com.huhutalk.core.social.MaidLifeProfile.Situation;
 import com.huhutalk.core.social.MaidLifeProfile.Source;
 import com.huhutalk.core.social.MaidLifeProfile.WorkMode;
 
@@ -61,7 +62,7 @@ public final class MaidLifeFacts {
     public record Batch(UUID id, long sequence, long observedAt, Set<Reason> reasons, WorkMode work,
                         List<Output> outputs, boolean outputsTruncated, Presence lastMeeting,
                         Long lastOwnerMessageAt, Long lastMaidReplyAt, Inventory inventory, List<Photo> photos,
-                        List<StorageChange> storageChanges, Relationship relationship) {
+                        List<StorageChange> storageChanges, Relationship relationship, Situation situation) {
         public Batch {
             reasons = Set.copyOf(reasons);
             outputs = List.copyOf(outputs);
@@ -70,6 +71,10 @@ public final class MaidLifeFacts {
         }
 
         public Audience audience() { return Audience.OWNER_ONLY; }
+
+        boolean hasObservedWork() {
+            return situation != null && work != null && reasons.contains(Reason.SUSTAINED_WORK);
+        }
     }
 
     public record StorageChange(String itemId, long before, long after) {}
@@ -92,7 +97,7 @@ public final class MaidLifeFacts {
         }
 
         private static boolean changed(Integer old, Integer current) {
-            return current != null && (old == null ? current > 0 : !old.equals(current));
+            return current != null && current > 0 && (old == null || old == 0);
         }
     }
 
@@ -113,6 +118,11 @@ public final class MaidLifeFacts {
         private Inventory inventoryBaseline;
         private Relationship relationshipBaseline;
         private boolean observedArrival;
+        private boolean evidenceBasedWork;
+
+        boolean hasWorkEvidenceSchema() {
+            return evidenceBasedWork;
+        }
 
         void recordChat(Kind kind, long at) {
             if (kind == Kind.OWNER_MESSAGE && (lastOwnerMessageAt == null || at > lastOwnerMessageAt)) {
@@ -128,15 +138,18 @@ public final class MaidLifeFacts {
         }
 
         void recordOutput(Kind kind, ItemCount item, long at) {
-            String key = kind.name() + "/" + item.itemId();
-            Output old = outputs.get(key);
-            if (old == null && outputs.size() >= MAX_OUTPUT_TYPES) {
+            accumulateOutput(new Output(kind, item, at, at));
+        }
+
+        private void accumulateOutput(Output output) {
+            String key = output.kind().name() + "/" + output.item().itemId();
+            if (!outputs.containsKey(key) && outputs.size() >= MAX_OUTPUT_TYPES) {
                 outputsTruncated = true;
                 return;
             }
-            outputs.put(key, old == null ? new Output(kind, item, at, at)
-                    : new Output(kind, new ItemCount(item.itemId(), old.item().count() + item.count()),
-                            Math.min(old.firstAt(), at), Math.max(old.lastAt(), at)));
+            outputs.merge(key, output, (old, next) -> new Output(next.kind(),
+                    new ItemCount(next.item().itemId(), old.item().count() + next.item().count()),
+                    Math.min(old.firstAt(), next.firstAt()), Math.max(old.lastAt(), next.lastAt())));
         }
 
         void recordPhoto(Photo photo) {
@@ -144,8 +157,9 @@ public final class MaidLifeFacts {
             photos.add(photo);
         }
 
-        void observe(long now, WorkMode work, Presence meeting, Inventory inventory,
+        void observe(long now, Situation situation, WorkMode work, Presence meeting, Inventory inventory,
                      SocialPolicyStore.Preferences preferences) {
+            migrateWorkEvidence();
             if (work != null && work.lastAt() - work.firstAt() >= preferences.workThreshold()) {
                 if (!work.taskId().equals(lastQualifiedTask)) {
                     lastQualifiedTask = work.taskId();
@@ -156,10 +170,39 @@ public final class MaidLifeFacts {
             }
             if (pending != null) return;
 
+            collectBatch(now, situation, work, meeting, inventory, preferences);
+        }
+
+        private void migrateWorkEvidence() {
+            if (!evidenceBasedWork) {
+                significantWork = null;
+                lastQualifiedTask = null;
+                evidenceBasedWork = true;
+                if (pending != null && pending.situation() == null && pending.reasons().contains(Reason.SUSTAINED_WORK)) {
+                    var oldReasons = EnumSet.copyOf(pending.reasons());
+                    oldReasons.remove(Reason.SUSTAINED_WORK);
+                    if (oldReasons.isEmpty()) {
+                        outputsTruncated |= pending.outputsTruncated();
+                        pending.outputs().forEach(this::accumulateOutput);
+                        consume();
+                    } else {
+                        pending = new Batch(pending.id(), pending.sequence(), pending.observedAt(), oldReasons, null,
+                                pending.outputs(), pending.outputsTruncated(), pending.lastMeeting(),
+                                pending.lastOwnerMessageAt(), pending.lastMaidReplyAt(), pending.inventory(),
+                                pending.photos(), pending.storageChanges(), pending.relationship(), null);
+                    }
+                }
+            }
+        }
+
+        private void collectBatch(long now, Situation situation, WorkMode work, Presence meeting, Inventory inventory,
+                                  SocialPolicyStore.Preferences preferences) {
             Set<Reason> reasons = EnumSet.noneOf(Reason.class);
             var relationship = new Relationship(Relationship.bucket(now, meeting == null ? null : meeting.lastSeenAt()),
                     Relationship.bucket(now, lastOwnerMessageAt), Relationship.bucket(now, lastMaidReplyAt));
-            if (relationship.changedFrom(relationshipBaseline)) reasons.add(Reason.RELATIONSHIP);
+            if (!situation.company().withOwner() && relationship.changedFrom(relationshipBaseline)) {
+                reasons.add(Reason.RELATIONSHIP);
+            }
             relationshipBaseline = relationship;
             if (inventoryBaseline == null) inventoryBaseline = inventory;
             List<StorageChange> changes = storageChanges(inventoryBaseline, inventory, preferences.outputThreshold());
@@ -180,7 +223,7 @@ public final class MaidLifeFacts {
             pending = new Batch(UUID.randomUUID(), consumedSequence + 1, now, reasons,
                     significantWork == null ? work : significantWork,
                     List.copyOf(outputs.values()), outputsTruncated, meeting, lastOwnerMessageAt, lastMaidReplyAt,
-                    inventory, photos, changes, relationship);
+                    inventory, photos, changes, relationship, situation);
             significantWork = null;
             observedArrival = false;
             outputs.clear();

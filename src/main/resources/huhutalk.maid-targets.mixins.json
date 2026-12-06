@@ -6,6 +6,10 @@
   "refmap": "huhutalk.refmap.json",
   "mixins": [
     "EntityMaidMixin",
+    "MaidFeedAnimalTaskMixin",
+    "MaidFishingHookMixin",
+    "FishingLootTableMixin",
+    "AnimalBreedingMixin",
     "ChatBubbleManagerMixin",
     "MaidFollowOwnerTaskMixin",
     "MaidNavigationManagerMixin"

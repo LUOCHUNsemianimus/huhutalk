@@ -997,7 +997,7 @@ public final class SelfieCameraTarget {
     }
 
     /** 只清 alpha 通道。仅设置靶的初始清屏色无效：世界渲染中的 FogRenderer 会再次覆盖清屏色。 */
-    private static void makeColorOpaque(TextureTarget target) {
+    static void makeColorOpaque(TextureTarget target) {
         final float[] oldClearColor = new float[4];
         GL11.glGetFloatv(GL11.GL_COLOR_CLEAR_VALUE, oldClearColor);
         try {

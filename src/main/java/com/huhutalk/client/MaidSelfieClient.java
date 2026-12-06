@@ -2,6 +2,9 @@ package com.huhutalk.client;
 
 import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
 import com.huhutalk.api.phone.ui.PhoneText;
+import com.huhutalk.client.chat.GroupMediaClient;
+import com.huhutalk.network.GroupMediaPayloads.Capture;
+import com.huhutalk.network.AgentTaskSelfiePayloads;
 import com.huhutalk.client.render.SelfieCameraTarget;
 import com.huhutalk.common.StableIdProvider;
 import com.huhutalk.common.voice.MaidSelfieFraming;
@@ -16,10 +19,12 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.world.entity.Entity;
+import net.neoforged.neoforge.network.PacketDistributor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.UUID;
+import java.util.Arrays;
 
 /**
  * 女仆自拍的客户端请求状态机。
@@ -68,28 +73,51 @@ public final class MaidSelfieClient {
                 framing, MaidSelfieFraming.clampRoll(packet.roll()));
     }
 
+    public static void onGroupRequest(Capture capture) {
+        register(capture.maid(), capture.entityId(), capture.entityUuid(), MaidSelfieFraming.PORTRAIT, 0, capture, null);
+    }
+
+    public static void onRequest(AgentTaskSelfiePayloads.Request request) {
+        MaidSelfieFraming framing = MaidSelfieFraming.fromId(request.framing());
+        if (framing != MaidSelfieFraming.SCENIC || pending != null) {
+            rejectTask(request, framing != MaidSelfieFraming.SCENIC ? "invalid_framing" : "camera_pending");
+            return;
+        }
+        register(request.maid(), request.entityId(), request.entityUuid(), framing, 0, null, request);
+    }
+
     private static void register(String stableId, int entityId, UUID entityUuid,
                                  MaidSelfieFraming framing, int roll) {
+        register(stableId, entityId, entityUuid, framing, roll, null, null);
+    }
+
+    private static void register(String stableId, int entityId, UUID entityUuid,
+                                 MaidSelfieFraming framing, int roll, Capture groupCapture,
+                                 AgentTaskSelfiePayloads.Request task) {
         Minecraft mc = Minecraft.getInstance();
         if (mc.level == null || mc.player == null) {
-            notifyFailure(stableId, "gui.huhutalk.chat.selfie.entity_missing");
+            if (task != null) rejectTask(task, "world_missing");
+            else if (groupCapture == null) notifyFailure(stableId, "gui.huhutalk.chat.selfie.entity_missing");
+            else GroupMediaClient.sendCapture(groupCapture, null);
             return;
         }
         Entity entity = mc.level.getEntity(entityId);
-        if (!isExpected(entity, stableId, entityUuid)) {
-            notifySubjectMissing(stableId, framing);
+        if (!isExpected(entity, stableId, entityUuid) || task != null && !ownedBy(entity, mc.player)) {
+            if (task != null) rejectTask(task, entity == null ? "subject_untracked" : "subject_mismatch");
+            else if (groupCapture == null) notifySubjectMissing(stableId, framing);
+            else GroupMediaClient.sendCapture(groupCapture, null);
             return;
         }
         // 只登记一项请求：旧请求必须先兑现（明确失败），绝不静默丢弃后假装新请求成功。
         Request old = pending;
         if (old != null) {
             pending = null;
-            notifyFailure(old.stableId, System.currentTimeMillis() > old.expiresAt
+            fail(old, System.currentTimeMillis() > old.expiresAt
                     ? "gui.huhutalk.chat.selfie.timeout"
                     : "gui.huhutalk.chat.selfie.camera_busy");
         }
         pending = new Request(stableId, entityId, entityUuid,
-                mc.level, mc.player, System.currentTimeMillis() + REQUEST_TTL_MS, framing, roll);
+                mc.level, mc.player, System.currentTimeMillis() + REQUEST_TTL_MS, framing, roll, groupCapture, task);
         LOGGER.info("[HuhuTalk/Selfie] 收到女仆自拍请求 stableId={} entityId={} framing={} roll={}",
                 stableId, entityId, framing.id(), roll);
     }
@@ -103,30 +131,35 @@ public final class MaidSelfieClient {
         Minecraft mc = Minecraft.getInstance();
         if (System.currentTimeMillis() > request.expiresAt) {
             pending = null;
-            notifyFailure(request.stableId, "gui.huhutalk.chat.selfie.timeout");
+            fail(request, "gui.huhutalk.chat.selfie.timeout");
             return;
         }
         boolean group = request.framing == MaidSelfieFraming.GROUP;
+        boolean companions = request.framing == MaidSelfieFraming.MAIDS;
         if (mc.level == null || mc.player == null || mc.level != request.level
-                || (group && mc.player != request.player)) {
+                || ((group || companions || request.groupCapture != null || request.task != null)
+                    && mc.player != request.player)) {
             // 换世界/断线：请求绑定的是旧世界，绝不在新世界拍别的实体
             pending = null;
-            notifyFailure(request.stableId, "gui.huhutalk.chat.selfie.world_changed");
+            fail(request, "gui.huhutalk.chat.selfie.world_changed");
             return;
         }
         if (mc.getCameraEntity() != mc.player) {
             pending = null;
-            notifyFailure(request.stableId, "gui.huhutalk.chat.selfie.camera_busy");
+            fail(request, "gui.huhutalk.chat.selfie.camera_busy");
             return;
         }
         Entity entity = request.level.getEntity(request.entityId);
-        if (!isExpected(entity, request.stableId, request.entityUuid)) {
+        if (!isExpected(entity, request.stableId, request.entityUuid)
+                || request.task != null && !ownedBy(entity, mc.player)) {
             pending = null;
-            notifySubjectMissing(request.stableId, request.framing);
+            if (request.task != null) rejectTask(request.task, entity == null ? "subject_untracked" : "subject_mismatch");
+            else if (request.groupCapture == null) notifySubjectMissing(request.stableId, request.framing);
+            else GroupMediaClient.sendCapture(request.groupCapture, null);
             return;
         }
         double maxDistance = MaidSelfieFraming.GROUP_MAX_DISTANCE;
-        if (group && mc.player.distanceToSqr(entity) > maxDistance * maxDistance) {
+        if ((group || companions) && mc.player.distanceToSqr(entity) > maxDistance * maxDistance) {
             pending = null;
             notifyFailure(request.stableId, "gui.huhutalk.chat.selfie.group_too_far", true);
             return;
@@ -136,11 +169,18 @@ public final class MaidSelfieClient {
         if (SelfieCameraTarget.isRendering() || SelfieCameraTarget.isActive()
                 || SelfieCameraTarget.hasPendingCapture() || PhoneOverlay.isCameraMode()) {
             pending = null;
-            notifyFailure(request.stableId, "gui.huhutalk.chat.selfie.camera_busy");
+            fail(request, "gui.huhutalk.chat.selfie.camera_busy");
             return;
         }
 
         pending = null;
+        if (request.task != null) {
+            String existing = ChatHistoryStorage.taskSelfieImage(request.stableId, request.task.event());
+            if (existing != null && PhotoLibrary.readBytes(existing) != null) {
+                taskReceipt(request.task, true);
+                return;
+            }
+        }
         // RenderFrame.Pre 已在渲染线程上；这里立即拍一次，不经渲染层的 pending，
         // 因而不消费玩家快门请求、不更新玩家预览状态。
         byte[] png = SelfieCameraTarget.captureSubjectNow(entity, deltaTracker,
@@ -149,35 +189,76 @@ public final class MaidSelfieClient {
     }
 
     private static void onCaptured(Request request, byte[] png) {
+        if (request.groupCapture != null) {
+            GroupMediaClient.sendCapture(request.groupCapture, png);
+            return;
+        }
         if (png == null || png.length == 0) {
-            boolean group = request.framing == MaidSelfieFraming.GROUP;
+            if (request.task != null) {
+                rejectTask(request.task, "capture_failed");
+                return;
+            }
+            boolean group = isGroupPhoto(request.framing);
             notifyFailure(request.stableId, group ? "gui.huhutalk.chat.selfie.group_failed"
                     : "gui.huhutalk.chat.selfie.failed", group);
+            return;
+        }
+        if (request.task != null) {
+            String key = PhotoLibrary.saveToGallery(png);
+            boolean stored = key != null && Arrays.equals(png, PhotoLibrary.readBytes(key))
+                    && ChatHistoryStorage.appendTaskSelfie(request.stableId, request.task.event(), key);
+            if (stored) {
+                LOGGER.info("Private task selfie saved event={} request={} image={} bytes={}",
+                        request.task.event(), request.task.request(), key, png.length);
+                taskReceipt(request.task, true);
+                showImage(request.stableId, key);
+            } else {
+                if (key != null) PhotoLibrary.deleteGallery(key);
+                rejectTask(request.task, "image_or_chat_write_failed");
+            }
             return;
         }
         String key = PhotoLibrary.persistChatImage(png);
         if (key == null) {
             // 写盘失败：不落历史、不显示假图/旧图，只给可翻译状态
             notifyFailure(request.stableId, "gui.huhutalk.chat.selfie.failed",
-                    request.framing == MaidSelfieFraming.GROUP);
+                    isGroupPhoto(request.framing));
             return;
         }
         // 独立女仆图片消息：沿用玩家发图的 image 字段与 ChatPage 恢复/绘制路径。
         ChatHistoryStorage.appendMessage(request.stableId, "", null, key, false, false);
+        showImage(request.stableId, key);
+        LOGGER.info("[HuhuTalk/Selfie] 女仆自拍已落盘 stableId={} key={}", request.stableId, key);
+    }
+
+    private static void showImage(String stableId, String key) {
         IPhonePage current = PhoneOverlay.getCurrentPage();
         if (current instanceof ChatPage chatPage
-                && chatPage.matchesMaid(request.stableId)) {
+                && chatPage.matchesMaid(stableId)) {
             // 只追加图片气泡；不清输入、不清等待/断句状态，也不结束本轮聊天。
             chatPage.onReceiveSelfieImage(key);
             if (!PhoneOverlay.isVisible()
-                    && !NotificationManager.preferences(NotificationManager.ContactType.MAID, request.stableId).muted()) {
+                    && !NotificationManager.preferences(NotificationManager.ContactType.MAID, stableId).muted()) {
                 HuhuTalkSounds.playMsgReceiveOuter();
             }
         } else {
-            NotificationManager.addUnread(request.stableId);
+            NotificationManager.addUnread(stableId);
         }
-        LOGGER.info("[HuhuTalk/Selfie] 女仆自拍已落盘 stableId={} key={}",
-                request.stableId, key);
+    }
+
+    private static boolean ownedBy(Entity entity, LocalPlayer owner) {
+        return entity instanceof EntityMaid maid && maid.isOwnedBy(owner);
+    }
+
+    private static void taskReceipt(AgentTaskSelfiePayloads.Request task, boolean stored) {
+        if (Minecraft.getInstance().getConnection() != null) {
+            PacketDistributor.sendToServer(new AgentTaskSelfiePayloads.Receipt(task.request(), stored));
+        }
+    }
+
+    private static void rejectTask(AgentTaskSelfiePayloads.Request task, String reason) {
+        LOGGER.debug("Private task selfie unavailable event={} request={} reason={}", task.event(), task.request(), reason);
+        taskReceipt(task, false);
     }
 
     /** 连接/世界重置：作废未兑现请求（不渲染、不落历史）。 */
@@ -198,8 +279,18 @@ public final class MaidSelfieClient {
         notifyFailure(stableId, translationKey, false);
     }
 
+    private static void fail(Request request, String translationKey) {
+        if (request.task != null) rejectTask(request.task, translationKey);
+        else if (request.groupCapture == null) notifyFailure(request.stableId, translationKey);
+        else GroupMediaClient.sendCapture(request.groupCapture, null);
+    }
+
+    private static boolean isGroupPhoto(MaidSelfieFraming framing) {
+        return framing == MaidSelfieFraming.GROUP || framing == MaidSelfieFraming.MAIDS;
+    }
+
     private static void notifySubjectMissing(String stableId, MaidSelfieFraming framing) {
-        boolean group = framing == MaidSelfieFraming.GROUP;
+        boolean group = isGroupPhoto(framing);
         notifyFailure(stableId, group ? "gui.huhutalk.chat.selfie.group_subject_missing"
                 : "gui.huhutalk.chat.selfie.entity_missing", group);
     }
@@ -236,10 +327,12 @@ public final class MaidSelfieClient {
         private final long expiresAt;
         private final MaidSelfieFraming framing;
         private final int roll;
+        private final Capture groupCapture;
+        private final AgentTaskSelfiePayloads.Request task;
 
         private Request(String stableId, int entityId, UUID entityUuid,
                         ClientLevel level, LocalPlayer player, long expiresAt,
-                        MaidSelfieFraming framing, int roll) {
+                        MaidSelfieFraming framing, int roll, Capture groupCapture, AgentTaskSelfiePayloads.Request task) {
             this.stableId = stableId;
             this.entityId = entityId;
             this.entityUuid = entityUuid;
@@ -248,6 +341,8 @@ public final class MaidSelfieClient {
             this.expiresAt = expiresAt;
             this.framing = framing;
             this.roll = roll;
+            this.groupCapture = groupCapture;
+            this.task = task;
         }
     }
 }

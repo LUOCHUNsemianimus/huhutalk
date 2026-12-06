@@ -1,17 +1,23 @@
 package com.huhutalk.client.render;
 
 import com.huhutalk.client.settings.HuhuTalkClientSettings;
+import com.huhutalk.client.voice.GroupVideoClient;
 import com.huhutalk.client.voice.PlayerCallClient;
 import com.huhutalk.client.voice.PlayerCallMediaClient;
 import com.huhutalk.common.voice.PlayerCallState;
+import com.huhutalk.common.chat.GroupChat.Actor;
 import com.huhutalk.common.voice.PlayerCallVideoCodec;
 import com.mojang.blaze3d.platform.NativeImage;
 import java.awt.image.BufferedImage;
 import java.io.IOException;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.UUID;
+import java.util.function.Supplier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.renderer.texture.DynamicTexture;
 import net.minecraft.resources.ResourceLocation;
 
@@ -22,85 +28,102 @@ public final class PlayerCallRemoteVideoTexture {
         thread.setDaemon(true);
         return thread;
     });
-    private static final Object LOCK = new Object();
-    private static final PlayerCallVideoCadence CADENCE = new PlayerCallVideoCadence();
-    private static byte[] pending;
-    private static BufferedImage decoded;
-    private static long pendingGeneration, decodedGeneration;
-    private static boolean decoding;
-    private static long generation = -1;
-    private static UUID call;
-    private static ResourceLocation location;
-    private static DynamicTexture texture;
-    private static int width, height;
+    private static final PlayerCallRemoteVideoTexture PRIVATE = new PlayerCallRemoteVideoTexture();
+    private static final Map<Actor, PlayerCallRemoteVideoTexture> GROUP = new HashMap<>();
+    private static UUID groupCall;
     private static long sequence;
+
+    private final Object lock = new Object();
+    private final PlayerCallVideoCadence cadence = new PlayerCallVideoCadence();
+    private BufferedImage decoded;
+    private long revision;
+    private boolean decoding;
+    private long generation = -1;
+    private UUID call;
+    private ResourceLocation location;
+    private DynamicTexture texture;
+    private int width, height;
+
     private PlayerCallRemoteVideoTexture() {}
 
     /** Called on the render thread before phone rendering. */
     public static void update() {
+        updateGroup();
         var state = PlayerCallClient.snapshot();
         long current = PlayerCallMediaClient.generation();
         if (Minecraft.getInstance().level == null || !PlayerCallMediaClient.available() || state == null
                 || state.phase() != PlayerCallState.Phase.CONNECTED || state.kind() != PlayerCallState.Kind.VIDEO) {
-            clear();
+            PRIVATE.clearFeed();
             return;
         }
-        if (current != generation || !state.callId().equals(call)) {
-            clear();
-            synchronized (LOCK) {
-                generation = current;
-                call = state.callId();
-            }
+        if (current != PRIVATE.generation || !state.callId().equals(PRIVATE.call)) {
+            PRIVATE.clearFeed();
+            PRIVATE.generation = current;
+            PRIVATE.call = state.callId();
         }
-        synchronized (LOCK) {
+        PRIVATE.updateFeed(() -> PlayerCallMediaClient.pollJpeg(current));
+    }
+
+    private static void updateGroup() {
+        UUID current = GroupVideoClient.callId();
+        if (!java.util.Objects.equals(groupCall, current)) {
+            clearGroup();
+            groupCall = current;
+        }
+        var player = Minecraft.getInstance().player;
+        if (player == null || current == null) return;
+        var visible = GroupVideoClient.visibleMembers().stream().map(member -> member.actor())
+                .filter(actor -> !actor.equals(Actor.player(player.getUUID()))).toList();
+        GROUP.entrySet().removeIf(entry -> {
+            if (visible.contains(entry.getKey())) return false;
+            entry.getValue().clearFeed();
+            return true;
+        });
+        for (Actor id : visible) {
+            var feed = GROUP.computeIfAbsent(id, ignored -> new PlayerCallRemoteVideoTexture());
+            feed.updateFeed(() -> GroupVideoClient.pollJpeg(id));
+        }
+    }
+
+    private void updateFeed(Supplier<byte[]> pollJpeg) {
+        synchronized (lock) {
             long now = System.nanoTime();
-            if (!decoding && CADENCE.ready(now, HuhuTalkClientSettings.getVideoCallFps())) {
-                byte[] jpeg = PlayerCallMediaClient.pollJpeg(current);
+            if (!decoding && cadence.ready(now, HuhuTalkClientSettings.getVideoCallFps())) {
+                byte[] jpeg = pollJpeg.get();
                 if (jpeg != null) {
-                    pending = jpeg;
-                    pendingGeneration = current;
-                    CADENCE.captured(now);
+                    long token = revision;
+                    cadence.captured(now);
                     decoding = true;
-                    DECODER.execute(PlayerCallRemoteVideoTexture::decodeLoop);
+                    DECODER.execute(() -> decode(jpeg, token));
                 }
             }
             if (decoded != null) {
-                BufferedImage image = decoded;
-                long token = decodedGeneration;
+                install(decoded);
+                decoded.flush();
                 decoded = null;
-                if (token == current) install(image);
-                image.flush();
             }
         }
     }
 
-    private static void decodeLoop() {
-        byte[] jpeg;
-        long token;
-        synchronized (LOCK) {
-            jpeg = pending;
-            token = pendingGeneration;
-            pending = null;
-        }
+    private void decode(byte[] jpeg, long token) {
         try {
-            if (jpeg != null) {
-                BufferedImage image = PlayerCallVideoCodec.decode(jpeg);
-                synchronized (LOCK) {
-                    if (token == generation) {
-                        if (decoded != null) decoded.flush();
-                        decoded = image;
-                        decodedGeneration = token;
-                    } else image.flush();
+            BufferedImage image = PlayerCallVideoCodec.decode(jpeg);
+            synchronized (lock) {
+                if (token == revision) {
+                    if (decoded != null) decoded.flush();
+                    decoded = image;
+                } else {
+                    image.flush();
                 }
             }
         } catch (IOException exception) {
             // Invalid remote frames are discarded; the last valid frame remains visible.
         } finally {
-            synchronized (LOCK) { decoding = false; }
+            synchronized (lock) { decoding = false; }
         }
     }
 
-    private static void install(BufferedImage image) {
+    private void install(BufferedImage image) {
         int w = image.getWidth(), h = image.getHeight();
         NativeImage pixels = new NativeImage(w, h, false);
         for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
@@ -120,19 +143,59 @@ public final class PlayerCallRemoteVideoTexture {
         PhoneScreenTarget.markDirty();
     }
 
-    public static void clear() {
-        synchronized (LOCK) {
-            generation = -1; call = null; pending = null;
-            CADENCE.reset();
-            if (decoded != null) { decoded.flush(); decoded = null; }
+    private void clearFeed() {
+        synchronized (lock) {
+            generation = -1;
+            call = null;
+            revision++;
+            cadence.reset();
+            if (decoded != null) {
+                decoded.flush();
+                decoded = null;
+            }
         }
         release();
     }
-    private static void release() {
+
+    private void release() {
         if (location != null) Minecraft.getInstance().getTextureManager().release(location);
-        location = null; texture = null; width = height = 0;
+        location = null;
+        texture = null;
+        width = height = 0;
     }
-    public static ResourceLocation location(UUID id) { return id != null && id.equals(call) ? location : null; }
-    public static int width() { return width; }
-    public static int height() { return height; }
+
+    private static void clearGroup() {
+        GROUP.values().forEach(PlayerCallRemoteVideoTexture::clearFeed);
+        GROUP.clear();
+        groupCall = null;
+    }
+
+    public static void clear() {
+        PRIVATE.clearFeed();
+        clearGroup();
+    }
+
+    public static boolean drawGroup(UUID call, Actor source, GuiGraphics graphics, int x, int y, int w, int h) {
+        var feed = call != null && call.equals(groupCall) ? GROUP.get(source) : null;
+        return feed != null && feed.draw(graphics, x, y, w, h);
+    }
+
+    public static boolean drawPrivate(UUID call, GuiGraphics graphics, int x, int y, int w, int h) {
+        return location(call) != null && PRIVATE.draw(graphics, x, y, w, h);
+    }
+
+    private boolean draw(GuiGraphics graphics, int x, int y, int w, int h) {
+        if (location == null || w <= 0 || h <= 0) return false;
+        float scale = Math.max((float) w / width, (float) h / height);
+        int sw = Math.clamp(Math.round(w / scale), 1, width);
+        int sh = Math.clamp(Math.round(h / scale), 1, height);
+        graphics.blit(location, x, y, w, h, (width - sw) / 2f, (height - sh) / 2f, sw, sh, width, height);
+        return true;
+    }
+
+    public static ResourceLocation location(UUID id) {
+        return id != null && id.equals(PRIVATE.call) ? PRIVATE.location : null;
+    }
+    public static int width() { return PRIVATE.width; }
+    public static int height() { return PRIVATE.height; }
 }

@@ -3,12 +3,15 @@ package com.huhutalk.phone.pages;
 import com.huhutalk.api.phone.ui.PhoneShapes;
 import com.huhutalk.api.phone.ui.PhoneSwitch;
 import com.huhutalk.api.phone.ui.PhoneText;
+import com.huhutalk.api.phone.ui.PhoneTextArea;
 import com.huhutalk.client.NotificationManager;
 import com.huhutalk.client.NotificationManager.ContactType;
 import com.huhutalk.client.settings.HuhuTalkClientSettings.ContactPreferences;
 import com.huhutalk.client.space.SpaceClient;
+import com.huhutalk.common.space.ProfileAlbum;
 import com.huhutalk.common.space.SpaceModels.ContactPrivacy;
 import com.huhutalk.common.space.SpaceSubject;
+import com.huhutalk.common.chat.ConversationArchive;
 import com.huhutalk.network.S2CSpacePacket;
 import com.huhutalk.phone.PhoneOverlay;
 import net.minecraft.client.gui.GuiGraphics;
@@ -19,42 +22,49 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Consumer;
 
 final class ContactSettingsPage extends SpacePhonePage {
     private record Row(List<FormattedCharSequence> lines, int top, int height, Boolean checked, Runnable action) {}
 
+    private final PhoneTextArea nickname = new PhoneTextArea().visibleLines(1).maxLength(ProfileAlbum.MAX_NAME)
+            .placeholder(tr("profile.nickname"));
+    private boolean editingNickname;
     private final SpaceSubject contact;
     private final String name;
-    private final ContactType type;
+    private final Consumer<ConversationArchive.Quote> onQuote;
     private final PhoneSwitch toggle = new PhoneSwitch();
     private ContactPrivacy privacy;
     private boolean pending;
     private boolean needsRead = true;
     private String status = "";
 
-    ContactSettingsPage(SpaceSubject contact, String name) {
+    static void open(SpaceSubject contact, String name, Consumer<ConversationArchive.Quote> onQuote) {
+        PhoneOverlay.pushPage(contact.kind() == SpaceSubject.Kind.MAID
+                ? new MaidInfoPage(contact.id(), name, onQuote) : new ContactSettingsPage(contact, name, onQuote));
+    }
+
+    private ContactSettingsPage(SpaceSubject contact, String name, Consumer<ConversationArchive.Quote> onQuote) {
         this.contact = contact;
         this.name = name;
-        type = contact.kind() == SpaceSubject.Kind.PLAYER ? ContactType.PLAYER : ContactType.MAID;
+        this.onQuote = onQuote;
     }
 
     @Override protected String title() { return ContactInfoPage.label("settings"); }
     @Override protected int pageBackground() { return colors().pageBgList(); }
 
-    @Override void notice(SpaceClient.Update update) {
-        // A successful privacy write can invalidate the feed before returning its receipt.
-        if (update == SpaceClient.Update.SESSION_CHANGED) super.notice(update);
-    }
-
     @Override void clear() {
+        super.clear();
         privacy = null;
         pending = false;
         needsRead = true;
         status = "";
+        closeEditor();
+        editingNickname = false;
     }
 
     @Override void update(long now) {
-        if (type == ContactType.PLAYER && needsRead) load();
+        if (needsRead && !pending) load();
     }
 
     private void load() {
@@ -78,17 +88,22 @@ final class ContactSettingsPage extends SpacePhonePage {
 
     private List<Row> layout() {
         var rows = new ArrayList<Row>();
-        ContactPreferences local = NotificationManager.preferences(type, contact.id());
-        add(rows, "mute", local.muted(), () -> NotificationManager.setPreferences(type, contact.id(),
+        rows.add(nicknameRow());
+        if (ConversationArchivePage.available()) {
+            var scope = new ConversationArchive.Scope(ConversationArchive.Kind.PLAYER, contact.id());
+            Consumer<ConversationArchive.Quote> quoteAction = onQuote == null ? null : quote -> {
+                onQuote.accept(quote);
+                PhoneOverlay.popPage();
+            };
+            addText(rows, ConversationArchivePage.tr("title"), null,
+                    () -> PhoneOverlay.pushPage(new ConversationArchivePage(scope, name, quoteAction)));
+        }
+        ContactPreferences local = NotificationManager.preferences(ContactType.PLAYER, contact.id());
+        add(rows, "mute", local.muted(), () -> NotificationManager.setPreferences(ContactType.PLAYER, contact.id(),
                 new ContactPreferences(!local.muted(), local.pinned())));
-        add(rows, "pin", local.pinned(), () -> NotificationManager.setPreferences(type, contact.id(),
+        add(rows, "pin", local.pinned(), () -> NotificationManager.setPreferences(ContactType.PLAYER, contact.id(),
                 new ContactPreferences(local.muted(), !local.pinned())));
-        if (type == ContactType.MAID) {
-            addText(rows, PhoneText.tr(SocialSettingsPage.TITLE_KEY), null,
-                    () -> PhoneOverlay.pushPage(new SocialSettingsPage(contact.id(), name)));
-            add(rows, "maid_manage", null, () -> PhoneOverlay.pushPage(new MaidInfoPage(contact.id(), name)));
-            add(rows, "maid_space", null, () -> PhoneOverlay.pushPage(new AuthorSpacePage(contact)));
-        } else if (privacy != null) {
+        if (privacy != null) {
             add(rows, "hide_feed", privacy.hideFromFeed(),
                     pending ? null : () -> save(new ContactPrivacy(!privacy.hideFromFeed(), privacy.denyAccess())));
             add(rows, "deny_access", privacy.denyAccess(),
@@ -96,7 +111,7 @@ final class ContactSettingsPage extends SpacePhonePage {
         }
         if (pending) {
             addText(rows, tr(privacy == null ? "loading" : "privacy.saving"), null, null);
-        } else if (type == ContactType.PLAYER && privacy == null) {
+        } else if (privacy == null) {
             addText(rows, tr("retry", status.isEmpty() ? tr("unavailable") : status), null, this::load);
         } else if (!status.isEmpty()) {
             addText(rows, status, null, null);
@@ -109,20 +124,40 @@ final class ContactSettingsPage extends SpacePhonePage {
     }
 
     private void addText(List<Row> rows, String text, Boolean checked, Runnable action) {
+        int top = rows.getLast().top() + rows.getLast().height() + pad();
+        rows.add(textRow(text, top, checked, action));
+    }
+
+    private Row nicknameRow() {
+        String alias = NotificationManager.playerNickname(contact.id());
+        String label = tr("profile.nickname") + (alias.isBlank() ? "" : " · " + alias);
+        return textRow(label, pad(), null, this::editNickname);
+    }
+
+    private Row textRow(String text, int top, Boolean checked, Runnable action) {
         int available = width() - 4 * pad();
         if (checked != null) available -= toggle.preferredWidth(font()) + pad();
         var lines = font().split(Component.literal(text), Math.max(1, (int) (available / topBarTextScale())));
-        int top = rows.isEmpty() ? pad() : rows.getLast().top() + rows.getLast().height() + pad();
-        rows.add(new Row(lines, top, lines.size() * lineHeight() + 2 * pad(), checked, action));
+        return new Row(lines, top, lines.size() * lineHeight() + 2 * pad(), checked, action);
     }
 
     @Override protected int contentHeight() {
+        if (editingNickname) return nicknameActionsTop() + 2 * (controlHeight() + pad());
         Row last = layout().getLast();
         return last.top() + last.height() + pad();
     }
 
     @Override
     protected void renderContent(GuiGraphics g, int x, int y, int w, int h, float partialTick) {
+        if (editingNickname) {
+            int inner = w - 2 * pad();
+            nickname.bounds(pad(), scrollY(pad()), inner, nickname.preferredHeight(font()));
+            nickname.render(g, x, y);
+            pill(g, tr("profile.save"), x + pad(), y + scrollY(nicknameActionsTop()), inner, controlHeight(), true);
+            pill(g, tr("profile.clear_nickname"), x + pad(),
+                    y + scrollY(nicknameActionsTop() + controlHeight() + pad()), inner, controlHeight(), true);
+            return;
+        }
         for (Row row : layout()) {
             int top = scrollY(row.top());
             if (top + row.height() <= 0 || top >= h) continue;
@@ -148,6 +183,20 @@ final class ContactSettingsPage extends SpacePhonePage {
     @Override
     protected boolean onContentClick(double x, double y, int button, int action) {
         if (!primary(button, action) || !current() || y < 0 || y >= contentViewHeight()) return false;
+        if (editingNickname) {
+            if (edit(nickname, x, y, button)) return true;
+            int top = nicknameActionsTop();
+            if (hit(pad(), scrollY(top), width() - 2 * pad(), controlHeight(), x, y)) {
+                closeEditor(true);
+                saveNickname(nickname.value().strip());
+                return true;
+            }
+            if (hit(pad(), scrollY(top + controlHeight() + pad()), width() - 2 * pad(), controlHeight(), x, y)) {
+                saveNickname("");
+                return true;
+            }
+            return false;
+        }
         for (Row row : layout()) {
             if (row.action() != null && hit(pad(), scrollY(row.top()), width() - 2 * pad(), row.height(), x, y)) {
                 row.action().run();
@@ -157,4 +206,34 @@ final class ContactSettingsPage extends SpacePhonePage {
         }
         return false;
     }
+    private int nicknameActionsTop() { return 2 * pad() + nickname.preferredHeight(font()); }
+
+    private void editNickname() {
+        nickname.value(NotificationManager.playerNickname(contact.id()));
+        editingNickname = true;
+        setScrollOffset(0);
+    }
+
+    private void saveNickname(String value) {
+        NotificationManager.setPlayerNickname(contact.id(), value);
+        onBack();
+    }
+
+    @Override public boolean onBackPressed() {
+        if (!(editingNickname)) return false;
+        onBack();
+        return true;
+    }
+
+    @Override protected void onBack() {
+        if (editingNickname) {
+            closeEditor();
+            editingNickname = false;
+            setScrollOffset(0);
+            dirty();
+        } else {
+            super.onBack();
+        }
+    }
+
 }

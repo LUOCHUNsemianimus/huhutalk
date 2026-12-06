@@ -100,7 +100,7 @@ public final class VoiceCallClient {
     private static VideoCallPage visibleCameraPage() {
         if (STATE.status() != VoiceCallClientState.Status.ACTIVE || STATE.callId() == null
                 || !PhoneOverlay.isVisible() || !(PhoneOverlay.getCurrentPage() instanceof VideoCallPage page)
-                || !Objects.equals(page.callMaidId(), STATE.maidId())) return null;
+                || page.isVoiceCall() || !Objects.equals(page.callMaidId(), STATE.maidId())) return null;
         return page;
     }
 
@@ -161,8 +161,25 @@ public final class VoiceCallClient {
     private static long connectionEpoch;
     private static long pausedShiftNanos;
     private static long lastTickNanos;
+    private static long dialSentAtNanos;
     private static long acceptedAtNanos;
+
+    public record OutgoingDial(CallEndSnapshot.Session session, long sentAtNanos, long acceptedAtNanos) {}
+
+    public static synchronized OutgoingDial outgoingDial(String maidId) {
+        var session = endSession(maidId);
+        return session == null || dialSentAtNanos == 0L ? null
+                : new OutgoingDial(session, dialSentAtNanos, acceptedAtNanos);
+    }
     private static long endedAtNanos;
+    private static CallEndSnapshot lastEnd;
+
+    public static synchronized CallEndSnapshot lastEnd() { return lastEnd; }
+
+    public static synchronized CallEndSnapshot.Session endSession(String maid) {
+        if (!isActive() || !maid.equals(STATE.maidId())) return null;
+        return CallEndSnapshot.Session.maid(maid, STATE.nonce(), STATE.epoch());
+    }
     private static long dialDeadlineNanos;
     private static long lastServerPacketNanos;
     private static long lastHeartbeatNanos;
@@ -183,7 +200,9 @@ public final class VoiceCallClient {
     public static synchronized boolean dial(String maidId, String displayName) {
         String nonce = UUID.randomUUID().toString();
         if (!beginCall(maidId, displayName, nonce)) return false;
-        send(VoiceCallProtocol.Request.dial(nonce, maidId));
+        if (send(VoiceCallProtocol.Request.dial(nonce, maidId))) {
+            dialSentAtNanos = System.nanoTime();
+        }
         return true;
     }
 
@@ -234,6 +253,7 @@ public final class VoiceCallClient {
         VoiceAudioFocus.release();
         clearVideoCamera();
         STATE.reset();
+        dialSentAtNanos = 0L;
         TRANSCRIPTS.clear();
         errorKey = null;
         muted = false;
@@ -247,6 +267,7 @@ public final class VoiceCallClient {
         endedAtNanos = 0L;
         timeoutWaitDeadlineNanos = 0L;
         retryAtNanos = 0L;
+        lastEnd = null;
         if (!STATE.begin(connectionEpoch, nonce, maidId)) {
             setError("message.huhutalk.voice_call.internal");
             return false;
@@ -589,6 +610,7 @@ public final class VoiceCallClient {
 
     /** 登录/登出/换世界：先作废 epoch 与定时，再释放 mic/播放/focus。 */
     public static synchronized void onConnectionReset() {
+        lastEnd = null;
         connectionEpoch++;
         stagedCues = null;
         cueRef = null;
@@ -602,6 +624,7 @@ public final class VoiceCallClient {
         VoiceAudioFocus.release();
         clearVideoCamera();
         STATE.reset();
+        dialSentAtNanos = 0L;
         TRANSCRIPTS.clear();
         pausedShiftNanos = 0L;
         lastTickNanos = 0L;
@@ -847,6 +870,11 @@ public final class VoiceCallClient {
     }
 
     private static void finish(String reasonKey, boolean notifyServer) {
+        long terminalNanos = System.nanoTime();
+        if (isActive()) {
+            lastEnd = new CallEndSnapshot(endSession(STATE.maidId()), STATE.callId(), terminalNanos,
+                    reasonKey == null ? "message.huhutalk.voice_call.ended" : reasonKey);
+        }
         // DIALING 挂断/超时还没有 callId，服务端可能稍后才 accepted；先记下本连接
         // 这次取消，迟到 STATE 才能在 onResponse 顶部只补发一次 HANGUP。
         if (STATE.status() == VoiceCallClientState.Status.DIALING && STATE.callId() == null) {
@@ -865,9 +893,10 @@ public final class VoiceCallClient {
         // 显式手势是渲染层短寿命状态；挂断/断线/错误结束时立即清掉，不等下一帧。
         MaidCallExpression.resetGestureState();
         VoiceAudioFocus.release();
-        endedAtNanos = System.nanoTime();
+        endedAtNanos = terminalNanos;
         clearVideoCamera();
         STATE.reset();
+        dialSentAtNanos = 0L;
         substatus = Substatus.ENDED;
         errorKey = reasonKey;
         muted = false;
@@ -887,12 +916,14 @@ public final class VoiceCallClient {
         errorKey = key;
     }
 
-    private static void send(VoiceCallProtocol.Request request) {
+    private static boolean send(VoiceCallProtocol.Request request) {
         try {
             PacketDistributor.sendToServer(new C2SVoiceCallPacket(request.toJson()));
+            return true;
         } catch (RuntimeException exception) {
             HuhuTalk.LOGGER.warn("[HuhuTalk] failed to send voice call request: {}",
                     exception.getClass().getSimpleName());
+            return false;
         }
     }
 

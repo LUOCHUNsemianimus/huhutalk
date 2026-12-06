@@ -91,6 +91,14 @@ public final class AgentFlashAcceptanceDriver {
             System.getProperty(PROP_PHASE, PHASE_INITIAL));
     private static final String SITE_ID = "deepseek";
     private static final String MODEL = "deepseek-v4-flash";
+    private static final AgentVideoProgressAcceptance VIDEO_PROGRESS = new AgentVideoProgressAcceptance(SITE_ID, MODEL);
+    private static final AgentVideoProgressAcceptance PRIVATE_REPORTS = new AgentVideoProgressAcceptance(
+            SITE_ID, MODEL, AgentVideoProgressAcceptance.PrivateScene.LIVE);
+    private static final AgentVideoProgressAcceptance PRIVATE_SELFIE = new AgentVideoProgressAcceptance(
+            SITE_ID, MODEL, AgentVideoProgressAcceptance.PrivateScene.SELFIE);
+    private static final AgentVideoProgressAcceptance PRIVATE_SELFIE_TIMEOUT = new AgentVideoProgressAcceptance(
+            SITE_ID, MODEL, AgentVideoProgressAcceptance.PrivateScene.UNAVAILABLE);
+    private static volatile boolean privateRestartChecked;
     private static final String REQUEST_TEXT = "Reply with OK.";
     /** 可被冻结为 verified 契约的受控原话；不包含任何模型指令。 */
     private static final String GOAL_REQUEST = "帮我收集1个铁矿石";
@@ -325,6 +333,16 @@ public final class AgentFlashAcceptanceDriver {
                 serverStarted = true;
             }
             restartTick(server, owner);
+            if (lifecycleDone && !privateRestartChecked) {
+                try {
+                    AgentVideoProgressAcceptance.verifyRestart(server, owner, outputDirectory());
+                } catch (java.io.IOException | RuntimeException failure) {
+                    safeWriteJson(outputDirectory().resolve("agent-private-task-restart.json"),
+                            Map.of("same", false, "failure", failure.toString()));
+                } finally {
+                    privateRestartChecked = true;
+                }
+            }
             return;
         }
         if (!serverStarted) {
@@ -336,6 +354,12 @@ public final class AgentFlashAcceptanceDriver {
             }
         }
         initialTick(server, owner);
+        if (lifecycleDone) {
+            if (!VIDEO_PROGRESS.done()) VIDEO_PROGRESS.tickServer(server, owner);
+            else if (!PRIVATE_REPORTS.done()) PRIVATE_REPORTS.tickServer(server, owner);
+            else if (!PRIVATE_SELFIE.done()) PRIVATE_SELFIE.tickServer(server, owner);
+            else PRIVATE_SELFIE_TIMEOUT.tickServer(server, owner);
+        }
     }
 
     @SubscribeEvent
@@ -348,7 +372,7 @@ public final class AgentFlashAcceptanceDriver {
         }
         boolean timedOut = System.nanoTime() - startedNanos >= TIMEOUT_NANOS;
         if (RESTART) {
-            if (!lifecycleDone && !timedOut) {
+            if ((!lifecycleDone || !privateRestartChecked) && !timedOut) {
                 return;
             }
             finished = true;
@@ -363,6 +387,10 @@ public final class AgentFlashAcceptanceDriver {
             return;
         }
 
+        VIDEO_PROGRESS.tickClient();
+        if (VIDEO_PROGRESS.done()) PRIVATE_REPORTS.tickClient();
+        if (PRIVATE_REPORTS.done()) PRIVATE_SELFIE.tickClient();
+        if (PRIVATE_SELFIE.done()) PRIVATE_SELFIE_TIMEOUT.tickClient();
         Map<String, Object> result = RESULT.get();
         if (result == null) {
             if (!timedOut) {
@@ -374,7 +402,7 @@ public final class AgentFlashAcceptanceDriver {
             }
         }
         Map<String, Object> lifecycle = LIFECYCLE.get();
-        if (!lifecycleDone && !timedOut) {
+        if ((!lifecycleDone || !PRIVATE_SELFIE_TIMEOUT.done()) && !timedOut) {
             return;
         }
         finished = true;
@@ -2447,6 +2475,10 @@ public final class AgentFlashAcceptanceDriver {
         String initialDeliveryCheck = "passed".equals(deliveryStatus) ? "blocked" : deliveryStatus;
         checks.put(DELIVERY_CHECK, check(initialDeliveryCheck,
                 List.of(DELIVERY_EVIDENCE, INVENTORY_EVIDENCE)));
+        VIDEO_PROGRESS.writeEvidence(output, checks);
+        PRIVATE_REPORTS.writeEvidence(output, checks);
+        PRIVATE_SELFIE.writeEvidence(output, checks);
+        PRIVATE_SELFIE_TIMEOUT.writeEvidence(output, checks);
         for (String name : BLOCKED_CHECKS) {
             checks.put(name, check("blocked", BLOCKED_EVIDENCE));
         }
@@ -2509,6 +2541,8 @@ public final class AgentFlashAcceptanceDriver {
         checks.put(INVENTORY_CHECK, check(inventoryCheckStatus, INVENTORY_EVIDENCE));
         checks.put(DELIVERY_CHECK, check(deliveryCheckStatus,
                 List.of(DELIVERY_RESTART_EVIDENCE, DELIVERY_EVIDENCE, INVENTORY_EVIDENCE)));
+        AgentVideoProgressAcceptance.readChecks(output, checks);
+        AgentVideoProgressAcceptance.readRestartCheck(output, checks);
         for (String name : BLOCKED_CHECKS) {
             checks.put(name, check("blocked", BLOCKED_EVIDENCE));
         }

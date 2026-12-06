@@ -34,17 +34,24 @@ record AgentNativePathBinding(EntityMaid maid, ServerLevel level, PathNavigation
         if (maid.level() != level || maid.getNavigation() != navigation
                 || !(navigation instanceof NativePathObservationAccess access)) return;
         var current = navigation.getPath();
-        var change = access.huhutalk$currentPathObservation();
-        // Native recomputation may replace our path without another caller installing a path.
         boolean sameDestination = path.getTarget().equals(navigation.getTargetPos());
-        boolean nativeReplacement = sameDestination && change != null && change.oldPath() == path
-                && change.newPath() == current && change.writesBefore() == writes
-                && access.huhutalk$pathWriteCount() == writes
-                        + (change.source() == NativePathObservation.Source.RECOMPUTE ? 0 : 1);
-        if (owns() || nativeReplacement) {
+        if (owns() || nativeChange() != null) {
             if (current != null) navigation.stop();
             if (sameDestination) access.huhutalk$clearDelayedRecomputation();
         }
+    }
+
+    NativePathObservation.Source nativeChange() {
+        if (maid.level() != level || maid.getNavigation() != navigation
+                || !(navigation instanceof NativePathObservationAccess access)) return null;
+        var change = access.huhutalk$currentPathObservation();
+        // Native recomputation may replace our path without another caller installing a path.
+        boolean sameDestination = path.getTarget().equals(navigation.getTargetPos());
+        return sameDestination && change != null && change.oldPath() == path
+                && change.newPath() == navigation.getPath() && change.writesBefore() == writes
+                && access.huhutalk$pathWriteCount() == writes
+                        + (change.source() == NativePathObservation.Source.RECOMPUTE ? 0 : 1)
+                ? change.source() : null;
     }
 
     enum Installation { OWNED, FAILED, EXTERNAL }

@@ -49,8 +49,23 @@ final class AgentNavigation {
     private final ResourceKey<Level> dimension;
     private final BlockPos target;
     private BlockPos ownerFeet;
+    private int ownerMovementToleranceSquared;
+    private boolean locationRecall;
+    void markLocationRecall() { locationRecall = true; }
+    boolean locationRecall() { return locationRecall; }
+    private boolean privateRecall;
+    void markPrivateRecall() { privateRecall = true; }
+    boolean privateRecall() { return privateRecall; }
     void bindOwnerFeet(BlockPos feet) { ownerFeet = feet.immutable(); }
+    void bindCargoRecipient(BlockPos feet) {
+        bindOwnerFeet(feet);
+        ownerMovementToleranceSquared = 4;
+    }
     BlockPos ownerFeet() { return ownerFeet; }
+    boolean keepsOwnerTarget(BlockPos feet) {
+        return ownerFeet.distSqr(feet) <= ownerMovementToleranceSquared
+                && (ownerMovementToleranceSquared == 0 || !target.equals(feet));
+    }
     private final long startGameTime;
     private final boolean exactStand;
     private Path path;
@@ -202,6 +217,7 @@ final class AgentNavigation {
         }
     }
     private boolean drySurface;
+    private boolean villageReturn;
     private Path previouslyCheckedSurfacePath;
     private boolean viaWalkTarget;
     private Status status = Status.RUNNING;
@@ -520,12 +536,16 @@ final class AgentNavigation {
         return onGround && !inWater && target.equals(feet) && usable;
     }
 
-    void requireDrySurfacePath() {
+    void requireDrySurfacePath(boolean villageReturn) {
         drySurface = true;
+        this.villageReturn = villageReturn;
     }
 
-    boolean unsafeSurfacePath(ServerLevel level, Path candidate) {
+    boolean villageReturn() { return villageReturn; }
+
+    boolean unsafeSurfacePath(ServerLevel level, EntityMaid maid, Path candidate) {
         if (!drySurface || candidate == null || candidate.isDone()) return false;
+        if (villageReturn) return AgentScoutRoutes.villageReturnLimit(level, maid, candidate) < candidate.getNodeCount();
         if (!AgentScoutObservation.isUsableStand(level, candidate.getNextNode().asBlockPos())) return true;
         if (previouslyCheckedSurfacePath != candidate) {
             if (!AgentScoutRoutes.safeSurfacePath(level, candidate)) return true;

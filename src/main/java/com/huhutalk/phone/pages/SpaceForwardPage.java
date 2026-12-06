@@ -5,6 +5,7 @@ import com.huhutalk.client.MaidListCache;
 import com.huhutalk.client.chat.PlayerConversationClient;
 import com.huhutalk.client.contact.PlayerContactClient;
 import com.huhutalk.client.space.SpaceClient;
+import com.huhutalk.client.space.GroupSpaceForwardClient;
 import com.huhutalk.common.contact.PlayerContactProtocol.Status;
 import com.huhutalk.common.space.SpaceSubject;
 import com.huhutalk.integration.maid.MaidModPresence;
@@ -102,20 +103,29 @@ final class SpaceForwardPage extends SpacePhonePage {
 
     @Override protected int bottomInset() { return status.isEmpty() ? 0 : controlHeight(); }
 
-    @Override protected int contentHeight() { return recipients.size() * rowHeight(); }
+    private int groupRows() {
+        return GroupChatPage.available() && GroupSpaceForwardClient.available() ? 1 : 0;
+    }
+
+    @Override protected int contentHeight() { return (groupRows() + recipients.size()) * rowHeight(); }
 
     @Override protected void renderContent(GuiGraphics g, int x, int y, int w, int h, float tick) {
         int view = contentViewHeight();
         if (!status.isEmpty()) message(g, status, x, y + view, w, controlHeight());
-        if (recipients.isEmpty()) {
+        if (recipients.isEmpty() && groupRows() == 0) {
             message(g, tr(contactRequest != null ? "loading" : "forward_empty"), x, y, w, view);
             return;
         }
         int rowHeight = rowHeight();
         g.enableScissor(x, y, x + w, y + view);
         try {
-            for (int i = logicalY(0) / rowHeight; i < recipients.size(); i++) {
-                int top = y + scrollY(i * rowHeight);
+            int groupRows = groupRows();
+            if (groupRows != 0) {
+                PhoneText.drawCenteredIn(g, font(), tr("forward_group"), x, y + scrollY(0), w, rowHeight,
+                        colors().textPrimary(), topBarTextScale());
+            }
+            for (int i = Math.max(0, logicalY(0) / rowHeight - groupRows); i < recipients.size(); i++) {
+                int top = y + scrollY((i + groupRows) * rowHeight);
                 if (top >= y + view) break;
                 var row = recipients.get(i);
                 int size = rowHeight - pad();
@@ -135,8 +145,14 @@ final class SpaceForwardPage extends SpacePhonePage {
     @Override protected boolean onContentClick(double x, double y, int button, int action) {
         if (!current() || !primary(button, action) || y < 0 || y >= contentViewHeight()) return false;
         int index = logicalY(y) / rowHeight();
-        if (index < 0 || index >= recipients.size()) return false;
         if (sending) return true;
+        int groupRows = groupRows();
+        if (groupRows != 0 && index == 0) {
+            PhoneOverlay.pushPage(GroupChatPage.forwardPicker(postId));
+            return true;
+        }
+        index -= groupRows;
+        if (index < 0 || index >= recipients.size()) return false;
         var row = recipients.get(index);
         sending = true;
         status = tr("forward_sending");

@@ -19,6 +19,13 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.io.IOException;
+import com.huhutalk.core.social.GroupTeamDelegation;
+import com.huhutalk.core.social.SocialPolicyStore;
+import com.huhutalk.core.space.SpaceService;
+import com.github.tartaricacid.touhoulittlemaid.ai.service.llm.openai.LLMOpenAIClient;
+import net.neoforged.neoforge.server.ServerLifecycleHooks;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -33,7 +40,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * 结构化 JSON 决策；意外的 function call 按无效响应处理。本类不写用户历史、不调用
  * {@code HuhuTalkChatCallback.enableAgentGoal}，也不触碰全局 TLM 请求注册表。</p>
  */
-final class AgentBackgroundPlanner {
+public final class AgentBackgroundPlanner {
 
     private static final Logger LOGGER = LoggerFactory.getLogger("huhutalk.agent");
 
@@ -53,6 +60,7 @@ final class AgentBackgroundPlanner {
             {"action":"prospect_stairs","steps":<int>}
             {"action":"equip","item":"<exact_item_id>"}
             {"action":"craft","recipe":"<exact_recipe_id>"}
+            {"action":"request_material","item":"<ingredient item id>","quantity":<1 to 64>}
             {"action":"place","item":"<crafting_table_or_furnace_item_id>","x":<int>,"y":<int>,"z":<int>}
             {"action":"smelt","x":<int>,"y":<int>,"z":<int>,"item":"<input_item_id>","fuel":"<fuel_item_id>"}
             {"action":"reach_interact","interaction":"craft","x":<int>,"y":<int>,"z":<int>,"recipe":"<exact_recipe_id>"}
@@ -63,6 +71,17 @@ final class AgentBackgroundPlanner {
             {"action":"reach_interact","interaction":"gather_stone","x":<int>,"y":<int>,"z":<int>}
             {"action":"reach_interact","interaction":"smelt","x":<int>,"y":<int>,"z":<int>,"item":"<input_item_id>","fuel":"<fuel_item_id>"}
             {"action":"reach_interact","interaction":"use_item_on_block","x":<int>,"y":<int>,"z":<int>,"item":"<optional held item id>","hand":"<main_hand or off_hand>","face":"<optional block face>","expected_block":"<optional exact resulting block id>"}
+            {"action":"reach_interact","interaction":"milk","entity_uuid":"<observed adult cow UUID>","x":<int>,"y":<int>,"z":<int>}
+            {"action":"reach_interact","interaction":"hunt","entity_uuid":"<observed adult animal UUID>","x":<int>,"y":<int>,"z":<int>}
+            {"action":"reach_interact","interaction":"harvest_crop","x":<int>,"y":<int>,"z":<int>}
+            For team orders, mine observed ores using a suitable pickaxe. Hunt only observed animals
+            with a hunt_products match for the assignment. Equip a real axe, and approach using the
+            current UUID and coordinates. One submission makes one native attack; inspect remaining
+            health and pickup receipts before choosing the next action.
+            For crops, use observed harvest sites. Native hay blocks can be crafted into wheat.
+            For wheat seeds, harvest observed grass. Use a hoe on exposed dirt or grass near water;
+            use equipped seeds on the top face of observed farmland with use_item_on_block and no
+            expected_block. Harvest mature crops. Growth follows ordinary game ticks.
             Use use_item_on_block with a real held item on a known block; hand defaults to main_hand and face may be omitted. Omit expected_block for one use; specify the exact resulting block ID to confirm the effect and retry once after rollback.
             {"action":"return_to_owner"}
             {"action":"scaffold_ascent"}
@@ -180,6 +199,22 @@ final class AgentBackgroundPlanner {
               the main hand. Use it when the needed axe/pickaxe is in the backpack.
             - craft only an exact recipe id from the observation craftable recipes. Recipes with
               needs_table=true require a nearby placed crafting table; place one first.
+            - For team goals, production_recipes lists actual recipe IDs, yields and per-craft ingredient
+              counts. Each any_of list is a group of interchangeable ingredients. Use observed_animals
+              to select milk with an empty bucket in the backpack. observed_crops groups nearby sources by block and
+              maturity; its coordinates identify one observed member. Harvest only mature sources whose potential_item
+              helps the goal. Wild grass can yield wheat seeds, which must be planted to grow wheat.
+              Team workers continuously execute supported acquisition and exploration themselves. When asked to help,
+              choose a concrete action that can change the current state, rather than looking around in place.
+              Prefer mature crops. An immature crop waits for real growth within the action's time limit.
+            - For team goals, request_material reserves a missing ingredient for your work. Nearby
+              teammates may share backpack surplus after reserving their own deliverables and received
+              materials. Use team_materials to see peers' requests. If you can make a requested
+              ingredient, consider helping through an observed recipe. Check the backpack before using it.
+            - For private goals, use request_material only when work stalls on a missing tool or ingredient
+              you cannot reasonably obtain now. For planting this includes seeds or a missing hoe.
+              Use the exact item id and total needed in the backpack; the server checks actual stock and
+              asks the owner when the shortage lasts. Never use it to ask for the finished deliverable.
             - first_ingot_prerequisites is the server-recomputed production chain for a verified
               one-iron-ingot goal. Use its exact recipe ids, its backpack/main-hand split, its
               workstation states, and its missing counts; unknown is not zero. The listed actions
@@ -203,7 +238,7 @@ final class AgentBackgroundPlanner {
               Its slots are checked on arrival; starting the furnace is only a handoff.
             - reach_interact is the one-submission way to return to an already known exact block.
               Use interaction "craft" with the remembered crafting table position and a legal
-              recipe id, interaction "mine" with an exact iron-ore block, or interaction
+              recipe id, interaction "mine" with an exact observed ore block (iron for personal orders), or interaction
               "gather_log" or "gather_stone" with a log or stone bound by an actual observation.
               The offered gather_stone targets the same known stone when dirt hides it. The maid
               can change position to regain sight before harvesting.
@@ -266,9 +301,32 @@ final class AgentBackgroundPlanner {
         };
     }
 
+    static boolean realTeamDefault(boolean team, Class<? extends MinecraftServer> serverType,
+                                   Transport transport) {
+        return team && transport == DEFAULT_TRANSPORT && !GameTestServer.class.isAssignableFrom(serverType);
+    }
+
+    private static boolean observedProvider(LLMSite site) {
+        return site.client() != null && site.client().getClass() == LLMOpenAIClient.class;
+    }
+
+    static boolean worldBudgetPaused(MinecraftServer server, AgentGoalService.BackgroundContext context,
+                                     Transport transport) {
+        if (!realTeamDefault(AgentGoalService.isTeamGoal(context.goal()), server.getClass(), transport)
+                || AgentSingleBlockOrder.parse(context.goal().requestText()) != null) return false;
+        var site = context.maid().getAiChatManager().getLLMSite();
+        if (site == null || !site.enabled() || !observedProvider(site)) return false;
+        try {
+            return !SpaceService.socialPolicy(server).hasBudgetForNewRequest(System.currentTimeMillis());
+        } catch (IOException failure) {
+            LOGGER.error("Could not read delegated planner budget", failure);
+            return true;
+        }
+    }
+
     /** 服务端主线程派发一次后台请求；失败时只回传稳定原因，不写世界。 */
     static void request(MinecraftServer server, AgentGoalService.PlanningSnapshot snapshot,
-                        long requestId, String priorHint, Transport transport) {
+                        long requestId, String priorHint, Transport transport, AgentDecisionLoop.GoalRun run) {
         if (server == null || snapshot == null || !server.isSameThread()) {
             return;
         }
@@ -282,7 +340,8 @@ final class AgentBackgroundPlanner {
         AgentGoalService.BackgroundContext context = maybe.get();
         EntityMaid maid = context.maid();
         AgentSingleBlockOrder blockOrder = AgentSingleBlockOrder.parse(context.goal().requestText());
-        boolean milkGoal = AgentAnimalAction.isMilkGoal(context.goal().contract());
+        boolean milkGoal = !AgentGoalService.isTeamGoal(context.goal())
+                && AgentAnimalAction.isMilkGoal(context.goal().contract());
         if ((blockOrder != null || milkGoal) && priorHint != null
                 && (priorHint.contains("reach_interact:") || priorHint.contains("resource_terminal:"))) {
             AgentDecisionLoop.onPlanResponse(server, snapshot.maidId(), snapshot.goalId(), requestId,
@@ -296,8 +355,8 @@ final class AgentBackgroundPlanner {
             AgentDecisionLoop.onPlanResponse(server, snapshot.maidId(), snapshot.goalId(), requestId, decision);
             return;
         }
+        boolean hasBucket = milkGoal && AgentAnimalAction.hasBucket(maid);
         if (milkGoal) {
-            boolean hasBucket = AgentAnimalAction.hasBucket(maid);
             var cow = hasBucket ? AgentAnimalAction.firstSeenCow(context.level(), maid) : null;
             var decision = cow != null ? AgentDecisionLoop.GoalRun.Decision.milk(cow.blockPosition(), cow.getUUID())
                     : AgentDecisionLoop.GoalRun.Decision.blocked(hasBucket
@@ -306,11 +365,27 @@ final class AgentBackgroundPlanner {
             return;
         }
         MaidAIChatManager manager = maid.getAiChatManager();
+        boolean team = AgentGoalService.isTeamGoal(context.goal());
+        var site = manager.getLLMSite();
+        String provider = site == null ? "" : site.id();
+        String model = manager.getLLMModel();
+        if (team && (site == null || !site.enabled())) {
+            AgentDecisionLoop.onPlanFailure(server, snapshot.maidId(), snapshot.goalId(), requestId, "ai_unavailable");
+            return;
+        }
+        boolean realTeamDefault = realTeamDefault(team, server.getClass(), transport);
+        if (realTeamDefault && !observedProvider(site)) {
+            AgentDecisionLoop.onPlanFailure(server, snapshot.maidId(), snapshot.goalId(), requestId,
+                    "team_plan_provider_unobservable");
+            return;
+        }
         List<LLMMessage> messages = new ArrayList<>();
         messages.add(LLMMessage.systemChat(maid, SYSTEM_PROMPT));
         messages.add(LLMMessage.userChat(maid, userPrompt(snapshot, priorHint, AgentDecisionLoop.lastAcceptedIntent(server, snapshot.maidId(), snapshot.goalId()), AgentDecisionLoop.pendingReview(server, snapshot.maidId(), snapshot.goalId()))));
         PlanCallback callback = new PlanCallback(server, snapshot.maidId(), snapshot.goalId(),
-                requestId, manager, messages);
+                requestId, manager, messages, provider, model, run,
+                realTeamDefault ? site : null,
+                context);
         try {
             selectTransport(server.getClass(), transport, snapshot.goalId())
                     .send(manager, requestId, callback::complete, callback::fail, callback);
@@ -472,6 +547,12 @@ final class AgentBackgroundPlanner {
                     }
                     yield AgentDecisionLoop.GoalRun.Decision.equip(item);
                 }
+                case "request_material" -> {
+                    String item = itemField(object);
+                    Integer quantity = integerField(object, "quantity");
+                    yield item == null || quantity == null || quantity < 1 || quantity > 64
+                            ? null : AgentDecisionLoop.GoalRun.Decision.requestMaterial(item, quantity);
+                }
                 case "craft" -> {
                     String recipe = stringField(object, "recipe");
                     if (recipe == null) {
@@ -538,6 +619,15 @@ final class AgentBackgroundPlanner {
                             AgentReachInteract.Interaction.fromId(interaction);
                     if (kindRequest == null) {
                         yield null;
+                    }
+                    if (kindRequest.animal()) {
+                        String id = stringField(object, "entity_uuid");
+                        if (id == null) yield null;
+                        try {
+                            yield AgentDecisionLoop.GoalRun.Decision.reachAnimal(kindRequest, new BlockPos(x, y, z), UUID.fromString(id));
+                        } catch (IllegalArgumentException invalid) {
+                            yield null;
+                        }
                     }
                     if (!kindRequest.permitsUnboundRequest()) {
                         yield null; // Server-selected intents from explicitly bound phone requests.
@@ -608,6 +698,108 @@ final class AgentBackgroundPlanner {
         return value.isEmpty() ? null : value;
     }
 
+    public static TeamExchange teamExchange(LLMCallback callback) {
+        return callback instanceof PlanCallback plan ? plan.exchange : null;
+    }
+
+    public static final class TeamExchange {
+        private final PlanCallback callback;
+        private final LLMSite site;
+        private final SocialPolicyStore.Scope scope;
+        private final UUID operation = UUID.randomUUID();
+        private final int reservedUsed;
+        private HttpRequest request;
+        private SocialPolicyStore policy;
+        private SocialPolicyStore.Request receipt;
+
+        private TeamExchange(PlanCallback callback, LLMSite site, SocialPolicyStore.Scope scope) {
+            this.callback = callback;
+            this.site = site;
+            this.scope = scope;
+            this.reservedUsed = callback.run.planningRequests();
+        }
+
+        public boolean beforeSend(LLMSite actualSite, String model, HttpRequest actualRequest) throws IOException {
+            var server = callback.server;
+            if (!server.isSameThread() || !callback.current() || request != null || site != actualSite
+                    || !site.enabled() || callback.getMaid().getAiChatManager().getLLMSite() != site
+                    || model == null || !model.equals(callback.model) || !permitted()) return false;
+            policy = SpaceService.socialPolicy(server);
+            var admission = GroupTeamDelegation.beginPlanDispatch(server, callback.goalId, callback.maidId,
+                    callback.requestId, scope, operation, policy, actualSite.id(), model);
+            if (admission.admission() == SocialPolicyStore.Admission.LIMIT) {
+                AgentDecisionLoop.deferUnsentTeamPlan(server, callback.run, callback.requestId, reservedUsed);
+                return false;
+            }
+            if (admission.admission() != SocialPolicyStore.Admission.RESERVED) return false;
+            receipt = admission.request();
+            request = actualRequest;
+            return true;
+        }
+
+        public void headers(HttpRequest actual, int status) {
+            onServer(() -> observe(actual, status, null));
+        }
+
+        public void usage(HttpRequest actual, int status, int tokens) {
+            if (actual == request && tokens > 0) {
+                callback.tokens = tokens;
+                observe(actual, status, new SocialPolicyStore.Usage(tokens));
+            }
+        }
+
+        public void finish(HttpRequest actual, HttpResponse<String> response, Runnable provider) {
+            onServer(() -> {
+                if (actual != request) return;
+                if (response != null && response.statusCode() == 200) {
+                    try {
+                        var body = LLMClient.GSON.fromJson(response.body(),
+                                com.github.tartaricacid.touhoulittlemaid.ai.service.llm.openai.response.ChatCompletionResponse.class);
+                        if (body != null && body.getUsage() != null) usage(actual, 200, body.getUsage().getTotalTokens());
+                    } catch (com.google.gson.JsonSyntaxException failure) {
+                        LOGGER.warn("Invalid delegated planner response", failure);
+                    }
+                }
+                try {
+                    if (callback.current() && permitted()) provider.run();
+                } finally {
+                    try {
+                        if (SpaceService.socialPolicy(callback.server) == policy) {
+                            policy.settle(operation, SocialPolicyStore.Status.UNKNOWN, "transport_finished", null, null);
+                        }
+                    } catch (IOException failure) {
+                        LOGGER.error("Could not settle delegated planner response {}", operation, failure);
+                    }
+                }
+            });
+        }
+
+        private boolean permitted() {
+            var context = AgentGoalService.backgroundContext(callback.server, callback.maidId, callback.goalId);
+            return context.isPresent() && context.get().maid() == callback.getMaid()
+                    && context.get().owner().getUUID().equals(scope.owner())
+                    && context.get().goal().stableId().equals(scope.maidId())
+                    && GroupTeamDelegation.permitsPlan(callback.server, callback.goalId, callback.maidId, scope);
+        }
+
+        private void onServer(Runnable action) {
+            var server = callback.server;
+            if (!callback.running()) return;
+            server.execute(() -> {
+                if (callback.running()) action.run();
+            });
+        }
+
+        private void observe(HttpRequest actual, int status, SocialPolicyStore.Usage usage) {
+            if (actual != request || receipt == null || !callback.running()) return;
+            try {
+                if (SpaceService.socialPolicy(callback.server) == policy) policy.observeTeamPlan(receipt, status, usage);
+            } catch (IOException failure) {
+                LOGGER.error("Could not record delegated planner response {}", operation, failure);
+            }
+        }
+    }
+
     /** 窄回调：不继承普通手机回调，因此不登记手机活动、不创建气泡、不写聊天历史。 */
     private static final class PlanCallback extends LLMCallback {
 
@@ -615,17 +807,37 @@ final class AgentBackgroundPlanner {
         private final UUID maidId;
         private final String goalId;
         private final long requestId;
+        private final AgentDecisionLoop.GoalRun run;
+        private final TeamExchange exchange;
+        private final String provider;
+        private final String model;
+        private volatile Integer tokens;
         private final AtomicBoolean finished = new AtomicBoolean(false);
 
         private PlanCallback(MinecraftServer server, UUID maidId, String goalId, long requestId,
-                             MaidAIChatManager manager, List<LLMMessage> messages) {
+                             MaidAIChatManager manager, List<LLMMessage> messages, String provider, String model,
+                             AgentDecisionLoop.GoalRun run, LLMSite actualSite, AgentGoalService.BackgroundContext context) {
             super(manager, messages, true);
             this.server = server;
             this.maidId = maidId;
             this.goalId = goalId;
             this.requestId = requestId;
+            this.run = run;
+            this.exchange = actualSite == null ? null : new TeamExchange(this, actualSite,
+                    new SocialPolicyStore.Scope(context.owner().getUUID(), context.goal().stableId()));
+            this.provider = provider;
+            this.model = model;
             // 后台规划不注入公开工具；模型只能回结构化文本。
             this.needAddTools = false;
+        }
+
+        private boolean running() {
+            return server.isRunning() && !server.isStopped() && ServerLifecycleHooks.getCurrentServer() == server;
+        }
+
+        private boolean current() {
+            return (exchange == null || running()) && AgentDecisionLoop.findRun(server, maidId, goalId) == run
+                    && !run.isStale(requestId);
         }
 
         @Override
@@ -662,8 +874,13 @@ final class AgentBackgroundPlanner {
                 fail0("goal_id_mismatch");
                 return;
             }
-            server.execute(() -> AgentDecisionLoop.onPlanResponse(
-                    server, maidId, goalId, requestId, reply.decision(), reply.subgoal()));
+            server.execute(() -> {
+                if (exchange != null && (!current() || !exchange.permitted())) return;
+                var decision = reply.decision();
+                audit(decision.action().name() + (decision.interaction() == null ? "" : "/" + decision.interaction())
+                        + (decision.x() == null ? "" : " " + decision.x() + "," + decision.y() + "," + decision.z()));
+                AgentDecisionLoop.onPlanResponse(server, maidId, goalId, requestId, decision, reply.subgoal());
+            });
         }
 
         private void fail(String reason) {
@@ -674,8 +891,16 @@ final class AgentBackgroundPlanner {
         }
 
         private void fail0(String reason) {
-            server.execute(() -> AgentDecisionLoop.onPlanFailure(
-                    server, maidId, goalId, requestId, reason));
+            server.execute(() -> {
+                if (exchange != null && !current()) return;
+                audit(reason);
+                AgentDecisionLoop.onPlanFailure(server, maidId, goalId, requestId, reason);
+            });
+        }
+
+        private void audit(String detail) {
+            if (exchange != null && exchange.request != null) GroupTeamDelegation.recordPlan(
+                    server, goalId, maidId, requestId, provider, model, tokens, detail);
         }
     }
 }

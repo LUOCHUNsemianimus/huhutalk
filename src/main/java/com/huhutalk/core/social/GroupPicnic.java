@@ -105,12 +105,14 @@ public final class GroupPicnic {
 
     private static GroupActivity select(GroupActivityService service, Group group, String id) {
         if (id == null) {
-            return service.inProgress().stream().filter(activity -> activity.plan().groupId().equals(group.id()))
+            return service.inProgress().stream().filter(activity -> activity.plan().source() == GroupActivity.Source.SIMULATED
+                            && activity.plan().groupId().equals(group.id()))
                     .max(Comparator.comparingLong((GroupActivity activity) -> activity.plan().startsAt())
                             .thenComparing(activity -> activity.plan().id())).orElse(null);
         }
         try {
-            return service.find(UUID.fromString(id)).filter(activity -> activity.plan().groupId().equals(group.id()))
+            return service.find(UUID.fromString(id)).filter(activity -> activity.plan().source() == GroupActivity.Source.SIMULATED
+                            && activity.plan().groupId().equals(group.id()))
                     .orElse(null);
         } catch (IllegalArgumentException invalidId) {
             return null;
@@ -146,7 +148,19 @@ public final class GroupPicnic {
         var target = destination.position();
         GroupChatService.sendAsMaid(server, host.getValue(), group.id(), key(id, "invite"),
                 SystemText.of(PREFIX + "invite", target.x(), target.y(), target.z(), id.toString()));
-        decide(server, group, service, service.find(id).orElseThrow());
+        decide(server, group, service, service.find(id).orElseThrow(), null);
+    }
+
+    static GroupChatService.OutingPolicy outingPolicy(MinecraftServer server, UUID group) throws IOException {
+        return GroupChatSchedulingSettings.outing(
+                server.getWorldPath(net.minecraft.world.level.storage.LevelResource.ROOT), group).policy();
+    }
+
+    private static boolean inRange(Entity host, Place place, int limit) {
+        var position = place.position();
+        var origin = host.blockPosition();
+        return origin.distSqr(new net.minecraft.core.BlockPos(position.x(), position.y(), position.z())) >= 25
+                && origin.distSqr(new net.minecraft.core.BlockPos(position.x(), position.y(), position.z())) <= limit * limit;
     }
 
     record Opportunity(Member organizer, List<Member> invitees, Place destination) {}
@@ -162,36 +176,94 @@ public final class GroupPicnic {
                                              GroupChatSchedulingSettings settings, SocialPolicyStore policy)
             throws IOException {
         if (!allowsAutonomous(settings, group, organizer, policy)) return null;
+        var limits = outingPolicy(server, group.id());
+        if (!limits.enabled() || !limits.maids().contains(organizer.actor().id())) return null;
         var service = SpaceService.groupActivities(server);
+        long now = server.overworld().getGameTime();
+        if (service.outings(group.id()).stream().anyMatch(activity ->
+                now - activity.plan().outingOrigin().proposedAt() < limits.intervalSeconds() * 20L)) return null;
         var activities = service.inProgress();
         if (activities.stream().anyMatch(activity -> activity.plan().groupId().equals(group.id()))) return null;
         var reserved = activities.stream().flatMap(activity -> activity.members().stream().filter(member ->
                         member.occupied() || (activity.phase() == Phase.PLANNED
+                        && !activity.plan().awaitingOwnerApproval()
                         && (member.consent() == Consent.PENDING || member.consent() == Consent.ACCEPTED))))
                 .map(member -> member.scope().maidId()).collect(Collectors.toSet());
         var eligible = group.members().stream().filter(member -> member.actor().kind() == Kind.MAID
                 && !settings.disabledMaids().contains(member.actor().id())
+                && limits.maids().contains(member.actor().id())
                 && !reserved.contains(member.actor().id().toString())).toList();
         if (eligible.size() < GroupActivity.MIN_PARTICIPANTS) return null;
 
         var willing = willingMaids(server, policy, eligible);
-        willing.entrySet().removeIf(entry -> !service.observes(scope(entry.getKey()), entry.getValue().getUUID()));
+        willing.entrySet().removeIf(entry -> !service.observes(scope(entry.getKey()), entry.getValue().getUUID())
+                || !allowsAutonomous(settings, group, entry.getKey(), policy)
+                || !willing(server, policy, entry.getKey(), entry.getValue(), limits.pauseWork()));
         if (willing.get(organizer) != host || willing.size() < GroupActivity.MIN_PARTICIPANTS) return null;
-        var destination = choosePlace(host, willing, GroupActivity.MIN_PARTICIPANTS);
-        return destination == null ? null : new Opportunity(organizer, List.copyOf(willing.keySet()), destination);
+        for (var destination : MaidPicnicMovement.candidates(host)) {
+            if (!inRange(host, destination, limits.maxDistance()) || !MaidPicnicMovement.canReach(host, destination)) continue;
+            var invitees = new java.util.ArrayList<Member>();
+            invitees.add(organizer);
+            willing.forEach((member, entity) -> {
+                if (!member.equals(organizer) && invitees.size() < limits.maxParticipants()
+                        && inRange(entity, destination, limits.maxDistance())
+                        && MaidPicnicMovement.canReach(entity, destination)) invitees.add(member);
+            });
+            if (invitees.size() >= GroupActivity.MIN_PARTICIPANTS) {
+                return new Opportunity(organizer, List.copyOf(invitees), destination);
+            }
+        }
+        return null;
     }
 
-    static void recordAutonomous(MinecraftServer server, Group group, Message message, Opportunity opportunity)
+    static boolean recordAutonomous(MinecraftServer server, Group group, Message message, Opportunity opportunity,
+                                    UUID id, UUID cycle)
             throws IOException {
         if (!message.sender().equals(opportunity.organizer().actor())) {
             throw new SecurityException("Picnic proposal must come from its organizer");
         }
-        UUID id = proposalId(group.id(), message.sequence());
         var service = SpaceService.groupActivities(server);
-        if (service.find(id).isPresent()) return;
-        var plan = plan(server, group.id(), id, opportunity.organizer(), opportunity.invitees(), opportunity.destination());
-        if (!service.propose(plan)) throw new SecurityException("Picnic organizer is no longer eligible");
-        decide(server, group, service, service.find(id).orElseThrow());
+        var limits = outingPolicy(server, group.id());
+        long now = server.overworld().getGameTime();
+        long startsAt = now + DEPARTURE_DELAY;
+        var plan = new Plan(id, GroupActivity.Source.SIMULATED, group.id(), scope(opportunity.organizer()),
+                opportunity.invitees().stream().map(GroupPicnic::scope).toList(), opportunity.destination(),
+                startsAt, startsAt + limits.maxSeconds() * 20L, new GroupActivity.OutingOrigin(cycle, message.sequence(), now));
+        return service.propose(plan);
+    }
+
+    static boolean approve(ServerPlayer owner, Group group, UUID planId, long proposedAt) throws IOException {
+        var server = owner.getServer();
+        var service = SpaceService.groupActivities(server);
+        var activity = service.find(planId).orElse(null);
+        if (activity == null || !activity.plan().groupId().equals(group.id())
+                || activity.plan().outingOrigin() == null
+                || activity.plan().outingOrigin().proposedAt() != proposedAt) return false;
+        var plan = activity.plan();
+        if (!plan.organizer().owner().equals(owner.getUUID())) throw new SecurityException("Outing requires organizer owner");
+        var organizer = group.member(Actor.maid(UUID.fromString(plan.organizer().maidId())));
+        if (organizer == null || !scope(organizer).equals(plan.organizer())) return false;
+        var root = server.getWorldPath(net.minecraft.world.level.storage.LevelResource.ROOT);
+        var settings = GroupChatSchedulingSettings.load(root, false);
+        var limits = GroupChatSchedulingSettings.outing(root, group.id()).policy();
+        var policy = SpaceService.socialPolicy(server);
+        if (!limits.enabled() || !settings.highBudget(group.id()) || !limits.maids().contains(organizer.actor().id())
+                || !allowsAutonomous(settings, group, organizer, policy)) return false;
+        if (plan.awaitingOwnerApproval()) {
+            if (plan.invitees().size() > limits.maxParticipants()
+                    || plan.endsAt() - plan.startsAt() > limits.maxSeconds() * 20L) return false;
+            for (var scope : plan.invitees()) {
+                var actor = Actor.maid(UUID.fromString(scope.maidId()));
+                var member = group.member(actor);
+                var entity = member == null ? null : MaidGroupChatMembers.find(server, member);
+                if (entity == null || !scope(member).equals(scope) || !limits.maids().contains(actor.id())
+                        || !allowsAutonomous(settings, group, member, policy) || !service.observes(scope, entity.getUUID())
+                        || !willing(server, policy, member, entity, limits.pauseWork())
+                        || !inRange(entity, plan.destination(), limits.maxDistance())
+                        || !MaidPicnicMovement.canReach(entity, plan.destination())) return false;
+            }
+        }
+        return service.approveOuting(planId, plan.organizer(), proposedAt, DEPARTURE_DELAY);
     }
 
     private static Plan plan(MinecraftServer server, UUID group, UUID id, Member organizer, List<Member> invitees,
@@ -229,14 +301,19 @@ public final class GroupPicnic {
         return bestCount >= minimum ? best : null;
     }
 
-    private static boolean willing(MinecraftServer server, SocialPolicyStore policy, Member member, Entity maid) {
+    static boolean willing(MinecraftServer server, SocialPolicyStore policy, Member member, Entity maid) {
+        return willing(server, policy, member, maid, true);
+    }
+
+    private static boolean willing(MinecraftServer server, SocialPolicyStore policy, Member member, Entity maid,
+                                   boolean pauseWork) {
         var scope = scope(member);
         var permission = policy.activityPermissions(scope);
         if (!permission.autonomousOuting() || !MaidPicnicMovement.canLeave(maid)
                 || MaidGroupChatMembers.busy(server, member, maid)) return false;
         Priority priority = MaidSpacePublishing.observeGroupActivity(maid).priority();
         var persona = MaidSocialModel.roleTemplate(maid).flatMap(role -> policy.persona(scope, SocialPersona.fingerprint(role)));
-        return accepts(priority, permission.pauseWork(), persona.orElse(null));
+        return accepts(priority, pauseWork && permission.pauseWork(), persona.orElse(null));
     }
 
     static boolean accepts(Priority priority, boolean pauseWork, SocialPersona persona) {
@@ -248,15 +325,17 @@ public final class GroupPicnic {
     }
 
     private static void decide(MinecraftServer server, Group group, GroupActivityService service,
-                               GroupActivity activity) throws IOException {
+                               GroupActivity activity, GroupChatService.OutingPolicy limits) throws IOException {
         var plan = activity.plan();
         var policy = SpaceService.socialPolicy(server);
+        boolean pauseWork = limits == null || limits.pauseWork();
         for (var member : activity.members()) {
             if (member.consent() != Consent.PENDING) continue;
             var entry = group.member(Actor.maid(UUID.fromString(member.scope().maidId())));
             Entity maid = entry == null || !member.scope().owner().equals(entry.owner())
                     ? null : MaidGroupChatMembers.find(server, entry);
-            boolean accepts = maid != null && willing(server, policy, entry, maid)
+            boolean accepts = maid != null && willing(server, policy, entry, maid, pauseWork)
+                    && (limits == null || inRange(maid, plan.destination(), limits.maxDistance()))
                     && MaidPicnicMovement.canReach(maid, plan.destination());
             var decision = accepts ? Consent.ACCEPTED : Consent.DECLINED;
             if (service.consent(plan.id(), member.scope(), decision) && maid != null) {
@@ -266,16 +345,77 @@ public final class GroupPicnic {
         }
     }
 
+    private static void revalidateOuting(MinecraftServer server, GroupActivityService service,
+                                         GroupActivity activity, Group group, GroupChatSchedulingSettings settings,
+                                         GroupChatService.OutingPolicy limits) throws IOException {
+        var plan = activity.plan();
+        var policy = SpaceService.socialPolicy(server);
+        var organizer = group == null ? null : group.member(Actor.maid(UUID.fromString(plan.organizer().maidId())));
+        boolean planned = activity.phase() == Phase.PLANNED;
+        var host = organizer == null ? null : MaidGroupChatMembers.find(server, organizer);
+        if (!limits.enabled() || organizer == null || !scope(organizer).equals(plan.organizer())
+                || !limits.maids().contains(organizer.actor().id())
+                || !allowsAutonomous(settings, group, organizer, policy)
+                || planned && (host == null || !inRange(host, plan.destination(), limits.maxDistance())
+                        || plan.invitees().size() > limits.maxParticipants()
+                        || plan.endsAt() - plan.startsAt() > limits.maxSeconds() * 20L)) {
+            service.revokeOuting(plan.id(), null);
+            return;
+        }
+        for (var member : activity.members()) {
+            var id = UUID.fromString(member.scope().maidId());
+            var entry = group.member(Actor.maid(id));
+            boolean allowed = entry != null && scope(entry).equals(member.scope()) && limits.maids().contains(id)
+                    && allowsAutonomous(settings, group, entry, policy);
+            if (planned) {
+                if (allowed && member.consent() == Consent.ACCEPTED) {
+                    var maid = MaidGroupChatMembers.find(server, entry);
+                    allowed = maid != null && service.observes(member.scope(), maid.getUUID())
+                            && willing(server, policy, entry, maid, limits.pauseWork())
+                            && inRange(maid, plan.destination(), limits.maxDistance())
+                            && MaidPicnicMovement.canReach(maid, plan.destination());
+                }
+                if (!allowed) {
+                    service.revokeOuting(plan.id(), null);
+                    return;
+                }
+            } else if (member.participation() == Participation.ACTIVE
+                    && (!allowed || !limits.pauseWork() && member.original().priority() == Priority.WORK)) {
+                service.revokeOuting(plan.id(), member.scope());
+            }
+        }
+    }
+
     public static void tick(MinecraftServer server, GroupActivityService service) throws IOException {
         var store = GroupChatService.store(server);
         long now = server.overworld().getGameTime();
         for (var current : service.inProgress()) {
             var plan = current.plan();
-            if (current.phase() == Phase.PLANNED && now >= plan.startsAt()) {
+            if (plan.source() != GroupActivity.Source.SIMULATED) continue;
+            GroupChatService.OutingPolicy limits = null;
+            if (plan.outingOrigin() != null && (current.phase() == Phase.PLANNED || current.phase() == Phase.ACTIVE)) {
+                var root = server.getWorldPath(net.minecraft.world.level.storage.LevelResource.ROOT);
+                GroupChatSchedulingSettings settings = null;
+                try {
+                    settings = GroupChatSchedulingSettings.load(root, false);
+                    limits = GroupChatSchedulingSettings.outing(root, plan.groupId()).policy();
+                } catch (IOException | RuntimeException failure) {
+                    HuhuTalk.LOGGER.warn("Could not read configuration for group outing {}", plan.id(), failure);
+                    service.revokeOuting(plan.id(), null);
+                }
+                if (limits != null) {
+                    revalidateOuting(server, service, current, store.group(plan.groupId()), settings, limits);
+                }
+            }
+            if (plan.awaitingOwnerApproval() && current.phase() == Phase.ACTIVE) {
+                service.revokeOuting(plan.id(), null);
+            }
+            if (!plan.awaitingOwnerApproval()
+                    && service.find(plan.id()).orElseThrow().phase() == Phase.PLANNED && now >= plan.startsAt()) {
                 var group = store.group(plan.groupId());
                 if (group == null) continue;
                 if (current.members().stream().anyMatch(member -> member.consent() == Consent.PENDING)) {
-                    decide(server, group, service, current);
+                    decide(server, group, service, current, limits);
                 }
                 service.start(plan.id());
             }
@@ -290,6 +430,7 @@ public final class GroupPicnic {
                     if (!sameOwner || MaidPicnicMovement.hasNewPriority(maid, plan.id(), member.original())) {
                         service.yieldToPlayer(plan.id(), member.scope());
                     } else if (service.activeMember(plan.id(), member.scope()).isPresent()
+                            && !MaidPicnicMovement.pauseForNativeMovement(maid, plan.id())
                             && MaidPicnicMovement.travel(maid, plan.id(), member.original(), plan.destination())
                             && MaidPicnicMovement.arrived(maid, plan.destination())) {
                         present.put(member.scope(), MaidPicnicMovement.position(maid));
@@ -332,7 +473,9 @@ public final class GroupPicnic {
         Entity maid = MaidPicnicMovement.find(server, speaker.scope(), speaker.original());
         if (maid != null) {
             share(server, service, activity, gathering, speaker.scope(), maid, text, Delivery.GROUP);
-            share(server, service, activity, gathering, speaker.scope(), maid, text, Delivery.SPACE);
+            if (activity.plan().outingOrigin() == null) {
+                share(server, service, activity, gathering, speaker.scope(), maid, text, Delivery.SPACE);
+            }
         }
         for (var member : activity.members()) {
             var scope = member.scope();

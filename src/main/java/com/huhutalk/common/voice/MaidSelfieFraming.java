@@ -21,7 +21,8 @@ public enum MaidSelfieFraming {
     SCENIC_CENTER("scenic_center", true, 30, 0, 0),
     SCENIC_LEFT("scenic_left", true, 30, 5, -16),
     SCENIC_RIGHT("scenic_right", true, 30, -5, 16),
-    GROUP("group", false, 0, 0, 0);
+    GROUP("group", false, 0, 0, 0),
+    MAIDS("maids", false, 0, 0, 0);
 
     /** 合影主体之间允许的最大距离，单位为格。 */
     public static final double GROUP_MAX_DISTANCE = 8.0D;

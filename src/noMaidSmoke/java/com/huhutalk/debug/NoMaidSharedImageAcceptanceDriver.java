@@ -89,6 +89,12 @@ public final class NoMaidSharedImageAcceptanceDriver {
     }
     private static Path output() { return Path.of(System.getProperty("huhutalk.playerChatSmokeOutput")); }
     private static Path signal(String name) { return output().getParent().resolve(name); }
+    private static boolean galleryDrawn(int icon) throws Exception {
+        return (int) field(page, "extPanelIcon") == icon && (int) field(page, "drawnPanelIcon") == icon
+                && field(page, "panelTween") == null
+                && field(page, "drawnPanelHeight").equals(call(page, "targetPanelHeight"));
+    }
+
     private static void alice() throws Exception {
         List<PlayerImageMessage> messages = PlayerImageMessageClient.messages(peer);
         if (phase == 0) {
@@ -98,22 +104,30 @@ public final class NoMaidSharedImageAcceptanceDriver {
             for (int y = 0; y < image.getHeight(); y++) for (int x = 0; x < image.getWidth(); x++) image.setRGB(x, y, GALLERY_RGB);
             Path path = PhotoLibrary.photoDir().resolve(FIXTURE); require(ImageIO.write(image, "png", path.toFile()), "PNG writer unavailable");
             fixture = Files.readAllBytes(path); galleryHash = VoiceUploadProtocol.sha256Hex(fixture);
-            clickIcon(2); require((boolean) field(page, "bottomPanelOpen") && (int) field(page, "extPanelIcon") == 2, "gallery did not open"); next();
+            clickIcon(2); require((int) field(page, "extPanelIcon") == 2, "gallery did not open"); next();
         } else if (phase == 1) {
+            if (!galleryDrawn(2)) return;
             List<?> items = (List<?>) call(page, "galleryDisplayItems"); int index = items.indexOf(FIXTURE);
             require(index == 0, "generated PNG is not first gallery item: " + items);
             int size = (int) call(page, "galleryItemSize");
-            click(PhoneText.px(12) + size / 2.0, layout("panelTop") + PhoneText.px(6) + size / 2.0, "select generated PNG");
+            double x = PhoneText.px(12) - (int) field(page, "galleryScrollOffset") + size / 2.0;
+            double y = layout("panelTop") + PhoneText.px(6) + size / 2.0;
+            var hit = ChatPage.class.getDeclaredMethod("hitGalleryItem", double.class, double.class);
+            hit.setAccessible(true);
+            require(x >= 0 && x < PhoneOverlay.getPhoneWidth() && y < layout("extBarTop")
+                    && FIXTURE.equals(hit.invoke(page, x, y)), "generated PNG center did not hit gallery item");
+            click(x, y, "select generated PNG");
             require(FIXTURE.equals(field(page, "selectedImageKey")) && Arrays.equals(fixture, (byte[]) field(page, "selectedImageBytes")), "gallery selection mismatch");
             send(); next();
         } else if (phase == 2) {
             if (messages.size() < 1) return;
             require(messages.size() == 1 && messages.get(0).sender().equals(self) && messages.get(0).contentHash().equals(galleryHash), "gallery commit mismatch " + messages);
-            if ((boolean) field(page, "bottomPanelOpen") && (int) field(page, "extPanelIcon") == 2) {
+            if ((int) field(page, "extPanelIcon") == 2) {
                 clickIcon(2);
                 frameAt = frames;
                 return;
             }
+            if (!galleryDrawn(-1)) return;
             Path bobBounds = signal("image-bob-size.signal");
             if (!Files.exists(bobBounds)) return;
             String dimensions = imageBounds();

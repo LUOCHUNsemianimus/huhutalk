@@ -32,6 +32,7 @@ public final class MaidCallClientHooks {
         return MaidModPresence.isLoaded()
                 && PhoneOverlay.getCurrentPage() instanceof VideoCallPage page
                 && !page.isPlayerCall()
+                && !page.isGroupCall()
                 && page.callMaidId().equals(VoiceCallClient.maidId());
     }
 }

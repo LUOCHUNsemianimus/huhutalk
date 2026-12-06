@@ -16,6 +16,7 @@ import java.util.HashSet;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.function.LongSupplier;
 
 /** One durable reservation and at most one outlet for each owner's observed event. */
@@ -61,13 +62,38 @@ public final class WorldEventDecision {
                 evidence == null ? null : evidence.subject().toString(), Set.copyOf(outlets), language));
         String modelIdentity = provider + "/" + modelName;
         var reservation = policy.reserveWorldEvent(scope, fact.id(), clock.getAsLong(),
-                new LifeResult(null, null, null, modelIdentity, null, null, input));
+                new LifeResult(null, null, null, modelIdentity, null, null, input), model instanceof SocialModel.Tracked);
         if (reservation.admission() != Admission.RESERVED) return false;
         Request request = reservation.request();
         Set<Outlet> offered = Set.copyOf(outlets);
         active.add(scope.owner());
         try {
-            model.request(INSTRUCTION, input).whenCompleteAsync((reply, failure) -> {
+            var response = model instanceof SocialModel.Tracked tracked
+                    ? tracked.request(INSTRUCTION, input, new SocialModel.DispatchObserver() {
+                        @Override
+                        public boolean beforeSend(String actualProvider, String actualModel) throws IOException {
+                            return offered.stream().filter(outlet -> outlet != Outlet.SILENT)
+                                    .allMatch(outlet -> policy.allowsWorldContact(scope, switch (outlet) {
+                                        case PRIVATE -> SocialPolicyStore.WorldContact.GREETING;
+                                        case VOICE -> SocialPolicyStore.WorldContact.VOICE;
+                                        case VIDEO -> SocialPolicyStore.WorldContact.VIDEO;
+                                        case SILENT -> throw new IllegalArgumentException("Silent has no contact permission");
+                                    })) && policy.beginWorldDispatch(request, clock.getAsLong(), actualProvider, actualModel);
+                        }
+
+                        @Override
+                        public void response(int httpStatus, SocialPolicyStore.Usage usage) {
+                            enqueueReceipt(server, request.id(), () -> {
+                                try {
+                                    policy.observeWorldResponse(request.id(), httpStatus, usage);
+                                } catch (IOException error) {
+                                    HuhuTalk.LOGGER.warn("Could not save world event HTTP evidence {}", request.id(), error);
+                                }
+                            });
+                        }
+                    })
+                    : model.request(INSTRUCTION, input);
+            response.whenComplete((reply, failure) -> enqueueReceipt(server, request.id(), () -> {
                 try {
                     complete(policy, request, offered, clock.getAsLong(), delivery, reply, failure);
                 } catch (IOException | RuntimeException error) {
@@ -81,13 +107,21 @@ public final class WorldEventDecision {
                 } finally {
                     active.remove(scope.owner());
                 }
-            }, server);
+            }));
         } catch (RuntimeException failure) {
             active.remove(scope.owner());
             policy.settleLifeFacts(request, Status.UNKNOWN, "dispatch_error", null, request.lifeResult());
             HuhuTalk.LOGGER.warn("Could not dispatch world event {}", request.id(), failure);
         }
         return true;
+    }
+
+    private static void enqueueReceipt(Executor server, UUID requestId, Runnable receipt) {
+        try {
+            server.execute(receipt);
+        } catch (RejectedExecutionException stopped) {
+            HuhuTalk.LOGGER.debug("Server rejected world event receipt {}", requestId, stopped);
+        }
     }
 
     private static void complete(SocialPolicyStore policy, Request request, Set<Outlet> outlets, long now,
@@ -106,7 +140,7 @@ public final class WorldEventDecision {
                 result = "invalid_decision";
             } else if (choice.outlet() == Outlet.SILENT) {
                 result = "silent";
-            } else if (policy.canDeliverRequest(request, now) && delivery.send(request.id(), choice.outlet(), choice.body())) {
+            } else if (policy.receipt(request.id()).filter(current -> policy.canDeliverRequest(current, now)).isPresent() && delivery.send(request.id(), choice.outlet(), choice.body())) {
                 delivered = request.id();
                 result = "delivered";
             } else {

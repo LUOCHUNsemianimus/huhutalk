@@ -362,6 +362,10 @@ final class PhoneDropdownAcceptance {
         ChatCallUiAcceptanceDriver.put(NARROW_CHECK, "source",
                 "same existing 20:9 / 0.5 phone fixture used by narrow-layout; real "
                         + "PhoneDropdown mouse clicks");
+        int logicalCenter = fpsDropdown.y() + fpsDropdown.height() / 2
+                + invokeInt(settingsPage, "scrollOffset");
+        ensureLogicalVisible(settingsPage, logicalCenter, 12);
+        invokeDeclared(settingsPage, "layout");
         go(8);
     }
 

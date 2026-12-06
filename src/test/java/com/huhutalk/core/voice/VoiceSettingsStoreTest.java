@@ -33,6 +33,22 @@ public class VoiceSettingsStoreTest {
     }
 
     @Test
+    public void selectionOnlyIgnoresGlobalConfigurationAndUsesCurrentOwner() throws Exception {
+        Path global = folder.getRoot().toPath().resolve("global.json");
+        Path selections = folder.getRoot().toPath().resolve("world.json");
+        String owner = UUID.randomUUID().toString();
+        String maid = UUID.randomUUID().toString();
+        VoiceSettingsStore store = new VoiceSettingsStore(global, selections);
+        store.setMaidVoice(owner, maid, "personal_voice");
+        Files.writeString(global, "invalid global configuration");
+
+        assertEquals("personal_voice", VoiceSettingsStore.selectionOnly(selections, owner, maid));
+        assertEquals(VoiceIds.DEFAULT_VOICE,
+                VoiceSettingsStore.selectionOnly(selections, UUID.randomUUID().toString(), maid));
+        assertEquals(VoiceException.Code.CORRUPT, code(global, selections));
+    }
+
+    @Test
     public void missingFilesUseLegacyDefaultsAndRebuildRestoresSelections() throws Exception {
         Path global = folder.newFolder("defaults").toPath().resolve("global.json");
         Path selections = folder.newFolder("defaults-world").toPath().resolve("selections.json");

@@ -61,11 +61,10 @@ public class MaidStatusTicker {
                     if (status.equals(prev)) {
                         continue;
                     }
-                    lastSent.put(stableId, status);
-
                     LivingEntity owner = maid.getOwner();
-                    if (owner instanceof ServerPlayer sp && sp.isAlive()) {
+                    if (owner instanceof ServerPlayer sp && sp.isAlive() && sp.connection != null) {
                         PacketDistributor.sendToPlayer(sp, new S2CMaidStatusPacket(stableId, status));
+                        lastSent.put(stableId, status);
                     }
                 }
             }

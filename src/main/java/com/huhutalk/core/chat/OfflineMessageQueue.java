@@ -39,8 +39,13 @@ public class OfflineMessageQueue extends SavedData {
     /** 入队一条离线消息，按时间顺序追加。超过单只女仆上限时丢弃最旧消息。 */
     public void enqueue(String stableId, String playerName, String playerUuid,
                         String message, long gameTime) {
+        enqueue(stableId, playerName, playerUuid, message, gameTime, null);
+    }
+
+    public void enqueue(String stableId, String playerName, String playerUuid,
+                        String message, long gameTime, String quoteId) {
         List<QueuedMessage> list = messages.computeIfAbsent(stableId, k -> new ArrayList<>());
-        list.add(new QueuedMessage(playerName, playerUuid, message, gameTime));
+        list.add(new QueuedMessage(playerName, playerUuid, message, gameTime, quoteId));
         while (list.size() > MAX_PER_MAID) {
             list.remove(0); // 丢弃最旧，防止无界增长
         }
@@ -78,6 +83,7 @@ public class OfflineMessageQueue extends SavedData {
                 msgTag.putString("playerUuid", msg.playerUuid());
                 msgTag.putString("message", msg.message());
                 msgTag.putLong("timestamp", msg.timestamp());
+                if (msg.quoteId() != null) msgTag.putString("quoteId", msg.quoteId());
                 listTag.put(String.valueOf(idx++), msgTag);
             }
             root.put(entry.getKey(), listTag);
@@ -99,7 +105,8 @@ public class OfflineMessageQueue extends SavedData {
                             msgTag.getString("playerName"),
                             msgTag.getString("playerUuid"),
                             msgTag.getString("message"),
-                            msgTag.getLong("timestamp")
+                            msgTag.getLong("timestamp"),
+                            msgTag.contains("quoteId", Tag.TAG_STRING) ? msgTag.getString("quoteId") : null
                     ));
                 }
                 if (!list.isEmpty()) {
@@ -111,6 +118,9 @@ public class OfflineMessageQueue extends SavedData {
     }
 
     /** 队列中单条消息 */
-    public record QueuedMessage(String playerName, String playerUuid, String message, long timestamp) {
+    public record QueuedMessage(String playerName, String playerUuid, String message, long timestamp, String quoteId) {
+        public QueuedMessage(String playerName, String playerUuid, String message, long timestamp) {
+            this(playerName, playerUuid, message, timestamp, null);
+        }
     }
 }

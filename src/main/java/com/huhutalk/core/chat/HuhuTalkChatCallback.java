@@ -75,6 +75,16 @@ public class HuhuTalkChatCallback extends LLMCallback {
 
     private final ServerPlayer sender;
     private final String stableId;
+    private AutonomousChatAccounting autonomous;
+
+    void markAutonomous(net.minecraft.server.MinecraftServer server, java.util.UUID owner,
+                        com.github.tartaricacid.touhoulittlemaid.ai.service.llm.LLMSite site) {
+        autonomous = new AutonomousChatAccounting(server, sender, owner, stableId, site);
+    }
+
+    public AutonomousChatAccounting autonomousAccounting() {
+        return autonomous;
+    }
     /** 是否「女仆悄悄话」（沉浸手机聊天）：开启时临时关闭女仆气泡，女仆回复不出现在聊天栏/头顶气泡 */
     private final boolean immersive;
     /** 在线手机归档 turn（文本或图片）；null = 旧构造入口/系统注入，不写归档。 */
@@ -104,6 +114,8 @@ public class HuhuTalkChatCallback extends LLMCallback {
     private boolean agentGoalEnabled;
     private boolean protectsIronReturn;
     private boolean ironReturnAttachmentRequest;
+    private String teamCargoItem;
+    private boolean teamCargoAttachmentRequest;
     private String agentGoalRequestText = "";
     /** 本回调在 Agent 会话登记中的身份令牌；生命周期结束即撤销，不能跨回调复用。 */
     private final Object agentSessionToken = new Object();
@@ -272,6 +284,7 @@ public class HuhuTalkChatCallback extends LLMCallback {
      * 避免普通聊天 busy gate 悬挂。
      */
     void abandon() {
+        if (autonomous != null) autonomous.finish();
         clearPhoneChatActivity();
         voiceIntent.cancel();
         cancelMaidSelfieIntent();
@@ -407,7 +420,15 @@ public class HuhuTalkChatCallback extends LLMCallback {
     }
 
     public synchronized boolean blocksOrdinaryItemSend(net.minecraft.world.item.Item item) {
-        return ironReturnAttachmentRequest || (protectsIronReturn && item == net.minecraft.world.item.Items.IRON_INGOT);
+        return ironReturnAttachmentRequest || teamCargoAttachmentRequest
+                || (protectsIronReturn && item == net.minecraft.world.item.Items.IRON_INGOT)
+                || (teamCargoItem != null && teamCargoItem.equals(
+                        net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(item).toString()));
+    }
+
+    synchronized void protectTeamCargo(String item, boolean attachmentRequest) {
+        teamCargoItem = item;
+        teamCargoAttachmentRequest = attachmentRequest;
     }
 
     /**
@@ -633,6 +654,7 @@ public class HuhuTalkChatCallback extends LLMCallback {
 
     @Override
     public void onSuccess(ResponseChat responseChat) {
+        if (autonomous != null && !autonomous.finish()) return;
         if (forwardedPostId != null) {
             if (privateReplyFinished.compareAndSet(false, true)) completeForwardedPost(responseChat.getChatText());
             return;
@@ -688,8 +710,20 @@ public class HuhuTalkChatCallback extends LLMCallback {
                 MinecraftServer server = serverLevel.getServer();
                 server.submit(() -> {
                     // 按玩家所在维度应用信号延迟：主世界满格 / 其余维度中等 / 地狱差
-                    SignalDelayManager.sendDelayedReply(sender, stableId, replyText, emote, quote,
-                            () -> !privateOwnerText || canDeliverPrivateText(server));
+                    com.huhutalk.common.chat.ConversationArchive.Quote original = null;
+                    if (archiveTurn != null && NetworkRegistry.hasChannel(sender.connection,
+                            com.huhutalk.network.ConversationTimelinePayloads.MaidSent.TYPE.id())) {
+                        try {
+                            var row = com.huhutalk.integration.maid.MaidConversationArchive.quote(
+                                    sender, stableId, archiveReplyMessageId);
+                            original = com.huhutalk.common.chat.ConversationArchive.Quote.from(row);
+                        } catch (ArchiveException | IllegalArgumentException | SecurityException unavailable) {
+                            LOGGER.debug("No visible archive identity for maid reply {}", stableId, unavailable);
+                        }
+                    }
+                    SignalDelayManager.sendDelayedReply(sender, stableId, replyText, emote, quote, original,
+                            () -> (autonomous == null || autonomous.liveAfterSuccess(this))
+                                    && (!privateOwnerText || canDeliverPrivateText(server)));
                 });
             }
         }
@@ -715,6 +749,13 @@ public class HuhuTalkChatCallback extends LLMCallback {
 
     @Override
     public void onFailure(HttpRequest request, Throwable throwable, int errorCode) {
+        if (autonomous != null) {
+            if (!autonomous.finish()) return;
+            if (AutonomousChatAccounting.isDenied(throwable)) {
+                abandon();
+                return;
+            }
+        }
         if (forwardedPostId != null) {
             if (privateReplyFinished.compareAndSet(false, true)) {
                 LOGGER.warn("Private space reaction failed for maid {} (code {}, {})", stableId, errorCode,
@@ -749,6 +790,10 @@ public class HuhuTalkChatCallback extends LLMCallback {
 
     @Override
     public void onFunctionCall(Message message, LLMClient client) {
+        if (autonomous != null && (!autonomous.active() || !AutonomousChatAccounting.supports(client))) {
+            abandon();
+            return;
+        }
         if (forwardedPostId != null) {
             onFailure(null, new IllegalStateException("Private space reaction returned an unexpected tool call"), 0);
         } else if (!privateOwnerText || !privateReplyFinished.get()) {

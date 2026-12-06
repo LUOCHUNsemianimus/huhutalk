@@ -16,6 +16,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.function.BooleanSupplier;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
 /** Called on the owning server thread from the existing loaded-maid observation loop. */
@@ -32,8 +33,14 @@ public final class SocialPersonaService {
 
     public void consider(Scope scope, String template, long now, Supplier<Optional<SocialModel>> model,
                          Executor server, BooleanSupplier worldActive, BooleanSupplier stillCurrent) throws IOException {
+        consider(scope, template, now, model, server, worldActive, stillCurrent, null);
+    }
+
+    public void consider(Scope scope, String template, long now, Supplier<Optional<SocialModel>> model,
+                         Executor server, BooleanSupplier worldActive, BooleanSupplier stillCurrent,
+                         LongSupplier clock) throws IOException {
         if (template == null || template.isBlank() || template.length() > MAX_SETTING_LENGTH
-                || !policy.effective(scope).social() || policy.usedToday(now) >= policy.world().dailyLimit()
+                || !policy.effective(scope).social() || !policy.hasBudgetForNewRequest(now)
                 || active.size() >= MAX_PENDING || active.contains(scope.maidId())) return;
 
         String fingerprint = SocialPersona.fingerprint(template);
@@ -46,13 +53,18 @@ public final class SocialPersonaService {
             return;
         }
         unavailable.remove(scope);
-        var reservation = policy.reservePersona(scope, fingerprint, now);
+        var selected = available.get();
+        var reservation = policy.reservePersona(scope, fingerprint, now,
+                clock != null && selected instanceof SocialModel.Tracked);
         if (reservation.admission() != Admission.RESERVED) return;
         var id = reservation.request().id();
         active.add(scope.maidId());
         CompletableFuture<Reply> future;
         try {
-            future = available.get().request(SocialPersona.PROMPT, template);
+            future = reservation.request().dispatch() != null && selected instanceof SocialModel.Tracked tracked
+                    ? tracked.request(SocialPersona.PROMPT, template,
+                            observer(reservation.request(), server, worldActive, stillCurrent, clock))
+                    : selected.request(SocialPersona.PROMPT, template);
         } catch (RuntimeException dispatchFailure) {
             active.remove(scope.maidId());
             policy.settle(id, Status.UNKNOWN, "dispatch_error", null, null);
@@ -65,7 +77,8 @@ public final class SocialPersonaService {
                     policy.settle(id, Status.UNKNOWN, "no_callback", null, null);
                 } else if (reply.status() != Status.SUCCEEDED) {
                     policy.settle(id, reply.status(), reply.result(), reply.usage(), null);
-                } else if (!stillCurrent.getAsBoolean()) {
+                } else if (!stillCurrent.getAsBoolean() || (clock != null
+                        && !canDeliver(reservation.request(), clock.getAsLong()))) {
                     policy.settle(id, Status.FAILED, "scope_or_setting_changed", reply.usage(), null);
                 } else {
                     SocialPersona persona;
@@ -83,6 +96,37 @@ public final class SocialPersonaService {
                 active.remove(scope.maidId());
             }
         }, server);
+    }
+
+    private boolean canDeliver(SocialPolicyStore.Request request, long now) {
+        return now - request.startedAt() < SocialPolicyStore.RETRY_DELAY
+                && policy.canDeliverLifeDispatch(request, now);
+    }
+
+    private SocialModel.DispatchObserver observer(SocialPolicyStore.Request request, Executor server,
+                                                  BooleanSupplier worldActive, BooleanSupplier stillCurrent,
+                                                  LongSupplier clock) {
+        return new SocialModel.DispatchObserver() {
+            @Override
+            public boolean beforeSend(String provider, String model) throws IOException {
+                if (!worldActive.getAsBoolean() || !stillCurrent.getAsBoolean()) return false;
+                long now = clock.getAsLong();
+                return now - request.startedAt() < SocialPolicyStore.RETRY_DELAY
+                        && policy.beginLifeDispatch(request, now, provider, model);
+            }
+
+            @Override
+            public void response(int status, SocialPolicyStore.Usage usage) {
+                server.execute(() -> {
+                    if (!worldActive.getAsBoolean()) return;
+                    try {
+                        policy.observeLifeResponse(request, status, usage);
+                    } catch (IOException error) {
+                        HuhuTalk.LOGGER.warn("Could not save persona HTTP evidence {}", request.id());
+                    }
+                });
+            }
+        };
     }
 
     public void forget(String maidId) {

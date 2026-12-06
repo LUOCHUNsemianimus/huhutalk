@@ -132,7 +132,8 @@ public final class MaidAgreements {
     }
 
     public boolean consider(ServerPlayer owner, Entity entity, String maidId, SocialPolicyStore policy,
-                            LongSupplier clock, UnaryOperator<Optional<SocialModel>> trace, BooleanSupplier currentMaid) {
+                            LongSupplier clock, UnaryOperator<Optional<SocialModel>> trace, BooleanSupplier worldActive,
+                            BooleanSupplier currentMaid) {
         if (!(entity instanceof EntityMaid maid)) return false;
         if (notices.busy(maid.getUUID())) return true;
         MinecraftServer server = owner.getServer();
@@ -147,7 +148,8 @@ public final class MaidAgreements {
             var sampled = journal.sample(agreement, value, tick);
             var milestone = sampled.milestone(value);
             if (milestone == null || !policy.effective(scope).privateChat() || !ready(owner, maid, maidId)) return false;
-            var model = trace.apply(MaidSocialModel.lifeDecision(maid));
+            var selected = MaidSocialModel.directDecision(maid);
+            var model = trace.apply(selected.map(MaidSocialModel.DirectDecision::model));
             if (model.isEmpty()) return false;
             var setting = progressRoleTemplate(maid);
             String language = MaidSocialModel.chatLanguage(maid);
@@ -162,12 +164,16 @@ public final class MaidAgreements {
             });
             String input = GSON.toJson(data);
             notices.consider(policy, scope, maid.getUUID(), sampled.id(), milestone, input,
-                    model.get(), server, clock, () -> {
+                    model.get(), server, clock, worldActive, () -> {
                         if (!currentMaid.getAsBoolean() || server.getPlayerList().getPlayer(owner.getUUID()) != owner
-                                || !ready(owner, maid, maidId) || !setting.equals(progressRoleTemplate(maid))
+                                || !maid.isOwnedBy(owner) || !ready(owner, maid, maidId) || !setting.equals(progressRoleTemplate(maid))
                                 || !language.equals(MaidSocialModel.chatLanguage(maid))) return false;
                         var current = journal.current(owner.getUUID(), maid.getUUID(), maidId);
-                        return current != null && sampled.id().equals(current.id())
+                        var currentSource = MaidSocialModel.directDecision(maid);
+                        return current != null && current.confirmed() && sampled.id().equals(current.id())
+                                && currentSource.filter(source -> selected.filter(original ->
+                                        original.provider().equals(source.provider())
+                                                && original.modelName().equals(source.modelName())).isPresent()).isPresent()
                                 && Objects.equals(value, count(owner, maid, current))
                                 && current.milestone(value) == milestone;
                     }, (id, body) -> {
@@ -176,7 +182,7 @@ public final class MaidAgreements {
                         return true;
                     });
         } catch (IOException | RuntimeException failure) {
-            HuhuTalk.LOGGER.warn("Could not advance private agreement for maid {}", maidId, failure);
+            HuhuTalk.LOGGER.warn("Could not advance private agreement for maid {}", maidId);
         }
         return notices.busy(maid.getUUID());
     }

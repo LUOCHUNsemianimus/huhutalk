@@ -21,9 +21,11 @@
   ],
   "client": [
     "MouseHandlerMixin",
+    "KeyboardHandlerMixin",
     "MinecraftSelfieAccessor",
     "GameRendererSelfieMixin",
     "LevelRendererSelfieAccessor",
+    "LevelRendererGroupSelfieMixin",
     "CameraSelfieMixin",
     "HumanoidModelSelfieMixin",
     "ItemInHandLayerSelfieMixin",

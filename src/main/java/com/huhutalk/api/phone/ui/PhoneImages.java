@@ -54,6 +54,11 @@ public final class PhoneImages {
         var info = connection == null ? null : connection.getPlayerInfo(playerId);
         ResourceLocation skin = info == null
                 ? DefaultPlayerSkin.get(playerId).texture() : info.getSkin().texture();
+        drawSkinHead(graphics, skin, x, y, size);
+    }
+
+    /** Draw both head layers from a local 64 by 64 skin texture. */
+    public static void drawSkinHead(GuiGraphics graphics, ResourceLocation skin, int x, int y, int size) {
         drawRegion(graphics, skin, x, y, size, size, 8, 8, 8, 8, 64, 64);
         drawRegion(graphics, skin, x, y, size, size, 40, 8, 8, 8, 64, 64);
     }

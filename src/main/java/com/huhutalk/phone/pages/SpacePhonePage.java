@@ -1,6 +1,8 @@
 package com.huhutalk.phone.pages;
 
 import com.huhutalk.HuhuTalk;
+import com.huhutalk.api.phone.demo.DemoPhoneHost;
+import com.huhutalk.common.space.SpaceSubject;
 import com.huhutalk.api.phone.ui.PhonePage;
 import com.huhutalk.api.phone.ui.PhoneShapes;
 import com.huhutalk.api.phone.ui.PhoneText;
@@ -40,26 +42,62 @@ public abstract class SpacePhonePage extends PhonePage {
     private ClientPacketListener connection;
     private ClientLevel level;
     private boolean expired;
+    boolean demoCovered;
+    final DemoSpacePages demo;
+    private long demoRevision = -1;
     private Screen editor;
     private PhoneTextArea editedArea;
 
+    protected SpacePhonePage() { this(null); }
+
+    SpacePhonePage(DemoSpacePages demo) { this.demo = demo; }
+
+    public final boolean belongsTo(DemoSpacePages session) { return demo == session; }
+
+    final String displayName(SpaceSubject subject) {
+        return demo == null ? SpaceDisplay.name(subject) : demo.name(subject);
+    }
+
+    final boolean available() { return demo != null || SpaceClient.available(); }
+
     @SubscribeEvent
     public static void clientTick(ClientTickEvent.Post event) {
+        DemoPhoneHost.checkContext();
         var current = PhoneOverlay.getCurrentPage();
         SpacePhonePage page = PhoneOverlay.isVisible() && current instanceof SpacePhonePage space ? space : null;
+        if (page instanceof FeedPage feed && PhoneOverlay.defersDemoBackground(feed)) {
+            if (activePage == feed) feed.coverForDemo();
+            page = null;
+        }
         if (activePage != page) {
             if (activePage != null) activePage.onClose();
             if (page != null) page.onOpen();
         }
-        if (page != null && page.current() && SpaceClient.available()) {
-            page.update(System.nanoTime());
+        if (page != null && page.current() && page.available()) {
+            if (page.demo == null) page.update(System.nanoTime());
+            else if (page.demoRevision != page.demo.source.revision()) {
+                page.refreshDemo();
+                page.demoRevision = page.demo.source.revision();
+                dirty();
+            }
             if (page.editedArea != null && page.editedArea.focused()) dirty();
         }
     }
 
     @Override
     public final void onOpen() {
-        if (subscription != null || !PhoneOverlay.isVisible()) return;
+        if (demo != null) {
+            if (PhoneOverlay.isVisible()) activePage = this;
+            dirty();
+            return;
+        }
+        if (!PhoneOverlay.isVisible() || PhoneOverlay.defersDemoBackground(this)) return;
+        demoCovered = false;
+        if (subscription != null) {
+            activePage = this;
+            dirty();
+            return;
+        }
         var mc = Minecraft.getInstance();
         if (connection != null && (connection != mc.getConnection() || level != mc.level)) expire();
         connection = mc.getConnection();
@@ -72,6 +110,7 @@ public abstract class SpacePhonePage extends PhonePage {
 
     @Override
     public final void onClose() {
+        demoCovered = false;
         if (activePage == this) activePage = null;
         if (subscription == null) return;
         subscription.close();
@@ -111,8 +150,20 @@ public abstract class SpacePhonePage extends PhonePage {
         requests.forEach(request -> request.cancel(false));
     }
 
+    final void detachForDemo() {
+        demoCovered = true;
+        if (activePage == this) activePage = null;
+    }
+
     final boolean current() {
+        if (PhoneOverlay.defersDemoBackground(this)
+                || this instanceof FeedPage && PhoneOverlay.isDemoFullscreenIncoming()) return false;
+        return present();
+    }
+
+    private boolean present() {
         var mc = Minecraft.getInstance();
+        if (demo != null) return PhoneOverlay.isVisible() && PhoneOverlay.getCurrentPage() == this;
         return !expired && subscription != null && PhoneOverlay.isVisible()
                 && PhoneOverlay.getCurrentPage() == this && mc.getConnection() == connection && mc.level == level;
     }
@@ -124,7 +175,11 @@ public abstract class SpacePhonePage extends PhonePage {
         }
         pending.add(future);
         future.whenComplete((result, error) -> {
-            if (!pending.remove(future) || !current() || future.isCancelled()) return;
+            if (!pending.remove(future) || future.isCancelled()) return;
+            var mc = Minecraft.getInstance();
+            boolean covered = demoCovered && subscription != null && !expired
+                    && mc.getConnection() == connection && mc.level == level && PhoneOverlay.isVisible();
+            if (!present() && !covered) return;
             receipt.accept(error == null ? result : new Failure(ErrorCode.INTERNAL));
             dirty();
         });
@@ -166,6 +221,7 @@ public abstract class SpacePhonePage extends PhonePage {
     final int spaceDividerColor() { return darkSpaceContent() ? 0xFF393B3F : 0xFFE3E3E3; }
     final int spaceNameColor() { return darkSpaceContent() ? 0xFFADC1E3 : 0xFF405478; }
 
+    void refreshDemo() {}
     void update(long now) {}
     void changed() {}
     void clear() {}

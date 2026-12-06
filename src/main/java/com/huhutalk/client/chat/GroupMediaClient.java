@@ -6,6 +6,8 @@ import com.huhutalk.common.chat.GroupChat.MessageType;
 import com.huhutalk.common.chat.PlayerImageMessageProtocol;
 import com.huhutalk.common.space.SpaceImageTransfer;
 import com.huhutalk.common.voice.VoiceUploadProtocol;
+import com.huhutalk.network.GroupMediaPayloads.AvatarChanged;
+import com.huhutalk.network.GroupMediaPayloads.Capture;
 import com.huhutalk.network.GroupMediaPayloads.Operation;
 import com.huhutalk.network.GroupMediaPayloads.Packet;
 import net.minecraft.client.Minecraft;
@@ -25,12 +27,49 @@ public final class GroupMediaClient {
     private static Pending<Void> upload;
     private static Pending<byte[]> read;
     private static Draft retry;
+    private static long avatarRevision;
 
     private GroupMediaClient() {}
 
     public static boolean available() {
         var connection = Minecraft.getInstance().getConnection();
         return connection != null && NetworkRegistry.hasChannel(connection, Packet.TYPE.id());
+    }
+
+    public static boolean avatarsAvailable() {
+        var connection = Minecraft.getInstance().getConnection();
+        return available() && NetworkRegistry.hasChannel(connection, AvatarChanged.TYPE.id());
+    }
+
+    public static void avatarChanged(UUID group) {
+        if (group != null) avatarRevision++;
+    }
+
+    public static long avatarRevision() { return avatarRevision; }
+
+    public static CompletableFuture<Void> setAvatar(UUID group, byte[] png) {
+        tick();
+        if (!avatarsAvailable() || upload != null || png == null || png.length == 0
+                || png.length > PlayerImageMessageProtocol.MAX_IMAGE_BYTES) {
+            return CompletableFuture.failedFuture(new IllegalStateException("Group avatar upload unavailable"));
+        }
+        var pending = new Pending<Void>(UUID.randomUUID(), group, MessageType.IMAGE);
+        upload = pending;
+        PacketDistributor.sendToServer(Packet.avatarBegin(pending.request, group, png.length, VoiceUploadProtocol.sha256Hex(png)));
+        sendChunks(pending.request, group, png);
+        return pending.result;
+    }
+
+    public static CompletableFuture<byte[]> readAvatar(UUID group) {
+        tick();
+        if (!avatarsAvailable() || read != null) {
+            return CompletableFuture.failedFuture(new IllegalStateException("Group avatar read unavailable"));
+        }
+        var pending = new Pending<byte[]>(UUID.randomUUID(), group, MessageType.IMAGE);
+        pending.avatar = true;
+        read = pending;
+        PacketDistributor.sendToServer(Packet.signal(Operation.AVATAR_READ, pending.request, group));
+        return pending.result;
     }
 
     public static void tick() {
@@ -64,12 +103,28 @@ public final class GroupMediaClient {
         var pending = new Pending<Void>(retry.request(), group, type);
         upload = pending;
         PacketDistributor.sendToServer(Packet.begin(pending.request, group, type, caption, bytes.length, hash));
+        sendChunks(pending.request, group, bytes);
+        return pending.result;
+    }
+
+    public static void sendCapture(Capture capture, byte[] bytes) {
+        if (!available()) return;
+        UUID request = capture.request();
+        UUID group = capture.group();
+        if (bytes == null || bytes.length < 1 || bytes.length > PlayerImageMessageProtocol.MAX_IMAGE_BYTES) {
+            PacketDistributor.sendToServer(Packet.signal(Operation.ERROR, request, group));
+            return;
+        }
+        PacketDistributor.sendToServer(Packet.captureBegin(request, group, bytes.length, VoiceUploadProtocol.sha256Hex(bytes)));
+        sendChunks(request, group, bytes);
+    }
+
+    private static void sendChunks(UUID request, UUID group, byte[] bytes) {
         int chunks = PlayerImageMessageProtocol.chunkCount(bytes.length);
         for (int i = 0; i < chunks; i++) {
-            PacketDistributor.sendToServer(Packet.chunk(pending.request, group, i, SpaceImageTransfer.fragment(bytes, i)));
+            PacketDistributor.sendToServer(Packet.chunk(request, group, i, SpaceImageTransfer.fragment(bytes, i)));
         }
-        PacketDistributor.sendToServer(Packet.signal(Operation.COMMIT, pending.request, group));
-        return pending.result;
+        PacketDistributor.sendToServer(Packet.signal(Operation.COMMIT, request, group));
     }
 
     public static CompletableFuture<byte[]> read(UUID group, Message message) {
@@ -110,12 +165,12 @@ public final class GroupMediaClient {
                 }
                 case CHUNK -> pending.requireTransfer().add(packet.index(), packet.bytes());
                 case OK -> {
-                    byte[] bytes = pending.requireTransfer().finish();
+                    byte[] bytes = pending.avatar && pending.transfer == null ? null : pending.requireTransfer().finish();
                     read = null;
                     pending.result.complete(bytes);
                 }
                 case ERROR -> throw new IllegalArgumentException("Group media read rejected");
-                case COMMIT, READ -> throw new IllegalArgumentException("Unexpected group media operation");
+                case COMMIT, READ, CAPTURE_BEGIN, AVATAR_BEGIN, AVATAR_READ -> throw new IllegalArgumentException("Unexpected group media operation");
             }
         } catch (IllegalArgumentException invalid) {
             read = null;
@@ -136,6 +191,7 @@ public final class GroupMediaClient {
         final long deadline = System.nanoTime() + TIMEOUT;
         final CompletableFuture<T> result = new CompletableFuture<>();
         SpaceImageTransfer transfer;
+        boolean avatar;
 
         Pending(UUID request, UUID group, MessageType type) {
             this.request = request;

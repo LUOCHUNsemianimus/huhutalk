@@ -70,6 +70,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 /**
  * 聊天附件栏通话/联系人验收驱动（固定入口 profile=chat-call-ui）。
@@ -94,14 +99,32 @@ public final class ChatCallUiAcceptanceDriver {
     private static final String RESTART_RESULT = "restart-result.json";
     private static final String RESTART_CHECK = "contact-names-restart";
     private static final long PROCESS_PID = ProcessHandle.current().pid();
-    private static final String[] REQUIRED = {
+    private static final boolean DEMO_ADDON = !RESTART && Boolean.getBoolean("huhutalk.fixture.demoAddon");
+    private static final List<String> REQUIRED = requiredChecks();
+
+    private static List<String> requiredChecks() {
+        List<String> checks = List.of(
             "bauble-sync", "attachment-audio", "attachment-video", "camera-payloads", "single-request", "narrow-layout",
             "back-cancel", "failure-retry", "repeat-click", "contact-names", "dialing-cancel",
             PhoneDropdownAcceptance.SETTINGS_CHECK, PhoneDropdownAcceptance.NARROW_CHECK,
             PhoneDropdownAcceptance.GROUPS_CHECK, PhoneDropdownAcceptance.SOS_CHECK,
             GroupSelfieAcceptance.GROUP, GroupSelfieAcceptance.SOLO, GroupSelfieAcceptance.FAR,
-            GroupSelfieAcceptance.OCCLUDED, GroupSelfieAcceptance.OTHER_DIMENSION
-    };
+            GroupSelfieAcceptance.OCCLUDED, GroupSelfieAcceptance.OTHER_DIMENSION,
+            ProfileSlideAcceptance.FLOATING, ProfileSlideAcceptance.HELD, ProfileSlideAcceptance.INPUT,
+            ImageDrawerAcceptance.FLOATING, ImageDrawerAcceptance.HELD, ImageDrawerAcceptance.ENTRYPOINTS,
+            AnchoredMenuAcceptance.PLUS, AnchoredMenuAcceptance.MEMBER, AnchoredMenuAcceptance.MODEL,
+            ChatBottomPanelsAcceptance.FLOATING, ChatBottomPanelsAcceptance.HELD, ChatBottomPanelsAcceptance.INPUT,
+            GroupVideoPagerAcceptance.FLOATING, GroupVideoPagerAcceptance.HELD,
+            ComposePostAcceptance.FLOATING, ComposePostAcceptance.HELD, ComposePostAcceptance.PUBLISH,
+            DemoHostAcceptance.SPACE, DemoHostAcceptance.ISOLATION,
+            DemoGroupCallAcceptance.GROUP, DemoGroupCallAcceptance.CALL, DemoPhoneOwnershipAcceptance.CHECK
+        );
+        if (!DEMO_ADDON) return checks;
+        List<String> jointChecks = new ArrayList<>(checks);
+        jointChecks.addAll(List.of(DemoAddonAcceptance.CHECK, DemoAddonEntryAcceptance.CHECK,
+                DemoAddonCallAcceptance.CHECK, DemoAddonStoryAcceptance.CHECK, DemoAddonHistoryMediaAcceptance.CHECK));
+        return List.copyOf(jointChecks);
+    }
     private static final long MAX_RUN_NANOS = 330_000_000_000L;
     private static final String DIAL_OBSERVER_NAME = "huhutalk_acceptance_dial_observer";
     private static final Object DIAL_LOCK = new Object();
@@ -131,11 +154,24 @@ public final class ChatCallUiAcceptanceDriver {
     private static volatile boolean finished;
     private static volatile long startedNanos = -1L;
     private static int phase;
+    private static long profileStartedNanos;
     private static int ticks;
     private static MinecraftServer server;
     private static ChatPage chatA;
     private static ChatPage chatB;
     private static GroupSelfieAcceptance groupSelfie;
+    private static ProfileSlideAcceptance profileSlide;
+    private static ChatBottomPanelsAcceptance bottomPanels;
+    private static ImageDrawerAcceptance imageDrawer;
+    private static java.util.concurrent.CompletableFuture<ImageDrawerAcceptance.GroupSeed> menuGroup;
+    private static AnchoredMenuAcceptance anchoredMenus;
+    private static GroupVideoPagerAcceptance groupVideoPager;
+    private static ComposePostAcceptance composePost;
+    private static DemoHostAcceptance demoHost;
+    private static DemoGroupCallAcceptance demoGroupCall;
+    private static DemoPhoneOwnershipAcceptance demoOwnership;
+    private static DemoAddonAcceptance demoAddon;
+    private static long imageDrawerStartedNanos;
     private static int normalPhoneWidth;
     private static int normalPhoneHeight;
     private static int narrowPhoneWidth;
@@ -188,6 +224,20 @@ public final class ChatCallUiAcceptanceDriver {
     // 截图。
     private static boolean shotPending;
     private static boolean shotDone;
+    // At 2048 x 1280 RGBA, 24 queued images plus one encoding image retain 250 MiB.
+    private static final int ANIMATION_QUEUE_CAPACITY = 24;
+    private static int animationQueuePeak;
+    private static int animationRejected;
+    private static int animationCompleted;
+    private static boolean animationDrainPending;
+    private static boolean animationDrainTimedOut;
+    private static final ThreadPoolExecutor ANIMATION_ENCODER = new ThreadPoolExecutor(
+            1, 1, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(ANIMATION_QUEUE_CAPACITY), runnable -> {
+                Thread thread = new Thread(runnable, "chat-call-ui-animation-encoder");
+                thread.setDaemon(true);
+                return thread;
+            });
+    private static final List<AnimationShot> ANIMATION_SHOTS = new ArrayList<>();
     private static String shotName;
     private static String shotScenario;
 
@@ -202,6 +252,10 @@ public final class ChatCallUiAcceptanceDriver {
     private static boolean videoAccepted;
     private static boolean retryAccepted;
     private static boolean faultObserved;
+    private static int faultDialStart;
+    private static int faultReplyStart;
+    private static int retryDialStart;
+    private static DialObservation rejectedDial;
 
     // 真实 C2S DIAL 发包观察器；counts 只在客户端连接 pipeline 内累加。
     private static volatile Channel dialChannel;
@@ -216,8 +270,9 @@ public final class ChatCallUiAcceptanceDriver {
     private static boolean repeatClickPerformed;
 
     // DIALING 阶段取消：同一客户端 tick 内先点真实音频入口，再点通话页取消。
-    private static boolean dialingCancelOriginalUiAnimation;
-    private static boolean dialingCancelAnimationDisabled;
+    private static final int PANEL_WAIT_TICKS = 40;
+    private static long renderedFrames;
+    private static long panelClickFrame;
     private static boolean dialingCancelPhaseCaptured;
     private static boolean dialingCancelCancelled;
     private static boolean dialingCancelClientStayedInactive = true;
@@ -247,6 +302,16 @@ public final class ChatCallUiAcceptanceDriver {
     private static boolean dialingCancelRedialClean;
 
     private ChatCallUiAcceptanceDriver() {
+    }
+
+    /** Answer only the expected video invitation using the normal incoming-call UI action. */
+    static boolean acceptVideoInvitation(UUID invitationId, String maidId) {
+        var incoming = com.huhutalk.client.voice.PlayerIncomingCallUi.fullscreen();
+        if (incoming == null) incoming = com.huhutalk.client.voice.PlayerIncomingCallUi.bubble();
+        if (incoming == null || !incoming.video() || incoming.maid() == null
+                || !invitationId.equals(incoming.id()) || !maidId.equals(incoming.maid().maidId())) return false;
+        com.huhutalk.client.voice.PlayerIncomingCallUi.accept();
+        return true;
     }
 
     /** 只保存路由所需字段；不保存请求 JSON、凭据或音频。 */
@@ -606,7 +671,15 @@ public final class ChatCallUiAcceptanceDriver {
             startedNanos = System.nanoTime();
         }
         Minecraft mc = Minecraft.getInstance();
-        if (System.nanoTime() - startedNanos > MAX_RUN_NANOS) {
+        if (animationDrainPending && System.nanoTime() - startedNanos > MAX_RUN_NANOS) {
+            animationDrainTimedOut = true;
+            markAllPending("animation_encoder_drain_timeout");
+            finish(mc);
+            return;
+        }
+        if (!animationDrainPending && phase != 52 && phase != 54 && (phase == 51 ? System.nanoTime() - imageDrawerStartedNanos > 34_000_000_000L
+                : phase == 50 ? System.nanoTime() - profileStartedNanos > 34_000_000_000L
+                : System.nanoTime() - startedNanos > MAX_RUN_NANOS)) {
             if (RESTART) {
                 restartFailure = "driver_timeout";
             } else {
@@ -629,11 +702,207 @@ public final class ChatCallUiAcceptanceDriver {
         }
     }
 
+    private static final long DIAL_LIMIT_NANOS = 3_000_000_000L;
+    private static long dialStarted;
+    private static long dialFrame;
+    private static long dialSent;
+    private static long dialAcceptedAt;
+    private static Object dialSession;
+    private static String listeningDialCallId;
+    private static long dialEntry;
+    private static long endFrame;
+    private static long originFrame;
+
+    private static void startDialObservation() {
+        dialStarted = System.nanoTime();
+        dialFrame = dialSent = dialAcceptedAt = 0L;
+        dialSession = null;
+        listeningDialCallId = null;
+        dialEntry = 0L;
+    }
+
+    private static void observeCallFrame() throws Exception {
+        String check = switch (phase) {
+            case 6 -> "attachment-audio";
+            case 20 -> "attachment-video";
+            default -> null;
+        };
+        if (check != null) observeDialEntry();
+        if (check != null && PhoneOverlay.getCurrentPage() == chatA && PhoneOverlay.isVisible()
+                && fieldValue(chatA, "maidDialFirstFrame") instanceof Long frame && frame > 0L) {
+            var dial = VoiceCallClient.outgoingDial(stableA);
+            if (dial != null && dial.sentAtNanos() >= dialStarted) {
+                if (dialFrame == 0L) {
+                    dialFrame = frame;
+                    dialSent = dial.sentAtNanos();
+                    dialSession = dial.session();
+                    put(check, "dialSentNanos", dialSent);
+                    put(check, "dialFirstRenderedNanos", dialFrame);
+                    put(check, "dialSession", dialSession);
+                    requestShot("dialing-" + check, check);
+                }
+                if (dial.session().equals(dialSession) && dial.acceptedAtNanos() > 0L) {
+                    dialAcceptedAt = dial.acceptedAtNanos();
+                    put(check, "dialAcceptedNanos", dialAcceptedAt);
+                    var info = serverCallInfo(Minecraft.getInstance());
+                    if (info != null && stableA.equals(info.maidStableId())
+                            && info.phase() == VoiceCallState.Phase.LISTENING) {
+                        listeningDialCallId = info.callId();
+                    }
+                }
+            }
+        }
+        if (phase == 15) {
+            var end = VoiceCallClient.lastEnd();
+            if (end == null || !firstAudioCallId.equals(end.callId())) return;
+            Object visibleEnd = staticField(PhoneOverlay.class, "visibleCallEnd");
+            if (endFrame == 0L && end.equals(visibleEnd)
+                    && Boolean.TRUE.equals(staticField(PhoneOverlay.class, "callEndDrawn"))) {
+                endFrame = System.nanoTime();
+                put("back-cancel", "terminalNanos", end.endedAtNanos());
+                put("back-cancel", "endRenderedNanos", endFrame);
+                requestShot("call-ended-audio", "back-cancel");
+            } else if (endFrame != 0L && originFrame == 0L && visibleEnd == null
+                    && PhoneOverlay.getCurrentPage() == chatA) {
+                originFrame = System.nanoTime();
+                put("back-cancel", "originRenderedNanos", originFrame);
+            }
+        }
+    }
+
+    private static void observeDialEntry() {
+        if (dialEntry == 0L && PhoneOverlay.getCurrentPage() instanceof VideoCallPage) {
+            dialEntry = System.nanoTime();
+        }
+    }
+
+    private static boolean hasScreenshot(String check, String file) {
+        return scenario(check).get("evidence") instanceof List<?> evidence && evidence.contains(file);
+    }
+
+    private static boolean dialEntryValid(String check, String callId) {
+        put(check, "dialEntryObservedNanos", dialEntry);
+        put(check, "dialListeningCallId", listeningDialCallId);
+        return hasScreenshot(check, "dialing-" + check + ".png")
+                && dialSent > 0L && dialFrame >= dialSent && callId.equals(listeningDialCallId)
+                && dialAcceptedAt >= dialSent && dialAcceptedAt <= dialEntry
+                && dialEntry - dialFrame >= 1_000_000_000L
+                && dialEntry - dialStarted <= DIAL_LIMIT_NANOS;
+    }
+
     @SubscribeEvent
     public static void onRenderFrame(RenderFrameEvent.Post event) {
-        if (!enabled() || finished || !shotPending) {
-            return;
+        if (!enabled() || finished) return;
+        renderedFrames++;
+        try {
+            observeCallFrame();
+        } catch (Exception exception) {
+            error("observeCallFrame", exception);
         }
+        capturePendingShot();
+        if (profileSlide != null) profileSlide.frame(Minecraft.getInstance());
+        if (imageDrawer != null) imageDrawer.frame();
+        if (bottomPanels != null) bottomPanels.frame();
+        if (anchoredMenus != null) anchoredMenus.frame();
+        if (groupVideoPager != null) groupVideoPager.frame(Minecraft.getInstance());
+    }
+
+    private static final Map<String, Object> CALL_SURFACE_PROBE = new LinkedHashMap<>();
+    private static final long VIDEO_SURFACE_WAIT_NANOS = 1_000_000_000L;
+    private static final List<Map<String, Object>> VIDEO_SURFACE_CANDIDATES = new ArrayList<>();
+    private static long videoSurfaceArmed;
+    private static long videoSurfaceConfirmed;
+    private static long videoFirstCameraResult;
+    private static VideoCallPage witnessedVideoPage;
+    private static SurfaceFrame videoEntrance;
+    private static SurfaceFrame videoSteady;
+
+    private record SurfaceFrame(VideoCallPage page, String callId, Object session,
+                                long nanos, long order, int[] bounds) {}
+
+    private static void setSurfaceObserver(boolean install) throws ReflectiveOperationException {
+        var field = PhoneOverlay.class.getDeclaredField("callSurfaceObserver");
+        field.setAccessible(true);
+        java.util.function.BiConsumer<com.huhutalk.phone.IPhonePage, int[]> observer =
+                ChatCallUiAcceptanceDriver::observeCallSurface;
+        field.set(null, install ? observer : null);
+    }
+
+    private static void observeCallSurface(com.huhutalk.phone.IPhonePage page, int[] bounds) {
+        if (videoSurfaceArmed == 0L || (phase != 20 && phase != 48)
+                || PhoneOverlay.getRenderMode() != PhoneOverlay.RenderMode.FLOATING) return;
+        long now = System.nanoTime();
+        if (videoSurfaceConfirmed != 0L && now - videoSurfaceConfirmed >= VIDEO_SURFACE_WAIT_NANOS) return;
+        boolean entering = bounds[0] == 1;
+        String key = entering ? "transition" : "steady";
+        var top = PhoneOverlay.getCurrentPage();
+        Minecraft mc = Minecraft.getInstance();
+        var dial = VoiceCallClient.outgoingDial(stableA);
+        String callId = VoiceCallClient.connectedCallId();
+        String rejection = null;
+        VideoCallPage video = page instanceof VideoCallPage candidatePage ? candidatePage : null;
+        if (video == null || video.isVoiceCall() || video.isDemoCall()
+                || video.isPlayerCall() || video.isGroupCall() || !stableA.equals(video.callMaidId())
+                || !video.hasActiveVideo()) {
+            rejection = "not the active private maid video";
+        } else if (top != page || (witnessedVideoPage != null && witnessedVideoPage != page)
+                || (videoEntrance != null && videoEntrance.page() != page)) {
+            rejection = "drawn page differs from top or tracked video page";
+        } else if (dial == null || !dial.session().equals(dialSession)
+                || dial.sentAtNanos() != dialSent || dialSent < videoSurfaceArmed
+                || dial.acceptedAtNanos() != dialAcceptedAt || dialAcceptedAt <= 0L
+                || callId == null || !callId.equals(listeningDialCallId)) {
+            rejection = "draw lacks the accepted tile dial session and verified call ID";
+        } else if (entering && (bounds[1] == bounds[5]
+                || bounds[1] >= bounds[5] + bounds[7] || bounds[1] + bounds[3] <= bounds[5])) {
+            rejection = "entrance is aligned or outside the surface clip";
+        }
+        long order = renderedFrames + 1;
+        if (VIDEO_SURFACE_CANDIDATES.size() < 32) {
+            Map<String, Object> candidate = new LinkedHashMap<>();
+            candidate.put("stage", key);
+            candidate.put("nanos", now);
+            candidate.put("frame", order);
+            candidate.put("phase", phase);
+            candidate.put("callId", callId);
+            candidate.put("drawnPageId", System.identityHashCode(page));
+            candidate.put("topPageId", System.identityHashCode(top));
+            candidate.put("bounds", bounds);
+            candidate.put("rejection", rejection);
+            VIDEO_SURFACE_CANDIDATES.add(candidate);
+        }
+        if (rejection != null || (entering ? videoEntrance != null : videoSteady != null)) return;
+        if (!entering && (witnessedVideoPage != page || (videoEntrance != null
+                && (order <= videoEntrance.order() || now <= videoEntrance.nanos())))) return;
+        SurfaceFrame frame = new SurfaceFrame(video, callId, dial.session(), now, order, bounds);
+        if (entering) videoEntrance = frame;
+        else videoSteady = frame;
+        Map<String, Object> sample = display(mc);
+        sample.put("framebufferWidth", mc.getWindow().getScreenWidth());
+        sample.put("framebufferHeight", mc.getWindow().getScreenHeight());
+        sample.put("actualGuiScale", mc.getWindow().getGuiScale());
+        sample.put("mainArm", mc.player == null ? null : String.valueOf(mc.player.getMainArm()));
+        sample.put("hand", mc.player == null ? null : String.valueOf(
+                com.huhutalk.client.render.ProPhoneHandRenderer.heldPhoneHand(mc.player)));
+        sample.put("renderMode", String.valueOf(PhoneOverlay.getRenderMode()));
+        sample.put("activePage", String.valueOf(PhoneOverlay.getCurrentPage()));
+        sample.put("drawnPage", page.getClass().getSimpleName());
+        sample.put("transitioning", bounds[0] == 1);
+        sample.put("drawBounds", List.of(bounds[1], bounds[2], bounds[3], bounds[4]));
+        sample.put("surfaceBounds", List.of(bounds[5], bounds[6], bounds[7], bounds[8]));
+        sample.put("clipBounds", bounds[0] == 1 ? List.of(bounds[5], bounds[6], bounds[7], bounds[8]) : null);
+        sample.put("drawnPageId", System.identityHashCode(page));
+        sample.put("topPageId", System.identityHashCode(top));
+        sample.put("callId", frame.callId());
+        sample.put("dialSession", frame.session());
+        sample.put("nanos", frame.nanos());
+        sample.put("frame", frame.order());
+        sample.put("phase", phase);
+        CALL_SURFACE_PROBE.put(key, sample);
+    }
+
+    static void capturePendingShot() {
+        if (!shotPending) return;
         shotPending = false;
         Minecraft mc = Minecraft.getInstance();
         Path out = outputDirectory().resolve(shotName + ".png");
@@ -663,7 +932,7 @@ public final class ChatCallUiAcceptanceDriver {
     // 主状态机
     // ------------------------------------------------------------------
 
-    private static void tickClient(Minecraft mc) {
+    private static void tickClient(Minecraft mc) throws ReflectiveOperationException {
         if (mc.player == null || mc.level == null) {
             return;
         }
@@ -727,7 +996,102 @@ public final class ChatCallUiAcceptanceDriver {
             case 47 -> finalizeScenarios(mc);
             case 48 -> waitCameraApplied(mc);
             case 49 -> {
-                if (groupSelfie.tick(mc, uiSettled())) finish(mc);
+                if (groupSelfie != null && groupSelfie.tick(mc, uiSettled())) {
+                    groupSelfie.finish(mc);
+                    groupSelfie = null;
+                }
+                if (groupSelfie == null && animationEncoderDrained()) {
+                    profileSlide = new ProfileSlideAcceptance(stableA, NAME_A);
+                    profileStartedNanos = System.nanoTime();
+                    phase = 50;
+                }
+            }
+            case 50 -> {
+                if (profileSlide != null && profileSlide.done()) {
+                    profileSlide.finish(mc);
+                    profileSlide = null;
+                }
+                if (profileSlide == null && animationEncoderDrained()) {
+                    var fixtureServer = mc.getSingleplayerServer();
+                    menuGroup = ImageDrawerAcceptance.prepareGroup(fixtureServer, mc.player.getUUID(), stableA);
+                    imageDrawer = new ImageDrawerAcceptance(mc, stableA, NAME_A, menuGroup);
+                    imageDrawerStartedNanos = System.nanoTime();
+                    phase = 51;
+                }
+            }
+            case 51 -> {
+                if (imageDrawer != null && imageDrawer.done()) {
+                    imageDrawer.finish();
+                    imageDrawer = null;
+                }
+                if (imageDrawer == null && animationEncoderDrained()) {
+                    bottomPanels = new ChatBottomPanelsAcceptance(mc, stableA, NAME_A);
+                    phase = 52;
+                }
+            }
+            case 52 -> {
+                if (bottomPanels != null && bottomPanels.done()) {
+                    bottomPanels.finish();
+                    bottomPanels = null;
+                }
+                if (bottomPanels == null && animationEncoderDrained()) {
+                    anchoredMenus = new AnchoredMenuAcceptance(mc, stableA, menuGroup);
+                    phase = 53;
+                }
+            }
+            case 53 -> {
+                if (anchoredMenus != null && anchoredMenus.done()) {
+                    anchoredMenus.finish();
+                    anchoredMenus = null;
+                }
+                if (anchoredMenus == null && animationEncoderDrained()) {
+                    groupVideoPager = new GroupVideoPagerAcceptance(mc);
+                    phase = 54;
+                }
+            }
+            case 54 -> {
+                if (groupVideoPager != null) {
+                    groupVideoPager.checkDeadline(mc);
+                    if (groupVideoPager.done()) {
+                        groupVideoPager = null;
+                    }
+                }
+                if (groupVideoPager == null && animationEncoderDrained()) {
+                    composePost = new ComposePostAcceptance(mc);
+                    phase = 55;
+                }
+            }
+            case 55 -> {
+                if (composePost.tick(mc)) {
+                    composePost.finish(mc);
+                    demoHost = new DemoHostAcceptance();
+                    phase = 56;
+                }
+            }
+            case 56 -> {
+                if (demoHost.tick(mc, renderedFrames)) {
+                    demoOwnership = new DemoPhoneOwnershipAcceptance();
+                    phase = 59;
+                }
+            }
+            case 59 -> {
+                if (demoOwnership.tick(mc, renderedFrames)) {
+                    demoGroupCall = new DemoGroupCallAcceptance();
+                    phase = 57;
+                }
+            }
+            case 57 -> {
+                if (demoGroupCall.tick(mc, renderedFrames)) {
+                    if (DEMO_ADDON) {
+                        demoAddon = new DemoAddonAcceptance();
+                        phase = 58;
+                    } else {
+                        finish(mc);
+                    }
+                }
+            }
+            case 58 -> {
+                if (demoAddon.tick(mc, renderedFrames)) finish(mc);
             }
             default -> {
                 put("attachment-audio", "phaseError", "unknown phase " + phase);
@@ -923,6 +1287,11 @@ public final class ChatCallUiAcceptanceDriver {
     }
 
     private static void initialize(Minecraft mc) {
+        try {
+            setSurfaceObserver(true);
+        } catch (ReflectiveOperationException exception) {
+            error("installCallSurfaceObserver", exception);
+        }
         mc.options.guiScale().set(2);
         mc.options.fov().set(70);
         if (mc.player != null) {
@@ -1113,9 +1482,11 @@ public final class ChatCallUiAcceptanceDriver {
         if (ticks < 4) {
             return;
         }
-        if (!panelOpen(chatA)) {
+        if (!panelReady(chatA)) {
+            if (ticks < PANEL_WAIT_TICKS) return;
+            recordPanelLayout("attachment-audio", "unsettledPanel");
             abortRemaining(mc, "attachment_panel_not_open",
-                    "bottomPanelOpen/extPanelIcon did not become the '+' tools panel");
+                    "'+' tools panel did not reach its drawn target");
             return;
         }
         recordPanelLayout("attachment-audio", "normalPanel");
@@ -1135,23 +1506,16 @@ public final class ChatCallUiAcceptanceDriver {
         }
         firstClickDialBefore = dialCount();
         put("single-request", "firstClickDialCountBefore", firstClickDialBefore);
+        startDialObservation();
         clickTool("attachment-audio", layout, 2, "audioTileNormal");
         ticks = 0;
         phase = 6;
     }
 
     private static void waitAudioAccepted(Minecraft mc) {
+        observeDialEntry();
         ticks++;
         if (ticks < 2) {
-            return;
-        }
-        if (PhoneOverlay.getCurrentPage() != chatA) {
-            if (ticks < 20) {
-                return;
-            }
-            mark("attachment-audio", false, "audio dial left the original chat");
-            abortRemaining(mc, "audio_call_page_missing",
-                    "currentPage=" + PhoneOverlay.getCurrentPage());
             return;
         }
         VoiceCallSmokeBackend.CallInfo info = serverCallInfo(mc);
@@ -1165,6 +1529,19 @@ public final class ChatCallUiAcceptanceDriver {
             recordState("attachment-audio", "audioTimeout");
             phase = 16;
             ticks = 0;
+            return;
+        }
+        long entry = System.nanoTime();
+        if (!(PhoneOverlay.getCurrentPage() instanceof VideoCallPage)
+                && entry - dialStarted < DIAL_LIMIT_NANOS) return;
+        boolean voicePage = PhoneOverlay.getCurrentPage() instanceof VideoCallPage page
+                && page.isVoiceCall() && page.hasActiveCall() && !page.hasActiveVideo()
+                && stableA.equals(page.callMaidId()) && VoiceCallClient.elapsedMillis() > 0
+                && checkMaidCallControls(page, true);
+        put("attachment-audio", "connectedVoiceLayout", voicePage);
+        if (!dialEntryValid("attachment-audio", info.callId()) || !voicePage) {
+            mark("attachment-audio", false, "connected call did not show the expected maid voice layout");
+            abortRemaining(mc, "audio_call_page_missing", "currentPage=" + PhoneOverlay.getCurrentPage());
             return;
         }
         audioAccepted = true;
@@ -1246,6 +1623,17 @@ public final class ChatCallUiAcceptanceDriver {
             return;
         }
         put("back-cancel", "callActiveBeforeBack", VoiceCallClient.isActive());
+        boolean resumed = PhoneOverlay.getCurrentPage() instanceof VideoCallPage page
+                && page.isVoiceCall() && page.hasActiveCall() && stableA.equals(page.callMaidId())
+                && serverCallInfo(mc) != null && firstAudioCallId.equals(serverCallInfo(mc).callId());
+        put("back-cancel", "resumedSameVoiceCall", resumed);
+        if (resumed) {
+            double center = PhoneText.px(8) + Math.max(1, Math.min(PhoneText.px(26),
+                    PhoneOverlay.getPhoneWidth() / 5)) / 2.0;
+            recordClick("back-cancel", "minimizeConnectedVoice", center, center);
+            clickPhoneLocal(center, center);
+        }
+
         if (panelOpen(chatA)) openAttachmentPanel("back-cancel", "closeConversationTools");
         ticks = 0;
         phase = 11;
@@ -1280,7 +1668,9 @@ public final class ChatCallUiAcceptanceDriver {
         if (ticks < 4) {
             return;
         }
-        if (!panelOpen(chatA)) {
+        if (!panelReady(chatA)) {
+            if (ticks < PANEL_WAIT_TICKS) return;
+            recordPanelLayout("repeat-click", "unsettledPanel");
             mark("repeat-click", false, "attachment panel did not open for repeat click");
             mark("single-request", false, "repeat-click step could not be executed");
             ticks = 0;
@@ -1379,6 +1769,7 @@ public final class ChatCallUiAcceptanceDriver {
             abortRemaining(mc, "hangup_tool_missing", "connected hangup tool is unavailable");
             return;
         }
+        endFrame = originFrame = 0L;
         put("back-cancel", "cancelIssued", true);
         ticks = 0;
         phase = 15;
@@ -1388,16 +1779,25 @@ public final class ChatCallUiAcceptanceDriver {
         ticks++;
         boolean inactive = !VoiceCallClient.isActive();
         int count = VoiceCallSmokeBackend.serverCallCount(server);
-        if ((!inactive || count != 0) && ticks < 120) {
+        if ((!inactive || count != 0 || originFrame == 0L) && ticks < 120) {
             return;
         }
+        var end = VoiceCallClient.lastEnd();
+        boolean endUi = end != null && firstAudioCallId.equals(end.callId())
+                && hasScreenshot("back-cancel", "call-ended-audio.png")
+                && endFrame >= end.endedAtNanos()
+                && endFrame - end.endedAtNanos() < 500_000_000L
+                && originFrame - end.endedAtNanos() >= 500_000_000L
+                && originFrame - end.endedAtNanos() <= 1_500_000_000L
+                && PhoneOverlay.getCurrentPage() == chatA;
+        put("back-cancel", "endUiTimingAndOriginOk", endUi);
         put("back-cancel", "serverCallCountAfterHangup", count);
         put("back-cancel", "clientInactiveAfterHangup", inactive);
         recordState("back-cancel", "afterHangup");
         boolean backOk = Boolean.TRUE.equals(scenario("back-cancel").get("backToChatPage"));
         boolean keptCall = Boolean.TRUE.equals(scenario("back-cancel")
                 .get("callStillActiveAfterBack"));
-        mark("back-cancel", backOk && keptCall && inactive && count == 0,
+        mark("back-cancel", backOk && keptCall && inactive && count == 0 && endUi,
                 "back returned to chat and kept the call; explicit hangup released client and "
                         + "server; serverCallCount=" + count);
         // 窄布局：先记录仍显示正常 9:16 时的真实宽度，再切到已支持的 20:9 与 50% 尺寸。
@@ -1458,7 +1858,9 @@ public final class ChatCallUiAcceptanceDriver {
                 "clickVideoNarrow")) {
             return;
         }
-        if (!panelOpen(chatA)) {
+        if (!panelReady(chatA)) {
+            if (ticks < PANEL_WAIT_TICKS) return;
+            recordPanelLayout("narrow-layout", "unsettledPanel");
             abortRemaining(mc, "narrow_panel_not_open",
                     "narrow '+' tools panel did not open");
             return;
@@ -1496,7 +1898,11 @@ public final class ChatCallUiAcceptanceDriver {
             return;
         }
         ToolLayout layout = readToolLayout(chatA, "narrow-layout", "videoTileNarrowClick");
+        startDialObservation();
         if (layout != null) {
+            videoSurfaceArmed = dialStarted;
+            CALL_SURFACE_PROBE.put("armedNanos", videoSurfaceArmed);
+            CALL_SURFACE_PROBE.put("candidates", VIDEO_SURFACE_CANDIDATES);
             clickTool("narrow-layout", layout, 3, "videoTileNarrowClick");
         }
         ticks = 0;
@@ -1504,12 +1910,14 @@ public final class ChatCallUiAcceptanceDriver {
     }
 
     private static void backFromVideo(Minecraft mc) {
+        observeDialEntry();
         ticks++;
         if (ticks < 2) {
             return;
         }
+        long entry = System.nanoTime();
         if (!(PhoneOverlay.getCurrentPage() instanceof VideoCallPage page)) {
-            if (ticks < 200) {
+            if (entry - dialStarted < DIAL_LIMIT_NANOS && ticks < 200) {
                 return;
             }
             mark("attachment-video", false, "video tile did not push VideoCallPage");
@@ -1531,6 +1939,14 @@ public final class ChatCallUiAcceptanceDriver {
             ticks = 0;
             return;
         }
+        if (!dialEntryValid("attachment-video", info.callId())) {
+            abortRemaining(mc, "video_dial_gate_unverified", "dialing frame or timing assertion failed");
+            return;
+        }
+        witnessedVideoPage = page;
+        videoSurfaceConfirmed = System.nanoTime();
+        CALL_SURFACE_PROBE.put("confirmedNanos", videoSurfaceConfirmed);
+        CALL_SURFACE_PROBE.put("confirmedPageId", System.identityHashCode(page));
         videoAccepted = true;
         videoCallId = info.callId();
         observedDialAcceptances++;
@@ -1539,7 +1955,7 @@ public final class ChatCallUiAcceptanceDriver {
         put("attachment-video", "serverCallCount",
                 VoiceCallSmokeBackend.serverCallCount(server));
         put("attachment-video", "videoPageActiveVideo", page.hasActiveVideo());
-        if (!checkMaidVideoControls(page)) {
+        if (!checkMaidCallControls(page, false)) {
             mark("attachment-video", false, "maid video controls were not a centered four-button row");
             abortRemaining(mc, "maid_video_controls_layout", "expected interrupt, microphone, speaker and hangup");
             return;
@@ -1552,7 +1968,8 @@ public final class ChatCallUiAcceptanceDriver {
         phase = 48;
     }
 
-    private static boolean checkMaidVideoControls(VideoCallPage page) {
+    private static boolean checkMaidCallControls(VideoCallPage page, boolean voice) {
+        String scenario = voice ? "attachment-audio" : "attachment-video";
         try {
             var hasControl = java.util.Arrays.stream(VideoCallPage.class.getDeclaredMethods())
                     .filter(method -> method.getName().equals("hasControl")).findFirst().orElseThrow();
@@ -1586,15 +2003,17 @@ public final class ChatCallUiAcceptanceDriver {
                 size = buttonSize.getInt(button);
                 bottomX.add(x.getInt(button));
             }
-            put("attachment-video", "videoControls", visible);
-            put("attachment-video", "videoBottomX", bottomX);
-            if (!visible.equals(List.of("MINIMIZE", "FLIP", "INTERRUPT", "MIC", "SPEAKER", "HANGUP"))) return false;
+            put(scenario, voice ? "voiceControls" : "videoControls", visible);
+            put(scenario, voice ? "voiceBottomX" : "videoBottomX", bottomX);
+            var expected = voice ? List.of("MINIMIZE", "INTERRUPT", "MIC", "SPEAKER", "HANGUP")
+                    : List.of("MINIMIZE", "FLIP", "INTERRUPT", "MIC", "SPEAKER", "HANGUP");
+            if (!visible.equals(expected)) return false;
             int gap = bottomX.get(1) - bottomX.get(0);
             return bottomY > height / 2 && gap >= size
                     && bottomX.get(2) - bottomX.get(1) == gap && bottomX.get(3) - bottomX.get(2) == gap
                     && Math.abs(bottomX.get(0) + bottomX.get(3) + size - width) <= 1;
         } catch (ReflectiveOperationException failure) {
-            put("attachment-video", "videoControlsError", failure.toString());
+            put(scenario, voice ? "voiceControlsError" : "videoControlsError", failure.toString());
             return false;
         }
     }
@@ -1645,7 +2064,18 @@ public final class ChatCallUiAcceptanceDriver {
                     && packet.angles().equals(PROBE_ANGLES));
         }
         cameraApplied = inbound && PROBE_ANGLES.equals(VoiceCallClient.videoCameraAngles(stableA));
-        if ((!cameraSendDone || !cameraApplied) && ticks < 200) return;
+        boolean cameraReady = cameraSendDone && cameraApplied;
+        long now = System.nanoTime();
+        if (cameraReady && videoFirstCameraResult == 0L) {
+            videoFirstCameraResult = now;
+            CALL_SURFACE_PROBE.put("cameraResultNanos", now);
+        }
+        boolean steadyVisible = videoSteady != null && PhoneOverlay.getCurrentPage() == witnessedVideoPage
+                && videoSteady.callId().equals(VoiceCallClient.connectedCallId())
+                && videoSteady.session().equals(VoiceCallClient.endSession(stableA));
+        boolean geometryOk = videoSurfaceMismatch() == null;
+        if ((!geometryOk || !steadyVisible) && now - videoSurfaceConfirmed < VIDEO_SURFACE_WAIT_NANOS) return;
+        if (!cameraReady && ticks < 200) return;
         put("camera-payloads", "observedEnabledPacket", enabled);
         put("camera-payloads", "serverStateWhileEnabling", snapshot);
         put("camera-payloads", "sendDone", cameraSendDone);
@@ -1653,7 +2083,14 @@ public final class ChatCallUiAcceptanceDriver {
         put("camera-payloads", "inboundMatched", inbound);
         put("camera-payloads", "clientAnglesAfterInbound", VoiceCallClient.videoCameraAngles(stableA));
         put("camera-payloads", "anglesApplied", cameraApplied);
-        requestShot("08-video-narrow", "attachment-video");
+        CALL_SURFACE_PROBE.put("closedNanos", now);
+        CALL_SURFACE_PROBE.put("waitLimitNanos", VIDEO_SURFACE_WAIT_NANOS);
+        CALL_SURFACE_PROBE.put("steadyVisibleAtClose", steadyVisible);
+        if (!geometryOk || !steadyVisible) {
+            mark("attachment-video", false, geometryOk ? "verified video page left before screenshot"
+                    : videoSurfaceMismatch());
+        }
+        if (cameraReady && steadyVisible) requestShot("08-video-narrow", "attachment-video");
         phase = 21;
     }
 
@@ -1661,6 +2098,7 @@ public final class ChatCallUiAcceptanceDriver {
         if (!shotDone) {
             return;
         }
+        CALL_SURFACE_PROBE.put("backNanos", System.nanoTime());
         clickBack("narrow-layout", "backFromVideo");
         ticks = 0;
         phase = 22;
@@ -1771,13 +2209,19 @@ public final class ChatCallUiAcceptanceDriver {
                 "clickAudioFault")) {
             return;
         }
-        if (!panelOpen(chatA)) {
+        if (!panelReady(chatA)) {
+            if (ticks < PANEL_WAIT_TICKS) return;
+            recordPanelLayout("failure-retry", "unsettledPanel");
             mark("failure-retry", false, "fault attachment panel did not open");
             abortRemaining(mc, "fault_panel_not_open",
                     "tools panel missing after phone removal");
             return;
         }
         ToolLayout layout = readToolLayout(chatA, "failure-retry", "audioTileFault");
+        synchronized (DIAL_LOCK) {
+            faultDialStart = DIAL_OBSERVATIONS.size();
+            faultReplyStart = INBOUND_OBSERVATIONS.size();
+        }
         if (layout != null) {
             clickTool("failure-retry", layout, 2, "audioTileFault");
         }
@@ -1790,56 +2234,63 @@ public final class ChatCallUiAcceptanceDriver {
         if (ticks < 2) {
             return;
         }
+        List<DialObservation> requests;
+        List<InboundObservation> responses;
+        synchronized (DIAL_LOCK) {
+            requests = dialsBetween(faultDialStart, dialCount());
+            responses = List.copyOf(INBOUND_OBSERVATIONS.subList(faultReplyStart, INBOUND_OBSERVATIONS.size()));
+        }
+        var dial = requests.size() == 1 ? requests.getFirst() : null;
+        var replies = responses.stream().filter(reply -> dial != null
+                && dial.dialNonce() != null && !dial.dialNonce().isBlank()
+                && dial.dialNonce().equals(reply.dialNonce())
+                && stableA.equals(reply.maidStableId())).toList();
         int count = VoiceCallSmokeBackend.serverCallCount(server);
-        if (!VoiceCallClient.isActive() && VoiceCallClient.errorKey() != null) {
-            faultObserved = true;
-            failedErrorKey = VoiceCallClient.errorKey();
-            put("failure-retry", "firstDialErrorKey", failedErrorKey);
-            put("failure-retry", "firstDialServerCallCount", count);
-            put("failure-retry", "firstDialRejected", !VoiceCallClient.isActive());
-            recordState("failure-retry", "faultRejected");
-            if (!(PhoneOverlay.getCurrentPage() instanceof ChatPage)) {
-                PhoneOverlay.popPage();
-            }
-            phoneRestoredByServer = false;
-            VoiceCallSmokeBackend.requestServer(ignored -> {
-                EntityMaid maid = MaidStableIdHelper.findMaid(ignored, stableA);
-                if (maid != null && !PhoneHelper.hasPhone(maid)) {
-                    maid.getMaidBauble().setStackInSlot(0,
-                            new ItemStack(HuhuTalkItems.PHONE_SMART.get()));
-                }
-                phoneRestoredByServer = maid != null && PhoneHelper.hasPhone(maid);
-            });
-            ticks = 0;
-            phase = 27;
-            return;
+        faultObserved = dialObserverInstalled && dialObserverState() == null && dial != null
+                && stableA.equals(dial.maidStableId()) && replies.size() == 1
+                && VoiceCallProtocol.ErrorCode.NO_PHONE.name().equals(replies.getFirst().errorCode())
+                && replies.getFirst().callId() == null && count == 0 && !VoiceCallClient.isActive();
+        if (!faultObserved && ticks <= 140) return;
+
+        if (faultObserved) rejectedDial = dial;
+        failedErrorKey = VoiceCallClient.errorKey();
+        put("failure-retry", "firstDialErrorKey", failedErrorKey);
+        put("failure-retry", "firstDialServerCallCount", count);
+        put("failure-retry", "firstDialRejected", faultObserved);
+        put("failure-retry", "firstDialStage", phase);
+        put("failure-retry", "firstDialRequests", requests);
+        put("failure-retry", "firstDialResponses", responses);
+        put("failure-retry", "firstDialObserverError", dialObserverState());
+        recordState("failure-retry", "faultWindowEnd");
+        if (!faultObserved) mark("failure-retry", false, "First DIAL and matching NO_PHONE rejection were not verified");
+        if (!(PhoneOverlay.getCurrentPage() instanceof ChatPage)) {
+            PhoneOverlay.popPage();
         }
-        if (ticks > 140) {
-            mark("failure-retry", false, "fault dial did not produce a client-side error");
-            put("failure-retry", "firstDialErrorKey", VoiceCallClient.errorKey());
-            put("failure-retry", "firstDialServerCallCount", count);
-            if (!(PhoneOverlay.getCurrentPage() instanceof ChatPage)) {
-                PhoneOverlay.popPage();
+        phoneRestoredByServer = false;
+        VoiceCallSmokeBackend.requestServer(ignored -> {
+            EntityMaid maid = MaidStableIdHelper.findMaid(ignored, stableA);
+            if (maid != null && !PhoneHelper.hasPhone(maid)) {
+                maid.getMaidBauble().setStackInSlot(0,
+                        new ItemStack(HuhuTalkItems.PHONE_SMART.get()));
             }
-            phoneRestoredByServer = false;
-            VoiceCallSmokeBackend.requestServer(ignored -> {
-                EntityMaid maid = MaidStableIdHelper.findMaid(ignored, stableA);
-                if (maid != null && !PhoneHelper.hasPhone(maid)) {
-                    maid.getMaidBauble().setStackInSlot(0,
-                            new ItemStack(HuhuTalkItems.PHONE_SMART.get()));
-                }
-                phoneRestoredByServer = maid != null && PhoneHelper.hasPhone(maid);
-            });
-            ticks = 0;
-            phase = 27;
-        }
+            phoneRestoredByServer = maid != null && PhoneHelper.hasPhone(maid);
+        });
+        ticks = 0;
+        phase = 27;
     }
 
-    private static void restorePhoneForRetry(Minecraft mc) {
+    private static void restorePhoneForRetry(Minecraft mc) throws ReflectiveOperationException {
         ticks++;
         // waitFault 的 popPage 会开启页面转场，PhoneOverlay.handleMouseClicked 在转场期间
         // 吞掉普通左键点击；手机恢复、当前页回到 chatA 与 uiSettled() 都满足后才能点击。
-        if (!phoneRestoredByServer || currentChat() != chatA || !uiSettled()) {
+        Object visibleEnd = staticField(PhoneOverlay.class, "visibleCallEnd");
+        if (visibleEnd != null) {
+            put("failure-retry", "retryObservedVisibleEnd", String.valueOf(visibleEnd));
+            put("failure-retry", "retryObservedEndDrawn",
+                    Boolean.TRUE.equals(staticField(PhoneOverlay.class, "callEndDrawn")));
+        }
+        if (!phoneRestoredByServer || !PhoneOverlay.isVisible() || currentChat() != chatA
+                || !uiSettled() || visibleEnd != null) {
             if (ticks < 120) {
                 return;
             }
@@ -1851,9 +2302,10 @@ public final class ChatCallUiAcceptanceDriver {
                     "phoneRestored=" + phoneRestoredByServer
                             + "; currentPage=" + PhoneOverlay.getCurrentPage()
                             + "; trackedChat=" + (currentChat() == chatA)
-                            + "; settled=" + uiSettled());
+                            + "; settled=" + uiSettled() + "; visibleEnd=" + visibleEnd);
             return;
         }
+        put("failure-retry", "retryEndClearedNanos", System.nanoTime());
         put("failure-retry", "phoneRestoredBeforeRetry", true);
         put("failure-retry", "retryOpenBeforePage",
                 String.valueOf(PhoneOverlay.getCurrentPage()));
@@ -1876,7 +2328,7 @@ public final class ChatCallUiAcceptanceDriver {
         phase = 28;
     }
 
-    private static void openRetryPanel(Minecraft mc) {
+    private static void openRetryPanel(Minecraft mc) throws ReflectiveOperationException {
         ticks++;
         if (ticks < 4) {
             return;
@@ -1888,9 +2340,20 @@ public final class ChatCallUiAcceptanceDriver {
                             + PhoneOverlay.getCurrentPage());
             return;
         }
+        Object visibleEnd = staticField(PhoneOverlay.class, "visibleCallEnd");
+        if (!PhoneOverlay.isVisible() || !uiSettled() || visibleEnd != null) {
+            if (ticks < PANEL_WAIT_TICKS) return;
+            failRetryThenContactList(mc, "retry_input_not_ready",
+                    "visible=" + PhoneOverlay.isVisible() + "; settled=" + uiSettled()
+                            + "; visibleEnd=" + visibleEnd);
+            return;
+        }
+        put("failure-retry", "retryAudioReadyNanos", System.nanoTime());
         put("failure-retry", "retryOpenCheckedPageIsTracked", true);
         put("failure-retry", "retryPanelOpenAfterWait", panelOpen(chatA));
-        if (!panelOpen(chatA)) {
+        if (!panelReady(chatA)) {
+            if (ticks < PANEL_WAIT_TICKS) return;
+            recordPanelLayout("failure-retry", "unsettledPanel");
             failRetryThenContactList(mc, "retry_panel_not_open",
                     "tools panel missing after openAttachmentPanel; currentPage="
                             + PhoneOverlay.getCurrentPage());
@@ -1903,6 +2366,7 @@ public final class ChatCallUiAcceptanceDriver {
             return;
         }
         int clicksBefore = clickCount("failure-retry");
+        retryDialStart = dialCount();
         clickTool("failure-retry", layout, 2, "audioTileRetry");
         put("failure-retry", "retryAudioClickIssued",
                 clickCount("failure-retry") > clicksBefore);
@@ -1948,12 +2412,14 @@ public final class ChatCallUiAcceptanceDriver {
                     "second attachment click did not reach LISTENING within timeout");
             return;
         }
+        if (!(PhoneOverlay.getCurrentPage() instanceof VideoCallPage page) || !page.isVoiceCall()) {
+            if (ticks < 200) return;
+            failRetryThenContactList(mc, "retry_voice_page_missing", "accepted retry did not enter the voice page");
+            return;
+        }
         retryAccepted = true;
         retryCallId = info.callId();
         observedDialAcceptances++;
-        mark("failure-retry", faultObserved,
-                "NO_PHONE fault rejected the first dial; after restoring the phone a second real "
-                        + "attachment click dialed once; callId=" + retryCallId);
         put("failure-retry", "retryCallId", retryCallId);
         put("failure-retry", "retryServerCallCount",
                 VoiceCallSmokeBackend.serverCallCount(server));
@@ -1990,14 +2456,29 @@ public final class ChatCallUiAcceptanceDriver {
         recordState("failure-retry", "retryHangup");
         boolean retryHangupClean = inactive && count == 0;
         put("failure-retry", "retryHangupClean", retryHangupClean);
-        if (retryAccepted && faultObserved
-                && !Boolean.TRUE.equals(scenario("failure-retry").get("blocked"))) {
-            put("failure-retry", "retryLoopNote",
-                    scenario("failure-retry").get("note"));
-            mark("failure-retry", retryHangupClean,
-                    "restored phone + second real attachment click established the loop "
-                            + "(callId=" + retryCallId + "); explicit hangup released client "
-                            + "and server; serverCallCount=" + count);
+        if (retryAccepted && !Boolean.TRUE.equals(scenario("failure-retry").get("blocked"))) {
+            var requests = dialsBetween(retryDialStart, dialCount());
+            var retry = requests.size() == 1 ? requests.getFirst() : null;
+            var replies = inboundObservations().stream().filter(reply -> retry != null
+                    && retry.dialNonce() != null && retry.dialNonce().equals(reply.dialNonce())
+                    && stableA.equals(reply.maidStableId())).toList();
+            var callIds = replies.stream().filter(reply -> reply.phase() != null && reply.callId() != null)
+                    .map(InboundObservation::callId).distinct().toList();
+            boolean singleRetry = dialObserverInstalled && dialObserverState() == null
+                    && rejectedDial != null && retryDialStart == faultDialStart + 1
+                    && retry != null && stableA.equals(retry.maidStableId())
+                    && !rejectedDial.dialNonce().equals(retry.dialNonce())
+                    && callIds.equals(List.of(retryCallId))
+                    && replies.stream().anyMatch(reply -> retryCallId.equals(reply.callId())
+                            && VoiceCallState.Phase.LISTENING.name().equals(reply.phase()));
+            put("failure-retry", "retryDialRequests", requests);
+            put("failure-retry", "retryDialResponses", replies);
+            put("failure-retry", "singleRetryVerified", singleRetry);
+            mark("failure-retry", faultObserved && singleRetry && retryHangupClean,
+                    !faultObserved ? "Retry reached LISTENING, first DIAL and matching NO_PHONE unverified"
+                            : !singleRetry ? "NO_PHONE verified, single retry request and call correlation unverified"
+                            : !retryHangupClean ? "NO_PHONE and single retry verified, hangup cleanup unverified"
+                            : "Matching NO_PHONE with zero server calls, one retry reached LISTENING and hung up cleanly");
         }
         PhoneOverlay.pushPage(new ContactListPage());
         ticks = 0;
@@ -2263,10 +2744,6 @@ public final class ChatCallUiAcceptanceDriver {
     // DIALING 阶段取消（真实 DIAL + 同一 tick 的真实取消点击）
     // ------------------------------------------------------------------
 
-    /**
-     * 等页面转场完成后关闭界面动画，让音频磁贴的按下与通话页取消按钮的按下能在同一
-     * 客户端 tick 内连续送达；不改动通话网络处理，收尾时恢复原开关。
-     */
     private static void prepareDialingCancel(Minecraft mc) {
         ticks++;
         if (ticks < 10 || !uiSettled()) {
@@ -2276,11 +2753,6 @@ public final class ChatCallUiAcceptanceDriver {
                 "prepareDialingCancel")) {
             return;
         }
-        dialingCancelOriginalUiAnimation = HuhuTalkClientSettings.isUiAnimationEnabled();
-        HuhuTalkClientSettings.setUiAnimation(false);
-        dialingCancelAnimationDisabled = true;
-        put("dialing-cancel", "originalUiAnimation", dialingCancelOriginalUiAnimation);
-        put("dialing-cancel", "uiAnimationDisabledForSameTickInput", true);
         openAttachmentPanel("dialing-cancel", "openPanelDialingCancel");
         ticks = 0;
         phase = 38;
@@ -2295,7 +2767,9 @@ public final class ChatCallUiAcceptanceDriver {
                 "openDialingCancelPanel")) {
             return;
         }
-        if (!panelOpen(chatA)) {
+        if (!panelReady(chatA)) {
+            if (ticks < PANEL_WAIT_TICKS) return;
+            recordPanelLayout("dialing-cancel", "unsettledPanel");
             failDialingCancel(mc, "dialing_cancel_panel_not_open",
                     "tools panel did not open for the DIALING cancel scenario");
             return;
@@ -2326,7 +2800,11 @@ public final class ChatCallUiAcceptanceDriver {
         put("dialing-cancel", "dialingPhaseObserved", dialing);
         recordState("dialing-cancel", "dialingBeforeCancel");
         recordDialingCancelServer(mc, "afterDialBeforeCancel");
-        boolean clicked = clickChatCallTool("dialing-cancel", "cancelButton");
+        boolean clicked = dialing && currentChat() == chatA;
+        if (clicked) {
+            // The call status can change the target height before the next render.
+            clickTool("dialing-cancel", layout, 2, "cancelButton");
+        }
         dialingCancelCancelled = clicked && !VoiceCallClient.isActive()
                 && VoiceCallClient.substatus() == VoiceCallClient.Substatus.ENDED;
         put("dialing-cancel", "cancelClicked", clicked);
@@ -2554,7 +3032,9 @@ public final class ChatCallUiAcceptanceDriver {
         boolean accepted = VoiceCallClient.isActive() && info != null
                 && info.phase() == VoiceCallState.Phase.LISTENING
                 && stableA.equals(info.maidStableId());
-        if (accepted) {
+        if (accepted && PhoneOverlay.getCurrentPage() instanceof VideoCallPage page
+                && page.isVoiceCall() && stableA.equals(page.callMaidId())) {
+            clickBack("dialing-cancel", "redialBackToChat");
             dialingCancelRedialAccepted = true;
             dialingCancelRedialCallId = info.callId();
             put("dialing-cancel", "redialCallId", dialingCancelRedialCallId);
@@ -2653,7 +3133,6 @@ public final class ChatCallUiAcceptanceDriver {
         } else {
             chatA = currentChat();
         }
-        restoreDialingCancelAnimation();
         put("dialing-cancel", "returnedToChat", PhoneOverlay.getCurrentPage() instanceof ChatPage);
         ticks = 0;
         phase = 46;
@@ -2661,7 +3140,7 @@ public final class ChatCallUiAcceptanceDriver {
 
     private static boolean clickChatCallTool(String scenarioId, String label) {
         ChatPage page = currentChat();
-        if (page == null || !panelOpen(page)) return false;
+        if (!panelReady(page)) return false;
         ToolLayout layout = readToolLayout(page, scenarioId, label);
         if (layout == null) return false;
         clickTool(scenarioId, layout, 2, label);
@@ -2681,7 +3160,6 @@ public final class ChatCallUiAcceptanceDriver {
         } catch (Throwable ignored) {
             // 清理动作不改变 dialing-cancel 的失败记录。
         }
-        restoreDialingCancelAnimation();
         ChatPage active = currentChat();
         if (active == null) {
             ChatPage fallback = new ChatPage(stableA, NAME_A);
@@ -2692,18 +3170,6 @@ public final class ChatCallUiAcceptanceDriver {
         }
         ticks = 0;
         phase = 46;
-    }
-
-    private static void restoreDialingCancelAnimation() {
-        if (!dialingCancelAnimationDisabled) {
-            return;
-        }
-        dialingCancelAnimationDisabled = false;
-        try {
-            HuhuTalkClientSettings.setUiAnimation(dialingCancelOriginalUiAnimation);
-        } catch (Throwable throwable) {
-            error("restoreDialingCancelAnimation", throwable);
-        }
     }
 
     private static void finalizeScenarios(Minecraft mc) {
@@ -2758,6 +3224,7 @@ public final class ChatCallUiAcceptanceDriver {
         int slot = Math.max(1, width / 5);
         double x = 4 * slot + slot / 2.0;
         double y = PhoneOverlay.getPhoneHeight() - 3.0;
+        panelClickFrame = renderedFrames;
         recordClick(scenarioId, label, x, y);
         clickContent(x, y);
         return true;
@@ -2767,6 +3234,11 @@ public final class ChatCallUiAcceptanceDriver {
         try {
             Object layout = invokeDeclared(chatA, "extraToolLayout");
             put(scenarioId, label, Map.of(
+                    "targetIcon", fieldValue(chatA, "extPanelIcon"),
+                    "drawnIcon", fieldValue(chatA, "drawnPanelIcon"),
+                    "drawnHeight", fieldValue(chatA, "drawnPanelHeight"),
+                    "targetHeight", invokeInt(chatA, "targetPanelHeight"),
+                    "tweenActive", fieldValue(chatA, "panelTween") != null,
                     "cols", ((Number) fieldValue(layout, "cols")).intValue(),
                     "rows", ((Number) fieldValue(layout, "rows")).intValue(),
                     "tileS", ((Number) fieldValue(layout, "tileS")).intValue(),
@@ -2780,6 +3252,11 @@ public final class ChatCallUiAcceptanceDriver {
     private static void clickTool(String scenarioId, ToolLayout layout, int index, String label) {
         double x = layout.tileCenterX(index);
         double y = layout.tileCenterY(index);
+        int hit = invokeInt(currentChat(), "hitExtraTool", new Class<?>[]{double.class, double.class}, x, y);
+        if (hit != index) {
+            put(scenarioId, label + "UnexpectedToolHit", hit);
+            throw new IllegalStateException(label + " expected tool " + index + " at " + x + "," + y + ", hit " + hit);
+        }
         recordClick(scenarioId, label, x, y);
         clickContent(x, y);
     }
@@ -2795,12 +3272,27 @@ public final class ChatCallUiAcceptanceDriver {
                 GLFW.GLFW_RELEASE);
     }
 
-    private static void clickContent(double contentX, double contentY) {
-        double localY = contentY + PhoneOverlay.getStatusBarHeight();
+    static void clickContent(double contentX, double contentY) {
+        clickPhoneLocal(contentX, contentY + PhoneOverlay.getStatusBarHeight());
+    }
+
+    static void clickPhoneLocal(double contentX, double localY) {
         PhoneOverlay.handlePhoneLocalMouse(contentX, localY, GLFW.GLFW_MOUSE_BUTTON_LEFT,
                 GLFW.GLFW_PRESS);
         PhoneOverlay.handlePhoneLocalMouse(contentX, localY, GLFW.GLFW_MOUSE_BUTTON_LEFT,
                 GLFW.GLFW_RELEASE);
+    }
+
+    private static boolean panelReady(ChatPage page) {
+        if (page != currentChat() || !panelOpen(page) || renderedFrames <= panelClickFrame) return false;
+        int targetHeight = invokeInt(page, "targetPanelHeight");
+        try {
+            return targetHeight > 0 && fieldValue(page, "panelTween") == null
+                    && Integer.valueOf(4).equals(fieldValue(page, "drawnPanelIcon"))
+                    && Integer.valueOf(targetHeight).equals(fieldValue(page, "drawnPanelHeight"));
+        } catch (Exception exception) {
+            throw new IllegalStateException("Unable to read drawn tools panel", exception);
+        }
     }
 
     private static boolean panelOpen(ChatPage page) {
@@ -2808,8 +3300,7 @@ public final class ChatCallUiAcceptanceDriver {
             return false;
         }
         try {
-            return Boolean.TRUE.equals(fieldValue(page, "bottomPanelOpen"))
-                    && Integer.valueOf(4).equals(fieldValue(page, "extPanelIcon"));
+            return Integer.valueOf(4).equals(fieldValue(page, "extPanelIcon"));
         } catch (Throwable throwable) {
             error("panelOpen", throwable);
             return false;
@@ -2940,7 +3431,7 @@ public final class ChatCallUiAcceptanceDriver {
         }
     }
 
-    private static void recordClick(String scenarioId, String label, double contentX,
+    static void recordClick(String scenarioId, String label, double contentX,
                                     double contentY) {
         Map<String, Object> click = new LinkedHashMap<>();
         click.put("label", label);
@@ -3137,6 +3628,151 @@ public final class ChatCallUiAcceptanceDriver {
         shotDone = false;
     }
 
+    static boolean captureAnimationShot(String name, String scenarioId, String additionalScenario,
+                                        Runnable onWritten) {
+        return captureAnimationShot(name, scenarioId, additionalScenario, onWritten, null);
+    }
+
+    static boolean captureAnimationShot(String name, String scenarioId, String additionalScenario,
+                                        Runnable onWritten, Consumer<String> onFailure) {
+        AnimationShot shot = new AnimationShot(outputDirectory().resolve(name + ".png"),
+                scenarioId, additionalScenario, onWritten, onFailure);
+        ANIMATION_SHOTS.add(shot);
+        try {
+            shot.image = Screenshot.takeScreenshot(Minecraft.getInstance().getMainRenderTarget());
+            if (shot.image == null) {
+                shot.result = "Screenshot.takeScreenshot returned null";
+                return false;
+            }
+            ANIMATION_ENCODER.execute(shot);
+            animationQueuePeak = Math.max(animationQueuePeak, ANIMATION_ENCODER.getQueue().size());
+            return true;
+        } catch (RejectedExecutionException exception) {
+            animationRejected++;
+            shot.discard("animation screenshot queue full or closed");
+        } catch (Throwable throwable) {
+            error("screenshot:" + name, throwable);
+            shot.discard("animation screenshot readback failed: " + throwable);
+        }
+        return false;
+    }
+
+    private static final class AnimationShot implements Runnable {
+        private final Path path;
+        private final String scenarioId;
+        private final String additionalScenario;
+        private final Runnable onWritten;
+        private final Consumer<String> onFailure;
+        private NativeImage image;
+        private boolean encoded;
+        private volatile String result;
+
+        private AnimationShot(Path path, String scenarioId, String additionalScenario, Runnable onWritten,
+                              Consumer<String> onFailure) {
+            this.path = path;
+            this.scenarioId = scenarioId;
+            this.additionalScenario = additionalScenario;
+            this.onWritten = onWritten;
+            this.onFailure = onFailure;
+        }
+
+        @Override
+        public void run() {
+            String failure = "";
+            try (NativeImage frame = image) {
+                Files.createDirectories(path.getParent());
+                frame.writeToFile(path.toFile());
+                if (!Files.isRegularFile(path) || Files.size(path) == 0L) {
+                    failure = "animation screenshot missing or empty after write";
+                }
+            } catch (Throwable throwable) {
+                failure = "animation screenshot write failed: " + throwable;
+            } finally {
+                image = null;
+            }
+            encoded = true;
+            result = failure;
+        }
+
+        private void discard(String reason) {
+            if (image != null) {
+                image.close();
+                image = null;
+            }
+            result = reason;
+        }
+
+        private void register(String id, String filename, String failure) {
+            if (failure.isEmpty()) {
+                addEvidence(id, filename);
+            } else {
+                markAnimationShotFailure(id, filename, failure);
+            }
+        }
+    }
+
+    static void markAnimationShotFailure(String id, String filename, String failure) {
+        put(id, "screenshotError:" + filename, failure);
+        put(id, "ok", false);
+        scenario(id).remove("blocked");
+    }
+
+    private static boolean animationEncoderDrained() {
+        // A published result follows the write and release of the native image.
+        for (AnimationShot shot : ANIMATION_SHOTS) {
+            if (shot.result == null) {
+                animationDrainPending = true;
+                return false;
+            }
+        }
+        animationDrainPending = false;
+        return true;
+    }
+
+    private static void finishAnimationShots() {
+        ANIMATION_ENCODER.shutdown();
+        String incomplete = "animation screenshot encoder timed out";
+        if (animationDrainTimedOut) {
+            incomplete = "animation screenshot encoder exceeded the driver deadline";
+        } else {
+            try {
+                ANIMATION_ENCODER.awaitTermination(10, TimeUnit.SECONDS);
+            } catch (InterruptedException exception) {
+                incomplete = "animation screenshot drain interrupted";
+                Thread.currentThread().interrupt();
+            }
+        }
+        if (!ANIMATION_ENCODER.isTerminated()) {
+            for (Runnable pending : ANIMATION_ENCODER.shutdownNow()) {
+                if (pending instanceof AnimationShot shot) {
+                    shot.discard(incomplete);
+                }
+            }
+        }
+        for (AnimationShot shot : ANIMATION_SHOTS) {
+            String filename = shot.path.getFileName().toString();
+            String failure = shot.result;
+            if (failure != null && shot.encoded) {
+                animationCompleted++;
+            }
+            if (failure == null) {
+                failure = incomplete;
+            } else if (failure.isEmpty() && !nonEmptyFile(shot.path)) {
+                failure = "animation screenshot missing or empty at receipt";
+            }
+            shot.register(shot.scenarioId, filename, failure);
+            if (shot.additionalScenario != null) {
+                shot.register(shot.additionalScenario, filename, failure);
+            }
+            if (failure.isEmpty() && shot.onWritten != null) {
+                shot.onWritten.run();
+            } else if (!failure.isEmpty() && shot.onFailure != null) {
+                shot.onFailure.accept(failure);
+            }
+        }
+        ANIMATION_SHOTS.clear();
+    }
+
     static boolean isShotDone() {
         return shotDone;
     }
@@ -3155,8 +3791,21 @@ public final class ChatCallUiAcceptanceDriver {
                 ensureRestartResult();
                 writeRestartAcceptance();
             } else {
-                if (groupSelfie != null) groupSelfie.finish(mc);
-                cleanup();
+                try {
+                    if (groupSelfie != null) groupSelfie.finish(mc);
+                    if (profileSlide != null) profileSlide.finish(mc);
+                    if (imageDrawer != null) imageDrawer.finish();
+                    if (bottomPanels != null) bottomPanels.finish();
+                    if (anchoredMenus != null) anchoredMenus.finish();
+                    if (groupVideoPager != null) groupVideoPager.finish(mc);
+                    if (composePost != null) composePost.finish(mc);
+                    if (demoHost != null) demoHost.finish(mc);
+                    if (demoGroupCall != null) demoGroupCall.finish(mc);
+                    if (demoAddon != null) demoAddon.finish(mc);
+                    cleanup();
+                } finally {
+                    finishAnimationShots();
+                }
                 writeRestartReady();
                 writeAcceptance();
             }
@@ -3184,7 +3833,11 @@ public final class ChatCallUiAcceptanceDriver {
             return;
         }
         cleanupsDone = true;
-        restoreDialingCancelAnimation();
+        try {
+            setSurfaceObserver(false);
+        } catch (ReflectiveOperationException exception) {
+            error("removeCallSurfaceObserver", exception);
+        }
         boolean observerRemoved = removeDialObserver();
         put("single-request", "observerEverInstalled", dialObserverEverInstalled);
         put("single-request", "observerRemoved", observerRemoved);
@@ -3263,6 +3916,7 @@ public final class ChatCallUiAcceptanceDriver {
         Path output = outputDirectory();
         Files.createDirectories(output);
         finalizeVideoProbe();
+        writeJson(output.resolve("call-surface-probe.json"), CALL_SURFACE_PROBE);
 
         for (String id : REQUIRED) {
             Map<String, Object> scenario = SCENARIOS.get(id);
@@ -3299,6 +3953,12 @@ public final class ChatCallUiAcceptanceDriver {
         acceptance.put("completed", true);
         acceptance.put("checks", checks);
         acceptance.put("transitions", TRANSITIONS);
+        acceptance.put("animationEncoder", Map.of(
+                "queueCapacity", ANIMATION_QUEUE_CAPACITY,
+                "peakObservedQueueDepth", animationQueuePeak,
+                "rejected", animationRejected,
+                "completed", animationCompleted,
+                "drainTimedOut", animationDrainTimedOut));
         acceptance.put("observedDialAcceptances", observedDialAcceptances);
         Map<String, Object> dialEvidence = new LinkedHashMap<>();
         dialEvidence.put("observerEverInstalled", dialObserverEverInstalled);
@@ -3350,18 +4010,60 @@ public final class ChatCallUiAcceptanceDriver {
         if (!camera.containsKey("note")) {
             mark("camera-payloads", false, "camera probe did not complete");
         }
+        String mismatch = videoSurfaceMismatch();
+        boolean geometryOk = mismatch == null;
+        put("attachment-video", "fullSurfaceGeometryPassed", geometryOk);
+        put("attachment-video", "fullSurfaceGeometryNote", geometryOk
+                ? "same call, dial session and page have ordered clipped and steady FLOATING draws"
+                : mismatch);
+        CALL_SURFACE_PROBE.put("coverage", "FLOATING video checked; separate MODEL and physical held/offhand modes are not established by this probe");
+        addEvidence("attachment-video", "call-surface-probe.json");
         boolean cameraOk = Boolean.TRUE.equals(camera.get("ok"));
         put("attachment-video", "cameraProbePassed", cameraOk);
-        if (videoAccepted && cameraOk) {
+        if (videoAccepted && cameraOk && geometryOk
+                && hasScreenshot("attachment-video", "08-video-narrow.png")) {
             mark("attachment-video", true,
                     "video attachment dial accepted and camera payload probe passed; callId="
                             + videoCallId);
         } else {
             String videoReason = video.containsKey("note") ? String.valueOf(video.get("note"))
                     : (videoAccepted ? "video dial accepted" : "video dial not accepted");
-            mark("attachment-video", false, videoReason + "; camera: " + camera.get("note"));
+            String screenshotReason = hasScreenshot("attachment-video", "08-video-narrow.png")
+                    ? "" : "; missing narrow video screenshot";
+            mark("attachment-video", false, videoReason + "; camera: " + camera.get("note")
+                    + "; geometry: " + video.get("fullSurfaceGeometryNote") + screenshotReason);
             video.remove("blocked");
         }
+    }
+
+    private static String videoSurfaceMismatch() {
+        if (videoEntrance == null) return "missing partially clipped entrance draw";
+        if (videoEntrance.page() != witnessedVideoPage) return "entrance page differs from confirmed page";
+        if (videoSteady == null) return "missing steady draw of confirmed video page";
+        if (videoSteady.page() != witnessedVideoPage || !videoEntrance.callId().equals(videoCallId)
+                || !videoSteady.callId().equals(videoCallId)
+                || !videoEntrance.session().equals(videoSteady.session())) {
+            return "entrance and steady draw differ in page, verified call ID or dial session";
+        }
+        if (videoEntrance.order() >= videoSteady.order() || videoEntrance.nanos() >= videoSteady.nanos()) {
+            return "steady draw did not follow the clipped entrance";
+        }
+        int[] transition = videoEntrance.bounds();
+        int[] steady = videoSteady.bounds();
+        if (transition[3] != steady[3] || transition[4] != steady[4]
+                || transition[3] != transition[7] || transition[4] != transition[8]) {
+            return "entrance draw size differs from steady draw or its phone clip";
+        }
+        if (steady[1] != steady[5] || steady[2] != steady[6]
+                || steady[3] != steady[7] || steady[4] != steady[8]) {
+            return "steady draw does not fill the phone surface";
+        }
+        if (transition[2] != transition[6] || transition[1] == transition[5]
+                || transition[1] >= transition[5] + transition[7]
+                || transition[1] + transition[3] <= transition[5]) {
+            return "entrance draw lacks a vertically aligned partial horizontal intersection";
+        }
+        return null;
     }
 
     /**
@@ -3506,7 +4208,7 @@ public final class ChatCallUiAcceptanceDriver {
         return check;
     }
 
-    private static boolean nonEmptyFile(Path path) {
+    static boolean nonEmptyFile(Path path) {
         try {
             return Files.isRegularFile(path) && Files.size(path) > 0L;
         } catch (Throwable throwable) {
@@ -3573,6 +4275,10 @@ public final class ChatCallUiAcceptanceDriver {
         return scenario(id).get(key);
     }
 
+    static boolean hasScenarioEvidence(String id, String file) {
+        return scenario(id).get("evidence") instanceof List<?> files && files.contains(file);
+    }
+
     @SuppressWarnings("unchecked")
     static void addEvidence(String id, String file) {
         Map<String, Object> scenario = scenario(id);
@@ -3601,7 +4307,7 @@ public final class ChatCallUiAcceptanceDriver {
     // 反射与通用工具
     // ------------------------------------------------------------------
 
-    private static boolean uiSettled() {
+    static boolean uiSettled() {
         try {
             Object transTween = staticField(PhoneOverlay.class, "transTween");
             Object launchActive = staticField(PhoneOverlay.class, "launchActive");
@@ -3671,13 +4377,13 @@ public final class ChatCallUiAcceptanceDriver {
         throw new NoSuchFieldException(target.getClass().getName() + "#" + name);
     }
 
-    private static Object staticField(Class<?> type, String name) throws Exception {
+    private static Object staticField(Class<?> type, String name) throws ReflectiveOperationException {
         Field field = type.getDeclaredField(name);
         field.setAccessible(true);
         return field.get(null);
     }
 
-    private static int staticInt(Class<?> type, String name) {
+    static int staticInt(Class<?> type, String name) {
         try {
             Object value = staticField(type, name);
             return value instanceof Number number ? number.intValue() : 0;
@@ -3702,7 +4408,7 @@ public final class ChatCallUiAcceptanceDriver {
         return PROFILE.equals(profile) && output != null && !output.isBlank();
     }
 
-    private static Path outputDirectory() {
+    static Path outputDirectory() {
         return Path.of(System.getProperty(PROP_OUTPUT));
     }
 

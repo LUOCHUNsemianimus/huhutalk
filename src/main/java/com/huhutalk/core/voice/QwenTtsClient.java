@@ -279,6 +279,18 @@ public final class QwenTtsClient {
      */
     public CompletableFuture<VoiceSynthesis> synthesize(String text, String voiceId,
                                                         String instruction) {
+        return synthesize(text, voiceId, instruction, this::resolveCredentials, null);
+    }
+
+    /** Uses only the supplied key and only the requested model. */
+    public CompletableFuture<VoiceSynthesis> synthesizeExplicit(String text, String voiceId,
+                                                                String key, String requiredModel) {
+        return synthesize(text, voiceId, "", () -> BailianVoiceCredentials.fromConfiguredKey(key),
+                Objects.requireNonNull(requiredModel));
+    }
+
+    private CompletableFuture<VoiceSynthesis> synthesize(String text, String voiceId, String instruction,
+            Supplier<BailianVoiceCredentials> source, String requiredModel) {
         final String validatedVoice;
         try {
             validatedVoice = VoiceIds.validate(voiceId);
@@ -291,6 +303,9 @@ public final class QwenTtsClient {
         final BailianVoiceCredentials credentials;
         try {
             model = VoiceIds.modelForVoice(validatedVoice);
+            if (requiredModel != null && !requiredModel.equals(model)) {
+                return CompletableFuture.failedFuture(new IllegalArgumentException("Voice model mismatch"));
+            }
             if (VoiceIds.COSYVOICE_MODEL.equals(model)) {
                 // CosyVoice 不识别 Qwen 内联标签：只删已知标签后沿用同一文本校验；
                 // 未知括号保留。转换只作用在本次请求，不回写调用方文本或存档。
@@ -304,7 +319,7 @@ public final class QwenTtsClient {
                 // 最终 HTTP 指令允许默认+当轮组合超过单字段 500，上限 1100。
                 validatedInstruction = VoiceExpression.normalizeSynthesisInstruction(instruction);
             }
-            credentials = resolveCredentials();
+            credentials = Objects.requireNonNull(source.get());
         } catch (VoiceException exception) {
             return CompletableFuture.failedFuture(sanitize(exception));
         } catch (RuntimeException exception) {
@@ -471,7 +486,8 @@ public final class QwenTtsClient {
                             .thenApply(downloadResponse -> {
                                 requireSuccess(downloadResponse.status(), downloadResponse.body());
                                 validateMp3(downloadResponse.body());
-                                return new VoiceSynthesis(downloadResponse.body());
+                                return new VoiceSynthesis(downloadResponse.body(), billedCharacters(synthesisResponse.body()),
+                                        text.codePointCount(0, text.length()));
                             });
                 });
     }
@@ -832,6 +848,19 @@ public final class QwenTtsClient {
         return new VoiceException(VoiceException.Code.URL_REJECTED, message);
     }
 
+    private static Long billedCharacters(byte[] body) {
+        JsonObject usage = objectField(GSON.fromJson(new String(body, StandardCharsets.UTF_8), JsonObject.class), "usage");
+        if (usage == null || !usage.has("characters")) return null;
+        var value = usage.get("characters");
+        if (!value.isJsonPrimitive() || !value.getAsJsonPrimitive().isNumber()) return null;
+        try {
+            long count = value.getAsBigDecimal().longValueExact();
+            return count < 0 ? null : count;
+        } catch (ArithmeticException failure) {
+            return null;
+        }
+    }
+
     private static URI parseAudioUrl(byte[] json) {
         try {
             JsonElement rootElement = GSON.fromJson(new String(json, StandardCharsets.UTF_8), JsonElement.class);
@@ -1109,11 +1138,20 @@ public final class QwenTtsClient {
     public static final class VoiceSynthesis {
         private final byte[] mp3;
 
-        private VoiceSynthesis(byte[] mp3) {
+        private final Long billedCharacters;
+        private final long requestedCharacters;
+
+        private VoiceSynthesis(byte[] mp3, Long billedCharacters, long requestedCharacters) {
+            this.billedCharacters = billedCharacters;
+            this.requestedCharacters = requestedCharacters;
             this.mp3 = mp3.clone();
         }
 
         /** 防御性复制，调用方可安全修改返回值。 */
+        public Long billedCharacters() { return billedCharacters; }
+
+        public long requestedCharacters() { return requestedCharacters; }
+
         public byte[] mp3() {
             return mp3.clone();
         }

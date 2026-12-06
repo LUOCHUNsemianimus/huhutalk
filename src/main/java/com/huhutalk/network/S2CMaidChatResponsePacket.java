@@ -1,6 +1,7 @@
 package com.huhutalk.network;
 
 import com.huhutalk.core.chat.PhoneMessageQuote;
+import com.huhutalk.common.chat.ConversationArchive.Quote;
 import net.minecraft.network.RegistryFriendlyByteBuf;
 import net.minecraft.network.codec.ByteBufCodecs;
 import net.minecraft.network.codec.StreamCodec;
@@ -15,35 +16,32 @@ import org.jetbrains.annotations.NotNull;
  * {@link PhoneMessageQuote} 的严格解析，不在网络层另造一套格式。</p>
  */
 public record S2CMaidChatResponsePacket(String stableId, String responseText, String emote,
-                                        PhoneMessageQuote quote) implements CustomPacketPayload {
+                                        PhoneMessageQuote quote, Quote original) implements CustomPacketPayload {
     public static final CustomPacketPayload.Type<S2CMaidChatResponsePacket> TYPE =
             new CustomPacketPayload.Type<>(ResourceLocation.fromNamespaceAndPath("huhutalk", "maid_chat_response"));
-    public static final StreamCodec<RegistryFriendlyByteBuf, S2CMaidChatResponsePacket> STREAM_CODEC = StreamCodec.composite(
-            ByteBufCodecs.STRING_UTF8,
-            S2CMaidChatResponsePacket::stableId,
-            ByteBufCodecs.STRING_UTF8,
-            S2CMaidChatResponsePacket::responseText,
-            ByteBufCodecs.STRING_UTF8,
-            S2CMaidChatResponsePacket::emote,
-            ByteBufCodecs.stringUtf8(PhoneMessageQuote.MAX_JSON_CHARS),
-            S2CMaidChatResponsePacket::quoteJson,
-            S2CMaidChatResponsePacket::fromWire
-    );
+    public static final StreamCodec<RegistryFriendlyByteBuf, S2CMaidChatResponsePacket> STREAM_CODEC =
+            StreamCodec.of((b, packet) -> {
+                ByteBufCodecs.STRING_UTF8.encode(b, packet.stableId);
+                ByteBufCodecs.STRING_UTF8.encode(b, packet.responseText);
+                ByteBufCodecs.STRING_UTF8.encode(b, packet.emote);
+                b.writeUtf(packet.quote == null ? "" : packet.quote.toJson(), PhoneMessageQuote.MAX_JSON_CHARS);
+                if (packet.original != null) ConversationArchivePayloads.writeQuote(b, packet.original);
+            }, b -> {
+                String stableId = ByteBufCodecs.STRING_UTF8.decode(b);
+                String response = ByteBufCodecs.STRING_UTF8.decode(b);
+                String emote = ByteBufCodecs.STRING_UTF8.decode(b);
+                var quote = PhoneMessageQuote.fromJson(b.readUtf(PhoneMessageQuote.MAX_JSON_CHARS));
+                var original = b.isReadable() ? ConversationArchivePayloads.readQuote(b) : null;
+                if (b.isReadable()) throw new IllegalArgumentException("Unexpected maid reply data");
+                return new S2CMaidChatResponsePacket(stableId, response, emote, quote, original);
+            });
 
-    /** 旧 Java 3 参构造：兼容未带引用的旧调用点。 */
+    public S2CMaidChatResponsePacket(String stableId, String responseText, String emote, PhoneMessageQuote quote) {
+        this(stableId, responseText, emote, quote, null);
+    }
+
     public S2CMaidChatResponsePacket(String stableId, String responseText, String emote) {
         this(stableId, responseText, emote, null);
-    }
-
-    /** 无引用时写空串，有引用时复用 DTO 自带的有界 JSON。 */
-    private String quoteJson() {
-        return quote == null ? "" : quote.toJson();
-    }
-
-    private static S2CMaidChatResponsePacket fromWire(String stableId, String responseText,
-                                                      String emote, String quoteJson) {
-        return new S2CMaidChatResponsePacket(stableId, responseText, emote,
-                PhoneMessageQuote.fromJson(quoteJson));
     }
 
     @Override

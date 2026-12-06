@@ -44,6 +44,8 @@ public class TakeMaidSelfieTool implements ITool<TakeMaidSelfieTool.Result> {
             naturally fits the conversation. When the master asks to take a picture together, asks
             for a group selfie, or says “一起拍照” or “合影”, use framing=group. This frames you and
             the player in this chat in the actual world and requires both of you to be nearby.
+            When asked for a photo of the accompanying maids together without the player, use framing=maids.
+            It includes you and up to two nearby maids following the same owner.
             Optional framing: portrait (default, normal selfie), scenic (automatically pick the best
             direction behind you and show the environment), scenic_left, scenic_center or scenic_right
             (explicit portrait position in the picture). When the master asks to see what is behind you
@@ -71,7 +73,8 @@ public class TakeMaidSelfieTool implements ITool<TakeMaidSelfieTool.Result> {
                 "Optional framing. portrait keeps the normal selfie. scenic picks the background "
                         + "direction behind you automatically; scenic_left/scenic_center/scenic_right also "
                         + "fix where you appear in the picture. group puts both you and the current "
-                        + "chat player in the photo when the master asks to take a picture together.");
+                        + "chat player in the photo when the master asks to take a picture together. "
+                        + "maids includes you and up to two nearby accompanying maids, without the player.");
         framing.addEnumValues(Arrays.stream(MaidSelfieFraming.values())
                 .map(MaidSelfieFraming::id).toArray(String[]::new));
         root.addProperties(FRAMING, framing, false);

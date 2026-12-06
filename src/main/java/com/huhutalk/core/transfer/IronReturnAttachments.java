@@ -3,12 +3,16 @@ package com.huhutalk.core.transfer;
 import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
 import com.huhutalk.core.archive.ArchiveTurnContext;
 import com.huhutalk.core.chat.InventorySaveReceipt;
+import com.huhutalk.core.chat.PlayerItemInventoryTransfer;
 import com.huhutalk.core.transfer.IronReturnTransferLedger.Entry;
 import com.huhutalk.core.transfer.IronReturnTransferLedger.Key;
 import com.huhutalk.core.transfer.IronReturnTransferLedger.Stage;
 import com.mojang.logging.LogUtils;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.Tag;
+import com.huhutalk.core.agent.AgentBookOrder;
+import com.huhutalk.core.agent.AgentExactBookCargo;
+import com.huhutalk.core.agent.AgentGoalProgress;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -16,10 +20,12 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.neoforged.neoforge.capabilities.Capabilities;
 import net.neoforged.neoforge.items.IItemHandler;
+import net.neoforged.neoforge.items.IItemHandlerModifiable;
 import net.neoforged.neoforge.items.ItemHandlerHelper;
 import org.slf4j.Logger;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletionException;
@@ -73,6 +79,94 @@ final class IronReturnAttachments {
         }
     }
 
+    static MaidTransferService.IronReturnResult sendCargo(ServerPlayer owner, EntityMaid maid, String stableId,
+            Key key, int limit, ArchiveTurnContext turn) {
+        var data = MaidTransferData.get(owner.server);
+        var ledger = data.ironReturns();
+        try {
+            Entry existing = ledger.get(key.id());
+            if (existing != null) {
+                if (!existing.stableId().equals(stableId)) return MaidTransferService.IronReturnResult.UNAVAILABLE;
+                if (existing.stage() != Stage.PREPARED || marked(maid.getPersistentData(), key.id())) {
+                    return replay(owner, maid, ledger, existing, turn);
+                }
+                if (limit < existing.count()) return MaidTransferService.IronReturnResult.UNCONFIRMED;
+                limit = existing.count();
+            }
+            var bag = maid.getAvailableBackpackInv();
+            if (limit <= 0 || bag == null || !InventorySaveReceipt.canSaveEntity(maid)) {
+                return MaidTransferService.IronReturnResult.UNAVAILABLE;
+            }
+            if (existing == null && !data.hasIronReturnSpace(stableId)) return MaidTransferService.IronReturnResult.FULL;
+            var extracts = new ArrayList<Extraction>();
+            var snapshots = new ArrayList<CompoundTag>();
+            boolean exact = !key.storedEnchantments().isEmpty();
+            var eligible = exact ? AgentExactBookCargo.slots(maid, key.goal(),
+                    new AgentGoalProgress.Requirement(key.item(), limit, key.storedEnchantments())) : java.util.Map.<Integer, Integer>of();
+            var pending = existing == null || !exact ? null : existing.stacks().stream()
+                    .map(stack -> ItemStack.parseOptional(maid.registryAccess(), stack)).toList();
+            int remaining = limit;
+            for (int slot = 0; slot < bag.getSlots() && remaining > 0 && extracts.size() < 36; slot++) {
+                var held = bag.getStackInSlot(slot);
+                if (!AgentBookOrder.matches(held, key.item(), key.storedEnchantments())) continue;
+                int allowed = exact ? Math.min(remaining, eligible.getOrDefault(slot, 0)) : remaining;
+                if (pending != null) {
+                    int expected = pending.stream().filter(stack -> ItemStack.isSameItemSameComponents(held, stack))
+                            .mapToInt(ItemStack::getCount).sum();
+                    allowed = Math.min(allowed, expected);
+                }
+                if (allowed <= 0) continue;
+                var stack = bag.extractItem(slot, allowed, true);
+                if (stack.isEmpty()) continue;
+                if (!ItemStack.isSameItemSameComponents(held, stack) || stack.getCount() > allowed
+                        || !(stack.save(maid.registryAccess()) instanceof CompoundTag snapshot)) {
+                    throw new IOException("Invalid cargo extraction plan");
+                }
+                extracts.add(new Extraction(slot, held.copy(), stack.copy()));
+                snapshots.add(snapshot);
+                remaining -= stack.getCount();
+                if (pending != null) {
+                    int selected = stack.getCount();
+                    for (var expected : pending) {
+                        if (selected == 0) break;
+                        if (!ItemStack.isSameItemSameComponents(stack, expected)) continue;
+                        int used = Math.min(selected, expected.getCount());
+                        expected.shrink(used);
+                        selected -= used;
+                    }
+                }
+            }
+            if (extracts.isEmpty()) return MaidTransferService.IronReturnResult.UNAVAILABLE;
+            var intent = new Entry(key, stableId, List.copyOf(snapshots), limit - remaining, Stage.PREPARED);
+            if (existing == null) ledger.record(intent);
+            else if (pending != null) {
+                if (remaining != 0) return MaidTransferService.IronReturnResult.UNCONFIRMED;
+                intent = existing;
+            }
+            else if (!existing.equals(intent)) return MaidTransferService.IronReturnResult.UNCONFIRMED;
+            debitCargo(bag, extracts);
+            if (exact) extracts.forEach(extraction -> AgentExactBookCargo.debited(maid, key.goal(), extraction.stack()));
+            mark(maid.getPersistentData(), intent.id());
+            queue(owner, maid, ledger, intent, turn);
+            return MaidTransferService.IronReturnResult.QUEUED;
+        } catch (IOException | CompletionException failure) {
+            report(owner, key.id(), failure);
+            return MaidTransferService.IronReturnResult.UNCONFIRMED;
+        }
+    }
+
+    private record Extraction(int slot, ItemStack before, ItemStack stack) {}
+
+    private static void debitCargo(IItemHandlerModifiable bag, List<Extraction> extracts) throws IOException {
+        for (var extraction : extracts) {
+            if (ItemStack.matches(extraction.stack(), bag.extractItem(extraction.slot(), extraction.stack().getCount(), false))) {
+                continue;
+            }
+            for (var original : extracts) bag.setStackInSlot(original.slot(), original.before());
+            throw new IOException("Maid backpack cargo extraction was not confirmed");
+        }
+    }
+
     static String handoff(EntityMaid maid, String goal, UUID owner) {
         if (!(maid.level() instanceof ServerLevel level)) return null;
         var key = new Key(goal, maid.getUUID(), owner);
@@ -115,7 +209,10 @@ final class IronReturnAttachments {
     }
 
     static void recoverDebit(ServerPlayer owner, EntityMaid maid, String goal) {
-        var key = new Key(goal, maid.getUUID(), owner.getUUID());
+        recoverDebit(owner, maid, new Key(goal, maid.getUUID(), owner.getUUID()));
+    }
+
+    static void recoverDebit(ServerPlayer owner, EntityMaid maid, Key key) {
         if (!marked(maid.getPersistentData(), key.id())) return;
         var ledger = MaidTransferData.get(owner.server).ironReturns();
         try {
@@ -141,14 +238,18 @@ final class IronReturnAttachments {
             }
             case QUEUED -> {
                 MaidTransferService.pushAttachmentBubble(owner, entry.stableId(), entry.id(),
-                        List.of(item(owner, entry)));
+                        items(owner, entry));
                 yield MaidTransferService.IronReturnResult.QUEUED;
             }
             case CLAIMING -> {
-                if (!marked(owner.getPersistentData(), entry.id())) {
+                if (!playerMarked(owner.getPersistentData(), entry)) {
+                    if (entry.key().order() != null) {
+                        MaidTransferService.pushAttachmentBubble(owner, entry.stableId(), entry.id(), items(owner, entry));
+                        yield MaidTransferService.IronReturnResult.QUEUED;
+                    }
                     yield MaidTransferService.IronReturnResult.UNCONFIRMED;
                 }
-                finishClaim(owner, ledger, entry, item(owner, entry));
+                finishClaim(owner, ledger, entry, items(owner, entry));
                 net.neoforged.neoforge.network.PacketDistributor.sendToPlayer(owner,
                         new com.huhutalk.network.S2CMaidItemClaimResultPacket(entry.stableId(), entry.id(), 0));
                 yield MaidTransferService.IronReturnResult.CLAIMED;
@@ -159,10 +260,9 @@ final class IronReturnAttachments {
 
     private static void queue(ServerPlayer owner, EntityMaid maid, IronReturnTransferLedger ledger,
                               Entry intent, ArchiveTurnContext turn) throws IOException {
-        ItemStack stack = item(owner, intent);
+        var queued = items(owner, intent);
         requireMaidSave(maid, intent.id());
         ledger.record(intent.advance(Stage.QUEUED));
-        var queued = List.of(stack);
         TransferArchiveRecorder.recordQueued(owner, intent.stableId(), turn, intent.id(), queued);
         MaidTransferService.pushAttachmentBubble(owner, intent.stableId(), intent.id(), queued);
     }
@@ -175,15 +275,19 @@ final class IronReturnAttachments {
                 return new MaidTransferService.ClaimResult(0, 0, false, false);
             }
             if (entry.stage() == Stage.CLAIMED) return new MaidTransferService.ClaimResult(0, 0, true, false);
-            ItemStack item = item(owner, entry);
-            if (entry.stage() == Stage.CLAIMING && marked(owner.getPersistentData(), id)) {
-                finishClaim(owner, ledger, entry, item);
+            var items = items(owner, entry);
+            if (entry.stage() == Stage.CLAIMING && playerMarked(owner.getPersistentData(), entry)) {
+                finishClaim(owner, ledger, entry, items);
                 return new MaidTransferService.ClaimResult(0, 0, true, false);
+            }
+            if (entry.key().order() != null && (entry.stage() == Stage.QUEUED || entry.stage() == Stage.CLAIMING)) {
+                return claimCargo(owner, ledger, entry, items);
             }
             if (entry.stage() != Stage.QUEUED) {
                 report(owner, id, null);
                 return new MaidTransferService.ClaimResult(0, 1, false, false);
             }
+            ItemStack item = items.getFirst();
             IItemHandler inventory = owner.getCapability(Capabilities.ItemHandler.ENTITY);
             if (inventory == null || !ItemHandlerHelper.insertItemStacked(inventory, item.copy(), true).isEmpty()) {
                 owner.displayClientMessage(Component.translatable("message.huhutalk.iron_return.inventory_full"), true);
@@ -197,7 +301,7 @@ final class IronReturnAttachments {
             mark(owner.getPersistentData(), id);
             owner.getInventory().setChanged();
             owner.containerMenu.broadcastChanges();
-            finishClaim(owner, ledger, claiming, item);
+            finishClaim(owner, ledger, claiming, items);
             return new MaidTransferService.ClaimResult(1, 0, true, false);
         } catch (IOException | CompletionException failure) {
             report(owner, id, failure);
@@ -205,22 +309,53 @@ final class IronReturnAttachments {
         }
     }
 
+    private static MaidTransferService.ClaimResult claimCargo(ServerPlayer owner, IronReturnTransferLedger ledger,
+            Entry entry, List<ItemStack> items) throws IOException {
+        if (!owner.isAlive() || owner.isSpectator()) return new MaidTransferService.ClaimResult(0, items.size(), false, false);
+        var next = PlayerItemInventoryTransfer.snapshot(owner);
+        for (var stack : items) {
+            if (PlayerItemInventoryTransfer.planInsertion(next, stack, (slot, item) -> item.getMaxStackSize())) continue;
+            owner.displayClientMessage(Component.translatable("message.huhutalk.team.cargo_inventory_full"), true);
+            return new MaidTransferService.ClaimResult(0, items.size(), false, false);
+        }
+        var claiming = entry.advance(Stage.CLAIMING);
+        if (entry.stage() == Stage.QUEUED) ledger.record(claiming);
+        PlayerItemInventoryTransfer.apply(owner, next);
+        var persistent = owner.getPersistentData();
+        var data = persistent.getCompound(net.minecraft.world.entity.player.Player.PERSISTED_NBT_TAG);
+        mark(data, entry.id());
+        persistent.put(net.minecraft.world.entity.player.Player.PERSISTED_NBT_TAG, data);
+        finishClaim(owner, ledger, claiming, items);
+        return new MaidTransferService.ClaimResult(items.size(), 0, true, false);
+    }
+
     private static void finishClaim(ServerPlayer owner, IronReturnTransferLedger ledger, Entry entry,
-                                    ItemStack item) throws IOException {
-        requirePlayerSave(owner, entry.id());
+                                    List<ItemStack> items) throws IOException {
+        InventorySaveReceipt.savePlayer(owner, data -> playerMarked(data, entry));
         ledger.record(entry.advance(Stage.CLAIMED));
-        TransferArchiveRecorder.recordClaimed(owner, entry.stableId(), entry.id(), List.of(item), true);
+        TransferArchiveRecorder.recordClaimed(owner, entry.stableId(), entry.id(), items, true);
     }
 
     private static boolean defaultIngot(ItemStack stack) {
         return ItemStack.isSameItemSameComponents(stack, Items.IRON_INGOT.getDefaultInstance());
     }
 
-    private static ItemStack item(ServerPlayer owner, Entry entry) throws IOException {
-        var stack = ItemStack.parse(owner.registryAccess(), entry.stack())
-                .orElseThrow(() -> new IOException("Invalid iron return attachment item"));
-        if (!defaultIngot(stack) || stack.getCount() != 1) throw new IOException("Invalid iron return attachment count or type");
-        return stack;
+    private static List<ItemStack> items(ServerPlayer owner, Entry entry) throws IOException {
+        var items = new ArrayList<ItemStack>();
+        for (var snapshot : entry.stacks()) {
+            var stack = ItemStack.parse(owner.registryAccess(), snapshot)
+                    .orElseThrow(() -> new IOException("Invalid return attachment item"));
+            if (entry.key().order() == null ? !defaultIngot(stack) || stack.getCount() != 1
+                    : !AgentBookOrder.matches(stack, entry.key().item(), entry.key().storedEnchantments())
+                            || stack.getCount() > stack.getMaxStackSize()) {
+                throw new IOException("Invalid return attachment count or type");
+            }
+            items.add(stack);
+        }
+        if (items.stream().mapToInt(ItemStack::getCount).sum() != entry.count()) {
+            throw new IOException("Invalid return attachment total");
+        }
+        return items;
     }
 
     private static void mark(CompoundTag persistent, String id) {
@@ -237,8 +372,9 @@ final class IronReturnAttachments {
         InventorySaveReceipt.saveEntity(maid, data -> marked(data, id));
     }
 
-    private static void requirePlayerSave(ServerPlayer player, String id) throws IOException {
-        InventorySaveReceipt.savePlayer(player, data -> marked(data, id));
+    private static boolean playerMarked(CompoundTag persistent, Entry entry) {
+        return marked(entry.key().order() == null ? persistent
+                : persistent.getCompound(net.minecraft.world.entity.player.Player.PERSISTED_NBT_TAG), entry.id());
     }
 
     private static void report(ServerPlayer owner, String id, Exception failure) {

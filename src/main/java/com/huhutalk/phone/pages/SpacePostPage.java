@@ -53,10 +53,15 @@ final class SpacePostPage extends SpacePhonePage {
     private int layoutWidth;
     private float layoutScale;
 
-    SpacePostPage(UUID postId) { this.postId = postId; }
+    SpacePostPage(UUID postId) { this(null, postId); }
+
+    SpacePostPage(DemoSpacePages demo, UUID postId) {
+        super(demo);
+        this.postId = postId;
+    }
 
     SpacePostPage(UUID postId, Comment target) {
-        this(postId);
+        this(null, postId);
         selectReply(target);
         focusComposer = true;
     }
@@ -64,6 +69,15 @@ final class SpacePostPage extends SpacePhonePage {
     @Override protected String title() { return tr("post"); }
 
     @Override protected int pageBackground() { return spaceContentColor(); }
+
+    @Override void refreshDemo() {
+        post = demo.source.detail(postId);
+        card = null;
+        comments.clear();
+        comments.addAll(demo.source.comments(postId));
+        commentRows = List.of();
+        readComments = false;
+    }
 
     @Override void update(long now) {
         if (!loadingDetail && readDetail && now >= detailAt) {
@@ -181,17 +195,28 @@ final class SpacePostPage extends SpacePhonePage {
 
     private int fixedHeight() { return input.preferredHeight(font()) + 2 * pad() + topBarLineHeight(); }
 
-    @Override protected int bottomInset() { return post == null ? 0 : fixedHeight(); }
+    @Override protected int bottomInset() { return demo != null || post == null ? 0 : fixedHeight(); }
 
     private boolean showMaidCommentRequest() {
-        return MaidModPresence.isLoaded() && post != null && !post.post().text().isBlank()
+        return demo == null && MaidModPresence.isLoaded() && post != null && !post.post().text().isBlank()
                 && post.post().playerVisibility() != PlayerVisibility.PRIVATE;
     }
 
     private int maidCommentTop() { return card.height() + 2 * pad(); }
 
-    private int discussionTop() {
+    private boolean showParticipationOutcomes() {
+        var player = Minecraft.getInstance().player;
+        return demo == null && post != null && player != null
+                && post.post().author().equals(com.huhutalk.common.space.SpaceSubject.player(player.getUUID()))
+                && SpaceClient.participationOutcomesAvailable();
+    }
+
+    private int participationTop() {
         return maidCommentTop() + (showMaidCommentRequest() ? controlHeight() + pad() : 0);
+    }
+
+    private int discussionTop() {
+        return participationTop() + (showParticipationOutcomes() ? controlHeight() + pad() : 0);
     }
 
     private int listEnd() {
@@ -228,12 +253,16 @@ final class SpacePostPage extends SpacePhonePage {
                 pill(g, tr("maid_comment_request"), x + pad, y + scrollY(maidCommentTop()),
                         w - 2 * pad, controlHeight(), true);
             }
+            if (showParticipationOutcomes()) {
+                pill(g, tr("participation_results.title"), x + pad(), y + scrollY(participationTop()),
+                        w - 2 * pad, controlHeight(), true);
+            }
             top = y + scrollY(discussionTop());
             message(g, tr(comments.isEmpty() && !loadingComments && !readComments ? "empty_comments" : "discussion"),
                     x, top, w, controlHeight());
             for (var row : commentRows) {
                 if (y + scrollY(row.top()) >= bottom) break;
-                cards.drawComment(g, row, x + 2 * pad, y + scrollY(0), y, bottom);
+                cards.drawComment(g, postId, row, x + 2 * pad, y + scrollY(0), y, bottom);
             }
             if (nextCursor != 0) {
                 pill(g, tr(loadingComments ? "loading" : "more"), x + pad, y + scrollY(listEnd()),
@@ -243,6 +272,7 @@ final class SpacePostPage extends SpacePhonePage {
             g.disableScissor();
         }
 
+        if (demo != null) return;
         String feedback = status.isEmpty() ? readError : status;
         int clearWidth = replyTo == null ? 0 : controlHeight();
         if (feedback.isEmpty() && replyTo != null) feedback = tr("replying_to", SpaceDisplay.name(replyTo.author()));
@@ -294,6 +324,7 @@ final class SpacePostPage extends SpacePhonePage {
             return true;
         }
         if (y >= contentViewHeight()) {
+            if (demo != null) return false;
             if (sending) return true;
             if (replyTo != null && x >= width() - controlHeight()
                     && y < contentViewHeight() + topBarLineHeight() + pad) {
@@ -316,7 +347,7 @@ final class SpacePostPage extends SpacePhonePage {
         int logical = logicalY(y);
         if (hit(2 * pad, 2 * pad, w - 2 * pad, cards.headerHeight(), x, logical)) {
             closeEditor(true);
-            PhoneOverlay.pushPage(new AuthorSpacePage(post.post().author()));
+            PhoneOverlay.pushPage(new AuthorSpacePage(post.post().author(), demo));
             return true;
         }
         if (cards.clickImage(card, 2 * pad, pad, x, logical)) return true;
@@ -324,7 +355,10 @@ final class SpacePostPage extends SpacePhonePage {
         var selected = cards.actionAt(card, pad, pad, x, logical);
         if (selected != null) {
             switch (selected) {
-                case LIKE -> { if (!liking) like(); }
+                case LIKE -> {
+                    if (demo != null) PhoneOverlay.pushPage(new DemoLikePage(demo, postId));
+                    else if (!liking) like();
+                }
                 case COMMENTS -> setScrollOffset(discussionTop() - pad);
                 case FORWARD -> cards.openForward(card);
             }
@@ -336,12 +370,18 @@ final class SpacePostPage extends SpacePhonePage {
             dirty();
             return true;
         }
+        if (showParticipationOutcomes() && hit(pad, participationTop(), w, controlHeight(), x, logical)) {
+            closeEditor(true);
+            PhoneOverlay.pushPage(new SpaceParticipationOutcomePage(postId));
+            return true;
+        }
         if (nextCursor != 0 && hit(pad, listEnd(), w, controlHeight(), x, logical)) {
             readComments = true;
             return true;
         }
+        if (cards.clickCommentImage(postId, commentRows, 2 * pad, 0, x, logical)) return true;
         var target = SpacePostCards.commentAt(commentRows, 2 * pad, 0, w - 2 * pad, x, logical);
-        if (target != null && !sending) {
+        if (demo == null && target != null && !sending) {
             closeEditor(true);
             selectReply(target);
             openComposer();

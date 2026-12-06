@@ -264,6 +264,10 @@ public class SettingsPage extends PhonePage {
     private List<Section> buildSections() {
         List<Section> out = new ArrayList<>();
 
+        out.add(new Section(GroupDialoguePaymentPage.PREFIX + "personal", List.of(
+                row(GroupDialoguePaymentPage.PREFIX + "personal", new CapsuleButton(
+                        GroupDialoguePaymentPage.PREFIX + "open", () -> GroupDialoguePaymentPage.open(null))))));
+
         out.add(new Section("gui.huhutalk.space.privacy.section", List.of(
                 row(SpacePrivacySettingsPage.TITLE_KEY, new CapsuleButton(
                         "gui.huhutalk.space.privacy.open", SpacePrivacySettingsPage::open)))));

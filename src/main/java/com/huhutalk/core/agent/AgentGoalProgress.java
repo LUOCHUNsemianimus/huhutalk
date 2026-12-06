@@ -47,7 +47,7 @@ public final class AgentGoalProgress {
     public static final String STAGE_COMPLETED = "completed";
     public static final String STAGE_UNVERIFIED = "unverified";
 
-    private static final String QUANTITY_UNITS = "个块颗份件枚粒根把桶";
+    private static final String QUANTITY_UNITS = "个块颗份件枚粒根把桶本张";
     private static final String FULL_WIDTH_DIGITS = "０１２３４５６７８９";
     /** 明确的计划动词与礼貌前缀；只作为完整子句的可选开头，不能掩盖残余词。 */
     private static final String VERB_PREFIX =
@@ -57,6 +57,7 @@ public final class AgentGoalProgress {
             "(\\d{1,4}|[零一二两三四五六七八九十百]+)";
 
     private static final List<Alias> ALIASES = List.of(
+            new Alias("附魔书", AgentBookOrder.ITEM),
             new Alias("铁矿石", "minecraft:iron_ore"),
             new Alias("铁矿", "minecraft:iron_ore"),
             new Alias("铁锭", "minecraft:iron_ingot"),
@@ -78,12 +79,21 @@ public final class AgentGoalProgress {
     private AgentGoalProgress() {
     }
 
-    /** 一项冻结要求：只按物品注册 ID 与数量判等。 */
-    public record Requirement(String itemId, int count) {
+    /** 一项冻结要求，可附带精确的储存附魔约束。 */
+    public record Requirement(String itemId, int count, Map<String, Integer> storedEnchantments) {
+        public Requirement(String itemId, int count) {
+            this(itemId, count, Map.of());
+        }
+
+        public boolean matches(net.minecraft.world.item.ItemStack stack) {
+            return AgentBookOrder.matches(stack, itemId, storedEnchantments);
+        }
+
         public Requirement {
             if (itemId == null || itemId.isBlank() || count <= 0 || count > MAX_REQUIREMENT_COUNT) {
                 throw new IllegalArgumentException("invalid requirement");
             }
+            storedEnchantments = AgentBookOrder.validatedLevels(itemId, storedEnchantments);
         }
     }
 
@@ -403,7 +413,7 @@ public final class AgentGoalProgress {
         return out.toString();
     }
 
-    private static int parseNumber(String token) {
+    static int parseNumber(String token) {
         if (token == null || token.isEmpty()) {
             return -1;
         }

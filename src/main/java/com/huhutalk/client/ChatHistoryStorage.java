@@ -77,11 +77,32 @@ public class ChatHistoryStorage {
      */
     public static void appendMessage(String stableId, String text, String emote, String image,
                                      boolean isPlayer, boolean isError, PhoneMessageQuote quote) {
+        appendMessage(stableId, text, emote, image, isPlayer, isError, quote, null, null);
+    }
+
+    public static void appendMessage(String stableId, String text, String emote, String image,
+            boolean isPlayer, boolean isError, PhoneMessageQuote quote,
+            com.huhutalk.common.chat.ConversationArchive.Quote original, UUID requestId) {
         currentHistory()
                 .computeIfAbsent(stableId, k -> new ArrayList<>())
                 .add(new ChatMessageEntry(text, isPlayer, isError, false, currentGameTime(), emote, image,
-                        null, quote, null));
+                        null, quote, null, null, null, original, requestId));
         saveToDisk(currentWorldKey); // 写入即落盘
+    }
+
+    public static void acknowledgeMessage(String stableId, UUID requestId,
+            com.huhutalk.common.chat.ConversationArchive.Quote original) {
+        var entries = currentHistory().get(stableId);
+        if (entries == null) return;
+        for (int index = entries.size() - 1; index >= 0; index--) {
+            var entry = entries.get(index);
+            if (!requestId.equals(entry.requestId())) continue;
+            entries.set(index, new ChatMessageEntry(entry.text(), entry.isPlayer(), entry.isError(), entry.pending(),
+                    entry.gameTime(), entry.emote(), entry.image(), entry.item(), entry.quote(), entry.voice(),
+                    entry.postId(), entry.outingId(), original, null));
+            saveToDisk(currentWorldKey);
+            return;
+        }
     }
 
     public static boolean appendMaidOuting(String stableId, UUID messageId, String body) {
@@ -91,6 +112,30 @@ public class ChatHistoryStorage {
                 null, null, null, null, null, null, messageId));
         saveToDisk(currentWorldKey);
         return true;
+    }
+
+    public static String taskSelfieImage(String stableId, UUID event) {
+        return getMessages(stableId).stream().filter(entry -> event.equals(entry.requestId()))
+                .map(ChatMessageEntry::image).filter(java.util.Objects::nonNull).findFirst().orElse(null);
+    }
+
+    public static boolean appendTaskSelfie(String stableId, UUID event, String image) {
+        List<ChatMessageEntry> entries = currentHistory().computeIfAbsent(stableId, key -> new ArrayList<>());
+        for (int index = 0; index < entries.size(); index++) {
+            var old = entries.get(index);
+            if (!event.equals(old.requestId()) || old.image() == null) continue;
+            entries.set(index, new ChatMessageEntry("", false, false, false, old.gameTime(),
+                    null, image, null, null, null, null, null, null, event));
+            if (saveToDisk(currentWorldKey)) return true;
+            entries.set(index, old);
+            return false;
+        }
+        var entry = new ChatMessageEntry("", false, false, false, currentGameTime(),
+                null, image, null, null, null, null, null, null, event);
+        entries.add(entry);
+        if (saveToDisk(currentWorldKey)) return true;
+        entries.removeLast();
+        return false;
     }
 
     public static void appendForwardedPost(String stableId, java.util.UUID postId) {
@@ -296,7 +341,7 @@ public class ChatHistoryStorage {
             ChatMessageEntry e = list.get(i);
             if (e.isPlayer()) {
                 list.set(i, new ChatMessageEntry(e.text(), true, e.isError(), true, e.gameTime(), e.emote(),
-                        e.image(), null, e.quote(), e.voice()));
+                        e.image(), null, e.quote(), e.voice(), e.postId(), e.outingId(), e.original(), e.requestId()));
                 saveToDisk(currentWorldKey);
                 return true;
             }
@@ -315,7 +360,7 @@ public class ChatHistoryStorage {
             ChatMessageEntry e = list.get(i);
             if (e.pending()) {
                 list.set(i, new ChatMessageEntry(e.text(), e.isPlayer(), e.isError(), false, e.gameTime(),
-                        e.emote(), e.image(), null, e.quote(), e.voice()));
+                        e.emote(), e.image(), null, e.quote(), e.voice(), e.postId(), e.outingId(), e.original(), e.requestId()));
                 changed = true;
             }
         }
@@ -389,8 +434,8 @@ public class ChatHistoryStorage {
         Map<String, String> drafts = new HashMap<>();
     }
 
-    private static void saveToDisk(String key) {
-        if ("default".equals(key)) return; // 初始占位 key 不落盘
+    private static boolean saveToDisk(String key) {
+        if ("default".equals(key)) return false; // 初始占位 key 不落盘
         try {
             WorldSaveData data = new WorldSaveData();
             Map<String, List<ChatMessageEntry>> hist = WORLD_HISTORY.get(key);
@@ -420,8 +465,10 @@ public class ChatHistoryStorage {
                 // 文件系统不支持原子移动时退化为普通覆盖
                 Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING);
             }
+            return true;
         } catch (IOException e) {
             LOGGER.error("[HuhuTalk] 保存聊天历史失败: {}", key, e);
+            return false;
         }
     }
 
@@ -460,7 +507,13 @@ public class ChatHistoryStorage {
                                    String emote, String image,
                                    com.huhutalk.phone.ItemTransfer.Payload item,
                                    PhoneMessageQuote quote,
-                                   VoiceMessageRef voice, java.util.UUID postId, UUID outingId) {
+                                   VoiceMessageRef voice, java.util.UUID postId, UUID outingId,
+                                   com.huhutalk.common.chat.ConversationArchive.Quote original, UUID requestId) {
+        public ChatMessageEntry(String text, boolean isPlayer, boolean isError, boolean pending, long gameTime,
+                                String emote, String image, com.huhutalk.phone.ItemTransfer.Payload item,
+                                PhoneMessageQuote quote, VoiceMessageRef voice, UUID postId, UUID outingId) {
+            this(text, isPlayer, isError, pending, gameTime, emote, image, item, quote, voice, postId, outingId, null, null);
+        }
         public ChatMessageEntry(String text, boolean isPlayer, boolean isError, boolean pending, long gameTime,
                                 String emote, String image, com.huhutalk.phone.ItemTransfer.Payload item,
                                 PhoneMessageQuote quote, VoiceMessageRef voice, UUID postId) {

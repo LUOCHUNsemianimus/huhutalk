@@ -35,6 +35,11 @@ public final class CallAudioPlayer {
         void onFailure();
     }
 
+    record DeviceClosure(Object room, CallAudioPlayer owner, CompletableFuture<ClipVoiceBackend.Terminal> result) {}
+    private static final java.util.List<DeviceClosure> DEVICES = new java.util.ArrayList<>();
+    private final Object room;
+    private final boolean tracked;
+    private CompletableFuture<ClipVoiceBackend.Terminal> terminal;
     private final Listener listener;
     private final VoicePlaybackSession session;
     private VoiceChunkAssembler assembler;
@@ -47,10 +52,17 @@ public final class CallAudioPlayer {
     private boolean activePiece;
     private boolean wasPlaying;
     private boolean playing;
+    private byte[] waitingForDevice;
     private S2CVoiceCallCuesPacket.Data cues;
     private VoiceCueTimeline timeline;
 
     public CallAudioPlayer(Listener listener) {
+        this(listener, false, null);
+    }
+
+    CallAudioPlayer(Listener listener, boolean tracked, Object room) {
+        this.room = room;
+        this.tracked = tracked;
         this.listener = listener;
         Executor callbacks = command -> Minecraft.getInstance().execute(command);
         this.session = new VoicePlaybackSession(callbacks);
@@ -122,7 +134,24 @@ public final class CallAudioPlayer {
             failPiece();
             return;
         }
-        VoicePlaybackSession.State state = session.tick();
+        if (waitingForDevice != null) {
+            if (nowNanos >= chunkDeadlineNanos || tracked && playbackMuted) failPiece();
+            else if (barrierReady()) startPlayback(waitingForDevice);
+            return;
+        }
+        if (tracked && playbackMuted && terminal == null) {
+            failPiece();
+            return;
+        }
+        if (tracked && terminal != null && terminal.isDone()) {
+            boolean played = terminal.join() == ClipVoiceBackend.Terminal.PLAYED && !playbackMuted;
+            int finishedTurn = turn;
+            reset();
+            if (played) listener.onPlayed(finishedTurn, 0);
+            else listener.onFailure();
+            return;
+        }
+        VoicePlaybackSession.State state = tracked ? session.state() : session.tick();
         if (state == VoicePlaybackSession.State.PLAYING) {
             wasPlaying = true;
             playing = true;
@@ -182,6 +211,8 @@ public final class CallAudioPlayer {
     public void reset() {
         MaidLipSyncManager.clear(this);
         session.reset();
+        terminal = null;
+        waitingForDevice = null;
         assembler = null;
         ref = null;
         maidId = null;
@@ -204,9 +235,30 @@ public final class CallAudioPlayer {
     private volatile boolean playbackMuted;
 
     boolean isPlaybackMuted() { return playbackMuted; }
-    void setPlaybackMuted(boolean muted) { playbackMuted = muted; }
+    void setPlaybackMuted(boolean muted) {
+        playbackMuted = muted;
+        if (tracked && muted && activePiece) failPiece();
+    }
+
+    private boolean barrierReady() {
+        return room == null || barrierReady(DEVICES, room, this, tracked);
+    }
+
+    static boolean barrierReady(java.util.List<DeviceClosure> devices, Object room,
+                                CallAudioPlayer owner, boolean tracked) {
+        devices.removeIf(device -> device.result().isDone()
+                && device.result().join() != ClipVoiceBackend.Terminal.UNCONFIRMED);
+        return devices.stream().noneMatch(device -> tracked || device.room() != room
+                || device.owner() == owner || device.result().isDone());
+    }
 
     private void startPlayback(byte[] audio) {
+        assembler = null;
+        if (!barrierReady()) {
+            waitingForDevice = audio;
+            return;
+        }
+        waitingForDevice = null;
         String key = turn + ":" + part + ":" + ref.contentHash();
         session.toggle(key, ignored -> openBytes(audio));
     }
@@ -215,7 +267,13 @@ public final class CallAudioPlayer {
         CompletableFuture<VoicePlaybackSession.AudioHandle> output = new CompletableFuture<>();
         float gain = ClipVoiceBackend.currentGain();
         try {
-            ClipVoiceBackend.openAsync(audio, gain, output, this::isPlaybackMuted);
+            if (room != null) {
+                terminal = new CompletableFuture<>();
+                DEVICES.add(new DeviceClosure(room, this, terminal));
+                ClipVoiceBackend.openObserved(audio, gain, output, this::isPlaybackMuted, terminal, tracked);
+            } else {
+                ClipVoiceBackend.openAsync(audio, gain, output, this::isPlaybackMuted);
+            }
         } catch (RuntimeException exception) {
             output.completeExceptionally(exception);
         }

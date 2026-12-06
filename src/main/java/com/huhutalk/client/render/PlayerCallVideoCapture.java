@@ -1,10 +1,12 @@
 package com.huhutalk.client.render;
 
+import com.huhutalk.client.voice.GroupVideoClient;
 import com.huhutalk.client.voice.PlayerCallClient;
 import com.huhutalk.client.voice.PlayerCallMediaClient;
 import com.huhutalk.common.voice.PlayerCallState;
 import com.huhutalk.common.voice.PlayerCallVideoCodec;
 import com.mojang.blaze3d.pipeline.RenderTarget;
+import com.mojang.blaze3d.platform.NativeImage;
 import com.mojang.blaze3d.pipeline.TextureTarget;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.logging.LogUtils;
@@ -34,6 +36,7 @@ public final class PlayerCallVideoCapture {
     private static final int WIDTH = 320, HEIGHT = 480;
     private static final Logger LOGGER = LogUtils.getLogger();
     private static final AtomicBoolean BUSY = new AtomicBoolean();
+    private static final AtomicBoolean MAID_ENCODER_BUSY = new AtomicBoolean();
     private static final ExecutorService ENCODER = Executors.newSingleThreadExecutor(r -> {
         Thread thread = new Thread(r, "huhutalk-player-video");
         thread.setDaemon(true);
@@ -50,15 +53,17 @@ public final class PlayerCallVideoCapture {
 
     private PlayerCallVideoCapture() { }
 
-    private static boolean active() {
+    private static UUID activeCall() {
+        if (Minecraft.getInstance().level == null) return null;
+        if (GroupVideoClient.callId() != null && !GroupVideoClient.isActiveVoice() && GroupVideoClient.available()) return GroupVideoClient.callId();
         var state = PlayerCallClient.snapshot();
-        return Minecraft.getInstance().level != null && PlayerCallMediaClient.available() && state != null
-                && state.phase() == PlayerCallState.Phase.CONNECTED && state.kind() == PlayerCallState.Kind.VIDEO;
+        return PlayerCallMediaClient.available() && state != null
+                && state.phase() == PlayerCallState.Phase.CONNECTED && state.kind() == PlayerCallState.Kind.VIDEO
+                ? state.callId() : null;
     }
 
     private static void reconcileFacing() {
-        var state = PlayerCallClient.snapshot();
-        UUID current = active() ? state.callId() : null;
+        UUID current = activeCall();
         if (!java.util.Objects.equals(callId, current)) {
             callId = current;
             rear = false;
@@ -126,7 +131,10 @@ public final class PlayerCallVideoCapture {
                 source = mc.getMainRenderTarget();
             } else {
                 if (selfieTarget == null) selfieTarget = new TextureTarget(WIDTH, HEIGHT, true, Minecraft.ON_OSX);
-                if (!SelfieCameraTarget.renderPlayerVideoFrame(selfieTarget, deltaTracker, null, null, false)) return;
+                boolean rendered = callId.equals(GroupVideoClient.callId())
+                        ? SelfieCameraTarget.renderVideoFrame(selfieTarget, mc.player, deltaTracker, null, false, null)
+                        : SelfieCameraTarget.renderPlayerVideoFrame(selfieTarget, deltaTracker, null, null, false);
+                if (!rendered) return;
                 source = selfieTarget;
             }
             int width = source.viewWidth, height = source.viewHeight;
@@ -155,6 +163,8 @@ public final class PlayerCallVideoCapture {
         int[] viewport = new int[4];
         GL11.glGetIntegerv(GL11.GL_VIEWPORT, viewport);
         boolean scissor = GL11.glIsEnabled(GL11.GL_SCISSOR_TEST);
+        java.nio.ByteBuffer colorMask = BufferUtils.createByteBuffer(4);
+        GL11.glGetBooleanv(GL11.GL_COLOR_WRITEMASK, colorMask);
         try {
             if (target == null) {
                 target = new TextureTarget(WIDTH, HEIGHT, false, Minecraft.ON_OSX);
@@ -174,6 +184,7 @@ public final class PlayerCallVideoCapture {
             GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, target.frameBufferId);
             GL30.glBlitFramebuffer(x, y, x + cropWidth, y + cropHeight, 0, 0, WIDTH, HEIGHT,
                     GL11.GL_COLOR_BUFFER_BIT, GL11.GL_LINEAR);
+            SelfieCameraTarget.makeColorOpaque(target);
             GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, target.frameBufferId);
             GL15.glBindBuffer(GL21.GL_PIXEL_PACK_BUFFER, 0);
             GL11.glPixelStorei(GL11.GL_PACK_ALIGNMENT, 1);
@@ -184,6 +195,8 @@ public final class PlayerCallVideoCapture {
             GL11.glReadPixels(0, 0, WIDTH, HEIGHT, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, pixels);
             return pixels;
         } finally {
+            RenderSystem.colorMask(colorMask.get(0) != 0, colorMask.get(1) != 0,
+                    colorMask.get(2) != 0, colorMask.get(3) != 0);
             GL11.glPixelStorei(GL11.GL_PACK_ALIGNMENT, alignment);
             GL11.glPixelStorei(GL11.GL_PACK_ROW_LENGTH, rowLength);
             GL11.glPixelStorei(GL11.GL_PACK_SKIP_ROWS, skipRows);
@@ -199,14 +212,55 @@ public final class PlayerCallVideoCapture {
     }
 
     public static boolean drawLocalPreview(GuiGraphics graphics, int x, int y, int w, int h) {
+        return drawLocalPreview(graphics, x, y, w, h, false);
+    }
+
+    public static boolean drawLocalPreview(GuiGraphics graphics, int x, int y, int w, int h, boolean cover) {
         reconcileFacing();
         if (callId == null || !callId.equals(previewCall) || previewRevision != facingRevision
                 || previewTexture == null || target == null || w <= 0 || h <= 0) return false;
+        if (cover) {
+            int sw = Math.clamp(Math.round((float) HEIGHT * w / h), 1, WIDTH);
+            int sh = Math.clamp(Math.round((float) WIDTH * h / w), 1, HEIGHT);
+            graphics.blit(previewTexture, x, y, w, h, rear ? (WIDTH - sw) / 2f : (WIDTH + sw) / 2f,
+                    (HEIGHT + sh) / 2f, rear ? sw : -sw, -sh, WIDTH, HEIGHT);
+            return true;
+        }
         int drawW = Math.min(w, Math.max(1, h * WIDTH / HEIGHT));
         int drawH = Math.min(h, Math.max(1, w * HEIGHT / WIDTH));
         graphics.blit(previewTexture, x + (w - drawW) / 2, y + (h - drawH) / 2, drawW, drawH,
                 rear ? 0F : WIDTH, HEIGHT, rear ? WIDTH : -WIDTH, -HEIGHT, WIDTH, HEIGHT);
         return true;
+    }
+
+    static boolean canEncodeGroupMaid() { return !MAID_ENCODER_BUSY.get(); }
+
+    static void encodeGroupMaid(NativeImage pixels, UUID call, UUID maid) {
+        if (!MAID_ENCODER_BUSY.compareAndSet(false, true)) {
+            pixels.close();
+            return;
+        }
+        ENCODER.execute(() -> {
+            try (pixels) {
+                var image = new BufferedImage(pixels.getWidth(), pixels.getHeight(), BufferedImage.TYPE_INT_RGB);
+                try {
+                    for (int y = 0; y < image.getHeight(); y++) {
+                        for (int x = 0; x < image.getWidth(); x++) {
+                            int abgr = pixels.getPixelRGBA(x, y);
+                            image.setRGB(x, y, (abgr & 255) << 16 | (abgr & 0xff00) | (abgr >> 16 & 255));
+                        }
+                    }
+                    byte[] jpeg = PlayerCallVideoCodec.encode(image);
+                    Minecraft.getInstance().execute(() -> GroupVideoClient.publishMaidJpeg(call, maid, jpeg));
+                } finally {
+                    image.flush();
+                }
+            } catch (IOException failure) {
+                LOGGER.warn("HuhuTalk group maid camera JPEG encoding failed", failure);
+            } finally {
+                MAID_ENCODER_BUSY.set(false);
+            }
+        });
     }
 
     private static void encode(ByteBuffer pixels, long generation, long revision, UUID capturedCall) {
@@ -223,8 +277,10 @@ public final class PlayerCallVideoCapture {
             byte[] jpeg = PlayerCallVideoCodec.encode(image);
             Minecraft.getInstance().execute(() -> {
                 reconcileFacing();
-                if (revision == facingRevision && capturedCall.equals(callId)
-                        && PlayerCallMediaClient.publishJpeg(generation, jpeg)) {
+                if (revision != facingRevision || !capturedCall.equals(callId)) return;
+                if (capturedCall.equals(GroupVideoClient.callId())) {
+                    GroupVideoClient.publishJpeg(capturedCall, jpeg);
+                } else if (PlayerCallMediaClient.publishJpeg(generation, jpeg)) {
                     // Publish and drain together on the client thread, so a facing switch cannot
                     // leave a previous-facing JPEG waiting in the transport queue.
                     PlayerCallMediaClient.tick();

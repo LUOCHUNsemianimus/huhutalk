@@ -194,6 +194,31 @@ public final class VoiceMessageService {
         synthesizeText(state, player, request, sink, verifiedText, verifiedInstruction);
     }
 
+    /** Synthesize with the same settings and owner rate limit, without creating a private message. */
+    public static CompletableFuture<byte[]> synthesizeGroupAudio(MinecraftServer server, UUID owner,
+                                                                  String maidId, String text) {
+        if (!server.isSameThread()) throw new IllegalStateException("Group synthesis requires the server thread");
+        var state = stateFor(server);
+        if (state == null) throw new VoiceException(VoiceException.Code.IO, "Voice service unavailable");
+        String spoken = QwenTtsClient.validateText(text);
+        var playerState = playerState(state, owner);
+        long now = System.nanoTime();
+        if (synthesisLimited(playerState, now)) {
+            throw new VoiceException(VoiceException.Code.BUSY, "Voice synthesis rate limited");
+        }
+        var future = synthesizeConfigured(server, owner, maidId, spoken, "");
+        playerState.synthesisInflight = true;
+        playerState.lastSynthesisNanos = now;
+        playerState.synthesisFuture = future;
+        var result = new CompletableFuture<byte[]>();
+        future.whenComplete((audio, failure) -> post(state, () -> {
+            clearSynthesis(state, owner, playerState, future);
+            if (failure == null) result.complete(audio.mp3());
+            else result.completeExceptionally(failure);
+        }, () -> result.completeExceptionally(new VoiceException(VoiceException.Code.IO, "Voice server unavailable"))));
+        return result;
+    }
+
     /**
      * 保存一条玩家 WAV 原声：不读 key、不调用 TTS、不触发 LLM，也不向客户端推送
      * 音频分块。WAV 在后台严格校验后落盘，回调只回 READY(ref,text) 或 ERROR。
@@ -411,41 +436,19 @@ public final class VoiceMessageService {
             return;
         }
         long now = System.nanoTime();
-        if (playerState.synthesisInflight
-                || (playerState.lastSynthesisNanos != 0L
-                && now - playerState.lastSynthesisNanos
-                < TimeUnit.MILLISECONDS.toNanos(SYNTHESIS_COOLDOWN_MILLIS))) {
+        if (synthesisLimited(playerState, now)) {
             emit(sink, error(request, worldId, VoiceProtocol.ErrorCode.RATE_LIMITED));
             return;
         }
 
         UUID owner = player.getUUID();
         String maid = request.maidStableId();
-        QwenTtsClient tts;
-        String voiceId;
-        String synthesisInstruction;
+        CompletableFuture<QwenTtsClient.VoiceSynthesis> future;
         try {
-            // 主线程解析当前配置；进行中的请求持有本次 client/音色/默认场景快照。
-            tts = VoiceSettingsService.client(state.server);
-            voiceId = VoiceSettingsService.resolveVoiceId(state.server, owner, maid);
-            String defaultInstruction = VoiceSettingsService.resolveInstruction(
-                    state.server, owner, maid);
-            String turnInstruction = VoiceExpression.normalizeInstruction(instruction);
-            // 本轮非空场景完整取代默认；空或规范化后为空才走联系人→全局回退。
-            synthesisInstruction = turnInstruction.isEmpty()
-                    ? defaultInstruction : turnInstruction;
+            future = synthesizeConfigured(state.server, owner, maid, text, instruction);
         } catch (VoiceException exception) {
             emit(sink, error(request, worldId, mapSynthesisError(exception.code())));
             return;
-        } catch (RuntimeException exception) {
-            emit(sink, error(request, worldId, VoiceProtocol.ErrorCode.SYNTHESIS_FAILED));
-            return;
-        }
-
-        CompletableFuture<QwenTtsClient.VoiceSynthesis> future;
-        try {
-            // 必须在主线程调用：synthesize 在调用线程读取当前凭据快照。
-            future = tts.synthesize(text, voiceId, synthesisInstruction);
         } catch (RuntimeException exception) {
             emit(sink, error(request, worldId, VoiceProtocol.ErrorCode.SYNTHESIS_FAILED));
             return;
@@ -459,7 +462,7 @@ public final class VoiceMessageService {
         String messageId = request.messageId();
         future.whenComplete((synthesis, failure) -> {
             if (future.isCancelled()) {
-                post(state, () -> clearSynthesis(state, player, playerState, future), null);
+                post(state, () -> clearSynthesis(state, player.getUUID(), playerState, future), null);
                 return;
             }
             if (failure != null) {
@@ -488,6 +491,20 @@ public final class VoiceMessageService {
                         request, sink, worldId, future, VoiceException.Code.BUSY), null);
             }
         });
+    }
+
+    private static boolean synthesisLimited(PlayerState state, long now) {
+        return state.synthesisInflight || (state.lastSynthesisNanos != 0L
+                && now - state.lastSynthesisNanos < TimeUnit.MILLISECONDS.toNanos(SYNTHESIS_COOLDOWN_MILLIS));
+    }
+
+    private static CompletableFuture<QwenTtsClient.VoiceSynthesis> synthesizeConfigured(
+            MinecraftServer server, UUID owner, String maid, String text, String instruction) {
+        var client = VoiceSettingsService.client(server);
+        String voice = VoiceSettingsService.resolveVoiceId(server, owner, maid);
+        String fallback = VoiceSettingsService.resolveInstruction(server, owner, maid);
+        String style = VoiceExpression.normalizeInstruction(instruction);
+        return client.synthesize(text, voice, style.isEmpty() ? fallback : style);
     }
 
     private static Outcome synthesizeAndSave(State state, UUID owner, String maid,
@@ -540,7 +557,7 @@ public final class VoiceMessageService {
                                         Consumer<VoiceProtocol.Response> sink,
                                         CompletableFuture<?> future,
                                         Outcome outcome) {
-        clearSynthesis(state, player, playerState, future);
+        clearSynthesis(state, player.getUUID(), playerState, future);
         if (!isCurrentState(state) || !deliverable(state, player, request)) {
             return;
         }
@@ -563,7 +580,7 @@ public final class VoiceMessageService {
                                                String worldId,
                                                CompletableFuture<?> future,
                                                VoiceException.Code code) {
-        clearSynthesis(state, player, playerState, future);
+        clearSynthesis(state, player.getUUID(), playerState, future);
         if (!isCurrentState(state) || !deliverable(state, player, request)) {
             return;
         }
@@ -572,13 +589,13 @@ public final class VoiceMessageService {
                         : mapSynthesisError(code)));
     }
 
-    private static void clearSynthesis(State state, ServerPlayer player,
+    private static void clearSynthesis(State state, UUID owner,
                                        PlayerState playerState,
                                        CompletableFuture<?> future) {
         if (!isCurrentState(state)) {
             return;
         }
-        PlayerState current = state.players.get(player.getUUID());
+        PlayerState current = state.players.get(owner);
         if (current != playerState) {
             return;
         }

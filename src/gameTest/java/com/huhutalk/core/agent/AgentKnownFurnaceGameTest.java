@@ -33,6 +33,56 @@ public final class AgentKnownFurnaceGameTest {
     @GameTest(template = "workflow_empty", timeoutTicks = 650)
     public static void backgroundKnownFurnace(GameTestHelper h) { new Trial(h, true, 823_136).setup(); }
 
+    @GameTest(template = "workflow_empty", timeoutTicks = 650)
+    public static void batchFurnaceCollectsThreeIngotsOneAtATime(GameTestHelper h) {
+        var level = h.getLevel();
+        var feet = h.absolutePos(new BlockPos(1, 1, 1));
+        var target = feet.east(2);
+        level.setBlockAndUpdate(feet.below(), Blocks.STONE.defaultBlockState());
+        level.setBlockAndUpdate(target.below(), Blocks.STONE.defaultBlockState());
+        level.setBlockAndUpdate(target, Blocks.FURNACE.defaultBlockState());
+        var maid = new EntityMaid(level);
+        maid.setPos(feet.getX() + .5, feet.getY(), feet.getZ() + .5);
+        maid.setNoAi(true);
+        maid.setMaidBackpackType(new BigBackpack());
+        h.assertTrue(level.addFreshEntity(maid), "Could not spawn batch worker");
+        var bag = maid.getAvailableBackpackInv();
+        bag.setStackInSlot(0, new ItemStack(Items.RAW_IRON, 2));
+        bag.setStackInSlot(1, new ItemStack(Items.RAW_IRON, 2));
+        bag.setStackInSlot(2, new ItemStack(Items.OAK_PLANKS));
+        var order = new AgentMaterialRun.Order("minecraft:iron_ingot", 3, null);
+        var goal = AgentGoal.begin("batch-furnace", java.util.UUID.randomUUID(), MaidStableIdHelper.getOrCreateStableId(maid),
+                maid.getUUID(), level.dimension(), "Batch furnace test", level.getGameTime(), order.contract(),
+                AgentGoalProgress.Baseline.of(java.util.Map.of(order.item(), 0)),
+                new AgentGoal.Origin(level.dimension(), feet), AgentGoal.PerceptionMode.UNLIMITED);
+        var furnace = (AbstractFurnaceBlockEntity) level.getBlockEntity(target);
+        var fuel = new ItemStack(Items.OAK_PLANKS);
+
+        var refused = AgentFurnaceAction.startBatch(level, maid, goal, target, "minecraft:raw_iron", 3, fuel, 2);
+        h.assertTrue(!refused.ok() && bag.getStackInSlot(0).getCount() == 2 && bag.getStackInSlot(1).getCount() == 2
+                && bag.getStackInSlot(2).getCount() == 1 && furnace.getItem(0).isEmpty(), "Incomplete fuel committed");
+        bag.setStackInSlot(3, new ItemStack(Items.OAK_PLANKS, 2));
+        var start = AgentFurnaceAction.startBatch(level, maid, goal, target, "minecraft:raw_iron", 3, fuel, 2);
+        h.assertTrue(start.ok(), "Batch start failed " + start.reason());
+        h.assertTrue(bag.getStackInSlot(0).isEmpty() && bag.getStackInSlot(1).getCount() == 1
+                && bag.getStackInSlot(2).isEmpty() && bag.getStackInSlot(3).getCount() == 1
+                && furnace.getItem(0).getCount() == 3 && furnace.getItem(1).getCount() == 2,
+                "Input or fuel was withdrawn incorrectly");
+
+        h.runAfterDelay(610, () -> {
+            h.assertTrue(furnace.getItem(2).getCount() == 3 && AgentIronProduction.countVanillaIngots(bag) == 0,
+                    "Vanilla furnace did not complete the batch");
+            for (int collected = 0; collected < 3; collected++) {
+                var result = AgentFurnaceAction.tick(level, maid, start.job(), level.getGameTime(), collected);
+                h.assertTrue("collected".equals(result.reason()) && AgentIronProduction.countVanillaIngots(bag) == collected + 1
+                        && furnace.getItem(2).getCount() == 2 - collected, "One-ingot pickup failed " + result.json());
+            }
+            h.assertTrue(furnace.getItem(0).isEmpty() && furnace.getItem(1).isEmpty(), "Batch left submitted materials behind");
+            maid.discard();
+            h.succeed();
+        });
+    }
+
     static final class Phone extends HuhuTalkChatCallback {
         String result;
         Phone(MaidAIChatManager manager, ServerPlayer owner, String id, boolean background) {

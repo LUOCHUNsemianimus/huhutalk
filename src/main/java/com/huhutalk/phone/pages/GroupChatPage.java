@@ -2,7 +2,8 @@ package com.huhutalk.phone.pages;
 
 import com.huhutalk.HuhuTalk;
 import com.huhutalk.api.phone.ui.PhonePage;
-import com.huhutalk.api.phone.ui.PhoneRow;
+import com.huhutalk.client.PhotoLibrary;
+import com.huhutalk.client.space.SpaceImagePicker;
 import com.huhutalk.api.phone.ui.PhoneShapes;
 import com.huhutalk.api.phone.ui.PhoneSwitch;
 import com.huhutalk.api.phone.ui.PhoneText;
@@ -15,14 +16,40 @@ import com.huhutalk.client.voice.PlayerCallClient;
 import com.huhutalk.integration.maid.MaidModPresence;
 import com.huhutalk.client.render.PhoneScreenTarget;
 import com.huhutalk.client.render.PhoneStatusBanner;
+import com.huhutalk.client.voice.GroupVideoClient;
 import com.huhutalk.common.chat.GroupChat;
+import com.huhutalk.common.chat.ConversationArchive;
+import com.huhutalk.common.chat.ConversationArchive.Quote;
+import com.huhutalk.common.chat.ConversationArchive.Direction;
+import com.huhutalk.network.ConversationTimelinePayloads.GroupWindow;
 import com.huhutalk.common.chat.GroupChat.Actor;
 import com.huhutalk.common.chat.GroupChat.Group;
 import com.huhutalk.common.chat.GroupChat.Member;
 import com.huhutalk.common.chat.GroupChat.Message;
 import com.huhutalk.common.chat.GroupChat.MessageType;
 import com.huhutalk.common.chat.GroupChat.Scheduling;
+import com.huhutalk.common.chat.GroupChat.AutonomyProfile;
+import com.huhutalk.common.chat.GroupChat.AutonomySnapshot;
+import com.huhutalk.common.chat.GroupChat.AutonomySource;
+import com.huhutalk.common.chat.GroupChat.TextProfile;
+import com.huhutalk.common.chat.GroupChat.TextProfileSnapshot;
+import com.huhutalk.common.chat.GroupChat.TextProfileSource;
 import com.huhutalk.common.space.SpaceSubject;
+import com.huhutalk.network.GroupAutonomyPayloads;
+import com.huhutalk.network.GroupAutonomyPayloads.HistoryProfile;
+import com.huhutalk.network.GroupAutonomyPayloads.HistoryRequest;
+import com.huhutalk.network.GroupAutonomyPayloads.HistoryResult;
+import com.huhutalk.network.GroupAutonomyPayloads.HistorySnapshot;
+import com.huhutalk.core.social.groupdialogue.GroupPaymentService.Provider;
+import com.huhutalk.network.GroupTextSchedulingPayloads;
+import com.huhutalk.client.chat.GroupDialoguePaymentClient;
+import com.huhutalk.client.social.SocialSettingsClient;
+import com.huhutalk.core.social.groupdialogue.GroupPaymentService.TextSource;
+import com.huhutalk.core.social.SocialPolicyStore.Activity;
+import com.huhutalk.network.GroupDialoguePaymentPayloads;
+import com.huhutalk.network.SocialSettingsPayloads;
+import com.huhutalk.network.GroupOrdinaryParticipationPayloads;
+import com.huhutalk.core.social.GroupChatService.OrdinaryMode;
 import com.huhutalk.network.GroupChatPayloads.Action;
 import com.huhutalk.network.GroupChatPayloads.NameRequest;
 import com.huhutalk.network.GroupChatPayloads.Notice;
@@ -44,10 +71,15 @@ import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.EventBusSubscriber;
 import net.neoforged.neoforge.client.event.ClientTickEvent;
+import com.huhutalk.network.GroupItemPayloads;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.world.item.ItemStack;
 import net.neoforged.neoforge.network.PacketDistributor;
 import net.neoforged.neoforge.network.registration.NetworkRegistry;
 import org.lwjgl.glfw.GLFW;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -57,6 +89,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 @EventBusSubscriber(modid = HuhuTalk.MOD_ID, value = Dist.CLIENT)
@@ -64,10 +97,15 @@ public final class GroupChatPage extends PhonePage {
     private enum View { GROUPS, CREATE, CONTACT_CREATE, NEARBY, ADD_MAIDS, INVITE, CHAT, MEMBERS, SCHEDULING }
     private enum SettingsView { OVERVIEW, ALL_MEMBERS, MANAGE }
 
+    private final DemoSpacePages demoOwner;
+    private final com.huhutalk.client.space.DemoGroupSource.View demo;
+    private int demoRows;
+
     private final View view;
     private final PhoneTextArea input;
     private final ChatPage extensions;
     private final GroupChatMedia media;
+    final PhoneGoalControls goalControls = new PhoneGoalControls();
     private boolean mediaSending;
     private final Map<UUID, Group> groups = new LinkedHashMap<>();
     private final Map<Actor, Member> candidates = new LinkedHashMap<>();
@@ -76,18 +114,197 @@ public final class GroupChatPage extends PhonePage {
     private final Set<Actor> selected = new LinkedHashSet<>();
     private final TreeMap<Long, Message> messages = new TreeMap<>();
     private final GroupChatPlayback playback = new GroupChatPlayback();
+    private record HistoryAnchor(long sequence, int part, int y) {}
+    private record CoveredPlayback(UUID group, UUID source, GroupChatPlayback.Timing timing, HistoryAnchor anchor) {}
+    private CoveredPlayback coveredPlayback;
     private Group group;
+    private record ItemSnapshot(GroupItemPayloads.TransferResult result, long refreshAt) {}
+    private final Map<UUID, ItemSnapshot> itemSnapshots = new LinkedHashMap<>();
+    private Group itemGroup;
+    private GroupItemPayloads.TransferRequest itemRequest;
+    private long itemDeadline;
+
+    private void resetItems() {
+        itemSnapshots.clear();
+        itemRequest = null;
+        itemGroup = group;
+    }
+
+    private void refreshItems() {
+        if (group == null || !group.equals(itemGroup)) resetItems();
+        if (group == null || !GroupItemPage.available() || media.viewing()) return;
+        long now = System.nanoTime();
+        Set<UUID> visible = new LinkedHashSet<>();
+        int h = contentViewHeight();
+        int edge = ChatItemBubble.height();
+        int top = firstBubbleY(h);
+        for (var row : bubbles()) {
+            int bottom = top + bubbleRowHeight(row);
+            if (top >= historyBottom(h) + edge) break;
+            if (bottom > historyTop() - edge && fileRow(row)) visible.add(row.message().attachment());
+            top = bottom;
+        }
+        itemSnapshots.keySet().retainAll(visible);
+        if (itemRequest != null && now - itemDeadline >= 0) {
+            if (visible.contains(itemRequest.attachment())) {
+                itemSnapshots.put(itemRequest.attachment(),
+                        new ItemSnapshot(null, now + TimeUnit.SECONDS.toNanos(3)));
+                dirty();
+            }
+            itemRequest = null;
+        }
+        if (itemRequest != null) return;
+        for (UUID id : visible) {
+            ItemSnapshot snapshot = itemSnapshots.get(id);
+            if (snapshot != null && now - snapshot.refreshAt() < 0) continue;
+            if (!GroupItemPage.reserveRequest(now)) return;
+            itemRequest = new GroupItemPayloads.TransferRequest(UUID.randomUUID(), group.id(),
+                    GroupItemPayloads.Operation.INSPECT, id, "", List.of(), List.of(), null);
+            itemDeadline = now + TimeUnit.SECONDS.toNanos(3);
+            PacketDistributor.sendToServer(itemRequest);
+            return;
+        }
+    }
+
+    void receiveItem(GroupItemPayloads.TransferResult result) {
+        if (!current() || view != View.CHAT || group == null || !group.equals(itemGroup)
+                || itemRequest == null || !group.id().equals(result.group())
+                || !itemRequest.request().equals(result.request()) || System.nanoTime() - itemDeadline >= 0) return;
+        long retry = result.result() == GroupItemPayloads.Result.BUSY ? 1 : 5;
+        itemSnapshots.put(itemRequest.attachment(),
+                new ItemSnapshot(result, System.nanoTime() + TimeUnit.SECONDS.toNanos(retry)));
+        itemRequest = null;
+        dirty();
+    }
+
+    private boolean fileRow(MessageBubble row) {
+        return demo == null && row.message().type() == MessageType.ITEM && row.message().attachment() != null;
+    }
+
+    private GroupItemPayloads.TransferResult itemResult(Message message) {
+        if (!current() || !GroupItemPage.available() || group == null || !group.equals(itemGroup)) return null;
+        var snapshot = itemSnapshots.get(message.attachment());
+        return snapshot == null ? null : snapshot.result();
+    }
+
+    private ChatItemBubble.Metrics fileMetrics(MessageBubble row, int x, int w, boolean own) {
+        var result = itemResult(row.message());
+        String status = tr(GroupItemPage.available() ? "items.bubble_loading" : "items.bubble_unavailable");
+        int count = 0;
+        if (result != null && result.result() == GroupItemPayloads.Result.OK && result.state() != null) {
+            count = result.previews().size();
+            status = tr(result.state() == GroupItemPayloads.State.OPEN && result.claimants().isEmpty()
+                    ? "items.bubble_waiting" : "items.bubble_" + result.state().name().toLowerCase(Locale.ROOT));
+        } else if (result != null || itemSnapshots.containsKey(row.message().attachment())) {
+            status = tr("items.bubble_unavailable");
+        }
+        status = PhoneText.truncate(font(), status,
+                Math.max(1, w - 2 * (ChatPage.AVATAR + ChatPage.MARGIN) - 12), 0.7f);
+        return ChatItemBubble.measure(font(), x, w, own, count, count, status, row.metrics().bubbleWidth());
+    }
+
+    private static ItemStack fileStack(GroupItemPayloads.Preview preview) {
+        var id = ResourceLocation.tryParse(preview.item());
+        return id == null ? ItemStack.EMPTY : new ItemStack(BuiltInRegistries.ITEM.get(id), preview.count());
+    }
+
+    private int fileHeight(MessageBubble row) {
+        return ChatItemBubble.height() + row.metrics().bubbleHeight();
+    }
     private UUID groupCursor;
     private long candidateCursor;
     private boolean more = true;
     private boolean historyLoaded;
+    private Request openingHistory;
+    private UUID historyRetryGroup;
+    private long historyRetryAt;
+    private final ConversationTimeline timeline = new ConversationTimeline();
+    private GroupWindow initialWindow;
+    private boolean jumpWindow;
+    private boolean windowNewer;
+    private long focusedSequence;
+    private boolean centerFocus;
     private long renderedThrough;
     private long acknowledgedThrough;
     private long nextReadAttempt;
     private ClientPacketListener session;
     private Request pending;
+    private UUID pendingIdleQuota;
+    private static final int SPONSOR_SOURCE_ROWS = 7;
+    private java.util.function.Consumer<GroupDialoguePaymentPayloads.Receipt> sponsorReceiver;
+    private TextSource sponsorSource;
+    private String sponsorNotice = "";
+    private long sponsorDeadline;
+    private long sponsorRetryAt;
+    private long idleQuotaDeadline;
+    private GroupAutonomyPayloads.IdleSnapshot idleQuotaSnapshot;
+    private TextProfile idleQuotaDraft;
+    private boolean idleQuotaEditable;
+    private String idleQuotaStatus = "";
+
+    private PendingTextScheduling pendingTextScheduling;
+
+    private record PendingTextScheduling(UUID id, UUID group,
+            java.util.function.Consumer<GroupTextSchedulingPayloads.Result> callback) {}
+
+    private GroupAutonomyPayloads.HighRequest pendingHigh;
+    private static final List<String> HIGH_DETAIL_KEYS = List.of(
+            "high_scope", "high_idle_scope", "high_choices", "high_history", "high_history_summary",
+            "high_short_gap", "high_idle_gap", "high_preset_budget", "world_budget_title", "world_budget",
+            "sponsor_budget_title", "sponsor_budget", "high_mention_funding", "high_group_funding");
+    private static final int HIGH_BUDGET_ROWS = 4 + HIGH_DETAIL_KEYS.size();
+    private GroupAutonomyPayloads.HighSnapshot highSnapshot;
+    private boolean highCanEdit;
+    private long highDeadline;
+    private String highStatus = "";
+    private GroupAutonomyPayloads.WaitPolicyRequest pendingWaitPolicy;
+    private GroupAutonomyPayloads.WaitPolicySnapshot waitPolicySnapshot;
+    private boolean waitPolicyCanEdit;
+    private long waitPolicyDeadline;
+    private String waitPolicyStatus = "";
+    private GroupAutonomyPayloads.CadenceRequest pendingCadence;
+    private GroupAutonomyPayloads.CadenceSnapshot cadenceSnapshot;
+    private boolean cadenceCanEdit;
+    private long cadenceDeadline;
+    private String cadenceStatus = "";
+    private final PhoneTextArea cadenceInput = new PhoneTextArea().visibleLines(1).maxLength(32);
+    private PendingAutonomy pendingAutonomy;
+    private HistoryRequest pendingHistory;
+    private HistorySnapshot historySnapshot;
+    private HistoryProfile historyDraft;
+    private boolean historyCanEdit;
+    private long historyDeadline;
+    private String historyStatus = "";
+    private AutonomySnapshot autonomySnapshot;
+    private AutonomyProfile autonomyDraft;
+    private boolean autonomyCanEdit;
+    private long autonomyDeadline;
+    private String autonomyStatus = "";
+
+    private record PendingAutonomy(UUID id, UUID group,
+            java.util.function.Consumer<GroupAutonomyPayloads.Result> callback) {}
     private Response deferred;
     private Request retry;
+    private record OrdinaryRow(String text, Runnable click) {}
+    private GroupOrdinaryParticipationPayloads.Request pendingIdleRoster;
+    private GroupOrdinaryParticipationPayloads.Snapshot idleRoster;
+    private OrdinaryMode idleRosterMode;
+    private final java.util.Set<UUID> idleRosterSelected = new java.util.LinkedHashSet<>();
+    private long idleRosterDeadline;
+    private String idleRosterStatus = "";
+    private GroupOrdinaryParticipationPayloads.Request pendingOrdinary;
+    private GroupOrdinaryParticipationPayloads.Snapshot ordinarySnapshot;
+    private OrdinaryMode ordinaryMode;
+    private java.util.Set<UUID> ordinarySelected = new java.util.LinkedHashSet<>();
+    private Player ordinaryPlayer;
+    private long ordinaryDeadline;
+    private String ordinaryStatus = tr("loading");
+
+    private TextProfileSnapshot textSnapshot;
+    private TextProfile textDraft;
+    private boolean textCanEdit;
+    private long textDeadline;
+    private String textStatus = "";
     private Scheduling savedScheduling;
     private Scheduling draftScheduling;
     private long deadline;
@@ -107,12 +324,35 @@ public final class GroupChatPage extends PhonePage {
     private int mentionStart = -1;
     private int mentionOffset;
     private Member memberMenu;
+    private final AnchoredMenuMotion memberMenuMotion = new AnchoredMenuMotion();
+    private float memberAnchorX;
+    private float memberAnchorY;
     private record MemberTarget(Member member, long sequence, int part) {}
     private static final long AVATAR_SHAKE_MS = 220;
     private MemberTarget heldMember;
+    private boolean heldMemberDuringMenuExit;
+    private Quote heldQuote;
+    private double heldX;
+    private double heldY;
+    private Quote draftQuote;
+    private GroupChatPage chatPage;
     private long avatarShakeStarted;
     private Action confirmation;
     private Actor confirmTarget;
+    private final ImageActionDrawer groupAvatarDrawer = new ImageActionDrawer("avatar");
+    private boolean avatarSources;
+    private boolean avatarReading;
+    private boolean avatarUploading;
+    private long avatarRevision = -1;
+    private long avatarReadAt;
+    private byte[] avatarBytes;
+    private SpaceDisplay.Texture groupAvatarTexture;
+    private final java.util.LinkedHashSet<UUID> callSelection = new java.util.LinkedHashSet<>();
+    private GroupChatPage callOrigin;
+    private boolean callVoice;
+    private record GroupDial(Group group, boolean voice, List<UUID> members) {}
+    private GroupDial groupDial;
+    private long groupDialFirstFrame;
     private SettingsView settingsView = SettingsView.OVERVIEW;
     private SettingsView memberListBack = SettingsView.OVERVIEW;
     private final PhoneSwitch muteSwitch = new PhoneSwitch();
@@ -121,15 +361,112 @@ public final class GroupChatPage extends PhonePage {
     private int wrapWidth;
     private float wrapScale;
 
+    private final boolean selectForScheduling;
+    private UUID forwardPost;
+    private final Map<UUID, UUID> forwardRequests = new java.util.HashMap<>();
+    private Object forwardAttempt;
+    private final SpaceForwardBubble forwardBubbles = new SpaceForwardBubble();
+
+    static GroupChatPage forwardPicker(UUID postId) {
+        var page = new GroupChatPage(View.GROUPS, null);
+        page.forwardPost = postId;
+        return page;
+    }
+
+    private void forwardTo(Group group) {
+        if (forwardAttempt != null) return;
+        if (!com.huhutalk.client.space.GroupSpaceForwardClient.available()) {
+            status = SpacePhonePage.tr("unavailable");
+            dirty();
+            return;
+        }
+        var mc = Minecraft.getInstance();
+        var level = mc.level;
+        var player = mc.player;
+        var attempt = new Object();
+        forwardAttempt = attempt;
+        status = SpacePhonePage.tr("forward_sending");
+        UUID id = forwardRequests.computeIfAbsent(group.id(), ignored -> UUID.randomUUID());
+        com.huhutalk.client.space.GroupSpaceForwardClient.submit(id, group.id(), forwardPost)
+                .whenComplete((result, error) -> mc.execute(() -> {
+                    if (forwardAttempt != attempt || !current() || PhoneOverlay.getCurrentPage() != this
+                            || mc.level != level || mc.player != player) return;
+                    forwardAttempt = null;
+                    if (error != null) status = SpacePhonePage.tr("failed");
+                    else status = switch (result) {
+                        case FORWARDED -> SpacePhonePage.tr("forward_group_sent");
+                        case NOT_FOUND, INVALID -> SpacePhonePage.tr("forward_post_unavailable");
+                        case BUSY -> tr("busy");
+                        case CONFLICT, INTERNAL -> SpacePhonePage.tr("failed");
+                    };
+                    dirty();
+                }));
+        dirty();
+    }
+
     public GroupChatPage() { this(View.GROUPS, null); }
 
+    static void openSchedulingPicker() {
+        PhoneOverlay.pushPage(new GroupChatPage(View.GROUPS, null, true));
+    }
+
+    private static void openScheduling(Group group) {
+        PhoneOverlay.pushPage(new GroupChatPage(View.SCHEDULING, group));
+    }
+
     static GroupChatPage chat(Group group) { return new GroupChatPage(View.CHAT, group); }
+
+    static GroupChatPage openAt(GroupWindow window, String id, long sequence) {
+        var page = chat(window.group());
+        if (!(window.group().id() + ":" + sequence).equals(id)) throw new IllegalArgumentException("Invalid group focus");
+        page.initialWindow = window;
+        page.focusedSequence = sequence;
+        return page;
+    }
 
     static GroupChatPage creation(boolean nearby) {
         return new GroupChatPage(nearby ? View.NEARBY : View.CONTACT_CREATE, null);
     }
 
+    GroupChatPage(DemoSpacePages owner, com.huhutalk.client.space.DemoGroupSource.View demo) {
+        selectForScheduling = false;
+        this.demoOwner = owner;
+        this.demo = demo;
+        view = View.CHAT;
+        input = null;
+        extensions = null;
+        media = null;
+    }
+
+    public boolean isDemo() {
+        return demo != null;
+    }
+
+    public boolean belongsTo(DemoSpacePages owner) {
+        return demoOwner != null && demoOwner == owner;
+    }
+
+    boolean showsDemo(DemoSpacePages owner, com.huhutalk.client.space.DemoGroupSource.View group) {
+        return belongsTo(owner) && demo == group;
+    }
+
+    private void refreshDemoRows() {
+        int count = demo.messages().size();
+        if (demoRows == count) return;
+        boolean follow = scrollOffset() >= maxScroll();
+        demoRows = count;
+        wraps = null;
+        if (follow) setScrollOffset(maxScroll());
+    }
+
     private GroupChatPage(View view, Group group) {
+        this(view, group, false);
+    }
+
+    private GroupChatPage(View view, Group group, boolean selectForScheduling) {
+        this.selectForScheduling = selectForScheduling;
+        demoOwner = null;
+        demo = null;
         this.view = view;
         this.group = group;
         extensions = view == View.CHAT ? new ChatPage(this) : null;
@@ -162,24 +499,58 @@ public final class GroupChatPage extends PhonePage {
     }
 
     @Override public void onOpen() {
-        if (session != null && session != Minecraft.getInstance().getConnection()) return;
+        if (demo != null) return;
+        resetItems();
+        memberMenuMotion.reset();
+        memberMenu = null;
+        groupAvatarDrawer.reset();
+        if (coveredPlayback != null) {
+            messages.clear();
+            playback.clearThrough(Long.MAX_VALUE);
+            wraps = null;
+            historyLoaded = false;
+        }
+        if (session != null && session != Minecraft.getInstance().getConnection()) {
+            coveredPlayback = null;
+            playback.clearThrough(Long.MAX_VALUE);
+            return;
+        }
         session = Minecraft.getInstance().getConnection();
-        if (!available()) return;
-        if (removed) return;
+        if (!available() || removed) {
+            coveredPlayback = null;
+            return;
+        }
+        if (coveredPlayback != null && !coveredPlayback.group().equals(group.id())) coveredPlayback = null;
         queueMaidAvatars(candidates.values());
         switch (view) {
             case GROUPS -> reloadGroups();
             case CREATE, CONTACT_CREATE, ADD_MAIDS, INVITE -> loadCandidates();
             case CHAT -> {
+                forwardBubbles.open();
                 GroupAvatar.refreshStickers();
                 extensions.showSelectedGroupImage();
+                if (initialWindow != null) {
+                    jumpWindow = true;
+                    applyTimeline(initialWindow, Direction.AROUND);
+                    initialWindow = null;
+                    centerFocus = true;
+                    break;
+                }
+                if (jumpWindow && coveredPlayback == null) break;
+                if (coveredPlayback != null) {
+                    jumpWindow = windowNewer = false;
+                    centerFocus = false;
+                }
                 messages.clear();
                 playback.clearThrough(Long.MAX_VALUE);
                 wraps = null;
                 historyLoaded = false;
                 renderedThrough = acknowledgedThrough = nextReadAttempt = 0;
                 more = true;
-                loadHistory();
+                if (idle()) {
+                    loadHistory();
+                    openingHistory = pending;
+                }
             }
             case MEMBERS -> {
                 GroupAvatar.refreshStickers();
@@ -191,23 +562,111 @@ public final class GroupChatPage extends PhonePage {
         }
     }
 
+    public void discardCoveredPlayback() {
+        if (coveredPlayback == null) return;
+        coveredPlayback = null;
+        jumpWindow = windowNewer = centerFocus = false;
+        messages.clear();
+        playback.clearThrough(Long.MAX_VALUE);
+        wraps = null;
+        historyLoaded = false;
+    }
+
+    public boolean isCoverFor(GroupChatPage chat) {
+        return demo == null && view == View.MEMBERS && (chatPage == chat || callOrigin == chat)
+                && group != null && chat.group != null && group.id().equals(chat.group.id())
+                && (session == null || session == chat.session);
+    }
+
     @Override public void onClose() {
-        flushPlayback();
+        resetOrdinaryParticipation();
+        forwardBubbles.close();
+        forwardAttempt = null;
+        openingHistory = null;
+        historyRetryGroup = null;
+        resetItems();
+        if (demo != null) return;
+        groupDial = null;
+        groupDialFirstFrame = 0L;
+        goalControls.reset();
+        coveredPlayback = null;
+        if (view == View.CHAT && sameSession() && !removed && group.member(self()) != null
+                && PhoneOverlay.isGroupChatCover(this)) {
+            var timing = playback.timing();
+            var source = messages.get(timing.sequence());
+            coveredPlayback = new CoveredPlayback(group.id(), source == null ? null : sourceIdentity(source),
+                    timing, historyAnchor());
+        } else {
+            flushPlayback();
+        }
         heldMember = null;
+        heldMemberDuringMenuExit = false;
+        heldQuote = null;
         avatarShakeStarted = 0;
         if (extensions != null) {
             extensions.closeGroupExtensions();
             media.clear();
         }
         pending = null;
+        timeline.clear();
         deferred = null;
+        cancelSponsorRead();
+        clearBudgetReads();
+        sponsorSource = null;
+        sponsorNotice = "";
+        sponsorRetryAt = 0;
+        pendingIdleQuota = null;
+        idleQuotaSnapshot = null;
+        idleQuotaDraft = null;
+        idleQuotaEditable = false;
+        idleQuotaStatus = "";
+        pendingTextScheduling = null;
+        pendingIdleRoster = null;
+        idleRoster = null;
+        idleRosterStatus = "";
+        pendingAutonomy = null;
+        pendingHigh = null;
+        pendingWaitPolicy = null;
+        waitPolicySnapshot = null;
+        waitPolicyCanEdit = false;
+        waitPolicyStatus = "";
+        pendingCadence = null;
+        cadenceSnapshot = null;
+        cadenceCanEdit = false;
+        cadenceStatus = "";
+        highSnapshot = null;
+        highCanEdit = false;
+        highStatus = "";
+        pendingHistory = null;
+        historySnapshot = null;
+        historyDraft = null;
+        historyCanEdit = false;
+        historyStatus = "";
+        autonomySnapshot = null;
+        autonomyDraft = null;
+        autonomyCanEdit = false;
+        autonomyStatus = "";
+        textSnapshot = null;
+        textDraft = null;
+        textCanEdit = false;
+        textStatus = "";
         pendingMaidAvatars.clear();
         avatarGroup = null;
         mentionStart = -1;
         memberMenu = null;
+        memberMenuMotion.reset();
         confirmation = null;
         confirmTarget = null;
         editingName = null;
+        groupAvatarDrawer.reset();
+        avatarSources = false;
+        avatarRevision = -1;
+        avatarReadAt = 0;
+        avatarBytes = null;
+        if (groupAvatarTexture != null) {
+            groupAvatarTexture.release();
+            groupAvatarTexture = null;
+        }
     }
 
     @SubscribeEvent
@@ -215,25 +674,123 @@ public final class GroupChatPage extends PhonePage {
         GroupInboxClient.tick();
         GroupMediaClient.tick();
         GroupItemPage.tick();
-        if (!(PhoneOverlay.getCurrentPage() instanceof GroupChatPage page) || !page.sameSession()) return;
+        GroupOutingPage.tick();
+        if (PhoneOverlay.getCurrentPage() instanceof GroupDialoguePaymentPage payment) payment.tickReadRetry();
+        if (!(PhoneOverlay.getCurrentPage() instanceof GroupChatPage page) || page.demo != null) return;
+        if (!page.sameSession()) {
+            page.invalidateBudgetReads();
+            page.coveredPlayback = null;
+            page.playback.clearThrough(Long.MAX_VALUE);
+            page.openingHistory = null;
+            page.historyRetryGroup = null;
+            if (page.media != null) page.media.clear();
+            return;
+        }
         if (page.view == View.CHAT) page.advancePlayback();
+        page.retryOpeningHistory();
         if (!page.current()) return;
         if (page.removed) {
             PhoneOverlay.popPage();
             return;
         }
+        if (page.view == View.CHAT) page.refreshItems();
+        if (page.groupDial != null) {
+            var dial = page.groupDial;
+            if (!PhoneOverlay.isPhoneEntered() || !dial.group().members().equals(page.group.members())) {
+                page.groupDial = null;
+                dirty();
+            } else if (page.groupDialFirstFrame != 0L
+                    && System.nanoTime() - page.groupDialFirstFrame >= 1_000_000_000L) {
+                page.groupDial = null;
+                var current = GroupVideoClient.state(dial.group().id());
+                if (current != null && (current.status() == com.huhutalk.network.GroupVideoPayloads.Status.JOINED
+                        || current.status() == com.huhutalk.network.GroupVideoPayloads.Status.INVITED)) {
+                    PhoneOverlay.pushPage(VideoCallPage.forGroup(dial.group().id(), dial.group().name()));
+                } else if (GroupVideoClient.selectionAvailable() && (!dial.voice() || GroupVideoClient.voiceAvailable())) {
+                    GroupVideoClient.openSelected(dial.group().id(), dial.voice(), dial.members());
+                    PhoneOverlay.pushPage(VideoCallPage.forGroup(dial.group().id(), dial.group().name(), dial.voice()));
+                }
+                return;
+            }
+        }
+        if (page.view == View.CHAT) page.goalControls.tick(page.group.id(), "");
         if (page.deferred != null) {
             Response receipt = page.deferred;
             page.deferred = null;
             page.accept(receipt);
         }
+        if (page.media != null && PhoneOverlay.isPhoneEntered()) page.media.tick();
         page.prepareMaidAvatar();
+        page.timeline.pending();
         if (page.pending != null && System.nanoTime() - page.deadline >= 0) {
             page.pending = null;
+            page.openingHistory = null;
+            page.coveredPlayback = null;
             page.status = tr("timeout");
             dirty();
         }
         long now = System.nanoTime();
+        if (page.view == View.SCHEDULING) {
+            if (page.budgetScope != null && !page.budgetScope.equals(page.currentBudgetScope())) {
+                page.invalidateBudgetReads();
+                page.dirty();
+            }
+            page.tickSponsorRead(now);
+        }
+        if (page.view == View.SCHEDULING && page.pendingIdleQuota != null && now - page.idleQuotaDeadline >= 0) {
+            page.pendingIdleQuota = null;
+            page.idleQuotaStatus = tr("timeout");
+            dirty();
+        }
+        if (page.pendingOrdinary != null && now - page.ordinaryDeadline >= 0) {
+            page.resetOrdinaryParticipation();
+            page.ordinaryStatus = tr("timeout");
+            page.dirty();
+        }
+        if (page.view == View.SCHEDULING && page.pendingTextScheduling != null
+                && now - page.textDeadline >= 0) {
+            page.pendingTextScheduling = null;
+            page.clearTextProfile(tr("timeout"));
+        }
+        if (page.view == View.SCHEDULING && page.pendingIdleRoster != null
+                && now - page.idleRosterDeadline >= 0) {
+            page.pendingIdleRoster = null;
+            page.idleRosterStatus = tr("timeout");
+            page.dirty();
+        }
+        if (page.view == View.SCHEDULING && page.pendingAutonomy != null
+                && now - page.autonomyDeadline >= 0) {
+            page.pendingAutonomy = null;
+            page.autonomyStatus = tr("timeout");
+            dirty();
+        }
+        if (page.view == View.SCHEDULING && page.pendingHigh != null && now - page.highDeadline >= 0) {
+            page.pendingHigh = null;
+            page.highCanEdit = false;
+            page.highStatus = tr("timeout");
+            dirty();
+        }
+        if (page.view == View.SCHEDULING && page.pendingWaitPolicy != null
+                && now - page.waitPolicyDeadline >= 0) {
+            page.pendingWaitPolicy = null;
+            page.waitPolicySnapshot = null;
+            page.waitPolicyCanEdit = false;
+            page.waitPolicyStatus = tr("timeout");
+            dirty();
+        }
+        if (page.view == View.SCHEDULING && page.pendingCadence != null && now - page.cadenceDeadline >= 0) {
+            page.pendingCadence = null;
+            page.cadenceStatus = tr("timeout");
+            page.cadenceCanEdit = false;
+            dirty();
+        }
+        if (page.cadenceInput.focused()) dirty();
+        if (page.view == View.SCHEDULING && page.pendingHistory != null && now - page.historyDeadline >= 0) {
+            page.pendingHistory = null;
+            page.historyStatus = tr("timeout");
+            dirty();
+        }
+        if (page.view == View.MEMBERS) page.refreshGroupAvatar(now);
         if (page.view == View.CONTACT_CREATE && page.more && page.idle()
                 && page.status.isEmpty() && now - page.nextCandidates >= 0) page.loadCandidates();
         if (page.roomExpires != 0 && now - page.roomExpires >= 0) {
@@ -246,7 +803,7 @@ public final class GroupChatPage extends PhonePage {
         if (page.input.focused() || page.nameInput.focused()) dirty();
         if (page.heldMember != null && page.avatarShakeStarted != 0
                 && shakeElapsedMillis(page.avatarShakeStarted) <= AVATAR_SHAKE_MS + 50) dirty();
-        if (page.view == View.CHAT && page.historyLoaded && page.more && page.idle()
+        if (page.view == View.CHAT && !page.jumpWindow && page.historyLoaded && page.more && page.idle()
                 && page.scrollOffset() == 0 && now >= page.nextCandidates && page.status.isEmpty()
                 && page.contentHeight() > page.contentViewHeight()) page.loadHistory();
     }
@@ -287,9 +844,241 @@ public final class GroupChatPage extends PhonePage {
         GroupInboxClient.receive(response, player);
         if (player == Minecraft.getInstance().player
                 && PhoneOverlay.getCurrentPage() instanceof GroupChatPage page && page.sameSession()) {
+            if (response.request() == null && page.callOrigin != null && page.callOrigin.sameSession()) {
+                page.callOrigin.accept(response);
+            }
             if (page.current() || response.request() == null) page.accept(response);
             else if (page.pending != null && page.pending.id().equals(response.request())) page.deferred = response;
         }
+    }
+
+    public boolean supportsTextScheduling() {
+        return sameSession() && NetworkRegistry.hasChannel(session, GroupTextSchedulingPayloads.Request.TYPE.id())
+                && NetworkRegistry.hasChannel(session, GroupTextSchedulingPayloads.Result.TYPE.id());
+    }
+
+    public boolean requestTextScheduling(GroupTextSchedulingPayloads.Request request,
+            java.util.function.Consumer<GroupTextSchedulingPayloads.Result> callback) {
+        if (!current() || group == null || !group.id().equals(request.group()) || !supportsTextScheduling()) {
+            return false;
+        }
+        pendingTextScheduling = new PendingTextScheduling(request.id(), request.group(),
+                java.util.Objects.requireNonNull(callback));
+        PacketDistributor.sendToServer(request);
+        return true;
+    }
+
+    public static void receiveTextScheduling(GroupTextSchedulingPayloads.Result result, Player player) {
+        if (player != Minecraft.getInstance().player
+                || !(PhoneOverlay.getCurrentPage() instanceof GroupChatPage page)
+                || !page.current() || !page.sameSession() || page.group == null) return;
+        var pending = page.pendingTextScheduling;
+        if (pending == null || !pending.id().equals(result.id()) || !pending.group().equals(result.group())) return;
+        page.pendingTextScheduling = null;
+        if (page.group.id().equals(result.group())) pending.callback().accept(result);
+    }
+
+    private boolean supportsHighBudget() {
+        return sameSession() && NetworkRegistry.hasChannel(session, GroupAutonomyPayloads.HighRequest.TYPE.id())
+                && NetworkRegistry.hasChannel(session, GroupAutonomyPayloads.HighResult.TYPE.id());
+    }
+
+    private boolean highBudgetEffective() {
+        return supportsHighBudget() && highSnapshot != null && !highSnapshot.disabled()
+                && highSnapshot.effective();
+    }
+
+    private void sendHighBudget(boolean edit) {
+        if (view != View.SCHEDULING || PhoneOverlay.getCurrentPage() != this || !current() || group == null
+                || pendingHigh != null || !supportsHighBudget()) return;
+        var expected = edit ? highSnapshot : null;
+        if (edit && (expected == null || !highCanEdit)) return;
+        pendingHigh = new GroupAutonomyPayloads.HighRequest(UUID.randomUUID(), group.id(), expected,
+                edit ? !expected.enabled() : null);
+        highCanEdit = false;
+        highStatus = tr("loading");
+        highDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8);
+        PacketDistributor.sendToServer(pendingHigh);
+        dirty();
+    }
+
+    public static void receiveHighBudget(GroupAutonomyPayloads.HighResult result, Player player) {
+        if (player != Minecraft.getInstance().player || !(PhoneOverlay.getCurrentPage() instanceof GroupChatPage page)
+                || page.view != View.SCHEDULING || !page.current() || !page.sameSession() || page.group == null) return;
+        var pending = page.pendingHigh;
+        if (pending == null || !pending.id().equals(result.id()) || !pending.group().equals(result.group())
+                || !page.group.id().equals(result.group())) return;
+        page.pendingHigh = null;
+        if (result.status() == Status.OK && result.snapshot() != null) {
+            page.highSnapshot = result.snapshot();
+            page.highCanEdit = result.canEdit();
+            page.highStatus = "";
+            if (pending.expected() != null) {
+                page.resetOrdinaryParticipation();
+                page.sendOrdinaryParticipation(null);
+            }
+        } else {
+            page.highCanEdit = false;
+            page.highStatus = result.status() == Status.CONFLICT ? tr("scheduling_conflict")
+                    : tr("autonomy_failed", tr(result.status() == Status.OK ? "error" : result.status().name().toLowerCase(Locale.ROOT)));
+        }
+        dirty();
+    }
+
+    private boolean supportsWaitPolicy() {
+        return sameSession() && NetworkRegistry.hasChannel(session, GroupAutonomyPayloads.WaitPolicyRequest.TYPE.id())
+                && NetworkRegistry.hasChannel(session, GroupAutonomyPayloads.WaitPolicyResult.TYPE.id());
+    }
+
+    private void sendWaitPolicy(GroupAutonomyPayloads.WaitPolicy policy) {
+        if (view != View.SCHEDULING || group == null || !current() || PhoneOverlay.getCurrentPage() != this
+                || pendingWaitPolicy != null || !supportsWaitPolicy()
+                || policy != null && (!waitPolicyCanEdit || waitPolicySnapshot == null)) return;
+        Long version = policy == null ? null : waitPolicySnapshot.version();
+        pendingWaitPolicy = new GroupAutonomyPayloads.WaitPolicyRequest(UUID.randomUUID(), group.id(), version, policy);
+        waitPolicyDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8);
+        waitPolicyStatus = tr("loading");
+        PacketDistributor.sendToServer(pendingWaitPolicy);
+        dirty();
+    }
+
+    public static void receiveWaitPolicy(GroupAutonomyPayloads.WaitPolicyResult result, Player player) {
+        if (player != Minecraft.getInstance().player || !(PhoneOverlay.getCurrentPage() instanceof GroupChatPage page)
+                || page.view != View.SCHEDULING || !page.current() || !page.supportsWaitPolicy() || page.group == null) return;
+        var pending = page.pendingWaitPolicy;
+        if (pending == null || System.nanoTime() - page.waitPolicyDeadline >= 0
+                || !pending.id().equals(result.id()) || !pending.group().equals(result.group())
+                || !page.group.id().equals(result.group())) return;
+        page.pendingWaitPolicy = null;
+        page.waitPolicyCanEdit = result.status() == Status.OK && result.canEdit();
+        page.waitPolicySnapshot = result.status() == Status.OK ? result.snapshot() : null;
+        page.waitPolicyStatus = page.waitPolicySnapshot != null ? pending.policy() == null ? "" : tr("scheduling_saved")
+                : result.status() == Status.CONFLICT ? tr("scheduling_conflict")
+                : tr("autonomy_failed", tr(result.status().name().toLowerCase(Locale.ROOT)));
+        dirty();
+    }
+
+    private List<OrdinaryRow> waitPolicyRows() {
+        if (!supportsWaitPolicy()) return List.of();
+        var rows = new ArrayList<OrdinaryRow>();
+        var snapshot = waitPolicySnapshot;
+        rows.add(new OrdinaryRow(snapshot == null ? tr("wait_policy_title")
+                : tr("wait_policy_value", waitPolicyName(snapshot.policy()), snapshot.version()), null));
+        if (!waitPolicyStatus.isEmpty()) rows.add(new OrdinaryRow(waitPolicyStatus, null));
+        if (snapshot != null && waitPolicyCanEdit && pendingWaitPolicy == null) {
+            for (var policy : GroupAutonomyPayloads.WaitPolicy.values()) {
+                if (policy != snapshot.policy()) rows.add(new OrdinaryRow(waitPolicyName(policy), () -> sendWaitPolicy(policy)));
+            }
+        }
+        if (pendingWaitPolicy == null) rows.add(new OrdinaryRow(tr("wait_policy_refresh"), () -> sendWaitPolicy(null)));
+        return rows;
+    }
+
+    private static String waitPolicyName(GroupAutonomyPayloads.WaitPolicy policy) {
+        return tr("wait_policy_" + policy.name().toLowerCase(Locale.ROOT));
+    }
+
+    private boolean supportsCadence() {
+        return sameSession() && NetworkRegistry.hasChannel(session, GroupAutonomyPayloads.CadenceRequest.TYPE.id())
+                && NetworkRegistry.hasChannel(session, GroupAutonomyPayloads.CadenceResult.TYPE.id());
+    }
+
+    private void sendCadence(GroupAutonomyPayloads.CadenceSnapshot expected, Integer seconds) {
+        if (view != View.SCHEDULING || PhoneOverlay.getCurrentPage() != this || !current() || group == null
+                || pendingCadence != null || !supportsCadence()
+                || (expected != null && (!cadenceCanEdit || !expected.equals(cadenceSnapshot)))) return;
+        pendingCadence = new GroupAutonomyPayloads.CadenceRequest(UUID.randomUUID(), group.id(), expected, seconds);
+        cadenceStatus = tr("loading");
+        cadenceDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8);
+        PacketDistributor.sendToServer(pendingCadence);
+        dirty();
+    }
+
+    public static void receiveCadence(GroupAutonomyPayloads.CadenceResult result, Player player) {
+        if (player != Minecraft.getInstance().player || !(PhoneOverlay.getCurrentPage() instanceof GroupChatPage page)
+                || page.view != View.SCHEDULING || !page.current() || !page.sameSession() || page.group == null) return;
+        var pending = page.pendingCadence;
+        if (pending == null || !pending.id().equals(result.id()) || !pending.group().equals(result.group())
+                || !page.group.id().equals(result.group())) return;
+        page.pendingCadence = null;
+        page.cadenceCanEdit = result.status() == Status.OK && result.canEdit();
+        page.cadenceSnapshot = result.status() == Status.OK ? result.snapshot() : null;
+        page.cadenceStatus = page.cadenceSnapshot != null ? "" : result.status() == Status.CONFLICT
+                ? tr("scheduling_conflict") : tr("autonomy_failed", tr(result.status().name().toLowerCase(Locale.ROOT)));
+        dirty();
+    }
+
+    private void editCadence() {
+        var expected = cadenceSnapshot;
+        if (!cadenceCanEdit || pendingCadence != null || expected == null) return;
+        cadenceInput.value(Integer.toString(expected.seconds())).onCommit(value -> {
+            if (PhoneOverlay.getCurrentPage() != this || !current() || !sameSession()) return;
+            int seconds;
+            try {
+                seconds = Integer.parseInt(value.strip());
+                if (seconds <= 0) throw new NumberFormatException();
+            } catch (NumberFormatException invalid) {
+                cadenceStatus = tr("cadence_invalid");
+                dirty();
+                return;
+            }
+            sendCadence(expected, seconds);
+        });
+        Minecraft.getInstance().setScreen(new PhoneTextCaptureScreen(cadenceInput));
+    }
+
+    private int cadenceRows() {
+        return supportsCadence() ? 6 : 0;
+    }
+
+    private void renderCadence(GuiGraphics g, int x, int y, int rh) {
+        if (!supportsCadence()) return;
+        var snapshot = cadenceSnapshot;
+        label(g, snapshot == null ? tr("cadence_title") : tr("cadence_value", snapshot.seconds(),
+                tr("cadence_" + snapshot.source().name().toLowerCase(Locale.ROOT))), x, y, rowWidth(), rh);
+        String activity = highSnapshot == null ? tr("loading")
+                : tr(highBudgetEffective() ? "cadence_active" : "cadence_inactive");
+        label(g, cadenceStatus.isEmpty() ? activity : cadenceStatus, x, y + rh, rowWidth(), rh);
+        label(g, tr("cadence_help"), x, y + 2 * rh, rowWidth(), rh);
+        boolean editable = cadenceCanEdit && pendingCadence == null && snapshot != null;
+        if (cadenceInput.focused()) {
+            cadenceInput.bounds(0, 0, rowWidth(), rh);
+            cadenceInput.render(g, x, y + 3 * rh);
+        } else {
+            button(g, tr("cadence_edit"), x, y + 3 * rh, rowWidth(), editable);
+        }
+        button(g, tr("cadence_restore"), x, y + 4 * rh, rowWidth(),
+                editable && snapshot.source() == GroupAutonomyPayloads.CadenceSource.GROUP);
+        button(g, tr("cadence_refresh"), x, y + 5 * rh, rowWidth(), pendingCadence == null);
+    }
+
+    public boolean supportsAutonomy() {
+        return sameSession() && NetworkRegistry.hasChannel(session, GroupAutonomyPayloads.Request.TYPE.id())
+                && NetworkRegistry.hasChannel(session, GroupAutonomyPayloads.Result.TYPE.id());
+    }
+
+    public boolean requestAutonomy(GroupAutonomyPayloads.Request request,
+            java.util.function.Consumer<GroupAutonomyPayloads.Result> callback) {
+        if (view != View.SCHEDULING || PhoneOverlay.getCurrentPage() != this || pendingAutonomy != null
+                || !current() || group == null || !group.id().equals(request.group()) || !supportsAutonomy()) {
+            return false;
+        }
+        pendingAutonomy = new PendingAutonomy(request.id(), request.group(),
+                java.util.Objects.requireNonNull(callback));
+        autonomyDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8);
+        PacketDistributor.sendToServer(request);
+        return true;
+    }
+
+    public static void receiveAutonomy(GroupAutonomyPayloads.Result result, Player player) {
+        if (player != Minecraft.getInstance().player
+                || !(PhoneOverlay.getCurrentPage() instanceof GroupChatPage page)
+                || !page.current() || !page.sameSession() || page.group == null) return;
+        if (page.view != View.SCHEDULING) return;
+        var pending = page.pendingAutonomy;
+        if (pending == null || !pending.id().equals(result.id()) || !pending.group().equals(result.group())) return;
+        page.pendingAutonomy = null;
+        if (page.group.id().equals(result.group())) pending.callback().accept(result);
     }
 
     public static void receiveOptions(OptionsUpdate update, Player player) {
@@ -297,11 +1086,15 @@ public final class GroupChatPage extends PhonePage {
         var row = GroupInboxClient.row(update.group());
         GroupInboxClient.receive(update, player);
         var current = PhoneOverlay.getCurrentPage();
-        if (current instanceof GroupChatPage page && page.sameSession()) page.applyOptions(update);
+        if (current instanceof GroupChatPage page && page.sameSession()) {
+            page.applyOptions(update);
+            if (page.chatPage != null && page.chatPage.sameSession()) page.chatPage.applyOptions(update);
+            if (page.callOrigin != null && page.callOrigin.sameSession()) page.callOrigin.applyOptions(update);
+        }
         if (update.notice() == Notice.NONE || row == null
                 || com.huhutalk.client.settings.HuhuTalkClientSettings.isDndEnabled()) return;
         boolean open = PhoneOverlay.isPhoneEntered() && current instanceof GroupChatPage page
-                && page.view == View.CHAT && page.group.id().equals(update.group());
+                && page.demo == null && page.view == View.CHAT && page.group.id().equals(update.group());
         if (update.notice() == Notice.MENTION || !open) {
             String key = update.notice() == Notice.MENTION ? "notice_mention" : "notice";
             player.displayClientMessage(Component.translatable("gui.huhutalk.group_chat." + key, row.group().name()), true);
@@ -314,7 +1107,16 @@ public final class GroupChatPage extends PhonePage {
         if (group == null || !group.id().equals(update.group())) return;
         if (update.removed()) {
             removed = true;
+            invalidateBudgetReads();
+            coveredPlayback = null;
+            messages.clear();
+            wraps = null;
+            playback.clearThrough(Long.MAX_VALUE);
+            forwardBubbles.close();
             pending = null;
+            openingHistory = null;
+            historyRetryGroup = null;
+            if (media != null) media.clear();
             return;
         }
         muted = update.muted();
@@ -323,7 +1125,12 @@ public final class GroupChatPage extends PhonePage {
         if (update.clearedThrough() > clearedThrough) {
             clearedThrough = update.clearedThrough();
             messages.headMap(clearedThrough, true).clear();
+            messages.replaceAll((sequence, message) -> message.visibleAfter(clearedThrough));
+            if (draftQuote != null && draftQuote.sequence() <= clearedThrough) draftQuote = null;
             playback.clearThrough(clearedThrough);
+            if (coveredPlayback != null && coveredPlayback.timing().sequence() <= clearedThrough) {
+                coveredPlayback = null;
+            }
             if (media != null) media.clear();
             wraps = null;
         }
@@ -336,7 +1143,7 @@ public final class GroupChatPage extends PhonePage {
     }
 
     private boolean sameSession() {
-        return session != null && session == Minecraft.getInstance().getConnection();
+        return demo == null && session != null && session == Minecraft.getInstance().getConnection();
     }
 
     private void accept(Response response) {
@@ -348,11 +1155,16 @@ public final class GroupChatPage extends PhonePage {
                 for (Member member : group.members()) {
                     if (updated.member(member.actor()) == null) former.put(member.actor(), member);
                 }
+                boolean rosterChanged = view == View.SCHEDULING && !group.members().equals(updated.members());
                 group = updated;
+                if (rosterChanged) {
+                    resetOrdinaryParticipation();
+                    sendOrdinaryParticipation(null);
+                }
                 if (!response.messages().isEmpty()) {
                     latestSequence = Math.max(latestSequence, response.messages().getLast().sequence());
                 }
-                if (view == View.CHAT) mergeMessages(response.messages(), false, false, true);
+                if (view == View.CHAT && !removed && updated.member(self()) != null && !windowNewer) mergeMessages(response.messages(), false, false, true);
             }
             dirty();
             return;
@@ -360,11 +1172,23 @@ public final class GroupChatPage extends PhonePage {
         if (pending == null || !pending.id().equals(response.request())) return;
         Request request = pending;
         pending = null;
+        if (request == openingHistory) {
+            openingHistory = null;
+            if (response.status() == Status.BUSY && !historyLoaded && !removed
+                    && !jumpWindow && group.id().equals(request.group())) {
+                historyRetryGroup = request.group();
+                // The server allows one request per action every 100 ms.
+                historyRetryAt = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(200);
+            }
+        }
         if (response.status() != Status.OK) {
             status = tr(response.status().name().toLowerCase(Locale.ROOT));
             if (response.status() == Status.DENIED && ((request.action() == Action.HISTORY && request.cursor() == 0)
                     || request.action() == Action.OPTIONS)) {
                 removed = true;
+                messages.clear();
+                wraps = null;
+                playback.clearThrough(Long.MAX_VALUE);
                 GroupInboxClient.receive(new OptionsUpdate(group.id(), 0, 0, false, true, Notice.NONE, List.of()),
                         Minecraft.getInstance().player);
             }
@@ -379,6 +1203,7 @@ public final class GroupChatPage extends PhonePage {
                 savedScheduling = draftScheduling = null;
                 status = tr("scheduling_conflict");
             }
+            if (request.action() == Action.HISTORY && historyRetryGroup == null) coveredPlayback = null;
             if (response.status() != Status.BUSY && response.status() != Status.ERROR) retry = null;
             dirty();
             return;
@@ -419,19 +1244,36 @@ public final class GroupChatPage extends PhonePage {
                 more = response.more();
                 historyLoaded = true;
                 mergeMessages(response.messages(), request.cursor() == 0, request.cursor() > 0, false);
+                if (request.cursor() == 0 && request.group().equals(group.id())) {
+                    restoreCoveredPlayback(response.messages());
+                }
             }
-            case SEND, SEND_MENTIONS -> {
+            case SEND, SEND_MENTIONS, SEND_QUOTE -> {
                 retry = null;
+                draftQuote = null;
                 mentions.clear();
                 draftStart = 0;
                 input.value("");
                 group = response.groups().getFirst();
+                if (jumpWindow && windowNewer) {
+                    jumpWindow = false;
+                    windowNewer = false;
+                    focusedSequence = 0;
+                    messages.clear();
+                    playback.clearThrough(Long.MAX_VALUE);
+                    wraps = null;
+                    historyLoaded = false;
+                    loadHistory();
+                }
                 mergeMessages(response.messages(), true, false, false);
             }
             case SCHEDULING, UPDATE_SCHEDULING -> {
                 group = response.groups().getFirst();
                 savedScheduling = draftScheduling = response.scheduling();
-                if (request.action() == Action.UPDATE_SCHEDULING) status = tr("scheduling_saved");
+                if (request.action() == Action.UPDATE_SCHEDULING) {
+                    status = tr("scheduling_saved");
+                    sendIdleQuota(null, null);
+                }
             }
             case OPTIONS, SET_MUTED, CLEAR_HISTORY, KICK -> {
                 group = response.groups().getFirst();
@@ -451,31 +1293,80 @@ public final class GroupChatPage extends PhonePage {
     private void mergeMessages(List<Message> additions, boolean latest, boolean older, boolean live) {
         if (additions.isEmpty()) return;
         boolean atEnd = scrollOffset() >= maxScroll();
-        int oldHeight = contentHeight();
+        int oldRows = older ? chatRowsHeight() : 0;
+        int oldGap = older ? firstBubbleY(contentViewHeight()) + scrollOffset() - historyTop() : 0;
         long previous = messages.isEmpty() ? 0 : messages.lastKey();
         for (Message message : additions) {
             long sequence = message.sequence();
-            if (sequence <= clearedThrough || messages.putIfAbsent(sequence, message) != null) continue;
+            if (sequence <= clearedThrough || messages.putIfAbsent(sequence, message.visibleAfter(clearedThrough)) != null) continue;
             boolean newTail = !older && sequence > previous;
             if (newTail) playback.flush();
             if (message.type() == MessageType.TEXT && !message.sender().equals(self())) {
-                var parts = ChatPage.messageSegments(displayMessage(message));
-                boolean animate = live && historyLoaded && newTail && parts.size() > 1;
-                playback.show(sequence, parts, animate ? ChatPage.typingSchedule(parts, System.currentTimeMillis()) : List.of());
+                String text = displayMessage(message);
+                var parts = live && !HuhuTalkClientSettings.isMessageAnimationEnabled()
+                        ? List.of(text) : ChatPage.messageSegments(text);
+                boolean animate = live && (historyLoaded || coveredPlayback != null) && newTail && parts.size() > 1;
+                playback.show(sequence, parts, animate ? ChatPage.typingSchedule(parts, playback.now()) : List.of());
             }
             previous = Math.max(previous, sequence);
         }
         latestSequence = Math.max(latestSequence, additions.getLast().sequence());
         wraps = null;
-        if (older) setScrollOffset(scrollOffset() + contentHeight() - oldHeight);
+        if (older) setScrollOffset(scrollOffset() + chatRowsHeight() - oldRows - oldGap);
         else if (latest || atEnd) setScrollOffset(Integer.MAX_VALUE);
+    }
+
+    private static UUID sourceIdentity(Message message) {
+        return UUID.nameUUIDFromBytes(message.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    private HistoryAnchor historyAnchor() {
+        if (scrollOffset() >= maxScroll()) return null;
+        int y = firstBubbleY(contentViewHeight());
+        for (var row : bubbles()) {
+            int height = bubbleRowHeight(row);
+            if (y + height > historyTop()) return new HistoryAnchor(row.message().sequence(), row.part(), y);
+            y += height;
+        }
+        return null;
+    }
+
+    private void restoreCoveredPlayback(List<Message> authorizedRows) {
+        var covered = coveredPlayback;
+        coveredPlayback = null;
+        if (covered == null || !sameSession() || removed || !covered.group().equals(group.id())
+                || group.member(self()) == null) return;
+        var timing = covered.timing();
+        var row = messages.get(timing.sequence());
+        if (row != null && messages.lastKey() == timing.sequence() && sourceIdentity(row).equals(covered.source())
+                && authorizedRows.stream().anyMatch(candidate -> candidate.sequence() == timing.sequence()
+                        && sourceIdentity(candidate.visibleAfter(clearedThrough)).equals(covered.source()))
+                && HuhuTalkClientSettings.isMessageAnimationEnabled()) {
+            var parts = ChatPage.messageSegments(displayMessage(row));
+            if (parts.size() == timing.schedule().size()) {
+                playback.show(row.sequence(), parts, timing.schedule());
+                playback.advance(playback.now());
+                wraps = null;
+                setScrollOffset(Integer.MAX_VALUE);
+            }
+        }
+        var anchor = covered.anchor();
+        if (anchor == null || authorizedRows.stream().noneMatch(rowAtAnchor -> rowAtAnchor.sequence() == anchor.sequence())) return;
+        int y = firstBubbleY(contentViewHeight());
+        for (var bubble : bubbles()) {
+            if (bubble.message().sequence() == anchor.sequence() && bubble.part() == anchor.part()) {
+                setScrollOffset(scrollOffset() + y - anchor.y());
+                return;
+            }
+            y += bubbleRowHeight(bubble);
+        }
     }
 
     private void advancePlayback() {
         if (!playback.active()) return;
         boolean atEnd = scrollOffset() >= maxScroll();
         boolean changed = HuhuTalkClientSettings.isMessageAnimationEnabled()
-                ? playback.advance(System.currentTimeMillis()) : playback.flush();
+                ? playback.advance(playback.now()) : playback.flush();
         if (changed) refreshPlayback(atEnd);
     }
 
@@ -493,13 +1384,28 @@ public final class GroupChatPage extends PhonePage {
 
     private boolean idle() { return pending == null && current() && available(); }
 
+    private boolean createGreeting;
+    private boolean retryCreateGreeting;
+
+    private boolean supportsCreateGreeting() {
+        return (view == View.CREATE || view == View.CONTACT_CREATE) && sameSession()
+                && NetworkRegistry.hasChannel(session, GroupAutonomyPayloads.CreateGreetingRequest.TYPE.id());
+    }
+
+    private int createGreetingY() {
+        return rowsTop() - pad() - rowHeight();
+    }
+
     private void request(Action action, UUID id, long cursor, String text, List<Actor> members, boolean mutation) {
         if (!idle()) return;
         Request request = new Request(UUID.randomUUID(), action, id, cursor, text, members);
         if (mutation) {
-            if (retry != null && action == retry.action() && text.equals(retry.text())
+            boolean optIn = createGreeting && supportsCreateGreeting()
+                    && (action == Action.CREATE || action == Action.CREATE_FROM_CONTACTS);
+            if (retry != null && retryCreateGreeting == optIn && action == retry.action() && text.equals(retry.text())
                     && cursor == retry.cursor() && Set.copyOf(members).equals(Set.copyOf(retry.selected()))) request = retry;
             retry = request;
+            retryCreateGreeting = optIn;
         }
         send(request);
     }
@@ -508,19 +1414,34 @@ public final class GroupChatPage extends PhonePage {
         if (!canCommit()) return;
         flushPlayback();
         if (GroupMediaClient.available() && extensions.hasGroupImage()) {
+            if (draftQuote != null) {
+                status = ConversationArchivePage.tr("text_only");
+                dirty();
+                return;
+            }
             sendGroupMedia(MessageType.IMAGE, input.value(), extensions.groupImage());
             return;
         }
         var targets = supportsOptions() ? mentions.mentions(group) : List.<GroupChat.Mention>of();
-        if (targets.isEmpty()) {
+        if (targets.isEmpty() && draftQuote == null) {
+            if (goalControls.typed(input.value())) {
+                input.value("");
+                mentions.clear();
+                draftStart = 0;
+                dirty();
+                return;
+            }
             request(Action.SEND, group.id(), 0, input.value(), List.of(), true);
             return;
         }
         Request request = retry;
-        if (request == null || request.action() != Action.SEND_MENTIONS || !request.text().equals(input.value())
-                || !request.mentions().equals(targets)) {
-            request = new Request(UUID.randomUUID(), Action.SEND_MENTIONS, group.id(), 0,
-                    input.value(), List.of(), null, null, targets);
+        Action action = draftQuote == null ? Action.SEND_MENTIONS : Action.SEND_QUOTE;
+        String quoteId = draftQuote == null ? null : draftQuote.id();
+        if (input.value().isBlank()) return;
+        if (request == null || request.action() != action || !request.text().equals(input.value())
+                || !request.mentions().equals(targets) || !java.util.Objects.equals(request.quoteId(), quoteId)) {
+            request = new Request(UUID.randomUUID(), action, group.id(), 0,
+                    input.value(), List.of(), null, null, targets, quoteId);
         }
         retry = request;
         send(request);
@@ -530,7 +1451,12 @@ public final class GroupChatPage extends PhonePage {
         pending = request;
         status = "";
         deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8);
-        PacketDistributor.sendToServer(request.payload());
+        if (request == retry && retryCreateGreeting && supportsCreateGreeting()
+                && (request.action() == Action.CREATE || request.action() == Action.CREATE_FROM_CONTACTS)) {
+            PacketDistributor.sendToServer(new GroupAutonomyPayloads.CreateGreetingRequest(request));
+        } else {
+            PacketDistributor.sendToServer(request.payload());
+        }
         dirty();
     }
 
@@ -553,6 +1479,44 @@ public final class GroupChatPage extends PhonePage {
                 group == null ? null : group.id(), candidateCursor, "", List.of(), false);
     }
 
+    void receiveTimeline(com.huhutalk.network.ConversationTimelinePayloads.Result result) {
+        if (sameSession()) timeline.receive(result);
+    }
+
+    private void loadTimeline(Direction direction) {
+        if (!idle() || messages.isEmpty()) return;
+        long cursor = direction == Direction.OLDER ? messages.firstKey() : messages.lastKey();
+        timeline.request(new ConversationArchive.Scope(ConversationArchive.Kind.GROUP, group.id().toString()),
+                direction, cursor, null, result -> {
+                    status = result.status() == com.huhutalk.network.ConversationArchivePayloads.Status.OK
+                            ? "" : ConversationArchivePage.tr(result.status().name().toLowerCase(Locale.ROOT));
+                    if (result.data() instanceof GroupWindow window && result.status()
+                            == com.huhutalk.network.ConversationArchivePayloads.Status.OK) applyTimeline(window, direction);
+                });
+    }
+
+    private void applyTimeline(GroupWindow data, Direction direction) {
+        group = data.group();
+        data.former().forEach(member -> former.put(member.actor(), member));
+        historyLoaded = true;
+        if (direction != Direction.NEWER) more = data.window().older();
+        if (direction != Direction.OLDER) windowNewer = data.window().newer();
+        int oldScroll = scrollOffset();
+        mergeMessages(data.window().rows(), false, direction == Direction.OLDER, false);
+        if (direction == Direction.NEWER) setScrollOffset(oldScroll);
+    }
+
+    private void retryOpeningHistory() {
+        if (historyRetryGroup == null) return;
+        if (!idle() || removed || historyLoaded || jumpWindow || !historyRetryGroup.equals(group.id())) {
+            historyRetryGroup = null;
+        } else if (System.nanoTime() - historyRetryAt >= 0) {
+            historyRetryGroup = null;
+            loadHistory();
+            if (coveredPlayback != null) openingHistory = pending;
+        }
+    }
+
     private void loadHistory() {
         nextCandidates = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(200);
         long before = !historyLoaded || messages.isEmpty() ? 0 : messages.firstKey();
@@ -565,11 +1529,847 @@ public final class GroupChatPage extends PhonePage {
     }
 
     private boolean supportsScheduling() {
-        return session != null && NetworkRegistry.hasChannel(session, SchedulingRequest.TYPE.id());
+        return sameSession() && NetworkRegistry.hasChannel(session, SchedulingRequest.TYPE.id());
+    }
+
+    private boolean hasScheduling() {
+        return GroupOutingPage.available() || supportsScheduling() || supportsTextScheduling() || supportsAutonomy()
+                || supportsHighBudget() || supportsIdleQuota() || supportsIdleRoster() || supportsWaitPolicy() || supportsHistory()
+                || GroupMediaOutletPage.supported(session);
+    }
+
+    private record BudgetScope(SocialSettingsClient.Session session, UUID group, boolean manager) {}
+    private record BudgetDisplay(String state, long used, int limit) {
+        String text() {
+            return state.equals("budget_usage") ? tr(state, used, limit) : tr(state);
+        }
+    }
+
+    private BudgetScope budgetScope;
+    private CompletableFuture<SocialSettingsPayloads.Receipt> worldBudgetPending;
+    private BudgetDisplay worldBudget;
+    private BudgetDisplay sponsorBudget;
+
+    private BudgetScope currentBudgetScope() {
+        var world = SocialSettingsClient.Session.current();
+        if (view != View.SCHEDULING || !current() || removed || group == null
+                || PhoneOverlay.getCurrentPage() != this || world.connection() != session
+                || world.level() == null || world.player() == null || !session.getConnection().isConnected()) return null;
+        var actor = Actor.player(world.player().getUUID());
+        if (group.member(actor) == null) return null;
+        return new BudgetScope(world, group.id(), group.members().getFirst().actor().equals(actor));
+    }
+
+    private void invalidateBudgetReads() {
+        cancelSponsorRead();
+        sponsorRetryAt = 0;
+        sponsorSource = null;
+        sponsorNotice = "";
+        clearBudgetReads();
+    }
+
+    private void clearBudgetReads() {
+        budgetScope = null;
+        var pending = worldBudgetPending;
+        worldBudgetPending = null;
+        if (pending != null) pending.cancel(false);
+        worldBudget = null;
+        sponsorBudget = null;
+    }
+
+    private void readWorldBudget() {
+        var scope = budgetScope;
+        if (scope == null || !scope.session().supportsBudget()) return;
+        var pending = SocialSettingsClient.request(scope.session(), "", SocialSettingsPayloads.Field.READ, 0);
+        worldBudgetPending = pending;
+        pending.whenComplete((receipt, error) -> {
+            if (worldBudgetPending != pending) return;
+            worldBudgetPending = null;
+            if (!scope.equals(currentBudgetScope()) || !scope.session().supportsBudget()) return;
+            if (error == null && receipt.status() == SocialSettingsPayloads.Status.OK && receipt.snapshot() != null) {
+                var snapshot = receipt.snapshot();
+                var world = snapshot.world();
+                worldBudget = new BudgetDisplay(world.budgetPaused() ? "budget_paused"
+                        : world.activity() == Activity.OFF ? "budget_activity_off"
+                        : world.unlimited() ? "budget_unlimited" : "budget_usage",
+                        snapshot.usedToday(), world.dailyLimit());
+            }
+            dirty();
+        });
+    }
+
+    private String highDetailText(String detail) {
+        boolean fresh = budgetScope != null && budgetScope.equals(currentBudgetScope());
+        return switch (detail) {
+            case "world_budget" -> fresh && budgetScope.session().supportsBudget() && worldBudget != null
+                    ? worldBudget.text() : tr("budget_unknown");
+            case "sponsor_budget" -> fresh && GroupDialoguePaymentClient.secure(session)
+                    && GroupDialoguePaymentClient.budgetAvailable(session) && sponsorBudget != null
+                    ? sponsorBudget.text() : tr("budget_unknown");
+            case "high_short_gap" -> tr(supportsCadence() ? "cadence_budget" : detail);
+            default -> tr(detail);
+        };
     }
 
     private void loadScheduling() {
         if (supportsScheduling()) request(Action.SCHEDULING, group.id(), 0, "", List.of(), false);
+        if (supportsTextScheduling() && pendingTextScheduling == null) sendTextProfile(null, null);
+        if (supportsAutonomy() && pendingAutonomy == null) sendAutonomy(null, null);
+        if (supportsHighBudget() && pendingHigh == null) sendHighBudget(false);
+        if (supportsCadence() && pendingCadence == null) sendCadence(null, null);
+        sendIdleQuota(null, null);
+        cancelSponsorRead();
+        sponsorRetryAt = 0;
+        sponsorSource = null;
+        clearBudgetReads();
+        budgetScope = currentBudgetScope();
+        readWorldBudget();
+        readSponsorSource(true);
+        sendOrdinaryParticipation(null);
+        sendIdleRoster(null);
+        sendWaitPolicy(null);
+        if (supportsHistory() && pendingHistory == null) sendHistory(null, null);
+    }
+
+    private boolean supportsHistory() {
+        return sameSession() && NetworkRegistry.hasChannel(session, HistoryRequest.TYPE.id())
+                && NetworkRegistry.hasChannel(session, HistoryResult.TYPE.id());
+    }
+
+    private void sendHistory(Long expectedVersion, HistoryProfile next) {
+        if (view != View.SCHEDULING || PhoneOverlay.getCurrentPage() != this || pendingHistory != null
+                || !current() || group == null || !supportsHistory()) return;
+        pendingHistory = new HistoryRequest(UUID.randomUUID(), group.id(), expectedVersion, next);
+        historyDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8);
+        historyCanEdit = false;
+        historyStatus = tr("loading");
+        PacketDistributor.sendToServer(pendingHistory);
+        dirty();
+    }
+
+    public static void receiveHistory(HistoryResult result, Player player) {
+        if (player != Minecraft.getInstance().player
+                || !(PhoneOverlay.getCurrentPage() instanceof GroupChatPage page)
+                || page.view != View.SCHEDULING || !page.current() || !page.sameSession()
+                || page.group == null || !page.group.id().equals(result.group())) return;
+        var pending = page.pendingHistory;
+        if (pending == null || !pending.id().equals(result.id()) || !pending.group().equals(result.group())) return;
+        page.pendingHistory = null;
+        page.historySnapshot = null;
+        page.historyDraft = null;
+        if (result.status() == Status.OK && result.snapshot() != null
+                && result.snapshot().version() >= 0 && result.snapshot().profile().valid()) {
+            page.historySnapshot = result.snapshot();
+            page.historyDraft = result.snapshot().profile();
+            page.historyCanEdit = result.canEdit();
+            page.historyStatus = pending.expectedVersion() == null ? "" : tr("scheduling_saved");
+        } else {
+            page.historyStatus = result.status() == Status.CONFLICT ? tr("scheduling_conflict")
+                    : tr("history_unavailable");
+        }
+        dirty();
+    }
+
+    private boolean canEditHistory() {
+        return supportsHistory() && pendingHistory == null && historySnapshot != null
+                && historyCanEdit && canEditScheduling();
+    }
+
+    private boolean canSaveHistory() {
+        return canEditHistory() && !historyDraft.equals(historySnapshot.profile());
+    }
+
+    private int historyRows() {
+        return !supportsHistory() ? 0 : historyDraft == null ? 6 : 11;
+    }
+
+    private void renderHistory(GuiGraphics g, int x, int y) {
+        int h = rowHeight();
+        int w = rowWidth();
+        label(g, tr("history_title"), x, y, w, h);
+        label(g, tr("history_route", Provider.DASHSCOPE_LLM.model()), x, y + h, w, h);
+        label(g, tr("history_context"), x, y + 2 * h, w, h);
+        label(g, tr("history_guard"), x, y + 3 * h, w, h);
+        label(g, tr("history_raw"), x, y + 4 * h, w, h);
+        label(g, historyStatus.isEmpty() && !canEditHistory() ? tr("scheduling_read_only") : historyStatus,
+                x, y + 5 * h, w, h);
+        if (historyDraft == null) return;
+        int tokens = historyDraft.compressionTokens();
+        int recent = historyDraft.recentMessages();
+        label(g, tr("history_threshold"), x, y + 6 * h, w, h);
+        renderSchedulingStepper(g, x, y + 7 * h, tokens == 0 ? tr("history_auto") : tr("history_tokens", tokens),
+                canEditHistory() && tokens > 0, canEditHistory() && tokens < HistoryProfile.MAX_TOKENS);
+        label(g, tr("history_recent"), x, y + 8 * h, w, h);
+        renderSchedulingStepper(g, x, y + 9 * h, Integer.toString(recent),
+                canEditHistory() && recent > HistoryProfile.MIN_RECENT,
+                canEditHistory() && recent < HistoryProfile.MAX_RECENT);
+        button(g, tr("history_apply"), x, y + 10 * h, w, canSaveHistory());
+    }
+
+    private void clickHistory(int row, double x) {
+        if (x < 0 || x >= rowWidth() || !canEditHistory()) return;
+        if (row == 10 && canSaveHistory()) {
+            sendHistory(historySnapshot.version(), historyDraft);
+            return;
+        }
+        int delta = x < textStepperWidth() ? -1 : x >= rowWidth() - textStepperWidth() ? 1 : 0;
+        if (delta == 0) return;
+        int tokens = historyDraft.compressionTokens();
+        int recent = historyDraft.recentMessages();
+        if (row == 7) {
+            int next = tokens + delta * HistoryProfile.MIN_TOKENS;
+            tokens = next < HistoryProfile.MIN_TOKENS ? 0 : Math.min(next, HistoryProfile.MAX_TOKENS);
+        } else if (row == 9) {
+            recent = Math.clamp(recent + delta, HistoryProfile.MIN_RECENT, HistoryProfile.MAX_RECENT);
+        } else {
+            return;
+        }
+        historyDraft = new HistoryProfile(tokens, recent);
+        dirty();
+    }
+
+    private void sendAutonomy(AutonomySnapshot expected, AutonomyProfile next) {
+        var request = new GroupAutonomyPayloads.Request(UUID.randomUUID(), group.id(), expected, next);
+        autonomyCanEdit = false;
+        autonomyStatus = tr("loading");
+        if (!requestAutonomy(request, result -> {
+            if (result.status() == Status.OK && result.snapshot() != null) {
+                autonomySnapshot = result.snapshot();
+                autonomyDraft = autonomySnapshot.profile();
+                autonomyCanEdit = result.canEdit();
+                autonomyStatus = expected == null ? "" : tr("scheduling_saved");
+            } else {
+                autonomyStatus = result.status() == Status.CONFLICT ? tr("scheduling_conflict")
+                        : tr("autonomy_failed", tr(result.status() == Status.OK ? "error"
+                                : result.status().name().toLowerCase(Locale.ROOT)));
+            }
+            dirty();
+        })) {
+            autonomyStatus = tr("scheduling_channel_unavailable");
+        }
+        dirty();
+    }
+
+    private boolean canEditAutonomy() {
+        return supportsAutonomy() && pendingAutonomy == null && autonomySnapshot != null
+                && autonomyCanEdit && canEditScheduling();
+    }
+
+    private boolean canSaveAutonomy() {
+        return canEditAutonomy() && !autonomyDraft.equals(autonomySnapshot.profile());
+    }
+
+    private boolean canRestoreAutonomy() {
+        return canEditAutonomy() && autonomySnapshot.source() == AutonomySource.GROUP_OVERRIDE;
+    }
+
+    private int autonomyRows() {
+        return !supportsAutonomy() ? 0 : autonomySnapshot == null ? 2 : 12;
+    }
+
+    private void renderAutonomy(GuiGraphics g, int x, int y) {
+        int h = rowHeight();
+        int w = rowWidth();
+        label(g, tr("autonomy_title"), x, y, w, h);
+        label(g, autonomyStatus.isEmpty() ? tr("autonomy_confirmed") : autonomyStatus, x, y + h, w, h);
+        if (autonomySnapshot == null) return;
+        var profile = autonomySnapshot.profile();
+        label(g, tr(switch (autonomySnapshot.source()) {
+            case LEGACY_WORLD -> "text_profile_legacy_world";
+            case LEGACY_GROUP -> "autonomy_inherited_group";
+            case GROUP_OVERRIDE -> "text_profile_group";
+        }), x, y + 2 * h, w, h);
+        label(g, tr("autonomy_idle", profile.openingIdleSeconds()), x, y + 3 * h, w, h);
+        label(g, autonomyGreeting(profile), x, y + 4 * h, w, h);
+        label(g, tr("autonomy_members", profile.existingMembers()), x, y + 5 * h, w, h);
+        label(g, sponsorStatusText(), x, y + 11 * h, w, h);
+        if (!canEditAutonomy()) {
+            label(g, tr(autonomySnapshot.disabled() ? "autonomy_disabled" : "autonomy_read_only"),
+                    x, y + 6 * h, w, h);
+            return;
+        }
+        label(g, tr("autonomy_draft"), x, y + 6 * h, w, h);
+        int seconds = autonomyDraft.openingIdleSeconds();
+        int members = autonomyDraft.existingMembers();
+        renderSchedulingStepper(g, x, y + 7 * h, tr("autonomy_idle", seconds),
+                seconds > 1, seconds < Integer.MAX_VALUE);
+        button(g, autonomyGreeting(autonomyDraft), x, y + 8 * h, w, true);
+        renderSchedulingStepper(g, x, y + 9 * h, tr("autonomy_members", members),
+                members > 0, members < GroupChat.MAX_MEMBERS);
+        int half = w / 2;
+        button(g, tr("autonomy_save"), x, y + 10 * h, half, canSaveAutonomy());
+        button(g, tr("text_profile_restore"), x + half, y + 10 * h, w - half, canRestoreAutonomy());
+    }
+
+    private String autonomyGreeting(AutonomyProfile profile) {
+        return tr("autonomy_greeting", tr(profile.greeting() ? "scheduling_on" : "scheduling_off"));
+    }
+
+    private void clickAutonomy(int row, double x) {
+        if (!canEditAutonomy()) return;
+        if (row == 10) {
+            if (x < rowWidth() / 2) {
+                if (canSaveAutonomy()) sendAutonomy(autonomySnapshot, autonomyDraft);
+            } else if (canRestoreAutonomy()) {
+                sendAutonomy(autonomySnapshot, null);
+            }
+            return;
+        }
+        int seconds = autonomyDraft.openingIdleSeconds();
+        boolean greeting = autonomyDraft.greeting();
+        int members = autonomyDraft.existingMembers();
+        int delta = x < textStepperWidth() ? -1 : x >= rowWidth() - textStepperWidth() ? 1 : 0;
+        if (row == 7 && delta != 0) {
+            int step = net.minecraft.client.gui.screens.Screen.hasShiftDown() ? 60 : 1;
+            seconds = Math.clamp(seconds + delta * (long) step, 1, Integer.MAX_VALUE);
+        } else if (row == 8) {
+            greeting = !greeting;
+        } else if (row == 9 && delta != 0) {
+            members = Math.clamp(members + delta, 0, GroupChat.MAX_MEMBERS);
+        } else {
+            return;
+        }
+        autonomyDraft = new AutonomyProfile(seconds, greeting, members);
+        dirty();
+    }
+
+    private void clearTextProfile(String message) {
+        textSnapshot = null;
+        textDraft = null;
+        textCanEdit = false;
+        textStatus = message;
+        dirty();
+    }
+
+    private void sendTextProfile(TextProfileSnapshot expected, TextProfile next) {
+        if (pendingTextScheduling != null) return;
+        var request = new GroupTextSchedulingPayloads.Request(UUID.randomUUID(), group.id(), expected, next);
+        textDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8);
+        if (requestTextScheduling(request, result -> {
+            if (result.status() != Status.OK || result.snapshot() == null) {
+                clearTextProfile(result.status() == Status.CONFLICT ? tr("scheduling_conflict")
+                        : tr("text_profile_failed", tr(result.status() == Status.OK ? "error"
+                                : result.status().name().toLowerCase(Locale.ROOT))));
+                return;
+            }
+            textSnapshot = result.snapshot();
+            textDraft = textSnapshot.profile();
+            textCanEdit = result.canEdit();
+            textStatus = expected == null ? "" : tr("scheduling_saved");
+            if (expected != null) sendIdleQuota(null, null);
+            if (expected != null) {
+                resetOrdinaryParticipation();
+                sendOrdinaryParticipation(null);
+            }
+            dirty();
+        })) {
+            clearTextProfile(tr("loading"));
+        } else {
+            clearTextProfile(tr("scheduling_channel_unavailable"));
+        }
+    }
+
+    private boolean canEditTextProfile() {
+        return supportsTextScheduling() && pendingTextScheduling == null && textSnapshot != null
+                && textCanEdit && canEditScheduling();
+    }
+
+    private boolean canSaveTextProfile() {
+        return canEditTextProfile() && textDraft.participants() > 0 && !textDraft.equals(textSnapshot.profile());
+    }
+
+    private boolean canRestoreTextProfile() {
+        return canEditTextProfile() && textSnapshot.source() == TextProfileSource.GROUP_OVERRIDE;
+    }
+
+
+    private boolean supportsOrdinaryParticipation() {
+        var player = Minecraft.getInstance().player;
+        return sameSession() && !removed && group != null && player != null
+                && group.member(Actor.player(player.getUUID())) != null
+                && NetworkRegistry.hasChannel(session, Response.TYPE.id())
+                && NetworkRegistry.hasChannel(session, GroupOrdinaryParticipationPayloads.Request.TYPE.id())
+                && NetworkRegistry.hasChannel(session, GroupOrdinaryParticipationPayloads.Result.TYPE.id());
+    }
+
+    private void sendOrdinaryParticipation(GroupOrdinaryParticipationPayloads.Change change) {
+        if (pendingOrdinary != null || !current() || PhoneOverlay.getCurrentPage() != this
+                || !supportsOrdinaryParticipation()) return;
+        pendingOrdinary = new GroupOrdinaryParticipationPayloads.Request(UUID.randomUUID(), group.id(), change);
+        ordinaryPlayer = Minecraft.getInstance().player;
+        ordinaryDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8);
+        ordinaryStatus = tr("loading");
+        ordinarySnapshot = null;
+        PacketDistributor.sendToServer(pendingOrdinary);
+        dirty();
+    }
+
+    public static void receiveOrdinaryParticipation(GroupOrdinaryParticipationPayloads.Result result, Player player) {
+        if (player != Minecraft.getInstance().player
+                || !(PhoneOverlay.getCurrentPage() instanceof GroupChatPage page)
+                || page.view != View.SCHEDULING || !page.current() || !page.supportsOrdinaryParticipation()) return;
+        var request = page.pendingOrdinary;
+        if (request == null || player != page.ordinaryPlayer || System.nanoTime() - page.ordinaryDeadline >= 0
+                || !request.id().equals(result.id()) || !request.group().equals(result.group())
+                || !page.group.id().equals(result.group())) return;
+
+        var snapshot = result.snapshot();
+        if (result.status() == Status.OK && (snapshot == null || (request.change() != null
+                && snapshot.version() <= request.change().expectedVersion()))) return;
+        page.pendingOrdinary = null;
+        if (result.status() == Status.OK) {
+            page.ordinarySnapshot = snapshot;
+            page.ordinaryMode = snapshot.mode();
+            page.ordinarySelected = new java.util.LinkedHashSet<>(snapshot.selected());
+            page.ordinaryStatus = request.change() == null ? "" : tr("scheduling_saved");
+        } else if (result.status() == Status.CONFLICT && request.change() != null) {
+            page.sendOrdinaryParticipation(null);
+            page.ordinaryStatus = tr("ordinary_conflict");
+        } else {
+            page.ordinaryStatus = tr("ordinary_unavailable");
+        }
+        page.dirty();
+    }
+
+    private List<OrdinaryRow> ordinaryRows() {
+        if (!supportsOrdinaryParticipation()) return List.of();
+        var rows = new ArrayList<OrdinaryRow>();
+        var state = ordinarySnapshot;
+        if (state == null) {
+            rows.add(new OrdinaryRow(ordinaryStatus, null));
+            if (pendingOrdinary == null) {
+                rows.add(new OrdinaryRow(tr("ordinary_refresh"), () -> sendOrdinaryParticipation(null)));
+            }
+            return rows;
+        }
+        boolean editable = state.canEdit() && canEditScheduling();
+        rows.add(new OrdinaryRow(tr("ordinary_applied", ordinaryModeName(state.mode()), state.capacity()), null));
+        if (!ordinaryStatus.isEmpty()) rows.add(new OrdinaryRow(ordinaryStatus, null));
+        if (state.version() == 0) rows.add(new OrdinaryRow(tr("ordinary_legacy"), null));
+        if (state.highBudget()) rows.add(new OrdinaryRow(tr("ordinary_high"), null));
+        if (state.mode() == OrdinaryMode.ALL && state.participants() == 0) {
+            rows.add(new OrdinaryRow(tr("ordinary_all_zero", state.replies()), null));
+        }
+        if (state.reason() != null) {
+            rows.add(new OrdinaryRow(tr(switch (state.reason()) {
+                case DISABLED -> "ordinary_disabled";
+                case NO_ELIGIBLE -> "ordinary_no_eligible";
+                case MISSING_CREDENTIAL -> "ordinary_missing_credential";
+                case SPONSOR_DISABLED -> "ordinary_sponsor_disabled";
+                case SPONSOR_REVOKED -> "ordinary_sponsor_revoked";
+                case DAILY_LIMIT -> "ordinary_daily_limit";
+                case UNAVAILABLE -> "ordinary_unavailable";
+            }), null));
+        } else if (state.mode() != OrdinaryMode.ALL && state.capacity() < state.participants()) {
+            rows.add(new OrdinaryRow(tr("ordinary_short", state.capacity(), state.participants()), null));
+        }
+        if (editable) {
+            for (var mode : OrdinaryMode.values()) {
+                rows.add(new OrdinaryRow(tr(mode == ordinaryMode ? "ordinary_chosen" : "ordinary_choose",
+                        ordinaryModeName(mode)), () -> ordinaryMode = mode));
+            }
+        } else {
+            rows.add(new OrdinaryRow(tr("scheduling_read_only"), null));
+        }
+        appendParticipationMembers(rows, ordinaryMode, ordinarySelected, state.eligible(), editable, false);
+        if (editable) {
+            var selected = ordinaryMode == OrdinaryMode.SELECTED ? group.members().stream()
+                    .filter(member -> member.actor().kind() == GroupChat.Kind.MAID)
+                    .map(member -> member.actor().id()).filter(ordinarySelected::contains).toList() : List.<UUID>of();
+            boolean changed = state.version() == 0 || state.mode() != ordinaryMode
+                    || !java.util.Set.copyOf(selected).equals(java.util.Set.copyOf(state.selected()));
+            if (changed) rows.add(new OrdinaryRow(tr("ordinary_save"), () -> sendOrdinaryParticipation(
+                    new GroupOrdinaryParticipationPayloads.Change(state.version(), ordinaryMode, selected))));
+        }
+        return rows;
+    }
+
+    private void appendParticipationMembers(List<OrdinaryRow> rows, OrdinaryMode mode,
+            java.util.Set<UUID> selection, List<UUID> eligible, boolean editable, boolean showAll) {
+        if (mode == OrdinaryMode.SELECTED || showAll) {
+            for (var member : group.members()) {
+                if (member.actor().kind() != GroupChat.Kind.MAID) continue;
+                var id = member.actor().id();
+                boolean selected = mode == OrdinaryMode.ALL || selection.contains(id);
+                if (!editable && !selected && !showAll) continue;
+                rows.add(new OrdinaryRow(tr(selected ? "ordinary_member_selected" : "ordinary_member_available",
+                        member.name(), tr(eligible.contains(id) ? "ordinary_eligible" : "ordinary_ineligible")),
+                        editable ? () -> {
+                            if (selected) selection.remove(id);
+                            else selection.add(id);
+                        } : null));
+            }
+        }
+    }
+
+    private boolean supportsIdleRoster() {
+        return sameSession() && !removed && group != null
+                && NetworkRegistry.hasChannel(session, GroupAutonomyPayloads.IdleRosterRequest.TYPE.id())
+                && NetworkRegistry.hasChannel(session, GroupAutonomyPayloads.IdleRosterResult.TYPE.id());
+    }
+
+    private void sendIdleRoster(GroupOrdinaryParticipationPayloads.Change change) {
+        if (pendingIdleRoster != null || !current() || PhoneOverlay.getCurrentPage() != this
+                || !supportsIdleRoster()) return;
+        pendingIdleRoster = new GroupOrdinaryParticipationPayloads.Request(UUID.randomUUID(), group.id(), change);
+        idleRosterDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8);
+        idleRosterStatus = tr("loading");
+        PacketDistributor.sendToServer(new GroupAutonomyPayloads.IdleRosterRequest(pendingIdleRoster));
+        dirty();
+    }
+
+    public static void receiveIdleRoster(GroupOrdinaryParticipationPayloads.Result result, Player player) {
+        if (player != Minecraft.getInstance().player
+                || !(PhoneOverlay.getCurrentPage() instanceof GroupChatPage page)
+                || page.view != View.SCHEDULING || !page.current() || !page.supportsIdleRoster()) return;
+        var request = page.pendingIdleRoster;
+        if (request == null || System.nanoTime() - page.idleRosterDeadline >= 0
+                || !request.id().equals(result.id()) || !request.group().equals(result.group())
+                || !page.group.id().equals(result.group())) return;
+        page.pendingIdleRoster = null;
+        if (result.status() == Status.OK && result.snapshot() != null) {
+            page.idleRoster = result.snapshot();
+            page.idleRosterMode = page.idleRoster.mode();
+            page.idleRosterSelected.clear();
+            page.idleRosterSelected.addAll(page.idleRoster.selected());
+            page.idleRosterStatus = request.change() == null ? "" : tr("scheduling_saved");
+        } else if (result.status() == Status.CONFLICT) {
+            page.idleRoster = null;
+            page.sendIdleRoster(null);
+            page.idleRosterStatus = tr("ordinary_conflict");
+        } else {
+            page.idleRosterStatus = tr("ordinary_unavailable");
+        }
+        page.dirty();
+    }
+
+    private List<OrdinaryRow> schedulingParticipationRows() {
+        var rows = new ArrayList<>(ordinaryRows());
+        if (!supportsIdleRoster()) return rows;
+        rows.add(new OrdinaryRow(tr("idle_roster_title"), null));
+        if (!idleRosterStatus.isEmpty()) rows.add(new OrdinaryRow(idleRosterStatus, null));
+        if (pendingIdleRoster == null) {
+            rows.add(new OrdinaryRow(tr("idle_roster_refresh"), () -> sendIdleRoster(null)));
+        }
+        if (idleRoster == null) return rows;
+        rows.add(new OrdinaryRow(tr("idle_roster_applied", ordinaryModeName(idleRoster.mode())), null));
+        boolean editable = idleRoster.canEdit() && pendingIdleRoster == null;
+        if (editable) {
+            for (var mode : List.of(OrdinaryMode.ALL, OrdinaryMode.SELECTED)) {
+                rows.add(new OrdinaryRow(tr(mode == idleRosterMode ? "ordinary_chosen" : "ordinary_choose",
+                        ordinaryModeName(mode)), () -> idleRosterMode = mode));
+            }
+        } else if (!idleRoster.canEdit()) {
+            rows.add(new OrdinaryRow(tr("scheduling_read_only"), null));
+        }
+        var selected = idleRosterMode == OrdinaryMode.SELECTED ? group.members().stream()
+                .filter(member -> member.actor().kind() == GroupChat.Kind.MAID)
+                .map(member -> member.actor().id()).filter(idleRosterSelected::contains).toList() : List.<UUID>of();
+        if (idleRosterMode == OrdinaryMode.SELECTED && selected.isEmpty()) {
+            rows.add(new OrdinaryRow(tr("idle_roster_empty"), null));
+        }
+        appendParticipationMembers(rows, idleRosterMode, idleRosterSelected, idleRoster.eligible(),
+                editable && idleRosterMode == OrdinaryMode.SELECTED, true);
+        if (editable && (idleRoster.mode() != idleRosterMode
+                || !java.util.Set.copyOf(idleRoster.selected()).equals(java.util.Set.copyOf(selected)))) {
+            rows.add(new OrdinaryRow(tr("ordinary_save"), () -> sendIdleRoster(
+                    new GroupOrdinaryParticipationPayloads.Change(idleRoster.version(), idleRosterMode, selected))));
+        }
+        return rows;
+    }
+
+    private static String ordinaryModeName(OrdinaryMode mode) {
+        return tr(switch (mode) {
+            case SMART -> "ordinary_smart";
+            case SELECTED -> "ordinary_selected";
+            case ALL -> "ordinary_all";
+        });
+    }
+
+    private void resetOrdinaryParticipation() {
+        pendingOrdinary = null;
+        ordinarySnapshot = null;
+        ordinarySelected.clear();
+        ordinaryPlayer = null;
+        ordinaryStatus = tr("loading");
+    }
+
+    private int textProfileRows() {
+        return !supportsTextScheduling() ? 0 : textSnapshot == null ? 1 : 8;
+    }
+
+    private void renderTextProfile(GuiGraphics g, int x, int y) {
+        int h = rowHeight();
+        label(g, textStatus.isEmpty() ? tr("text_profile_title") : textStatus, x, y, rowWidth(), h);
+        if (textSnapshot == null) return;
+        var profile = textSnapshot.profile();
+        boolean high = highBudgetEffective();
+        label(g, tr(high ? "high_normal_n" : "text_profile_applied_n", profile.participants()),
+                x, y + h, rowWidth(), h);
+        label(g, tr(high ? "high_normal_r" : "text_profile_applied_r", profile.repliesPerParticipant()),
+                x, y + 2 * h, rowWidth(), h);
+        label(g, tr(switch (textSnapshot.source()) {
+            case WORLD_DEFAULT -> "text_profile_world";
+            case GROUP_OVERRIDE -> "text_profile_group";
+            case LEGACY_WORLD -> "text_profile_legacy_world";
+            case LEGACY_GROUP -> "text_profile_legacy_group";
+        }), x, y + 3 * h, rowWidth(), h);
+        label(g, tr(textSnapshot.disabled() ? "text_profile_disabled" : "text_profile_enabled"),
+                x, y + 4 * h, rowWidth(), h);
+        if (!textCanEdit || !canEditScheduling()) {
+            label(g, tr("scheduling_read_only"), x, y + 5 * h, rowWidth(), h);
+            label(g, tr("text_profile_n", profile.participants(), GroupChat.MAX_MEMBERS),
+                    x, y + 6 * h, rowWidth(), h);
+            label(g, tr("text_profile_r", profile.repliesPerParticipant()), x, y + 7 * h, rowWidth(), h);
+            return;
+        }
+        renderTextStepper(g, x, y + 5 * h, tr("text_profile_n", textDraft.participants(), GroupChat.MAX_MEMBERS),
+                textDraft.participants(), GroupChat.MAX_MEMBERS);
+        renderTextStepper(g, x, y + 6 * h, tr("text_profile_r", textDraft.repliesPerParticipant()),
+                textDraft.repliesPerParticipant(), Integer.MAX_VALUE);
+        int half = rowWidth() / 2;
+        button(g, tr("text_profile_save"), x, y + 7 * h, half, canSaveTextProfile());
+        button(g, tr("text_profile_restore"), x + half, y + 7 * h, rowWidth() - half, canRestoreTextProfile());
+    }
+
+    private int textStepperWidth() {
+        return Math.min(rowHeight(), rowWidth() / 4);
+    }
+
+    private void renderTextStepper(GuiGraphics g, int x, int y, String value, int number, int max) {
+        renderSchedulingStepper(g, x, y, value,
+                canEditTextProfile() && number > 1, canEditTextProfile() && number < max);
+    }
+
+    private void renderSchedulingStepper(GuiGraphics g, int x, int y, String value,
+            boolean decrease, boolean increase) {
+        int edge = textStepperWidth();
+        button(g, "−", x, y, edge, decrease);
+        label(g, value, x + edge, y, rowWidth() - 2 * edge, rowHeight());
+        button(g, "+", x + rowWidth() - edge, y, edge, increase);
+    }
+
+    private void clickTextProfile(int row, double x) {
+        if (!canEditTextProfile()) return;
+        if (row == 7) {
+            if (x < rowWidth() / 2) {
+                if (canSaveTextProfile()) sendTextProfile(textSnapshot, textDraft);
+            } else if (canRestoreTextProfile()) {
+                sendTextProfile(textSnapshot, null);
+            }
+            return;
+        }
+        int delta = x < textStepperWidth() ? -1 : x >= rowWidth() - textStepperWidth() ? 1 : 0;
+        if (delta == 0) return;
+        int n = textDraft.participants();
+        int r = textDraft.repliesPerParticipant();
+        if (row == 5 && (delta < 0 ? n > 1 : n < GroupChat.MAX_MEMBERS)) {
+            textDraft = new TextProfile(n + delta, r);
+        } else if (row == 6 && (delta < 0 ? r > 1 : r < Integer.MAX_VALUE)) {
+            textDraft = new TextProfile(n, r + delta);
+        }
+        textStatus = "";
+        dirty();
+    }
+
+    private boolean supportsIdleQuota() {
+        return sameSession() && NetworkRegistry.hasChannel(session, GroupAutonomyPayloads.IdleRequest.TYPE.id())
+                && NetworkRegistry.hasChannel(session, GroupAutonomyPayloads.IdleResult.TYPE.id());
+    }
+
+    private void sendIdleQuota(GroupAutonomyPayloads.IdleSnapshot expected, TextProfile next) {
+        if (!current() || PhoneOverlay.getCurrentPage() != this || !supportsIdleQuota()
+                || (pendingIdleQuota != null && expected != null)) return;
+        pendingIdleQuota = UUID.randomUUID();
+        idleQuotaDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8);
+        idleQuotaSnapshot = null;
+        idleQuotaDraft = null;
+        idleQuotaEditable = false;
+        idleQuotaStatus = tr("loading");
+        PacketDistributor.sendToServer(new GroupAutonomyPayloads.IdleRequest(pendingIdleQuota, group.id(), expected, next));
+        dirty();
+    }
+
+    public static void receiveIdleQuota(GroupAutonomyPayloads.IdleResult result, Player player) {
+        if (player != Minecraft.getInstance().player
+                || !(PhoneOverlay.getCurrentPage() instanceof GroupChatPage page)
+                || page.view != View.SCHEDULING || !page.current() || page.removed || page.group == null
+                || !page.group.id().equals(result.group()) || !result.id().equals(page.pendingIdleQuota)) return;
+        page.pendingIdleQuota = null;
+        if (result.status() == Status.OK && result.snapshot() != null) {
+            page.idleQuotaSnapshot = result.snapshot();
+            var profile = result.snapshot().profile();
+            page.idleQuotaDraft = profile == null ? new TextProfile(1, 1)
+                    : new TextProfile(Math.max(1, profile.participants()), profile.repliesPerParticipant());
+            page.idleQuotaEditable = result.canEdit();
+            page.idleQuotaStatus = "";
+        } else {
+            page.idleQuotaStatus = result.status() == Status.CONFLICT ? tr("scheduling_conflict")
+                    : tr("text_profile_failed", tr(result.status().name().toLowerCase(Locale.ROOT)));
+        }
+        dirty();
+    }
+
+    private int legacySchedulingRows() {
+        return draftScheduling == null || !sameSession() ? 0 : supportsTextScheduling() ? 2 : 3;
+    }
+
+    private void readSponsorSource(boolean mayRetry) {
+        sponsorNotice = GroupDialoguePaymentPage.tr("unavailable");
+        if (!GroupDialoguePaymentClient.available(session)) return;
+        if (!GroupDialoguePaymentClient.secure(session)) {
+            sponsorNotice = GroupDialoguePaymentPage.tr("untrusted");
+            return;
+        }
+        var scope = currentBudgetScope();
+        if (scope == null) return;
+        boolean budgetWire = GroupDialoguePaymentClient.budgetAvailable(session);
+        UUID requestedGroup = group.id();
+        var request = new GroupDialoguePaymentPayloads.Request(UUID.randomUUID(), null,
+                GroupDialoguePaymentClient.nextOperation(), requestedGroup,
+                GroupDialoguePaymentPayloads.Action.READ, 0, 0, null);
+        sponsorReceiver = receipt -> {
+            cancelSponsorRead();
+            if (!current() || PhoneOverlay.getCurrentPage() != this || removed
+                    || !scope.equals(currentBudgetScope()) || !request.exchange().equals(receipt.exchange())) return;
+            var result = receipt.result();
+            if (result == GroupDialoguePaymentPayloads.Result.OK) {
+                sponsorSource = receipt.token() != null && receipt.sponsor() != null
+                        ? receipt.sponsor().textSource() : null;
+                var sponsor = receipt.sponsor();
+                if (budgetWire && receipt.token() != null && sponsor != null) {
+                    sponsorBudget = new BudgetDisplay(sponsor.paused() ? "budget_paused"
+                            : !sponsor.enabled() ? "budget_sponsor_off"
+                            : sponsor.unlimited() ? "budget_unlimited" : "budget_usage",
+                            sponsor.used(), sponsor.dailyLimit());
+                }
+                sponsorNotice = GroupDialoguePaymentPage.tr("unavailable");
+            } else {
+                sponsorNotice = GroupDialoguePaymentPage.resultText(result);
+                if (mayRetry && result == GroupDialoguePaymentPayloads.Result.SLOW_DOWN) {
+                    sponsorRetryAt = System.nanoTime() + GroupDialoguePaymentPage.READ_RETRY_DELAY;
+                }
+            }
+            dirty();
+        };
+        if (GroupDialoguePaymentClient.send(session, request, 0, sponsorReceiver)) {
+            sponsorDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8);
+            sponsorNotice = GroupDialoguePaymentPage.tr("loading");
+        } else cancelSponsorRead();
+    }
+
+    private void cancelSponsorRead() {
+        if (sponsorReceiver != null) GroupDialoguePaymentClient.cancel(sponsorReceiver);
+        sponsorReceiver = null;
+        sponsorDeadline = 0;
+    }
+
+    private void tickSponsorRead(long now) {
+        if (sponsorDeadline != 0 && now - sponsorDeadline >= 0) {
+            cancelSponsorRead();
+            sponsorNotice = tr("timeout");
+            dirty();
+        }
+        if (sponsorRetryAt != 0 && now - sponsorRetryAt >= 0) {
+            sponsorRetryAt = 0;
+            if (current() && !removed) readSponsorSource(false);
+            dirty();
+        }
+    }
+
+    private String sponsorStatusText() {
+        if (!sameSession() || removed || !GroupDialoguePaymentClient.secure(session))
+            return GroupDialoguePaymentPage.tr("untrusted");
+        if (sponsorSource != null) return GroupDialoguePaymentPage.textSourceState(sponsorSource);
+        return sponsorNotice.isEmpty() ? GroupDialoguePaymentPage.tr("unavailable") : sponsorNotice;
+    }
+
+    private boolean canOpenSponsorConfiguration() {
+        return current() && !removed;
+    }
+
+    private void renderSponsorSource(GuiGraphics g, int x, int y) {
+        int h = rowHeight();
+        int w = rowWidth();
+        label(g, tr("sponsor_source_title"), x, y, w, h);
+        label(g, tr("sponsor_source_personal"), x, y + h, w, h);
+        label(g, tr("sponsor_source_group"), x, y + 2 * h, w, h);
+        label(g, tr("sponsor_source_group_scope"), x, y + 3 * h, w, h);
+        label(g, sponsorStatusText(), x, y + 4 * h, w, h);
+        if (sameSession() && !removed && GroupDialoguePaymentClient.secure(session)
+                && sponsorSource != null && sponsorSource.model() != null) {
+            label(g, GroupDialoguePaymentPage.textSourceModel(sponsorSource), x, y + 5 * h, w, h);
+        }
+        button(g, tr("sponsor_source_configure"), x, y + (SPONSOR_SOURCE_ROWS - 1) * h, w,
+                canOpenSponsorConfiguration());
+    }
+
+    private int idleQuotaRows() {
+        return !supportsIdleQuota() ? 0 : idleQuotaSnapshot == null ? 2 : 9;
+    }
+
+    private boolean idleQuotaHasOverride() {
+        return idleQuotaSnapshot.source() == GroupAutonomyPayloads.IdleSource.IDLE_OVERRIDE;
+    }
+
+    private boolean canSaveIdleQuota() {
+        return idleQuotaEditable && canEditScheduling()
+                && (!idleQuotaHasOverride() || !idleQuotaDraft.equals(idleQuotaSnapshot.profile()));
+    }
+
+    private void renderIdleQuota(GuiGraphics g, int x, int y) {
+        int h = rowHeight();
+        int w = rowWidth();
+        label(g, tr("idle_quota_title"), x, y, w, h);
+        if (idleQuotaSnapshot == null) {
+            label(g, idleQuotaStatus.isEmpty() ? tr("loading") : idleQuotaStatus, x, y + h, w, h);
+            return;
+        }
+        var profile = idleQuotaSnapshot.profile();
+        label(g, tr(switch (idleQuotaSnapshot.source()) {
+            case IDLE_OVERRIDE -> "idle_quota_override";
+            case TEXT_FALLBACK -> "idle_quota_fallback";
+            case LEGACY_SINGLE -> "idle_quota_legacy";
+        }), x, y + h, w, h);
+        label(g, tr("idle_quota_n", profile == null ? 1 : profile.participants()), x, y + 2 * h, w, h);
+        label(g, tr("idle_quota_r", profile == null ? 1 : profile.repliesPerParticipant()), x, y + 3 * h, w, h);
+        label(g, tr(idleQuotaSnapshot.disabled() ? "idle_quota_disabled"
+                : !idleQuotaSnapshot.enabled() ? "idle_quota_off"
+                : profile != null && profile.participants() == 0 ? "idle_quota_zero" : "idle_quota_on"),
+                x, y + 4 * h, w, h);
+        label(g, tr("idle_quota_restore_hint"), x, y + 5 * h, w, h);
+        boolean edit = idleQuotaEditable && canEditScheduling();
+        int n = idleQuotaDraft.participants();
+        int r = idleQuotaDraft.repliesPerParticipant();
+        renderSchedulingStepper(g, x, y + 6 * h, tr("text_profile_n", n, GroupChat.MAX_MEMBERS),
+                edit && n > 1, edit && n < GroupChat.MAX_MEMBERS);
+        renderSchedulingStepper(g, x, y + 7 * h, tr("text_profile_r", r),
+                edit && r > 1, edit && r < Integer.MAX_VALUE);
+        int half = w / 2;
+        button(g, tr("idle_quota_save"), x, y + 8 * h, half, canSaveIdleQuota());
+        button(g, tr("text_profile_restore"), x + half, y + 8 * h, w - half, edit && idleQuotaHasOverride());
+    }
+
+    private void clickIdleQuota(int row, double x) {
+        if (!idleQuotaEditable || !canEditScheduling()) return;
+        if (row == 8) {
+            if (x < rowWidth() / 2) {
+                if (canSaveIdleQuota()) sendIdleQuota(idleQuotaSnapshot, idleQuotaDraft);
+            } else if (idleQuotaHasOverride()) {
+                sendIdleQuota(idleQuotaSnapshot, null);
+            }
+            return;
+        }
+        int delta = x < textStepperWidth() ? -1 : x >= rowWidth() - textStepperWidth() ? 1 : 0;
+        if (delta == 0) return;
+        int n = idleQuotaDraft.participants();
+        int r = idleQuotaDraft.repliesPerParticipant();
+        if (row == 6 && (delta < 0 ? n > 1 : n < GroupChat.MAX_MEMBERS)) {
+            idleQuotaDraft = new TextProfile(n + delta, r);
+        } else if (row == 7 && (delta < 0 ? r > 1 : r < Integer.MAX_VALUE)) {
+            idleQuotaDraft = new TextProfile(n, r + delta);
+        }
+        dirty();
     }
 
     private boolean canEditScheduling() {
@@ -587,29 +2387,32 @@ public final class GroupChatPage extends PhonePage {
     private int pad() { return PhoneText.px(5); }
     private int rowHeight() { return topBarLineHeight() + 2 * pad(); }
     private int inputHeight() { return editing() ? input.preferredHeight(font()) + pad() : 0; }
-    private int rowsTop() { return pad() + inputHeight() + (view == View.CONTACT_CREATE ? 1 : 2) * rowHeight() + pad(); }
+    private int rowsTop() { return pad() + inputHeight() + (view == View.CONTACT_CREATE ? 1 : 2) * rowHeight() + pad()
+            + (supportsCreateGreeting() ? rowHeight() : 0); }
     private int rowWidth() { return Math.max(1, width() - 2 * pad()); }
 
     private List<Member> visibleCandidates() {
         String search = view == View.CONTACT_CREATE ? input.value().strip().toLowerCase(Locale.ROOT) : "";
         return candidates.values().stream()
+                .filter(member -> callOrigin == null || callEligible(member))
                 .filter(member -> member.name().toLowerCase(Locale.ROOT).contains(search)).toList();
     }
 
     @Override protected String title() {
         return switch (view) {
-            case GROUPS -> tr("title");
+            case GROUPS -> forwardPost != null ? SpacePhonePage.tr("forward_group")
+                    : tr(selectForScheduling ? "scheduling_select" : "title");
             case CREATE, CONTACT_CREATE -> tr("create");
             case NEARBY -> tr("nearby");
             case ADD_MAIDS -> tr("add_maids");
             case INVITE -> tr("invite");
-            case CHAT -> group.name();
+            case CHAT -> demo == null ? group.name() : demo.definition().title();
             case MEMBERS -> tr(switch (settingsView) {
                 case OVERVIEW -> "settings";
                 case ALL_MEMBERS -> "settings_members";
                 case MANAGE -> "manage";
             });
-            case SCHEDULING -> tr("scheduling");
+            case SCHEDULING -> group.name();
         };
     }
 
@@ -624,7 +2427,7 @@ public final class GroupChatPage extends PhonePage {
     }
 
     @Override protected void renderTopBar(GuiGraphics g, int x, int y, int w) {
-        if (view != View.CHAT) {
+        if (demo != null || view != View.CHAT) {
             super.renderTopBar(g, x, y, w);
             return;
         }
@@ -644,16 +2447,37 @@ public final class GroupChatPage extends PhonePage {
         return dismissOverlay();
     }
 
+    public boolean dismissMentionPicker() {
+        if (mentionStart < 0) return false;
+        mentionStart = -1;
+        dirty();
+        return true;
+    }
+
     private boolean dismissOverlay() {
-        if (mentionStart >= 0 || memberMenu != null || confirmation != null || editingName != null) {
+        if (demo != null) return false;
+        if (media != null && media.closeViewer()) return true;
+        if (avatarSources || groupAvatarDrawer.active()) {
+            if (avatarSources) avatarSources = false;
+            else groupAvatarDrawer.back();
+            dirty();
+            return true;
+        }
+        if (mentionStart >= 0 || memberMenuMotion.open() || confirmation != null || editingName != null) {
             mentionStart = -1;
-            memberMenu = null;
+            memberMenuMotion.setOpen(false);
             confirmation = null;
             confirmTarget = null;
             editingName = null;
             dirty();
             return true;
         }
+        if (groupDial != null) {
+            groupDial = null;
+            dirty();
+            return true;
+        }
+        if (callOrigin != null) return false;
         if (view == View.MEMBERS && settingsView != SettingsView.OVERVIEW) {
             showSettings(settingsView == SettingsView.ALL_MEMBERS ? memberListBack : SettingsView.OVERVIEW);
             return true;
@@ -662,9 +2486,11 @@ public final class GroupChatPage extends PhonePage {
     }
 
     @Override protected boolean onTopBarClick(double x, double y, int button, int action) {
-        if (view != View.CHAT || x < width() - rowHeight() || button != GLFW.GLFW_MOUSE_BUTTON_LEFT
+        if (groupDial != null || demo != null || view != View.CHAT || x < width() - rowHeight() || button != GLFW.GLFW_MOUSE_BUTTON_LEFT
                 || action != GLFW.GLFW_PRESS || !idle()) return false;
-        PhoneOverlay.pushPage(new GroupChatPage(View.MEMBERS, group));
+        var settings = new GroupChatPage(View.MEMBERS, group);
+        settings.chatPage = this;
+        PhoneOverlay.pushPage(settings);
         return true;
     }
 
@@ -686,24 +2512,49 @@ public final class GroupChatPage extends PhonePage {
             case CREATE, CONTACT_CREATE, ADD_MAIDS, INVITE -> visibleCandidates().size() + (more ? 1 : 0);
             case NEARBY -> 0;
             case MEMBERS -> group.members().size();
-            case SCHEDULING -> draftScheduling == null ? 0 : 3;
+            case SCHEDULING -> (GroupOutingPage.available() ? 1 : 0) + historyRows() + autonomyRows() + textProfileRows() + schedulingParticipationRows().size() + legacySchedulingRows()
+                    + HIGH_BUDGET_ROWS + cadenceRows() + SPONSOR_SOURCE_ROWS + idleQuotaRows() + waitPolicyRows().size() + 1;
             case CHAT -> messages.size();
         };
     }
 
     @Override protected int contentHeight() {
+        if (demo != null || view == View.CHAT) {
+            int h = contentViewHeight();
+            int bottom = historyBottom(h);
+            int rows = chatRowsHeight();
+            // A long history only shows the older link at its earliest position.
+            // Its height does not extend the scroll range at the latest position.
+            int top = !statusHint().isEmpty() || hasOlderHint() && rows <= bottom ? rowHeight() : 0;
+            return rows + top + h - bottom;
+        }
         if (view == View.CONTACT_CREATE) return rowsTop() + rowCount() * rowHeight() + rowHeight() + pad();
         if (view == View.MEMBERS) return settingsHeight();
-        if (view != View.CHAT) return rowsTop() + rowCount() * rowHeight();
-        return chatRowsHeight() + rowHeight() + composerHeight() + pad() + extensionHeight();
+        return rowsTop() + rowCount() * rowHeight();
     }
 
     @Override protected void renderContent(GuiGraphics g, int x, int y, int w, int h, float tick) {
+        if (demo != null) {
+            refreshDemoRows();
+            renderChat(g, x, y, w, h);
+            return;
+        }
         if (!current() || !available()) {
             label(g, tr("unavailable"), x + pad(), y + pad(), rowWidth(), rowHeight());
             return;
         }
+        if (groupDial != null) {
+            IncomingVideoCallScreen.renderGroupDialing(g, groupDial.group(), groupDial.voice(), x, y, w, h);
+            if (groupDialFirstFrame == 0L) groupDialFirstFrame = System.nanoTime();
+            return;
+        }
         if (view == View.CHAT) {
+            if (GroupMediaClient.available() && (media == null || !media.viewing())) {
+                boolean atEnd = scrollOffset() >= maxScroll();
+                int oldFirst = firstBubbleY(h);
+                extensions.updateGroupExtensions();
+                setScrollOffset(atEnd ? Integer.MAX_VALUE : scrollOffset() + firstBubbleY(h) - oldFirst);
+            }
             renderChat(g, x, y, w, h);
             return;
         }
@@ -724,6 +2575,7 @@ public final class GroupChatPage extends PhonePage {
         if (info.isEmpty() && view == View.NEARBY) info = tr("nearby_help");
         if (info.isEmpty() && view == View.CHAT && historyLoaded && messages.isEmpty()) info = tr("no_messages");
         if (info.isEmpty() && view == View.SCHEDULING && !canEditScheduling()) info = tr("scheduling_read_only");
+        if (view == View.SCHEDULING && !hasScheduling()) info = tr("scheduling_channel_unavailable");
         int infoY = pad() + inputHeight() + (view == View.CONTACT_CREATE ? 0 : rowHeight());
         if (view == View.NEARBY) {
             float scale = PhoneText.scale(0.85f);
@@ -735,6 +2587,10 @@ public final class GroupChatPage extends PhonePage {
             return;
         }
         label(g, info, x + pad(), y + infoY, rowWidth(), rowHeight());
+        if (supportsCreateGreeting() && createGreetingY() + rowHeight() <= (view == View.CONTACT_CREATE ? controls : h)) {
+            button(g, tr(createGreeting ? "create_greeting_on" : "create_greeting_off"),
+                    x + pad(), y + createGreetingY(), rowWidth(), pending == null);
+        }
         int rowsBottom = view == View.CONTACT_CREATE ? controls : h;
         if (rowsBottom <= rowsTop()) return;
         g.enableScissor(x, y + rowsTop(), x + w, y + rowsBottom);
@@ -749,8 +2605,12 @@ public final class GroupChatPage extends PhonePage {
         int half = rowWidth() / 2;
         switch (view) {
             case GROUPS -> {
-                button(g, tr("create"), x, y, half, idle());
-                button(g, tr("refresh"), x + half, y, rowWidth() - half, idle());
+                if (selectForScheduling || forwardPost != null) {
+                    button(g, tr("refresh"), x, y, rowWidth(), idle());
+                } else {
+                    button(g, tr("create"), x, y, half, idle());
+                    button(g, tr("refresh"), x + half, y, rowWidth() - half, idle());
+                }
             }
             case CREATE, ADD_MAIDS, INVITE -> button(g, tr("confirm", selected.size()), x, y, rowWidth(), canCommit());
             case CONTACT_CREATE -> button(g, tr("create_now", selected.size()), x, y, rowWidth(), canCommit());
@@ -764,7 +2624,7 @@ public final class GroupChatPage extends PhonePage {
             case SCHEDULING -> {
                 if (canEditScheduling()) {
                     button(g, tr("refresh"), x, y, half, idle());
-                    button(g, tr("scheduling_save"), x + half, y, rowWidth() - half, canSaveScheduling());
+                    button(g, tr("legacy_scheduling_save"), x + half, y, rowWidth() - half, canSaveScheduling());
                 } else {
                     button(g, tr("refresh"), x, y, rowWidth(), idle());
                 }
@@ -784,7 +2644,7 @@ public final class GroupChatPage extends PhonePage {
             }
             case CREATE, CONTACT_CREATE, ADD_MAIDS, INVITE -> {
                 for (Member member : visibleCandidates()) {
-                    if (view == View.CONTACT_CREATE) {
+                    if (view == View.CONTACT_CREATE || view == View.INVITE) {
                         if (top + rowHeight() > rowsTop() && top < h) drawContact(g, member, x, y + top);
                         top += rowHeight();
                         continue;
@@ -796,17 +2656,69 @@ public final class GroupChatPage extends PhonePage {
             }
             case NEARBY -> { }
             case SCHEDULING -> {
-                if (draftScheduling == null) return;
-                String[] rows = {
-                        tr("scheduling_opening", tr(draftScheduling.opening() ? "scheduling_on" : "scheduling_off")),
-                        tr("scheduling_player_rounds", draftScheduling.playerRounds()),
-                        tr("scheduling_autonomous_rounds", draftScheduling.autonomousRounds())
-                };
-                for (String row : rows) {
-                    if (canEditScheduling()) button(g, row, x, y + top, rowWidth(), idle());
-                    else label(g, row, x, y + top, rowWidth(), rowHeight());
+                if (GroupOutingPage.available()) {
+                    button(g, tr("outing_title"), x, y + top, rowWidth(), idle());
                     top += rowHeight();
                 }
+                if (supportsHistory()) {
+                    renderHistory(g, x, y + top);
+                    top += historyRows() * rowHeight();
+                }
+                if (supportsAutonomy()) {
+                    renderAutonomy(g, x, y + top);
+                    top += autonomyRows() * rowHeight();
+                }
+                if (supportsTextScheduling()) {
+                    renderTextProfile(g, x, y + top);
+                    top += textProfileRows() * rowHeight();
+                }
+                for (var ordinary : schedulingParticipationRows()) {
+                    if (ordinary.click() == null) label(g, ordinary.text(), x, y + top, rowWidth(), rowHeight());
+                    else button(g, ordinary.text(), x, y + top, rowWidth(), true);
+                    top += rowHeight();
+                }
+                if (legacySchedulingRows() > 0) {
+                    String[] rows = {
+                            tr("scheduling_opening", tr(draftScheduling.opening() ? "scheduling_on" : "scheduling_off")),
+                            tr(highBudgetEffective() ? "high_normal_rounds" : "scheduling_player_rounds",
+                                    draftScheduling.playerRounds()),
+                            tr("scheduling_autonomous_rounds", draftScheduling.autonomousRounds())
+                    };
+                    for (int i = 0; i < rows.length; i++) {
+                        if (i == 1 && supportsTextScheduling()) continue;
+                        if (canEditScheduling()) button(g, rows[i], x, y + top, rowWidth(), idle());
+                        else label(g, rows[i], x, y + top, rowWidth(), rowHeight());
+                        top += rowHeight();
+                    }
+                }
+                int rh = rowHeight();
+                label(g, tr("high_title"), x, y + top, rowWidth(), rh);
+                label(g, !supportsHighBudget() ? tr("high_unavailable") : highStatus.isEmpty()
+                        ? tr(highSnapshot == null ? "loading" : highSnapshot.disabled() ? "high_disabled"
+                                : highSnapshot.effective() ? "high_effective" : highSnapshot.enabled() ? "high_limited" : "high_off") : highStatus,
+                        x, y + top + rh, rowWidth(), rh);
+                button(g, tr(highSnapshot != null && highSnapshot.enabled() ? "high_turn_off" : "high_turn_on"),
+                        x, y + top + 2 * rh, rowWidth(), supportsHighBudget() && pendingHigh == null && highCanEdit);
+                label(g, tr(highBudgetEffective() ? "high_override" : "high_normal"),
+                        x, y + top + 3 * rh, rowWidth(), rh);
+                for (int row = 4; row < HIGH_BUDGET_ROWS; row++) {
+                    var detail = HIGH_DETAIL_KEYS.get(row - 4);
+                    label(g, highDetailText(detail),
+                            x, y + top + row * rh, rowWidth(), rh);
+                }
+                top += HIGH_BUDGET_ROWS * rh;
+                renderCadence(g, x, y + top, rh);
+                top += cadenceRows() * rh;
+                renderSponsorSource(g, x, y + top);
+                top += SPONSOR_SOURCE_ROWS * rh;
+                if (supportsIdleQuota()) renderIdleQuota(g, x, y + top);
+                top += idleQuotaRows() * rh;
+                for (var row : waitPolicyRows()) {
+                    if (row.click() == null) label(g, row.text(), x, y + top, rowWidth(), rh);
+                    else button(g, row.text(), x, y + top, rowWidth(), true);
+                    top += rh;
+                }
+                button(g, tr("media_outlets.title"), x, y + top, rowWidth(), idle());
             }
             case CHAT, MEMBERS -> { }
         }
@@ -867,6 +2779,9 @@ public final class GroupChatPage extends PhonePage {
     }
 
     private int composerY(int h) { return h - pad() - composerHeight() - extensionHeight(); }
+    private int quoteDockHeight() { return draftQuote == null ? 0 : ChatPage.quoteDockHeight(font()); }
+    private int quoteY(int h) { return composerY(h) - quoteDockHeight(); }
+    private int historyBottom(int h) { return demo == null ? quoteY(h) - goalControls.height() : h - pad(); }
 
     private List<MessageBubble> bubbles() {
         int width = Math.max(40, width());
@@ -875,10 +2790,31 @@ public final class GroupChatPage extends PhonePage {
             wrapWidth = width;
             wrapScale = scale;
             wraps = new ArrayList<>();
+            if (demo != null) {
+                for (Message message : demo.messages().subList(0, demoRows)) {
+                    wraps.add(new MessageBubble(message,
+                            ChatPage.measureTextBubble(font(), message.text(), width, false), 0, true));
+                }
+                return wraps;
+            }
             for (Message message : messages.values()) {
+                if (message.type() == MessageType.ITEM && message.attachment() != null) {
+                    var caption = message.text().isBlank()
+                            ? new ChatPage.TextBubbleMetrics(List.of(), 0, 0, 0)
+                            : ChatPage.measureTextBubble(font(), message.text(), width, false);
+                    wraps.add(new MessageBubble(message, caption, 0, true));
+                    continue;
+                }
+                if (message.type() == MessageType.SPACE_POST) {
+                    wraps.add(new MessageBubble(message, new ChatPage.TextBubbleMetrics(List.of(), 0, 0, 0), 0, true));
+                    continue;
+                }
                 var parts = playback.visibleParts(message.sequence(), displayMessage(message));
                 for (int part = 0; part < parts.size(); part++) {
-                    var metrics = ChatPage.measureTextBubble(font(), parts.get(part), width, false);
+                    boolean quote = part == 0 && message.quote() != null;
+                    var metrics = GroupChatMedia.isImage(message) && parts.get(part).isBlank() && !quote
+                            ? new ChatPage.TextBubbleMetrics(List.of(), 0, 0, 0)
+                            : ChatPage.measureTextBubble(font(), parts.get(part), width, quote);
                     wraps.add(new MessageBubble(message, metrics, part,
                             playback.complete(message.sequence()) && part == parts.size() - 1));
                 }
@@ -888,10 +2824,7 @@ public final class GroupChatPage extends PhonePage {
     }
 
     static String displayMessage(Message message) {
-        if (message.type() == GroupChat.MessageType.ITEM) {
-            String label = tr("items.timeline");
-            return message.text().isBlank() ? label : label + "\n" + message.text();
-        }
+        if (GroupChatMedia.isImage(message)) return message.text();
         if (message.type().media()) {
             String label = tr("media." + message.type().name().toLowerCase(Locale.ROOT));
             return message.text().isBlank() ? label : label + "\n" + message.text();
@@ -902,7 +2835,15 @@ public final class GroupChatPage extends PhonePage {
     private int authorHeight() { return PhoneText.height(font(), PhoneText.scale(0.78f)) + PhoneText.px(2); }
     private int bubbleRowHeight(MessageBubble bubble) {
         return authorHeight() + Math.max(ChatPage.AVATAR,
-                bubble.metrics().bubbleHeight() + GroupChatMedia.height(bubble.message())) + 4;
+                bubble.message().type() == MessageType.SPACE_POST ? SpaceForwardBubble.height()
+                        : fileRow(bubble) ? fileHeight(bubble)
+                        : demo == null ? imageOffset(bubble) + GroupChatMedia.height(bubble.message())
+                        : bubble.metrics().bubbleHeight()) + 4;
+    }
+
+    private int imageOffset(MessageBubble row) {
+        int textHeight = row.metrics().bubbleHeight();
+        return textHeight + (textHeight > 0 && GroupChatMedia.isImage(row.message()) ? PhoneText.px(3) : 0);
     }
     private int chatRowsHeight() {
         int height = 0;
@@ -910,45 +2851,91 @@ public final class GroupChatPage extends PhonePage {
         return height;
     }
 
+    private String statusHint() {
+        if (demo != null) return "";
+        String info = mediaSending ? tr("media.sending") : pending != null ? tr("loading") : status;
+        return info.isEmpty() && historyLoaded && messages.isEmpty() ? tr("no_messages") : info;
+    }
+
+    private boolean hasOlderHint() {
+        return demo == null && more && historyLoaded && statusHint().isEmpty();
+    }
+
+    private boolean showOlderHint() {
+        return hasOlderHint() && (scrollOffset() == 0 || chatRowsHeight() <= historyBottom(contentViewHeight()));
+    }
+
+    private int historyTop() {
+        return statusHint().isEmpty() && !showOlderHint() ? 0 : rowHeight();
+    }
+
+    private boolean inHistory(double y) {
+        return y >= historyTop() && y < historyBottom(contentViewHeight());
+    }
+
     private int firstBubbleY(int h) {
-        return scrollY(Math.max(rowHeight(), composerY(h) - chatRowsHeight()));
+        return scrollY(Math.max(historyTop(), historyBottom(h) - chatRowsHeight()));
     }
 
     private void renderChat(GuiGraphics g, int x, int y, int w, int h) {
-        int composer = composerY(h);
+        if (media != null) media.beginFrame();
+        if (removed) return;
+        if (media != null && media.viewing()) {
+            media.drawViewer(g, font(), x, y, w, h, rowHeight());
+            return;
+        }
+        int historyBottom = historyBottom(h);
         g.fill(x, y, x + w, y + h, ChatPage.CHAT_BACKGROUND);
+        if (centerFocus) {
+            int historyTop = historyTop();
+            int top = Math.max(historyTop, historyBottom - chatRowsHeight());
+            for (var bubble : bubbles()) {
+                if (bubble.message().sequence() == focusedSequence) {
+                    setScrollOffset(top - historyTop - Math.max(0,
+                            (historyBottom - historyTop - bubbleRowHeight(bubble)) / 2));
+                    break;
+                }
+                top += bubbleRowHeight(bubble);
+            }
+            centerFocus = false;
+        }
+        int historyTop = historyTop();
         int top = firstBubbleY(h);
-        if (composer > rowHeight()) {
-            g.enableScissor(x, y + rowHeight(), x + w, y + composer);
+        if (historyBottom > historyTop) {
+            g.enableScissor(x, y + historyTop, x + w, y + historyBottom);
             try {
                 for (var bubble : bubbles()) {
                     int height = bubbleRowHeight(bubble);
-                    if (top + height > rowHeight() && top < composer) {
-                        drawBubble(g, bubble, x, y + top, w);
-                        if (historyLoaded && bubble.last() && top + authorHeight() >= rowHeight()
-                                && top + authorHeight() < composer && PhoneOverlay.isPhoneEntered()
+                    if (top + height > historyTop && top < historyBottom) {
+                        drawBubble(g, bubble, x, y + top, w, y + historyTop, y + historyBottom);
+                        if (demo == null && historyLoaded && bubble.last() && top + authorHeight() >= historyTop
+                                && top + authorHeight() < historyBottom && PhoneOverlay.isPhoneEntered()
                                 && PhoneOverlay.getCurrentPage() == this && mentionStart < 0) {
                             renderedThrough = Math.max(renderedThrough, bubble.message().sequence());
                         }
                     }
                     top += height;
-                    if (top >= composer) break;
+                    if (top >= historyBottom) break;
                 }
             } finally {
                 g.disableScissor();
             }
         }
-        String info = mediaSending ? tr("media.sending") : pending != null ? tr("loading") : status;
-        if (info.isEmpty() && historyLoaded && messages.isEmpty()) info = tr("no_messages");
-        if (info.isEmpty() && more && historyLoaded && scrollOffset() == 0) info = tr("older");
-        PhoneText.drawCenteredIn(g, font(), info, x + pad(), y, rowWidth(), rowHeight(),
-                0xFF6D5963, PhoneText.scale(0.85f));
+        if (demo != null) return;
+        int composer = composerY(h);
+        String info = showOlderHint() ? tr("older") : statusHint();
+        if (historyTop > 0) {
+            PhoneText.drawCenteredIn(g, font(), info, x + pad(), y, rowWidth(), historyTop,
+                    0xFF6D5963, PhoneText.scale(0.85f));
+        }
 
         var lines = composerLines();
         draftStart = composerStart(lines);
         String placeholder = group.members().stream().anyMatch(member -> member.actor().kind() == GroupChat.Kind.MAID)
                 ? tr("picnic.placeholder") : tr("text_or_resolve");
         int tools = toolsWidth();
+        goalControls.render(g, font(), x, y + historyBottom, w);
+        if (draftQuote != null) ChatPage.drawQuoteDock(g, font(), x, y + quoteY(h), w, draftQuote);
         if (tools > 0) {
             PhoneText.drawCenteredIn(g, font(), "+", x + pad(), y + composer, tools, composerHeight(),
                     0xFF503C51, PhoneText.scale(1.1f));
@@ -962,23 +2949,61 @@ public final class GroupChatPage extends PhonePage {
         if (mentionStart >= 0) renderMentionPicker(g, x, y, composer);
     }
 
-    private void drawBubble(GuiGraphics g, MessageBubble row, int x, int y, int w) {
+    private void drawBubble(GuiGraphics g, MessageBubble row, int x, int y, int w, int clipTop, int clipBottom) {
         var message = row.message();
         var bubble = row.metrics();
-        boolean own = message.sender().equals(self());
-        int left = ChatPage.textBubbleLeft(x, w, bubble.bubbleWidth(), own);
-        Member author = messageAuthor(message);
-        String name = author == null ? tr("unknown") : memberLabel(author);
+        boolean own = demo == null ? message.sender().equals(self()) : message.sender().id().equals(demo.self());
+        var file = fileRow(row) ? fileMetrics(row, x, w, own) : null;
+        int bodyWidth = file == null ? bubble.bubbleWidth() : file.width();
+        int bodyHeight = file == null ? bubble.bubbleHeight() : fileHeight(row);
+        int bodyY = y + authorHeight();
+        var post = message.type() == MessageType.SPACE_POST
+                ? SpaceForwardBubble.bounds(x, bodyY + SpaceForwardBubble.height(), w, own) : null;
+        if (post != null) {
+            bodyWidth = post.width();
+            bodyHeight = post.height();
+        }
+        int left = ChatPage.textBubbleLeft(x, w, bodyWidth, own);
+        Member author = demo == null ? messageAuthor(message) : null;
+        var subject = demo == null ? null : demoOwner.source.subject(message.sender().id());
+        String name = demo != null ? demoOwner.name(subject) : author == null ? tr("unknown") : memberLabel(author);
         float scale = PhoneText.scale(0.78f);
         int nameWidth = Math.max(1, w / 2);
         name = PhoneText.truncate(font(), name, nameWidth, scale);
-        int nameLeft = own ? left + bubble.bubbleWidth() - Math.round(font().width(name) * scale) : left;
+        int nameLeft = own ? left + bodyWidth - Math.round(font().width(name) * scale) : left;
         PhoneText.draw(g, font(), name, nameLeft, y, 0xFF6D5963, scale);
-        int bodyY = y + authorHeight();
-        ChatPage.drawTextBubbleBackground(g, left, bodyY, bubble, ChatPage.textBubbleColor(own));
-        ChatPage.drawTextBubbleLines(g, font(), left, bodyY + PhoneText.px(2), bubble, 0xFFFFFFFF);
-        media.draw(g, font(), message, x, bodyY + bubble.bubbleHeight(), w, own);
+        if (message.sequence() == focusedSequence && bodyHeight > 0) {
+            PhoneShapes.fillRoundedRect(g, left - 2, bodyY - 2, bodyWidth + 4,
+                    bodyHeight + 4, 4, ChatPage.FOCUS_COLOR);
+        }
+        if (post != null) {
+            forwardBubbles.draw(g, font(), post, message.attachment(), own,
+                    post.top() < clipBottom && post.top() + post.height() > clipTop && sameSession() && !removed);
+        } else if (file != null) {
+            var result = itemResult(message);
+            ChatItemBubble.draw(g, font(), file, bodyY, own, ChatPage.textBubbleColor(own),
+                    result != null && result.state() == GroupItemPayloads.State.CLAIMED
+                            ? 0xFF7FE08A : 0xFFFFE08A,
+                    i -> fileStack(result.previews().get(i)));
+            if (bubble.bubbleHeight() > 0) {
+                int captionY = bodyY + ChatItemBubble.height();
+                ChatPage.drawTextBubbleBackground(g, left, captionY, bubble, ChatPage.textBubbleColor(own));
+                ChatPage.drawTextBubbleLines(g, font(), left, captionY + PhoneText.px(2), bubble, 0xFFFFFFFF);
+            }
+        } else if (bubble.bubbleHeight() > 0) {
+            ChatPage.drawTextBubbleBackground(g, left, bodyY, bubble, ChatPage.textBubbleColor(own));
+            int textY = bodyY + PhoneText.px(2);
+            if (row.part() == 0 && message.quote() != null) {
+                textY = ChatPage.drawConversationQuote(g, font(), message.quote(), left, bubble.bubbleWidth(), textY);
+            }
+            ChatPage.drawTextBubbleLines(g, font(), left, textY, bubble, 0xFFFFFFFF);
+        }
         int avatarX = ChatPage.textAvatarLeft(x, w, own);
+        if (demo != null) {
+            demoOwner.avatar(g, subject, avatarX, bodyY, ChatPage.AVATAR, 0xFFB0BEC5);
+            return;
+        }
+        media.draw(g, font(), message, x, bodyY + imageOffset(row), w, own, clipTop, clipBottom);
         if (author != null) {
             avatarX += avatarShake(new MemberTarget(author, message.sequence(), row.part()));
             GroupAvatar.drawMember(g, author, avatarX, bodyY, ChatPage.AVATAR);
@@ -992,9 +3017,18 @@ public final class GroupChatPage extends PhonePage {
     }
 
     private boolean clickChat(double x, double y) {
+        if (media.viewing()) {
+            if (y >= contentViewHeight() - rowHeight()) media.closeViewer();
+            return true;
+        }
         int composer = composerY(contentViewHeight());
         if (mentionStart >= 0) {
             clickMentionPicker(x, y, composer);
+            return true;
+        }
+        if (goalControls.click(x, y - historyBottom(contentViewHeight()), width())) return true;
+        if (draftQuote != null && y >= quoteY(contentViewHeight()) && y < composer) {
+            if (x >= width() - quoteDockHeight() && idle()) setDraftQuote(null);
             return true;
         }
         if (GroupMediaClient.available() && y >= contentViewHeight() - extensionHeight()) {
@@ -1008,9 +3042,10 @@ public final class GroupChatPage extends PhonePage {
             else if (isComposerHit(x, y)) editMessage(composerCursorAt(x, y));
             return true;
         }
-        if (y >= 0 && y < rowHeight() && more) {
-            loadHistory();
-        } else if (y >= rowHeight() && y < composer && idle()) {
+        if (y >= 0 && y < historyTop() && showOlderHint() && idle()) {
+            if (jumpWindow) loadTimeline(Direction.OLDER);
+            else loadHistory();
+        } else if (inHistory(y) && idle()) {
             int top = firstBubbleY(contentViewHeight());
             for (var row : bubbles()) {
                 var message = row.message();
@@ -1019,12 +3054,19 @@ public final class GroupChatPage extends PhonePage {
                 int bodyY = top + authorHeight();
                 boolean body = y >= bodyY && y < bodyY + bubble.bubbleHeight()
                         && x >= left && x < left + bubble.bubbleWidth();
-                if (body && message.type() == MessageType.ITEM && GroupItemPage.available()) {
-                    PhoneOverlay.pushPage(GroupItemPage.inspect(group, message.attachment()));
-                    break;
+                if (message.type() == MessageType.SPACE_POST && !removed
+                        && forwardBubbles.openPost(SpaceForwardBubble.bounds(0, bodyY + SpaceForwardBubble.height(),
+                                width(), message.sender().equals(self())), message.attachment(), x, y)) break;
+                if (fileRow(row) && GroupItemPage.available()) {
+                    var file = fileMetrics(row, 0, width(), message.sender().equals(self()));
+                    if (y >= bodyY && y < bodyY + fileHeight(row)
+                            && x >= file.left() && x < file.left() + file.width()) {
+                        PhoneOverlay.pushPage(GroupItemPage.inspect(group, message.attachment()));
+                        break;
+                    }
                 }
-                if (message.type().media() && GroupMediaClient.available() && (body || GroupChatMedia.hitImage(
-                        message, x, y - bodyY - bubble.bubbleHeight(), width(), message.sender().equals(self())))) {
+                if (GroupMediaClient.available() && (body && message.type() == MessageType.VOICE
+                        || media.hitImage(message, x, y - bodyY - imageOffset(row), width(), message.sender().equals(self())))) {
                     media.open(message);
                     break;
                 }
@@ -1086,10 +3128,8 @@ public final class GroupChatPage extends PhonePage {
         var tools = new ArrayList<Integer>();
         if (GroupItemPage.available()) tools.add(ChatPage.EXTRA_TOOL_FILE_TRANSFER);
         if (!groupToolTargets(ChatPage.EXTRA_TOOL_VOICE_PREVIEW).isEmpty()) tools.add(ChatPage.EXTRA_TOOL_VOICE_PREVIEW);
-        if (!groupToolTargets(ChatPage.EXTRA_TOOL_AUDIO_CALL).isEmpty()) {
-            tools.add(ChatPage.EXTRA_TOOL_AUDIO_CALL);
-            tools.add(ChatPage.EXTRA_TOOL_VIDEO_CALL);
-        }
+        if (GroupVideoClient.voiceAvailable()) tools.add(ChatPage.EXTRA_TOOL_AUDIO_CALL);
+        if (GroupVideoClient.available()) tools.add(ChatPage.EXTRA_TOOL_VIDEO_CALL);
         return tools.stream().mapToInt(Integer::intValue).toArray();
     }
 
@@ -1109,6 +3149,23 @@ public final class GroupChatPage extends PhonePage {
         if (removed || !idle()) return;
         if (tool == ChatPage.EXTRA_TOOL_FILE_TRANSFER) {
             openItemPicker();
+        } else if (tool == ChatPage.EXTRA_TOOL_VIDEO_CALL || tool == ChatPage.EXTRA_TOOL_AUDIO_CALL) {
+            var state = GroupVideoClient.state(group.id());
+            boolean existing = state != null && (state.status() == com.huhutalk.network.GroupVideoPayloads.Status.JOINED
+                    || state.status() == com.huhutalk.network.GroupVideoPayloads.Status.INVITED);
+            boolean voice = tool == ChatPage.EXTRA_TOOL_AUDIO_CALL;
+            if (existing && GroupVideoClient.isVoice(state) != voice) return;
+            if (voice && !GroupVideoClient.voiceAvailable()) return;
+            if (!existing && GroupVideoClient.selectionAvailable()) {
+                var picker = new GroupChatPage(View.MEMBERS, group);
+                picker.callOrigin = this;
+                picker.callVoice = voice;
+                picker.showAllMembers();
+                PhoneOverlay.pushPage(picker);
+                return;
+            }
+            PhoneOverlay.pushPage(VideoCallPage.forGroup(group.id(), group.name(), voice));
+            if (!existing) GroupVideoClient.open(group.id(), voice);
         } else {
             var targets = groupToolTargets(tool);
             if (!targets.isEmpty()) PhoneOverlay.pushPage(new GroupToolTargets(tool, targets));
@@ -1206,6 +3263,15 @@ public final class GroupChatPage extends PhonePage {
 
             @Override protected void onConfirmed() {
                 sendMessage();
+            }
+
+            @Override public boolean keyPressed(int keyCode, int scanCode, int modifiers) {
+                if (keyCode == GLFW.GLFW_KEY_ESCAPE) {
+                    // Close the composer after saving the current text and mention ranges.
+                    onClose();
+                    return true;
+                }
+                return super.keyPressed(keyCode, scanCode, modifiers);
             }
 
             @Override public boolean mouseClicked(double mouseX, double mouseY, int button) {
@@ -1307,7 +3373,8 @@ public final class GroupChatPage extends PhonePage {
         return player == null ? null : Actor.player(player.getUUID());
     }
 
-    private record SettingRow(String label, String value, boolean toggle, boolean enabled, Runnable activate) {}
+    private record SettingRow(String label, String value, boolean toggle, boolean enabled, boolean danger,
+                              Runnable activate) {}
     private record SettingSection(String title, List<SettingRow> rows) {}
 
     private int settingsInset() { return PhoneText.px(SettingsPage.CARD_PAD); }
@@ -1317,17 +3384,30 @@ public final class GroupChatPage extends PhonePage {
     private int settingsGap() { return PhoneText.px(SettingsPage.SECTION_GAP); }
     private int gridColumns() { return 4; }
     private int gridCellHeight() { return Math.max(rowHeight() + pad(), settingsRowHeight()); }
-    private int memberGridY() { return settingsTop() + settingsRowHeight(); }
+    private int avatarSize() { return PhoneText.px(30); }
+    private int avatarY() { return settingsTop() + pad(); }
+    private int avatarX() { return settingsInset() + pad(); }
+    private int memberHeaderY() { return avatarY() + avatarSize() + pad(); }
+    private int memberGridY() { return memberHeaderY() + settingsRowHeight(); }
     private int previewCount() { return Math.min(group.members().size(), 2 * gridColumns() - 1); }
     private int memberCardBottom() {
         return memberGridY() + Math.ceilDiv(previewCount() + 1, gridColumns()) * gridCellHeight() + pad();
     }
 
-    private int settingsListY() { return settingsTop() + input.preferredHeight(font()) + pad(); }
+    private int callConfirmY() { return settingsTop() + input.preferredHeight(font()) + pad(); }
+
+    private int settingsListY() { return callConfirmY() + (callOrigin == null ? 0 : settingsRowHeight()); }
+
+    private boolean callEligible(Member member) {
+        var actor = self();
+        return actor != null && !actor.equals(member.actor())
+                && (member.actor().kind() == GroupChat.Kind.PLAYER || actor.id().equals(member.owner()));
+    }
 
     private List<Member> matchingMembers() {
         String search = input.value().strip().toLowerCase(Locale.ROOT);
         return group.members().stream()
+                .filter(member -> callOrigin == null || callEligible(member))
                 .filter(member -> member.name().toLowerCase(Locale.ROOT).contains(search)).toList();
     }
 
@@ -1341,30 +3421,53 @@ public final class GroupChatPage extends PhonePage {
     }
 
     private SettingRow settingsLink(String key, String value, boolean enabled, Runnable activate) {
-        return new SettingRow(tr(key), value, false, enabled, activate);
+        String icon = switch (key) {
+            case "group_name" -> "#";
+            case "my_nickname" -> "@";
+            case "manage", "scheduling" -> "\u2699";
+            case "clear_history", "leave" -> "!";
+            default -> "";
+        };
+        return new SettingRow(icon.isEmpty() ? tr(key) : icon + "  " + tr(key), value, false, enabled,
+                key.equals("clear_history") || key.equals("leave"), activate);
     }
 
     private List<SettingSection> settingsSections() {
         if (settingsView == SettingsView.MANAGE) {
             var rows = new ArrayList<SettingRow>();
-            if (supportsScheduling()) rows.add(settingsLink("scheduling", "", idle(),
-                    () -> PhoneOverlay.pushPage(new GroupChatPage(View.SCHEDULING, group))));
-            if (canKick()) rows.add(new SettingRow(tr("view_members", group.members().size()), "", false, idle(),
+            if (hasScheduling()) rows.add(settingsLink("scheduling", "", idle(),
+                    () -> openScheduling(group)));
+            if (canKick()) rows.add(new SettingRow(tr("view_members", group.members().size()), "", false, idle(), false,
                     this::showAllMembers));
             return List.of(new SettingSection("", rows));
         }
         var info = new ArrayList<SettingRow>();
+        if (GroupOutingPage.available()) {
+            info.add(settingsLink("outing_title", "", idle() && !removed,
+                    () -> PhoneOverlay.pushPage(new GroupOutingPage(group))));
+        }
+        info.add(new SettingRow(GroupDialoguePaymentPage.tr("sponsor"), "", false, idle() && !removed, false,
+                () -> GroupDialoguePaymentPage.open(group.id())));
         info.add(settingsLink("group_name", group.name(), idle() && supportsNames() && canEditScheduling(),
                 () -> editName(Action.RENAME, group.name())));
         info.add(settingsLink("my_nickname", ownNickname(), idle() && supportsNames() && group.member(self()) != null,
                 () -> editName(Action.SET_NICKNAME, ownNickname())));
-        if (supportsScheduling() || canKick()) info.add(settingsLink("manage", "", idle(),
+        if (ConversationArchivePage.available()) {
+            info.add(new SettingRow("\u2261  " + ConversationArchivePage.tr("title"), "", false, idle() && !removed, false, () -> {
+                var scope = new ConversationArchive.Scope(ConversationArchive.Kind.GROUP, group.id().toString());
+                PhoneOverlay.pushPage(new ConversationArchivePage(scope, group.name(), chatPage == null ? null : quote -> {
+                    chatPage.setDraftQuote(quote);
+                    PhoneOverlay.popPage();
+                }));
+            }));
+        }
+        if (hasScheduling() || canKick()) info.add(settingsLink("manage", "", idle(),
                 () -> showSettings(SettingsView.MANAGE)));
         var sections = new ArrayList<SettingSection>();
         sections.add(new SettingSection(tr("group_info"), info));
         if (supportsOptions()) {
             sections.add(new SettingSection(tr("conversation"), List.of(
-                    new SettingRow(tr("mute_switch"), "", true, idle() && optionsLoaded,
+                    new SettingRow("\u266a  " + tr("mute_switch"), "", true, idle() && optionsLoaded, false,
                             () -> request(Action.SET_MUTED, group.id(), muted ? 0 : 1, "", List.of(), false)))));
             sections.add(new SettingSection(tr("other"), List.of(
                     settingsLink("clear_history", "", idle() && optionsLoaded, () -> confirmation = Action.CLEAR_HISTORY),
@@ -1432,7 +3535,16 @@ public final class GroupChatPage extends PhonePage {
             }
             label(g, settingsStatus(), x + settingsInset(), y + top, settingsWidth(), settingsRowHeight());
         }
-        if (memberMenu != null || confirmation != null || editingName != null) renderSettingsMenu(g, x, y, h);
+        if (memberMenuMotion.active() || confirmation != null || editingName != null) renderSettingsMenu(g, x, y, h);
+        groupAvatarDrawer.render(g, font(), colors(), x, y, w, h, settingsRowHeight(), canEditAvatar(),
+                true, avatarBytes != null, (left, top, pictureW, pictureH) -> {
+                    if (groupAvatarTexture != null) groupAvatarTexture.draw(g, left, top, pictureW, pictureH);
+                    else {
+                        int size = Math.min(pictureW, pictureH);
+                        GroupAvatar.draw(g, group, left + (pictureW - size) / 2, top + (pictureH - size) / 2, size);
+                    }
+                });
+        if (avatarSources) renderAvatarSources(g, x, y, w, h);
     }
 
     private void drawSettingsCard(GuiGraphics g, int x, int y, int h) {
@@ -1447,22 +3559,103 @@ public final class GroupChatPage extends PhonePage {
 
     private void drawSettingRow(GuiGraphics g, SettingRow row, int x, int y, int top) {
         int inset = PhoneText.px(SettingsPage.ROW_PAD);
-        int color = row.enabled() ? colors().textPrimary() : colors().textMuted();
-        if (row.toggle()) muteSwitch.setValue(muted);
+        int color = row.danger() ? colors().dangerBg()
+                : row.enabled() ? colors().textPrimary() : colors().textMuted();
         float scale = PhoneText.scale(1.0f);
-        float detailScale = PhoneText.scale(0.8f);
-        String value = row.value().isEmpty() ? (row.enabled() ? "›" : "") : row.value() + (row.enabled() ? "  ›" : "");
         int available = Math.max(1, settingsWidth() - 2 * inset);
-        value = PhoneText.truncate(font(), value, available / 2, detailScale);
-        int valueWidth = PhoneText.width(font(), value, detailScale);
-        int controlWidth = row.toggle() ? muteSwitch.preferredWidth(font()) : valueWidth;
+        String value = row.value().isEmpty() ? (row.enabled() ? "\u203a" : "")
+                : row.value() + (row.enabled() ? "  \u203a" : "");
+        value = PhoneText.truncate(font(), value, available / 2, scale);
+        int controlWidth = row.toggle() ? muteSwitch.preferredWidth(font()) : PhoneText.width(font(), value, scale);
         String label = PhoneText.truncate(font(), row.label(), Math.max(1, available - controlWidth - pad()), scale);
-        var line = (row.toggle() ? PhoneRow.of(label, muteSwitch) : PhoneRow.of(label))
-                .pad(SettingsPage.ROW_PAD).rowHeight(SettingsPage.ROW_H).labelColor(color).labelScale(1.0f);
-        line.layout(font(), settingsInset(), top, settingsWidth()).render(g, x, y);
-        if (!row.toggle()) PhoneText.drawCenteredIn(g, font(), value,
-                x + settingsInset() + settingsWidth() - inset - valueWidth, y + top, valueWidth, settingsRowHeight(),
-                colors().textSecondary(), detailScale);
+        int left = settingsInset() + inset;
+        int right = left + available - controlWidth;
+        int baseline = MaidInfoPage.settingTextY(font(), y + top, settingsRowHeight(), scale);
+        PhoneText.draw(g, font(), label, x + left, baseline, color, scale);
+        if (row.toggle()) {
+            int switchH = muteSwitch.preferredHeight(font());
+            muteSwitch.setValue(muted);
+            muteSwitch.bounds(right, top + (settingsRowHeight() - switchH) / 2, controlWidth, switchH);
+            muteSwitch.render(g, x, y);
+        } else {
+            PhoneText.draw(g, font(), value, x + right, baseline,
+                    row.danger() ? color : colors().textSecondary(), scale);
+        }
+    }
+
+    private boolean canEditAvatar() {
+        return !avatarUploading && canEditScheduling() && GroupMediaClient.avatarsAvailable();
+    }
+
+    private void refreshGroupAvatar(long now) {
+        long version = GroupMediaClient.avatarRevision();
+        if (avatarReading || avatarRevision == version || now < avatarReadAt || !GroupMediaClient.avatarsAvailable()) return;
+        avatarReading = true;
+        avatarReadAt = now + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(400);
+        UUID groupId = group.id();
+        GroupMediaClient.readAvatar(groupId).whenComplete((png, failure) -> {
+            avatarReading = false;
+            if (failure != null || !current() || view != View.MEMBERS || !group.id().equals(groupId)) return;
+            if (groupAvatarTexture != null) groupAvatarTexture.release();
+            groupAvatarTexture = null;
+            avatarBytes = null;
+            avatarRevision = version;
+            if (png != null) {
+                try {
+                    groupAvatarTexture = SpaceDisplay.Texture.load(png);
+                    avatarBytes = png;
+                } catch (IOException invalid) {
+                    HuhuTalk.LOGGER.warn("Could not display group avatar {}", groupId, invalid);
+                }
+            }
+            dirty();
+        });
+    }
+
+    private void uploadAvatar(byte[] png) {
+        if (!current() || !canEditAvatar()) return;
+        if (png == null) {
+            PhoneOverlay.showBubble(SpacePhonePage.tr("image_invalid"));
+            return;
+        }
+        avatarUploading = true;
+        GroupMediaClient.setAvatar(group.id(), png).whenComplete((unused, failure) -> {
+            avatarUploading = false;
+            if (!current()) return;
+            if (failure != null) PhoneOverlay.showBubble(SpacePhonePage.tr("failed"));
+            else avatarRevision = -1;
+            dirty();
+        });
+    }
+
+    private void renderAvatarSources(GuiGraphics g, int x, int y, int w, int h) {
+        g.fill(x, y, x + w, y + h, 0x82000000);
+        int row = settingsRowHeight();
+        int top = y + h - 2 * row;
+        PhoneShapes.fillRoundedRect(g, x, top, w, 2 * row, pad(), colors().cardBg());
+        PhoneText.drawCenteredIn(g, font(), SpacePhonePage.tr("profile.local"), x, top,
+                w, row, colors().textPrimary(), PhoneText.scale(1.0f));
+        PhoneText.drawCenteredIn(g, font(), SpacePhonePage.tr("profile.captures"), x, top + row,
+                w, row, colors().textPrimary(), PhoneText.scale(1.0f));
+    }
+
+    private void clickAvatarSources(double y) {
+        avatarSources = false;
+        dirty();
+        if (!canEditAvatar() || y < contentViewHeight() - 2 * settingsRowHeight()) return;
+        if (y >= contentViewHeight() - settingsRowHeight()) {
+            PhoneOverlay.pushPage(new GalleryPage(key -> {
+                byte[] source = PhotoLibrary.readBytes(key);
+                uploadAvatar(source == null ? null : PhotoLibrary.downscalePng(source, 480));
+            }));
+            return;
+        }
+        try {
+            byte[] png = SpaceImagePicker.choose(SpacePhonePage.tr("profile.local"));
+            if (png != null) uploadAvatar(png);
+        } catch (IOException e) {
+            PhoneOverlay.showBubble(SpacePhonePage.tr("image_invalid"));
+        }
     }
 
     private int memberLinkX() { return settingsInset() + settingsWidth() * 2 / 5; }
@@ -1470,6 +3663,17 @@ public final class GroupChatPage extends PhonePage {
     private void renderMemberCard(GuiGraphics g, int x, int y) {
         int top = scrollY(settingsTop());
         drawSettingsCard(g, x, y + top, memberCardBottom() - settingsTop());
+        int sizeOfGroup = avatarSize();
+        int ax = x + avatarX();
+        int ay = y + scrollY(avatarY());
+        if (groupAvatarTexture == null) GroupAvatar.draw(g, group, ax, ay, sizeOfGroup);
+        else groupAvatarTexture.drawCover(g, ax, ay, sizeOfGroup, sizeOfGroup);
+        int nameLeft = ax + sizeOfGroup + pad();
+        int nameWidth = width() - (nameLeft - x) - 2 * pad();
+        float nameScale = PhoneText.scale(1.0f);
+        PhoneText.drawLeftIn(g, font(), PhoneText.truncate(font(), group.name(), nameWidth, nameScale), nameLeft,
+                ay, nameWidth, sizeOfGroup, 0, colors().textPrimary(), nameScale);
+        top = scrollY(memberHeaderY());
         int link = memberLinkX();
         int inset = settingsInset() + pad();
         float scale = PhoneText.scale(0.85f);
@@ -1508,6 +3712,11 @@ public final class GroupChatPage extends PhonePage {
         int listY = settingsListY();
         input.bounds(settingsInset(), settingsTop(), settingsWidth(), input.preferredHeight(font()));
         input.render(g, x, y);
+        if (callOrigin != null) {
+            drawSettingsCard(g, x, y + callConfirmY(), settingsRowHeight());
+            label(g, PhoneText.tr("gui.huhutalk.group_video.confirm_selection", callSelection.size()),
+                    x + settingsInset(), y + callConfirmY(), settingsWidth(), settingsRowHeight());
+        }
         if (h <= listY) return;
         var members = matchingMembers();
         g.enableScissor(x, y + listY, x + w, y + h);
@@ -1532,22 +3741,72 @@ public final class GroupChatPage extends PhonePage {
         GroupAvatar.drawRoundMember(g, member, x + pad() + avatarShake(settingsTarget(member)),
                 y + (height - size) / 2, size);
         int nameWidth = settingsWidth() - 3 * pad() - size;
+        if (callOrigin != null) {
+            nameWidth -= height;
+            label(g, callSelection.contains(member.actor().id()) ? "\u2713" : "\u25CB",
+                    x + settingsWidth() - height, y, height, height);
+        }
         label(g, PhoneText.truncate(font(), memberLabel(member), nameWidth, PhoneText.scale(0.85f)),
                 x + pad() + size, y, nameWidth + pad(), height);
     }
 
     private boolean clickSettings(double x, double y, int button) {
         if (y < 0 || y >= contentViewHeight()) return false;
-        if (editingName != null) return clickNameEditor(x, y, button);
-        if (memberMenu != null || confirmation != null) {
-            clickSettingsMenu(y);
+        if (avatarSources) {
+            clickAvatarSources(y);
             return true;
         }
-        if (settingsView == SettingsView.ALL_MEMBERS) return input.mousePressed(x, y, button);
+        if (groupAvatarDrawer.active()) {
+            boolean onAvatar = settingsView == SettingsView.OVERVIEW
+                    && x >= settingsInset() && x < settingsInset() + settingsWidth()
+                    && hit(avatarX(), avatarY(), avatarSize(), avatarSize(), x, logicalY(y));
+            groupAvatarDrawer.click(y, contentViewHeight(), settingsRowHeight(), onAvatar, canEditAvatar(), true,
+                    avatarBytes != null, () -> avatarSources = true, () -> ImageActionDrawer.download(avatarBytes));
+            dirty();
+            return true;
+        }
+        if (editingName != null) return clickNameEditor(x, y, button);
+        if (memberMenuMotion.active() || confirmation != null) {
+            clickSettingsMenu(x, y);
+            return true;
+        }
+        if (settingsView == SettingsView.ALL_MEMBERS) {
+            if (input.mousePressed(x, y, button)) return true;
+            if (callOrigin == null) return false;
+            if (y >= callConfirmY() && y < settingsListY() && x >= settingsInset()
+                    && x < settingsInset() + settingsWidth()) {
+                var selected = callSelection.stream()
+                        .filter(id -> group.members().stream().anyMatch(m -> m.actor().id().equals(id) && callEligible(m)))
+                        .toList();
+                if (!selected.isEmpty()) {
+                    var origin = callOrigin;
+                    PhoneOverlay.popPage();
+                    if (PhoneOverlay.getCurrentPage() == origin && origin.sameSession() && !origin.removed
+                            && group.members().equals(origin.group.members())) {
+                        origin.groupDialFirstFrame = 0L;
+                        origin.groupDial = new GroupDial(group, callVoice, selected);
+                        dirty();
+                    }
+                }
+                return true;
+            }
+            var member = settingsMemberAt(x, y);
+            if (member != null) {
+                if (!callSelection.remove(member.actor().id())) callSelection.add(member.actor().id());
+                dirty();
+                return true;
+            }
+            return false;
+        }
         if (x < settingsInset() || x >= settingsInset() + settingsWidth()) return false;
         int logical = logicalY(y);
         if (settingsView == SettingsView.OVERVIEW) {
-            if (logical >= settingsTop() && logical < memberGridY() && x >= memberLinkX()) {
+            if (hit(avatarX(), avatarY(), avatarSize(), avatarSize(), x, logical)) {
+                groupAvatarDrawer.open();
+                dirty();
+                return true;
+            }
+            if (logical >= memberHeaderY() && logical < memberGridY() && x >= memberLinkX()) {
                 showAllMembers();
                 return true;
             }
@@ -1598,13 +3857,25 @@ public final class GroupChatPage extends PhonePage {
     }
 
     @Override public boolean beginPrimaryHold(double x, double y) {
-        heldMember = memberTargetAt(x, y - contentTop());
+        if (demo != null) return false;
+        if (media != null && media.viewing()) return false;
+        heldMember = callOrigin == null ? memberTargetAt(x, y - contentTop()) : null;
+        heldMemberDuringMenuExit = heldMember != null && view == View.MEMBERS && memberMenuMotion.active();
+        heldQuote = heldMember == null ? quoteAt(x, y - contentTop()) : null;
+        heldX = x;
+        heldY = y - contentTop();
         avatarShakeStarted = 0;
-        return heldMember != null;
+        return heldMember != null || heldQuote != null;
     }
 
     @Override public boolean updatePrimaryHold(double x, double y, boolean reachedThreshold) {
+        if (demo != null) return false;
+        if (heldQuote != null) return heldQuote.equals(quoteAt(x, y - contentTop()));
         if (heldMember == null || !heldMember.equals(memberTargetAt(x, y - contentTop()))) return false;
+        if (view == View.MEMBERS) {
+            heldX = x;
+            heldY = y - contentTop();
+        }
         if (reachedThreshold && avatarShakeStarted == 0) {
             avatarShakeStarted = System.nanoTime();
             dirty();
@@ -1613,14 +3884,26 @@ public final class GroupChatPage extends PhonePage {
     }
 
     @Override public void endPrimaryHold(boolean cancelled, boolean longPress) {
+        if (demo != null) return;
         var target = heldMember;
+        var quote = heldQuote;
+        boolean startedDuringMenuExit = heldMemberDuringMenuExit;
+        heldQuote = null;
         heldMember = null;
+        heldMemberDuringMenuExit = false;
         avatarShakeStarted = 0;
         dirty();
-        if (cancelled || target == null) return;
+        if (cancelled) return;
+        if (quote != null && longPress) setDraftQuote(quote);
+        if (quote != null && !longPress && view == View.CHAT && GroupMediaClient.available()) {
+            var message = messages.get(quote.sequence());
+            if (message != null && message.type().media()) clickChat(heldX, heldY);
+        }
+        if (target == null) return;
         var member = target.member();
         var actor = member.actor();
         if (!longPress) {
+            if (startedDuringMenuExit) return;
             var subject = actor.kind() == GroupChat.Kind.MAID
                     ? SpaceSubject.maid(actor.id().toString()) : SpaceSubject.player(actor.id());
             PhoneOverlay.pushPage(new ContactInfoPage(subject, member.name()));
@@ -1628,14 +3911,20 @@ public final class GroupChatPage extends PhonePage {
             if (view == View.CHAT && supportsOptions() && group.member(actor) != null) {
                 insertMention(member, mentions.cursor(), mentions.cursor());
             } else if (view == View.MEMBERS) {
+                if (!memberMenuMotion.active() || !actor.equals(memberMenu.actor())) {
+                    memberMenuMotion.reset();
+                    memberAnchorX = (float) heldX;
+                    memberAnchorY = (float) heldY;
+                }
                 memberMenu = member;
+                memberMenuMotion.setOpen(true);
             }
         }
     }
 
     private MemberTarget memberTargetAt(double x, double y) {
         if (!idle() || removed || x < 0 || x >= width() || y < 0 || y >= contentViewHeight()) return null;
-        if (view == View.CHAT && mentionStart < 0 && y >= rowHeight() && y < composerY(contentViewHeight())) {
+        if (view == View.CHAT && mentionStart < 0 && inHistory(y)) {
             int top = firstBubbleY(contentViewHeight());
             for (var bubble : bubbles()) {
                 var message = bubble.message();
@@ -1648,11 +3937,40 @@ public final class GroupChatPage extends PhonePage {
                 top += bubbleRowHeight(bubble);
                 if (top > y) break;
             }
-        } else if (view == View.MEMBERS && memberMenu == null && confirmation == null && editingName == null) {
+        } else if (view == View.MEMBERS && !avatarSources && !groupAvatarDrawer.active()
+                && !memberMenuMotion.open() && confirmation == null && editingName == null) {
             Member member = settingsMemberAt(x, y);
             if (member != null) return settingsTarget(member);
         }
         return null;
+    }
+
+    private Quote quoteAt(double x, double y) {
+        if (view != View.CHAT || !idle() || removed || mentionStart >= 0 || !ConversationArchivePage.available()
+                || !inHistory(y)) return null;
+        int top = firstBubbleY(contentViewHeight());
+        for (var row : bubbles()) {
+            var message = row.message();
+            int body = top + authorHeight();
+            int left = ChatPage.textBubbleLeft(0, width(), row.metrics().bubbleWidth(), message.sender().equals(self()));
+            boolean text = y >= body && y < body + row.metrics().bubbleHeight()
+                    && x >= left && x < left + row.metrics().bubbleWidth();
+            boolean mediaBody = media.hitImage(message, x, y - body - imageOffset(row),
+                    width(), message.sender().equals(self()));
+            if (text || mediaBody) {
+                var author = messageAuthor(message);
+                return Quote.from(new ConversationArchive.Row(group.id() + ":" + message.sequence(), message.sequence(),
+                        author == null ? message.sender().id().toString() : author.name(), GroupChat.archiveText(message)));
+            }
+            top += bubbleRowHeight(row);
+            if (top > y) break;
+        }
+        return null;
+    }
+
+    private void setDraftQuote(Quote quote) {
+        draftQuote = quote;
+        dirty();
     }
 
     private static MemberTarget settingsTarget(Member member) {
@@ -1684,7 +4002,9 @@ public final class GroupChatPage extends PhonePage {
     }
 
     private void renderSettingsMenu(GuiGraphics g, int x, int y, int h) {
-        g.fill(x, y, x + width(), y + h, 0x77000000);
+        if (confirmation != null || editingName != null) {
+            g.fill(x, y, x + width(), y + h, 0x77000000);
+        }
         int left = x + pad();
         if (editingName != null) {
             int top = nameEditorTop(h);
@@ -1701,7 +4021,30 @@ public final class GroupChatPage extends PhonePage {
             return;
         }
         int top = menuTop(h);
-        PhoneShapes.fillRoundedRect(g, left, y + top, rowWidth(), menuRows() * rowHeight(),
+        if (confirmation != null) {
+            drawSettingsOptions(g, left, y + top);
+            return;
+        }
+        int height = menuRows() * rowHeight();
+        int anchoredTop = Math.clamp(Math.round(memberAnchorY - rowHeight() / 2f), 0, Math.max(0, h - height));
+        var layout = memberMenuMotion.frame(Math.clamp(memberAnchorX, 0, width()),
+                Math.clamp(memberAnchorY, 0, h), pad(), anchoredTop, rowWidth(), height, h);
+        if (layout == null) {
+            if (!memberMenuMotion.active()) memberMenu = null;
+            return;
+        }
+        g.fill(x, y, x + width(), y + h, 0x77000000);
+        g.pose().pushPose();
+        try {
+            layout.translate(g, x, y);
+            drawSettingsOptions(g, 0, 0);
+        } finally {
+            g.pose().popPose();
+        }
+    }
+
+    private void drawSettingsOptions(GuiGraphics g, int left, int top) {
+        PhoneShapes.fillRoundedRect(g, left, top, rowWidth(), menuRows() * rowHeight(),
                 PhoneText.px(SettingsPage.CARD_R), colors().cardBg());
         String name = confirmation == null ? memberLabel(memberMenu) : switch (confirmation) {
             case CLEAR_HISTORY -> tr("confirm_clear");
@@ -1711,23 +4054,25 @@ public final class GroupChatPage extends PhonePage {
             default -> throw new IllegalStateException("Invalid confirmation");
         };
         label(g, PhoneText.truncate(font(), name, rowWidth() - 2 * pad(), PhoneText.scale(0.85f)),
-                left, y + top, rowWidth(), rowHeight());
+                left, top, rowWidth(), rowHeight());
         if (confirmation != null) {
-            button(g, tr("confirm_action"), left, y + top + rowHeight(), rowWidth(), true);
+            button(g, tr("confirm_action"), left, top + rowHeight(), rowWidth(), true);
         } else {
-            button(g, tr("private_chat"), left, y + top + rowHeight(), rowWidth(), true);
-            if (canKick()) button(g, tr("kick"), left, y + top + 2 * rowHeight(), rowWidth(), true);
+            button(g, tr("private_chat"), left, top + rowHeight(), rowWidth(), true);
+            if (canKick()) button(g, tr("kick"), left, top + 2 * rowHeight(), rowWidth(), true);
         }
-        button(g, tr("cancel"), left, y + top + (menuRows() - 1) * rowHeight(), rowWidth(), true);
+        button(g, tr("cancel"), left, top + (menuRows() - 1) * rowHeight(), rowWidth(), true);
     }
 
     private boolean canKick() { return supportsOptions() && canEditScheduling(); }
     private int menuRows() { return confirmation != null || !canKick() ? 3 : 4; }
     private int menuTop(int h) { return Math.max(0, (h - menuRows() * rowHeight()) / 2); }
 
-    private void clickSettingsMenu(double y) {
+    private void clickSettingsMenu(double x, double y) {
         int top = menuTop(contentViewHeight());
-        int row = y < top ? -1 : ((int) y - top) / rowHeight();
+        int row = confirmation != null
+                ? (y < top ? -1 : ((int) y - top) / rowHeight())
+                : memberMenuMotion.rowAt(x, y, rowHeight(), width(), contentViewHeight());
         if (row == 0) return;
         if (confirmation != null && row == 1) {
             Action action = confirmation;
@@ -1735,6 +4080,8 @@ public final class GroupChatPage extends PhonePage {
             request(action, group.id(), action == Action.CLEAR_HISTORY ? latestSequence : 0, "", targets, false);
         } else if (confirmation == null && row == 1) {
             var member = memberMenu;
+            memberMenuMotion.reset();
+            memberMenu = null;
             PhoneOverlay.pushPage(member.actor().kind() == GroupChat.Kind.PLAYER
                     ? new ChatPage(member.actor().id(), member.name())
                     : new ChatPage(member.actor().id().toString(), member.name()));
@@ -1742,22 +4089,28 @@ public final class GroupChatPage extends PhonePage {
             confirmTarget = memberMenu.actor();
             confirmation = Action.KICK;
             memberMenu = null;
+            memberMenuMotion.reset();
             dirty();
             return;
         }
         confirmation = null;
         confirmTarget = null;
-        memberMenu = null;
+        memberMenuMotion.setOpen(false);
         dirty();
     }
 
     @Override public boolean dragAxisHorizontal(double x, double y) {
-        return view == View.CHAT && GroupMediaClient.available() && mentionStart < 0
-                && extensions.dragAxisHorizontal(x, y);
+        return demo == null && view == View.CHAT && GroupMediaClient.available() && mentionStart < 0
+                && extensions.dragGroupExtensions(x, y - contentTop() - contentViewHeight());
     }
 
     @Override public boolean mouseScrolled(double x, double y, double delta) {
-        if (memberMenu != null || confirmation != null || editingName != null) return true;
+        if (demo != null) {
+            refreshDemoRows();
+            return super.mouseScrolled(x, y, delta);
+        }
+        if (media != null && media.viewing()) return true;
+        if (avatarSources || groupAvatarDrawer.active() || memberMenuMotion.active() || confirmation != null || editingName != null) return true;
         if (mentionStart >= 0) {
             int composer = composerY(contentViewHeight());
             int count = mentionChoices().size();
@@ -1779,7 +4132,14 @@ public final class GroupChatPage extends PhonePage {
             dirty();
             return true;
         }
-        return super.mouseScrolled(x, y, delta);
+        if (view == View.CHAT && !inHistory(y - contentTop())
+                && !(showOlderHint() && y >= contentTop() && y < contentTop() + historyTop())) return false;
+        boolean handled = super.mouseScrolled(x, y, delta);
+        if (jumpWindow) {
+            if (delta > 0 && more && scrollOffset() == 0) loadTimeline(Direction.OLDER);
+            if (delta < 0 && windowNewer && scrollOffset() == maxScroll()) loadTimeline(Direction.NEWER);
+        }
+        return handled;
     }
 
     private static String memberLabel(Member member) {
@@ -1799,6 +4159,21 @@ public final class GroupChatPage extends PhonePage {
     }
 
     @Override protected boolean onContentClick(double x, double y, int button, int action) {
+        if (demo != null) return false;
+        if (groupDial != null) {
+            if (IncomingVideoCallScreen.cancelClicked(width(), contentViewHeight(), x, y, button, action)) {
+                groupDial = null;
+                dirty();
+            }
+            return true;
+        }
+        if (view == View.MEMBERS && (groupAvatarDrawer.active()
+                || (memberMenuMotion.active() && confirmation == null && editingName == null && !avatarSources))
+                && button == GLFW.GLFW_MOUSE_BUTTON_LEFT && action == GLFW.GLFW_PRESS
+                && x >= 0 && x < width() && y >= 0 && y < contentViewHeight()) {
+            if (current() && available() && pending == null) clickSettings(x, y, button);
+            return true;
+        }
         if (button != GLFW.GLFW_MOUSE_BUTTON_LEFT || action != GLFW.GLFW_PRESS || !current() || !available()
                 || (pending != null && (view != View.CONTACT_CREATE || pending.action() != Action.CONTACTS))
                 || x < pad() || x >= pad() + rowWidth()) return false;
@@ -1810,16 +4185,107 @@ public final class GroupChatPage extends PhonePage {
             clickControls(x - pad());
             return true;
         }
+        if (supportsCreateGreeting() && pending == null && y >= createGreetingY()
+                && y < createGreetingY() + rowHeight()
+                && createGreetingY() + rowHeight() <= (view == View.CONTACT_CREATE ? controls : contentViewHeight())) {
+            createGreeting = !createGreeting;
+            dirty();
+            return true;
+        }
         if (y < rowsTop() || y >= (view == View.CONTACT_CREATE ? controls : contentViewHeight())) return false;
         int row = (logicalY(y) - rowsTop()) / rowHeight();
         if (view == View.GROUPS) {
-            if (row < groups.size()) PhoneOverlay.pushPage(new GroupChatPage(View.CHAT, new ArrayList<>(groups.values()).get(row)));
-            else if (more && row == groups.size()) loadGroups();
+            if (row < groups.size()) {
+                Group selectedGroup = new ArrayList<>(groups.values()).get(row);
+                if (forwardPost != null) {
+                    forwardTo(selectedGroup);
+                } else if (selectForScheduling) {
+                    if (hasScheduling()) {
+                        openScheduling(selectedGroup);
+                    } else {
+                        status = tr("scheduling_channel_unavailable");
+                        dirty();
+                    }
+                } else {
+                    PhoneOverlay.pushPage(chat(selectedGroup));
+                }
+            } else if (more && row == groups.size() && forwardAttempt == null) loadGroups();
         } else if (picker()) {
             var visible = visibleCandidates();
             if (row < visible.size()) toggle(visible.get(row).actor());
             else if (more && row == visible.size() && System.nanoTime() - nextCandidates >= 0) loadCandidates();
-        } else if (view == View.SCHEDULING && draftScheduling != null && canEditScheduling() && row < 3) {
+        } else if (view == View.SCHEDULING) {
+            if (GroupOutingPage.available()) {
+                if (row == 0) {
+                    if (idle()) PhoneOverlay.pushPage(new GroupOutingPage(group));
+                    return true;
+                }
+                row--;
+            }
+            if (row < historyRows()) {
+                clickHistory(row, x - pad());
+                return true;
+            }
+            row -= historyRows();
+            if (row < autonomyRows()) {
+                clickAutonomy(row, x - pad());
+                return true;
+            }
+            row -= autonomyRows();
+            if (row < textProfileRows()) {
+                clickTextProfile(row, x - pad());
+                return true;
+            }
+            row -= textProfileRows();
+            var ordinary = schedulingParticipationRows();
+            if (row < ordinary.size()) {
+                var click = ordinary.get(row).click();
+                if (click != null) click.run();
+                dirty();
+                return true;
+            }
+            row -= ordinary.size();
+            int legacyRows = legacySchedulingRows();
+            if (row >= legacyRows) {
+                int afterLegacy = row - legacyRows;
+                if (afterLegacy < HIGH_BUDGET_ROWS) {
+                    if (afterLegacy == 2) sendHighBudget(true);
+                    return true;
+                }
+                int cadenceRow = afterLegacy - HIGH_BUDGET_ROWS;
+                if (cadenceRow < cadenceRows()) {
+                    if (cadenceRow == 3) editCadence();
+                    if (cadenceRow == 4 && cadenceSnapshot != null
+                            && cadenceSnapshot.source() == GroupAutonomyPayloads.CadenceSource.GROUP) {
+                        sendCadence(cadenceSnapshot, null);
+                    }
+                    if (cadenceRow == 5) sendCadence(null, null);
+                    return true;
+                }
+                int sourceRow = cadenceRow - cadenceRows();
+                if (sourceRow < SPONSOR_SOURCE_ROWS) {
+                    if (sourceRow == SPONSOR_SOURCE_ROWS - 1 && canOpenSponsorConfiguration())
+                        GroupDialoguePaymentPage.open(group.id());
+                    return true;
+                }
+                int idleRow = sourceRow - SPONSOR_SOURCE_ROWS;
+                if (idleRow < idleQuotaRows()) {
+                    clickIdleQuota(idleRow, x - pad());
+                    return true;
+                }
+                int waitPolicyRow = idleRow - idleQuotaRows();
+                var waitRows = waitPolicyRows();
+                if (waitPolicyRow == waitRows.size()) {
+                    if (idle()) PhoneOverlay.pushPage(new GroupMediaOutletPage(group.id(), session));
+                    return true;
+                }
+                if (waitPolicyRow > waitRows.size()) return false;
+                var click = waitRows.get(waitPolicyRow).click();
+                if (click != null) click.run();
+                return true;
+            }
+            if (supportsTextScheduling() && row >= 1) row++;
+            if (draftScheduling == null || !canEditScheduling() || row >= 3) return false;
             var settings = draftScheduling;
             draftScheduling = switch (row) {
                 case 0 -> new Scheduling(!settings.opening(), settings.playerRounds(), settings.autonomousRounds());
@@ -1836,7 +4302,8 @@ public final class GroupChatPage extends PhonePage {
     private void clickControls(double x) {
         switch (view) {
             case GROUPS -> {
-                if (x < rowWidth() / 2) PhoneOverlay.pushPage(new GroupChatPage(View.CREATE, null));
+                if (forwardAttempt != null) return;
+                if (forwardPost == null && !selectForScheduling && x < rowWidth() / 2) PhoneOverlay.pushPage(new GroupChatPage(View.CREATE, null));
                 else reloadGroups();
             }
             case CREATE, ADD_MAIDS, INVITE -> {

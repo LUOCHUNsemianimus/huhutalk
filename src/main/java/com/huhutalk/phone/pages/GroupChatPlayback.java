@@ -6,7 +6,19 @@ import java.util.TreeMap;
 /** Client-side presentation of complete messages, keyed by their original sequence. */
 final class GroupChatPlayback {
     private final TreeMap<Long, List<String>> segments = new TreeMap<>();
+    private final long clockOrigin = System.nanoTime();
+    private final long millisOrigin = System.currentTimeMillis();
     private long active;
+
+    long now() {
+        return millisOrigin + java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - clockOrigin);
+    }
+
+    record Timing(long sequence, List<Long> schedule) {}
+
+    Timing timing() {
+        return new Timing(active, schedule);
+    }
     private List<Long> schedule = List.of();
     private int visible;
 

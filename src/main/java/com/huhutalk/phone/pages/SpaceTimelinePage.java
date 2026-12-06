@@ -40,7 +40,21 @@ abstract class SpaceTimelinePage extends SpacePhonePage {
     private UUID likePending;
     private String status = "";
 
-    SpaceTimelinePage(SpaceSubject author) { this.author = author; }
+    SpaceTimelinePage(SpaceSubject author) { this(author, null); }
+
+    SpaceTimelinePage(SpaceSubject author, DemoSpacePages demo) {
+        super(demo);
+        this.author = author;
+    }
+
+    @Override void refreshDemo() {
+        if (!posts.isEmpty()) saveScroll();
+        posts.clear();
+        posts.addAll(demo.source.posts(author));
+        rows = List.of();
+        refresh = false;
+        restoreScroll();
+    }
 
     @Override void update(long now) {
         if (!loading && now >= readAt && (refresh || refreshing || many)) {
@@ -224,7 +238,7 @@ abstract class SpaceTimelinePage extends SpacePhonePage {
         try {
             drawListHeader(g, x, y + scrollY(0), w);
             if (posts.isEmpty() && !footer()) {
-                String label = !current() || !SpaceClient.available() ? tr("unavailable")
+                String label = !current() || !available() ? tr("unavailable")
                         : refresh || refreshing || loading ? tr("loading") : emptyLabel();
                 int header = listHeaderHeight();
                 message(g, label, x, y + header, w, Math.max(0, bottom - y - header));
@@ -264,7 +278,7 @@ abstract class SpaceTimelinePage extends SpacePhonePage {
             var view = row.view();
             if (hit(pad, top + pad, w - 2 * pad, cards.headerHeight(), x, logical)) {
                 if (!view.post().author().equals(author)) {
-                    PhoneOverlay.pushPage(new AuthorSpacePage(view.post().author()));
+                    PhoneOverlay.pushPage(new AuthorSpacePage(view.post().author(), demo));
                 }
                 return true;
             }
@@ -273,16 +287,22 @@ abstract class SpaceTimelinePage extends SpacePhonePage {
             var selected = cards.actionAt(row, pad, top, x, logical);
             if (selected != null) {
                 switch (selected) {
-                    case LIKE -> toggleLike(view);
-                    case COMMENTS -> PhoneOverlay.pushPage(new SpacePostPage(view.post().id()));
+                    case LIKE -> {
+                        if (demo == null) toggleLike(view);
+                        else PhoneOverlay.pushPage(new DemoLikePage(demo, view.post().id()));
+                    }
+                    case COMMENTS -> PhoneOverlay.pushPage(new SpacePostPage(demo, view.post().id()));
                     case FORWARD -> cards.openForward(row);
                 }
                 return true;
             }
             int innerWidth = w - 2 * pad;
+            if (cards.clickCommentImage(view.post().id(), row.commentRows(), 2 * pad, top, x, logical)) return true;
             var target = SpacePostCards.commentAt(row.commentRows(), 2 * pad, top, innerWidth, x, logical);
-            if (target != null || hit(2 * pad, top + row.composerTop(), innerWidth, controlHeight(), x, logical)) {
-                PhoneOverlay.pushPage(new SpacePostPage(view.post().id(), target));
+            if (target != null || (row.composerTop() >= 0
+                    && hit(2 * pad, top + row.composerTop(), innerWidth, controlHeight(), x, logical))) {
+                PhoneOverlay.pushPage(demo == null ? new SpacePostPage(view.post().id(), target)
+                        : new SpacePostPage(demo, view.post().id()));
                 return true;
             }
             top += row.height() + pad;

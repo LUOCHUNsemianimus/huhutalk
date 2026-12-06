@@ -5,10 +5,13 @@ import com.huhutalk.core.social.MaidLifeFacts.ItemCount;
 import com.huhutalk.core.social.MaidLifeFacts.Photo;
 import com.huhutalk.core.social.MaidLifeFacts.Reason;
 import com.huhutalk.core.social.MaidLifeProfile.Audience;
+import com.huhutalk.core.social.MaidLifeProfile.Company;
 import com.huhutalk.core.social.MaidLifeProfile.Event;
 import com.huhutalk.core.social.MaidLifeProfile.Kind;
 import com.huhutalk.core.social.MaidLifeProfile.Sample;
+import com.huhutalk.core.social.MaidLifeProfile.Situation;
 import com.huhutalk.core.social.MaidLifeProfile.Source;
+import com.huhutalk.core.social.MaidLifeProfile.Terrain;
 import com.huhutalk.core.social.SocialPolicyStore.Activity;
 import com.huhutalk.core.social.SocialPolicyStore.Scope;
 import com.huhutalk.core.social.SocialPolicyStore.Status;
@@ -20,8 +23,11 @@ import org.junit.rules.TemporaryFolder;
 import java.nio.file.Files;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 
 import static org.junit.Assert.*;
 
@@ -33,6 +39,81 @@ public class MaidLifeFactsTest {
     private static final ItemCount WHEAT = new ItemCount("minecraft:wheat", 4);
     private final Scope scope = new Scope(UUID.randomUUID(), "test-maid");
     @Rule public TemporaryFolder temporary = new TemporaryFolder();
+
+    @Test public void configuredFarmModeDoesNotTriggerAndRealHarvestSurvivesRegionChange() throws Exception {
+        var world = temporary.newFolder().toPath();
+        var store = new MaidLifeStore(world);
+        var field = new Situation(Company.FOLLOWING_OWNER, Terrain.FARMLAND_NEARBY, "minecraft:plains");
+        var forest = new Situation(Company.FOLLOWING_OWNER, Terrain.NO_FARMLAND_OBSERVED, "minecraft:forest");
+        var atHome = new Situation(Company.OWNER_NEARBY, Terrain.NO_FARMLAND_OBSERVED, "minecraft:plains");
+        Sample following = new Sample(false, null, true, FARM.taskId(), true, false, true, field);
+        Sample home = new Sample(true, "home", false, FARM.taskId(), true, false, true, atHome);
+        var oldWheat = List.of(new ItemCount("minecraft:wheat", 10));
+        for (int tick = 0; tick <= 3_000; tick += POLL) {
+            store.observe(scope.owner(), scope.maidId(), tick, tick < 1_600 ? following : home, POLL, true,
+                    new Inventory(tick, 1, 10, oldWheat), 0, null, SocialPolicyStore.Preferences.DEFAULT, false);
+        }
+        assertTrue(store.pending(scope).isEmpty());
+        assertTrue(store.profile(scope.owner(), scope.maidId(), 3_000, POLL).orElseThrow().recentWorkOutputs().isEmpty());
+
+        store.record(scope.owner(), scope.maidId(), new Event(Kind.HARVEST_OUTPUT, Audience.OWNER_ONLY, "harvest", 3_300),
+                List.of(WHEAT), List.of());
+        observe(store, 3_400, following, false, null);
+        var batch = store.pending(scope).orElseThrow();
+        assertEquals(Set.of(Reason.VERIFIED_OUTPUT), batch.reasons());
+        assertEquals(field, batch.situation());
+        assertEquals(WHEAT, batch.outputs().getFirst().item());
+        var away = new Sample(false, null, true, FARM.taskId(), true, false, true, forest);
+        observe(store, 3_600, away, false, null);
+        assertEquals(Map.of("company", "ACCOMPANIED", "terrain", Terrain.NO_FARMLAND_OBSERVED), forest.publicContext());
+
+        var policy = new SocialPolicyStore(world);
+        var response = new CompletableFuture<SocialModel.Reply>();
+        new MaidLifeDecision(policy).consider(store, scope, batch, new MaidLifeDecision.Options(true, false, false, false),
+                "Character", new SocialPersona(.5, .5, .5, .5, .5, .5, .5), "zh_cn",
+                () -> Optional.of((instruction, input) -> {
+                    assertTrue(input.contains("FOLLOWING_OWNER"));
+                    assertTrue(input.contains("minecraft:forest"));
+                    assertTrue(input.contains("NO_FARMLAND_OBSERVED"));
+                    assertTrue(input.contains("configured_task_mode"));
+                    assertTrue(input.contains("HARVEST_OUTPUT"));
+                    assertFalse(input.contains("minecraft:plains"));
+                    assertFalse(input.contains("observed_own_work"));
+                    return response;
+                }), Runnable::run, () -> true, () -> 1, ignored -> true,
+                (id, decision) -> { throw new AssertionError("A stale situation reached delivery"); });
+        observe(store, 3_800, following, false, null);
+        response.complete(new SocialModel.Reply(Status.SUCCEEDED, "{\"outlet\":\"private\",\"body\":\"Test\"}", "ok", null));
+        assertEquals("eligibility_changed", policy.lifeFactsReceipt(scope, batch.id()).orElseThrow().result());
+        for (int tick = 4_000; tick <= 8_000; tick += POLL) observe(store, tick, following, false, null);
+        assertTrue(store.pending(scope).isEmpty());
+        assertEquals(1, policy.usedToday(1));
+    }
+
+    @Test public void oldPendingFarmModeDoesNotBecomeWorkAndKeepsVerifiedOutputs() throws Exception {
+        var world = temporary.newFolder().toPath();
+        var file = world.resolve("huhutalk_social/maid-life.json");
+        Files.createDirectories(file.getParent());
+        UUID id = UUID.randomUUID();
+        Files.writeString(file, """
+                {"schema":1,"profiles":{"%s":{"lastObserved":{"at":1200,"sample":{"followingOwner":false,
+                "taskId":"fixture:farm","workScheduled":true,"ownerNearby":true},"observedTaskTicks":1200},
+                "recentWorkModes":[],"recentEvents":[],"facts":{"pending":{"id":"%s","sequence":1,
+                "observedAt":1200,"reasons":["SUSTAINED_WORK","VERIFIED_OUTPUT"],
+                "work":{"taskId":"fixture:farm","workScheduled":true,"firstAt":0,"lastAt":1200},
+                "outputs":[{"kind":"HARVEST_OUTPUT","item":{"itemId":"minecraft:wheat","count":4},
+                "firstAt":1000,"lastAt":1000}],"photos":[]}}}}}
+                """.formatted(scope.key(), id));
+        var store = new MaidLifeStore(world);
+        assertEquals(Situation.UNKNOWN, store.profile(scope.owner(), scope.maidId(), 1_200, POLL)
+                .orElseThrow().lastObserved().sample().situation());
+        observe(store, 1_400, MEETING, false, null);
+        var batch = store.pending(scope).orElseThrow();
+        assertEquals(id, batch.id());
+        assertEquals(Set.of(Reason.VERIFIED_OUTPUT), batch.reasons());
+        assertNull(batch.work());
+        assertEquals(WHEAT, batch.outputs().getFirst().item());
+    }
 
     @Test public void sustainedWorkQualifiesWithoutHomeAndSameModeDoesNotReopenAfterRestart() throws Exception {
         var world = temporary.newFolder().toPath();

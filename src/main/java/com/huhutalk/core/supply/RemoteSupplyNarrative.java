@@ -65,7 +65,7 @@ public final class RemoteSupplyNarrative {
                 + MaidNarrativeStyle.BREVITY_LINE;
         String memory = "【记忆】主人刚才状态不好，但你手头的补给品已经用完了（食物和药水都空了），没能帮上他。";
         submitOrRemember(player, speaker, MaidNarrativeBus.Kind.SUPPLY_USED_UP,
-                system, memory, USED_UP_DELAY_TICKS);
+                system, memory, USED_UP_DELAY_TICKS, false);
     }
 
     // ==================== 2) 主人没撑到补给（且没被救回） ====================
@@ -100,7 +100,7 @@ public final class RemoteSupplyNarrative {
             memory.append("（你的补给品当时已经用完了。）");
         }
         submitOrRemember(player, speaker, MaidNarrativeBus.Kind.SUPPLY_DIED,
-                system.toString(), memory.toString(), 0);
+                system.toString(), memory.toString(), 0, false);
     }
 
     // ==================== 3) 玩家手动切走模式 ====================
@@ -119,7 +119,7 @@ public final class RemoteSupplyNarrative {
         String memory = "【记忆】你的工作模式从「远程补给」切换为「" + newTaskName + "」；"
                 + "这一段远程补给消耗了：" + used + "。";
         submitOrRemember(player, speaker, MaidNarrativeBus.Kind.SUPPLY_MODE_SWITCH,
-                system, memory, 0);
+                system, memory, 0, true);
     }
 
     // ==================== 4) 模型/程序切走模式（只写记忆） ====================
@@ -155,7 +155,7 @@ public final class RemoteSupplyNarrative {
      */
     private static void submitOrRemember(ServerPlayer player, EntityMaid speaker,
                                          MaidNarrativeBus.Kind kind, String systemText,
-                                         String memoryFact, int delayTicks) {
+                                         String memoryFact, int delayTicks, boolean explicitManualSwitch) {
         String stableId;
         try {
             stableId = MaidStableIdHelper.getOrCreateStableId(speaker);
@@ -171,7 +171,11 @@ public final class RemoteSupplyNarrative {
             return;
         }
         // 记忆由总线在提交时立刻写入（静默），所以这里不再单独 queue
-        MaidNarrativeBus.submit(player.getUUID(), stableId, kind, systemText, memoryFact, CLOSING, delayTicks);
+        if (explicitManualSwitch) {
+            MaidNarrativeBus.submitManualSupplySwitch(player.getUUID(), stableId, systemText, memoryFact, CLOSING);
+        } else {
+            MaidNarrativeBus.submit(player.getUUID(), stableId, kind, systemText, memoryFact, CLOSING, delayTicks);
+        }
     }
 
     /** 消耗明细："面包 ×3、治疗药水 ×1"；什么都没用时给一句人话。 */

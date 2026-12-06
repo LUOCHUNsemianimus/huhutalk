@@ -55,11 +55,24 @@ final class SpaceMaidListPage extends SpacePhonePage {
             int top = scrollY(pad() + i * rowHeight());
             if (top + controlHeight() <= 0 || top >= h) continue;
             var maid = maids.get(i);
-            int size = topBarLineHeight() * 2;
-            SpaceDisplay.avatar(g, SpaceSubject.maid(maid.stableId()), x + pad(), y + top,
-                    Math.min(size, controlHeight()), colors().textMuted());
-            PhoneText.drawLeftIn(g, font(), maid.name(),
-                    x + size + 2 * pad(), y + top, w - size - 2 * pad(), controlHeight(), 0, colors().textPrimary(), topBarTextScale());
+            drawMaid(this, g, maid.stableId(), maid.name(), "", x, y + top, w, controlHeight(), topBarTextScale());
+        }
+    }
+
+    static void drawMaid(SpacePhonePage page, GuiGraphics g, String id, String name, String detail,
+                         int x, int y, int width, int height, float textScale) {
+        int gap = page.pad();
+        int size = Math.min(height, page.lineHeight() * 2);
+        SpaceDisplay.avatar(g, SpaceSubject.maid(id), x + gap, y + (height - size) / 2,
+                size, page.uiColors().textMuted());
+        int left = x + size + 2 * gap;
+        int textWidth = width - size - 3 * gap;
+        int line = detail.isEmpty() ? height : height / 2;
+        PhoneText.drawLeftIn(g, page.uiFont(), name, left, y, textWidth, line, 0,
+                page.uiColors().textPrimary(), textScale);
+        if (!detail.isEmpty()) {
+            PhoneText.drawLeftIn(g, page.uiFont(), detail, left, y + line, textWidth, height - line, 0,
+                    page.uiColors().textSecondary(), textScale);
         }
     }
 

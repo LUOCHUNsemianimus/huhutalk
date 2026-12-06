@@ -11,6 +11,8 @@ import net.minecraft.world.level.pathfinder.Path;
 import java.util.ArrayDeque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
+import java.util.function.Predicate;
 
 /** Repairs a dry staircase back to a supported stand on the recorded outbound trail. */
 final class AgentIronReturnEgress {
@@ -27,6 +29,8 @@ final class AgentIronReturnEgress {
     private BlockPos exit;
     private BlockPos searchStart;
     private int nextAnchor;
+    private List<BlockPos> searchAnchors = List.of();
+    private int anchorsLeft;
     private Edge walking;
     private long nextSearch;
     private int edits;
@@ -53,24 +57,37 @@ final class AgentIronReturnEgress {
 
     Decision next(AgentIronReturnState trip, EntityMaid maid, ServerLevel level, ServerPlayer owner,
                   AgentGoal goal, long now) {
+        return next(trip.trail(), null, trip.productionFurnace(), maid, level, owner, goal, now, true, pos -> false);
+    }
+
+    Decision next(List<BlockPos> anchors, BlockPos ownTable, BlockPos ownFurnace, EntityMaid maid, ServerLevel level,
+                  ServerPlayer owner, AgentGoal goal, long now, boolean ascendingOnly,
+                  Predicate<BlockPos> protectedSupport) {
         BlockPos feet = maid.blockPosition();
-        if (!AgentScoutObservation.isUsableStand(level, feet)) return waitFor("egress_unsafe_footing");
+        if (!AgentScoutObservation.MaidFooting.isGroundedStand(level, maid)) return waitFor("egress_unsafe_footing");
         String item = AgentCraftAction.recoverySupportItem(maid);
         boolean canEdit = edits < MAX_EDITS;
         if (route.isEmpty()) {
             if (now < nextSearch) return waitFor(waitingReason);
             nextSearch = now + REPLAN_DELAY;
-            if (!plan(trip, maid, level, owner, feet, item != null, canEdit)) {
+            if (!plan(anchors, ownTable, ownFurnace, maid, level, owner, feet, item != null, canEdit,
+                    ascendingOnly, protectedSupport)) {
                 // A transient protection, obstruction or failed walk can change while the maid is waiting.
-                rejected.clear();
-                waitingReason = canEdit ? "egress_no_supported_route" : "egress_edit_budget_exhausted";
+                if (!ascendingOnly && anchorsLeft > 0) {
+                    waitingReason = "egress_search_pending";
+                } else {
+                    rejected.clear();
+                    waitingReason = canEdit ? "egress_no_supported_route" : "egress_edit_budget_exhausted";
+                }
                 return waitFor(waitingReason);
             }
         }
 
         var edge = new Edge(feet, route.getFirst());
         var step = AgentProductionRoute.egressStep(level, feet, edge.to(), exit, true, item != null);
-        if (step == null) return reject(maid, edge, null, "egress_terrain_changed", now);
+        if (step == null || !maid.isWithinRestriction(edge.to()) || !level.mayInteract(owner, edge.to())) {
+            return reject(maid, edge, null, "egress_terrain_changed", now);
+        }
         BlockPos support = step.supportToPlace();
         if (support != null) {
             if (!canEdit || !mayPlace(level, maid, owner, support)) {
@@ -83,7 +100,7 @@ final class AgentIronReturnEgress {
         if (!step.clearance().isEmpty()) {
             if (!canEdit) return reject(maid, edge, null, "egress_edit_budget_exhausted", now);
             for (BlockPos cell : step.clearance()) {
-                if (!mayCut(level, maid, owner, cell, trip.productionFurnace())) continue;
+                if (protectedSupport.test(cell) || !mayCut(level, maid, owner, cell, ownTable, ownFurnace)) continue;
                 var before = AgentProductionRoute.loaded(level, cell);
                 var outcome = AgentResourceAction.breakRegisteredBlock(level, maid, goal, cell, before);
                 if (!outcome.ok()) return reject(maid, edge, cell, outcome.reason(), now);
@@ -93,41 +110,51 @@ final class AgentIronReturnEgress {
         }
 
         Path path = AgentMaterialRun.pathTo(maid, level, edge.to(), true);
-        if (path == null) return reject(maid, edge, null, "egress_step_unreachable", now);
+        if (path == null || !AgentMaterialRun.reversible(level, path, maid)) {
+            return reject(maid, edge, null, "egress_step_unreachable", now);
+        }
         walking = edge;
         return new Decision(path, "egress_walking");
     }
 
-    private boolean plan(AgentIronReturnState trip, EntityMaid maid, ServerLevel level, ServerPlayer owner,
-                         BlockPos feet, boolean hasSupportItem, boolean canEdit) {
+    private boolean plan(List<BlockPos> trail, BlockPos ownTable, BlockPos ownFurnace, EntityMaid maid, ServerLevel level,
+                         ServerPlayer owner, BlockPos feet, boolean hasSupportItem, boolean canEdit,
+                         boolean ascendingOnly, Predicate<BlockPos> protectedSupport) {
         int probes = 0;
         var safeSites = new HashMap<BlockPos, Boolean>();
-        var trail = trip.trail();
-        BlockPos ownFurnace = trip.productionFurnace();
-        if (!feet.equals(searchStart) || nextAnchor >= trail.size()) {
+        if (trail.isEmpty()) return false;
+        if (!feet.equals(searchStart) || !searchAnchors.equals(trail)) {
             searchStart = feet;
+            searchAnchors = trail;
             nextAnchor = 0;
+            anchorsLeft = trail.size();
         }
+        if (anchorsLeft == 0) anchorsLeft = trail.size();
         // Rotate the bounded probe window so disconnected surface stands cannot starve nearer exits.
-        for (int visited = 0; visited < trail.size() && probes < MAX_EXITS; visited++) {
+        while (anchorsLeft > 0 && probes < MAX_EXITS) {
             BlockPos anchor = trail.get(nextAnchor);
             if (++nextAnchor == trail.size()) nextAnchor = 0;
-            if (anchor.getY() <= feet.getY() || !AgentScoutObservation.isUsableStand(level, anchor)) continue;
-            if (AgentProductionRoute.horizontal(feet, anchor) > 24 || anchor.getY() - feet.getY() > 32) continue;
+            anchorsLeft--;
+            if (anchor.equals(feet) || (ascendingOnly && anchor.getY() <= feet.getY())
+                    || !maid.isWithinRestriction(anchor) || !level.mayInteract(owner, anchor)
+                    || !AgentScoutObservation.isUsableStand(level, anchor)) continue;
+            if (AgentProductionRoute.horizontal(feet, anchor) > 24 || Math.abs(anchor.getY() - feet.getY()) > 32) continue;
             probes++;
             route.addAll(AgentProductionRoute.planToStand(feet, anchor, (from, to) -> {
-                if (to.getY() > anchor.getY() || (!rejected.isEmpty() && rejected.contains(new Edge(from, to)))) return null;
+                if ((ascendingOnly && to.getY() > anchor.getY()) || rejected.contains(new Edge(from, to))
+                        || !maid.isWithinRestriction(to) || !level.mayInteract(owner, to)) return null;
                 boolean first = from.equals(feet);
                 var step = AgentProductionRoute.egressStep(level, from, to, anchor, first, hasSupportItem && canEdit);
                 if (step == null || (!canEdit && !step.clearance().isEmpty())) return null;
                 for (BlockPos cell : step.clearance()) {
-                    if (!safeSites.computeIfAbsent(cell, pos -> level.mayInteract(owner, pos)
-                            && AgentProspectGuard.egressSiteClear(level, maid, pos, ownFurnace))) return null;
+                    if (!safeSites.computeIfAbsent(cell, pos -> !protectedSupport.test(pos)
+                            && maid.isWithinRestriction(pos) && level.mayInteract(owner, pos)
+                            && AgentProspectGuard.productionSiteClear(level, maid, pos, ownTable, ownFurnace))) return null;
                 }
                 if (step.supportToPlace() != null && !(first ? mayPlace(level, maid, owner, step.supportToPlace())
                         : level.mayInteract(owner, step.supportToPlace()))) return null;
                 if (first && step.supportToPlace() == null && !step.clearance().isEmpty()
-                        && step.clearance().stream().noneMatch(cell -> mayCut(level, maid, owner, cell, ownFurnace))) return null;
+                        && step.clearance().stream().noneMatch(cell -> mayCut(level, maid, owner, cell, ownTable, ownFurnace))) return null;
                 return step;
             }));
             if (!route.isEmpty()) {
@@ -140,14 +167,17 @@ final class AgentIronReturnEgress {
         return false;
     }
 
-    private static boolean mayCut(ServerLevel level, EntityMaid maid, ServerPlayer owner, BlockPos cell, BlockPos ownFurnace) {
-        return AgentProductionRoute.clearable(level, cell) && level.mayInteract(owner, cell)
-                && AgentProspectGuard.egressSiteClear(level, maid, cell, ownFurnace)
+    private static boolean mayCut(ServerLevel level, EntityMaid maid, ServerPlayer owner, BlockPos cell,
+                                  BlockPos ownTable, BlockPos ownFurnace) {
+        return AgentProductionRoute.clearable(level, cell) && maid.isWithinRestriction(cell)
+                && level.mayInteract(owner, cell)
+                && AgentProspectGuard.productionSiteClear(level, maid, cell, ownTable, ownFurnace)
                 && AgentToolUse.hit(level, maid, cell, null) != null && maid.canDestroyBlock(cell);
     }
 
     private static boolean mayPlace(ServerLevel level, EntityMaid maid, ServerPlayer owner, BlockPos support) {
-        return level.mayInteract(owner, support) && AgentCraftAction.canPlaceRecoverySupport(level, maid, support);
+        return maid.isWithinRestriction(support) && level.mayInteract(owner, support)
+                && AgentCraftAction.canPlaceRecoverySupport(level, maid, support);
     }
 
     private Decision edited(EntityMaid maid, Edge edge, BlockPos cell, String block, String action) {

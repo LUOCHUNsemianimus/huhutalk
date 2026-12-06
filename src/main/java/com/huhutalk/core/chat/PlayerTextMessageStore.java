@@ -5,6 +5,9 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.huhutalk.common.chat.PlayerTextMessage;
+import com.huhutalk.common.chat.ConversationArchive;
+import com.huhutalk.common.chat.PlayerTimelineEntry;
+import com.huhutalk.common.chat.ConversationArchive.Row;
 import com.huhutalk.common.chat.PlayerItemMessage;
 import com.huhutalk.common.chat.PlayerImageMessage;
 import com.huhutalk.core.archive.ArchiveAssetStore;
@@ -29,6 +32,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Function;
 import java.util.logging.Logger;
 
 /** Server-thread-only player message store, rooted in the server's world directory. */
@@ -43,36 +47,63 @@ public final class PlayerTextMessageStore {
 
     /** The authenticated operator is always the sender; requestId is scoped to that sender and conversation. */
     public PlayerTextMessage send(UUID operator, UUID peer, UUID requestId, String text) throws IOException {
+        return send(operator, peer, requestId, text, null, UUID::toString);
+    }
+
+    PlayerTextMessage send(UUID operator, UUID peer, UUID requestId, String text, UUID quote,
+                           Function<UUID, String> name) throws IOException {
         PlayerConversationKey key = key(operator, peer);
         Objects.requireNonNull(requestId, "requestId");
         Objects.requireNonNull(text, "text");
         if (text.isBlank() || text.length() > 2048) throw new IllegalArgumentException("Invalid message text");
-        return send(key, operator, requestId, text, null);
+        return send(key, operator, requestId, text, null, quote, name);
     }
 
     public PlayerTextMessage sendForwardedPost(UUID operator, UUID peer, UUID requestId, UUID postId) throws IOException {
         return send(key(operator, peer), operator, Objects.requireNonNull(requestId, "requestId"), null,
-                Objects.requireNonNull(postId, "postId"));
+                Objects.requireNonNull(postId, "postId"), null, UUID::toString);
     }
 
-    private PlayerTextMessage send(PlayerConversationKey key, UUID operator, UUID requestId, String text, UUID postId)
-            throws IOException {
+    private PlayerTextMessage send(PlayerConversationKey key, UUID operator, UUID requestId, String text, UUID postId,
+                                   UUID quoteId, Function<UUID, String> name) throws IOException {
         List<Entry> entries = load(key);
         for (Entry entry : entries) {
             if (entry.requestId.equals(requestId) && entry.sender().equals(operator)) {
                 if (entry.text == null || !Objects.equals(entry.text.text(), text)
-                        || !Objects.equals(entry.text.postId(), postId)) {
+                        || !Objects.equals(entry.text.postId(), postId)
+                        || !Objects.equals(entry.text.quote() == null ? null : entry.text.quote().id(),
+                                quoteId == null ? null : quoteId.toString())) {
                     throw new IllegalStateException("Request ID conflicts with existing message");
                 }
                 return entry.text;
             }
         }
+        ConversationArchive.Quote quote = null;
+        if (quoteId != null) {
+            var source = entries.stream().filter(entry -> entry.id().equals(quoteId))
+                    .findFirst().orElseThrow(() -> new SecurityException("Player quote unavailable"));
+            quote = ConversationArchive.Quote.from(archiveRow(source, name));
+        }
         long sequence = entries.isEmpty() ? 1 : Math.addExact(entries.get(entries.size() - 1).sequence(), 1);
         PlayerTextMessage message = new PlayerTextMessage(UUID.randomUUID(), sequence, operator, text,
-                System.currentTimeMillis(), postId);
+                System.currentTimeMillis(), postId, quote);
         entries.add(new Entry(requestId, message, null, null, null));
         write(key, entries);
         return message;
+    }
+
+    List<Row> archive(UUID operator, UUID peer, Function<UUID, String> name) throws IOException {
+        return load(key(operator, peer)).stream().map(message -> archiveRow(message, name)).toList();
+    }
+
+    private static Row archiveRow(Entry entry, Function<UUID, String> name) {
+        return new Row(entry.id().toString(), entry.sequence(), name.apply(entry.sender()), entry.timeline().archiveText());
+    }
+
+    ConversationArchive.Window<PlayerTimelineEntry> timeline(UUID operator, UUID peer,
+            ConversationArchive.Direction direction, long sequence, String target) throws IOException {
+        return ConversationArchive.window(load(key(operator, peer)), direction, sequence,
+                Entry::sequence, entry -> true, entry -> entry.id().toString().equals(target), Entry::timeline);
     }
 
     /** Returns at most limit messages after the exclusive sequence cursor. */
@@ -431,6 +462,7 @@ public final class PlayerTextMessageStore {
     }
 
     private record Entry(UUID requestId, PlayerTextMessage text, PlayerVoiceMessage voice, PlayerImageMessage image, PlayerItemMessage item) {
+        PlayerTimelineEntry timeline() { return new PlayerTimelineEntry(text, voice, image, item); }
         UUID sender() { return text != null ? text.sender() : voice != null ? voice.sender() : image != null ? image.sender() : item.sender(); }
         UUID id() { return text != null ? text.messageId() : voice != null ? voice.messageId() : image != null ? image.messageId() : item.messageId(); }
         long sequence() { return text != null ? text.sequence() : voice != null ? voice.sequence() : image != null ? image.sequence() : item.sequence(); }
@@ -458,7 +490,13 @@ public final class PlayerTextMessageStore {
                 long sequence = number(obj, "sequence"), timestamp = number(obj, "timestampMillis");
                 Entry entry;
                 if (!obj.has("type")) {
-                    entry = new Entry(request, new PlayerTextMessage(id, sequence, sender, string(obj, "text"), timestamp), null, null, null);
+                    var message = new PlayerTextMessage(id, sequence, sender, string(obj, "text"), timestamp);
+                    if (obj.has("quote")) {
+                        var quote = obj.getAsJsonObject("quote");
+                        message = message.withQuote(new ConversationArchive.Quote(string(quote, "id"),
+                                number(quote, "sequence"), string(quote, "author"), string(quote, "preview")));
+                    }
+                    entry = new Entry(request, message, null, null, null);
                 } else if (string(obj, "type").equals("space_post")) {
                     entry = new Entry(request, PlayerTextMessage.forwardedPost(id, sequence, sender, timestamp,
                             UUID.fromString(string(obj, "postId"))), null, null, null);
@@ -521,6 +559,15 @@ public final class PlayerTextMessageStore {
             if (entry.text != null) {
                 if (entry.text.postId() == null) {
                     row.addProperty("text", entry.text.text());
+                    if (entry.text.quote() != null) {
+                        var quote = entry.text.quote();
+                        var data = new JsonObject();
+                        data.addProperty("id", quote.id());
+                        data.addProperty("sequence", quote.sequence());
+                        data.addProperty("author", quote.author());
+                        data.addProperty("preview", quote.preview());
+                        row.add("quote", data);
+                    }
                 } else {
                     row.addProperty("type", "space_post");
                     row.addProperty("postId", entry.text.postId().toString());

@@ -12,12 +12,21 @@ public final class SpacePayloadRegistration {
     private SpacePayloadRegistration() {}
 
     public static void register(PayloadRegistrar registrar) {
+        SpaceParticipationPayloads.register(registrar);
+        SpaceParticipationOutcomePayloads.register(registrar);
+        SpaceInteractionTimingPayloads.register(registrar);
+        SpaceLikeSettingsPayloads.register(registrar);
         var optional = registrar.versioned("huhutalk-space-interactions-v4").optional();
         optional.playToServer(C2SSpacePacket.TYPE, C2SSpacePacket.STREAM_CODEC,
                 (packet, context) -> context.enqueueWork(() -> {
                     if (context.player() instanceof ServerPlayer player) SpaceService.handle(player, packet);
                 }));
         optional.playToServer(PrivacyPacket.TYPE, PrivacyPacket.STREAM_CODEC,
+                (packet, context) -> context.enqueueWork(() -> {
+                    if (context.player() instanceof ServerPlayer player) SpaceService.handle(player, packet.request());
+                }));
+        var profile = registrar.versioned("huhutalk-profile-album-v1").optional();
+        profile.playToServer(C2SSpacePacket.ProfilePacket.TYPE, C2SSpacePacket.ProfilePacket.STREAM_CODEC,
                 (packet, context) -> context.enqueueWork(() -> {
                     if (context.player() instanceof ServerPlayer player) SpaceService.handle(player, packet.request());
                 }));

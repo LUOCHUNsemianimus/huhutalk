@@ -53,6 +53,7 @@ import org.lwjgl.glfw.GLFW;
 @EventBusSubscriber(modid = "huhutalk", value = Dist.CLIENT)
 public final class NoMaidPlayerLiveMediaAcceptanceDriver {
     private static final String PROFILE = "no-maid-player-live-media";
+    private static long renderedFrames, panelClickFrame;
     private static final List<String> trace = new ArrayList<>();
     private static String role;
     private static UUID peer, call;
@@ -274,6 +275,7 @@ public final class NoMaidPlayerLiveMediaAcceptanceDriver {
         return cadenceStep == CADENCE_STEPS.length;
     }
     @SubscribeEvent public static void frame(RenderFrameEvent.Post event) {
+        renderedFrames++;
         if (!PROFILE.equals(System.getProperty("huhutalk.playerChatSmokeProfile")) || finished || call == null) return;
         Minecraft mc = Minecraft.getInstance();
         try {
@@ -414,9 +416,17 @@ public final class NoMaidPlayerLiveMediaAcceptanceDriver {
     }
     private static void dialTool(int tool) throws Exception {
         ChatPage page = (ChatPage) PhoneOverlay.getCurrentPage();
-        if (!(boolean) field(page, "bottomPanelOpen") || (int) field(page, "extPanelIcon") != 4) {
+        if ((int) field(page, "extPanelIcon") != 4) {
+            panelClickFrame = renderedFrames;
+            trace.add("Opening chat tools for tool " + tool + " in phase " + phase);
             int slot = Math.max(1, PhoneOverlay.getPhoneWidth() / 5);
             click(4 * slot + slot / 2.0, PhoneOverlay.getPhoneHeight() - 3.0 + PhoneOverlay.getStatusBarHeight());
+            return;
+        }
+        int targetHeight = (int) invoke(page, "targetPanelHeight", new Class<?>[0]);
+        if (renderedFrames <= panelClickFrame || field(page, "panelTween") != null
+                || (int) field(page, "drawnPanelIcon") != 4
+                || targetHeight <= 0 || (int) field(page, "drawnPanelHeight") != targetHeight) {
             return;
         }
         int[] tools = (int[]) invoke(page, "visibleExtraTools", new Class<?>[0]);
@@ -426,7 +436,10 @@ public final class NoMaidPlayerLiveMediaAcceptanceDriver {
         int x = (int) field(layout, "padX") + (index % cols) * (tile + (int) field(layout, "gap"));
         int y = (int) invoke(page, "panelTop", new Class<?>[]{int.class}, 0) + (int) field(layout, "padY")
                 + (index / cols) * (int) invoke(layout, "rowStep", new Class<?>[0]);
-        click(x + tile / 2.0, y + tile / 2.0 + PhoneOverlay.getStatusBarHeight());
+        double centerX = x + tile / 2.0, centerY = y + tile / 2.0;
+        require((int) invoke(page, "hitExtraTool", new Class<?>[]{double.class, double.class}, centerX, centerY) == tool,
+                "Tools panel center did not hit tool " + tool + " at " + centerX + "," + centerY);
+        click(centerX, centerY + PhoneOverlay.getStatusBarHeight());
     }
     private static void cameraClick() throws Exception {
         NoMaidPlayerCallAcceptanceDriver.clickControl((VideoCallPage) PhoneOverlay.getCurrentPage(), "FLIP");

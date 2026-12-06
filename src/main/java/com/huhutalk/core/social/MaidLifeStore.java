@@ -67,7 +67,7 @@ public final class MaidLifeStore {
     }
 
     public void observe(UUID owner, String maidId, long now, Sample sample, int interval, boolean workTask,
-                        Inventory inventory, long gameDay, String place, Preferences preferences, boolean canWork) {
+                        Inventory inventory, long gameDay, String place, Preferences preferences, boolean observedWorking) {
         String key = key(owner, maidId);
         Stored saved = profiles.computeIfAbsent(key, ignored -> Stored.empty());
         Live previous = live.get(maidId);
@@ -79,11 +79,11 @@ public final class MaidLifeStore {
         long taskTicks = (consecutive || revising) && sameTask && sample.taskId() != null
                 ? last.observedTaskTicks() + delta : 0;
         Observation current = new Observation(now, sample, taskTicks);
-        boolean working = workTask && canWork && sample.workScheduled() && sample.taskId() != null;
+        boolean working = workTask && observedWorking && sample.workScheduled() && sample.taskId() != null;
         WorkMode work = null;
         if (working) {
             boolean extendWork = (consecutive || revising) && sameTask && previous.work() != null;
-            work = new WorkMode(sample.taskId(), true, extendWork ? previous.work().firstAt() : now, now);
+            work = new WorkMode(sample.taskId(), sample.workScheduled(), extendWork ? previous.work().firstAt() : now, now);
         }
         live.put(maidId, new Live(owner, current, work));
 
@@ -103,7 +103,7 @@ public final class MaidLifeStore {
         }
         long observed = consecutive && working && previous.work() != null && sameTask ? delta : 0;
         Career career = observeCareer(saved.career(), workTask ? sample.taskId() : null, working, gameDay, observed, place);
-        saved.facts().observe(now, work, meeting, inventory, preferences);
+        saved.facts().observe(now, sample.situation(), work, meeting, inventory, preferences);
         profiles.put(key, new Stored(current, meeting, modes, saved.recentEvents(), saved.facts(), career, saved.storage()));
         dirty = true;
     }
@@ -189,18 +189,35 @@ public final class MaidLifeStore {
 
     /** Persist the batch ID before charging it, then advance the cursor before dispatch, even for silence. */
     public Optional<Claim> claim(Scope scope, UUID batchId, long now, SocialPolicyStore policy) throws IOException {
+        return claim(scope, batchId, now, policy, false);
+    }
+
+    Optional<Claim> claim(Scope scope, UUID batchId, long now, SocialPolicyStore policy, boolean tracked)
+            throws IOException {
         Batch batch = pending(scope).orElse(null);
         if (batch == null || !batch.id().equals(batchId)) return Optional.empty();
         Admission admission = policy.lifeFactsAdmission(scope, batchId, now);
         if (admission != Admission.RESERVED && admission != Admission.DUPLICATE) return Optional.empty();
         flush();
-        var reservation = policy.reserveLifeFacts(scope, batch.id(), now);
+        var reservation = policy.reserveLifeFacts(scope, batch.id(), now, tracked);
         if (reservation.admission() != Admission.RESERVED && reservation.admission() != Admission.DUPLICATE) {
             return Optional.empty();
         }
         profiles.get(scope.key()).facts().consume();
         dirty = true;
-        flush();
+        try {
+            flush();
+        } catch (IOException | RuntimeException failure) {
+            if (tracked && reservation.admission() == Admission.RESERVED) {
+                try {
+                    policy.settleLifeFacts(reservation.request(), SocialPolicyStore.Status.UNKNOWN,
+                            "not_dispatched", null, null);
+                } catch (IOException | RuntimeException settlement) {
+                    failure.addSuppressed(settlement);
+                }
+            }
+            throw failure;
+        }
         return reservation.admission() == Admission.RESERVED
                 ? Optional.of(new Claim(batch, reservation.request())) : Optional.empty();
     }
@@ -213,6 +230,11 @@ public final class MaidLifeStore {
         if (current != null && (now < current.at() || now - current.at() >= interval)) current = null;
         return Optional.of(new MaidLifeProfile(current, saved.lastObserved(), saved.lastMeeting(),
                 saved.recentWorkModes(), saved.recentEvents(), saved.career()));
+    }
+
+    Sample currentSample(Scope scope) {
+        Live latest = live.get(scope.maidId());
+        return latest != null && latest.owner().equals(scope.owner()) ? latest.observation().sample() : null;
     }
 
     public Optional<OutingMemory.Context> ownerOutingContext(SocialPolicyStore.Scope source, UUID recipient,
@@ -289,25 +311,6 @@ public final class MaidLifeStore {
         return new Career(current, previous);
     }
 
-    private static Career migrateCareer(List<WorkMode> modes) {
-        var career = Career.EMPTY;
-        for (WorkMode mode : modes) {
-            var current = career.current();
-            var previous = career.previous();
-            if (current != null && !current.taskId().equals(mode.taskId())) {
-                previous = append(previous, current, MAX_CAREER_TENURES, false);
-                current = null;
-            }
-            if (mode.workScheduled() && mode.lastAt() > mode.firstAt()
-                    && !"touhou_little_maid:idle".equals(mode.taskId())) {
-                long ticks = mode.lastAt() - mode.firstAt() + (current == null ? 0 : current.observedTicks());
-                current = new WorkTenure(mode.taskId(), null, null, ticks, null);
-            }
-            career = new Career(current, previous);
-        }
-        return career;
-    }
-
     private record Live(UUID owner, Observation observation, WorkMode work) {}
 
     private record Snapshot(int schema, Map<String, Stored> profiles) {
@@ -326,7 +329,7 @@ public final class MaidLifeStore {
             recentWorkModes = List.copyOf(recentWorkModes);
             recentEvents = List.copyOf(recentEvents);
             if (storage == null) storage = new MaidStorageTasks.Journal();
-            if (career == null) career = migrateCareer(recentWorkModes);
+            if (career == null || facts == null || !facts.hasWorkEvidenceSchema()) career = Career.EMPTY;
             if (facts == null) {
                 facts = new Accumulator();
                 for (Event event : recentEvents) facts.recordChat(event.kind(), event.at());

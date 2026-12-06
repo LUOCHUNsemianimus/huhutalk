@@ -10,7 +10,8 @@ public enum ArchiveSource {
     TOOL_OUTPUT,
     OBSERVATION,
     MAID_INITIATED_OUTING,
-    MAID_INITIATED_LIFE;
+    MAID_INITIATED_LIFE,
+    GROUP_PRIVATE_REPLY;
 
     public static ArchiveSource fromJson(String value) {
         if (value == null) {

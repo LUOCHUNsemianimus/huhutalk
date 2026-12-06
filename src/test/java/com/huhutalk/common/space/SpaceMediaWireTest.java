@@ -21,6 +21,28 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 public class SpaceMediaWireTest {
+    @Test public void roundTripsProfileRequestsAndResult() {
+        UUID exchange = UUID.randomUUID();
+        UUID id = UUID.randomUUID();
+        var subject = SpaceSubject.maid("profile-wire");
+        var photo = new ProfileAlbum.Photo(id, new Image("a".repeat(64), 321));
+        var details = new ProfileAlbum.Details("Name", "Signature", id, List.of(id));
+        var part = new C2SSpacePacket.UploadPart(photo.image().byteSize(), photo.image().sha256());
+        for (var operation : List.of(new C2SSpacePacket.ReadProfile(subject),
+                new C2SSpacePacket.EditProfile(subject, details), new C2SSpacePacket.SetMaidAlbumPublishing(subject, true),
+                new C2SSpacePacket.BeginAlbumPhoto(subject, id, part),
+                new C2SSpacePacket.BeginMaidPhotoPost(subject, id, "A photo", false, part),
+                new C2SSpacePacket.LinkAlbumPhoto(subject, id, new ProfileAlbum.PostPhoto(id, part.hash())),
+                new C2SSpacePacket.RemoveAlbumPhoto(subject, id), new C2SSpacePacket.ReadAlbumPhoto(subject, id, part.hash()))) {
+            var request = new C2SSpacePacket.ProfilePacket(new C2SSpacePacket(exchange,
+                    ResourceLocation.withDefaultNamespace("overworld"), operation));
+            assertEquals(request, roundTrip(C2SSpacePacket.ProfilePacket.STREAM_CODEC, request));
+        }
+        var result = new S2CSpacePacket(exchange, new S2CSpacePacket.Profile(
+                new ProfileAlbum.View(subject, details, List.of(photo), true, true)));
+        assertEquals(result, roundTrip(S2CSpacePacket.STREAM_CODEC, result));
+    }
+
     @Test
     public void roundTripsDirectedRepliesAndInteractionPreviews() {
         UUID exchange = UUID.randomUUID();

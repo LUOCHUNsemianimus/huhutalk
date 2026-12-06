@@ -16,6 +16,7 @@ import com.huhutalk.core.agent.AgentGoalBeginTool;
 import com.huhutalk.core.agent.AgentGatherStoneTool;
 import com.huhutalk.core.agent.AgentGatherLogTool;
 import com.huhutalk.core.agent.AgentAutonomousWork;
+import com.huhutalk.core.agent.AgentNativeFishing;
 import com.huhutalk.core.agent.TaskAutonomousWork;
 import net.neoforged.neoforge.common.NeoForge;
 import com.huhutalk.core.agent.AgentGoalCancelTool;
@@ -31,8 +32,10 @@ import com.huhutalk.core.chat.MaidPhoneContexts;
 import com.huhutalk.core.chat.SendEmoteTool;
 import com.huhutalk.core.chat.SetMaidSpaceVisibilityTool;
 import com.huhutalk.core.chat.CommentMaidSpaceTool;
+import com.huhutalk.core.chat.ListMaidSpacePostsTool;
 import com.huhutalk.core.chat.ReplyMaidSpaceTool;
 import com.huhutalk.core.chat.TakeMaidSelfieTool;
+import com.huhutalk.core.chat.PublishMaidPhotoTool;
 import com.huhutalk.core.voice.SendVoiceTool;
 import com.huhutalk.core.voice.AdjustVideoCameraTool;
 import com.huhutalk.core.move.MoveToTool;
@@ -79,6 +82,7 @@ public class HuhuTalkTLMExtension implements ILittleMaid {
         manager.add(MaidPicnicMovement.TASK);
         manager.add(TaskAutonomousWork.INSTANCE);
         NeoForge.EVENT_BUS.addListener(AgentAutonomousWork::onMaidTick);
+        AgentNativeFishing.listen();
         // 远程补给：主人血量/饱食度低时自动从她背包里出东西（需求 2.1，图标金苹果）
         manager.add(TaskRemoteSupply.INSTANCE);
     }
@@ -98,7 +102,10 @@ public class HuhuTalkTLMExtension implements ILittleMaid {
         register.register(new AdjustVideoCameraTool());
         // 手机自拍：普通在线手机聊天里请求为女仆拍一张真实模型 + 身后世界的独立图片消息
         register.register(new TakeMaidSelfieTool());
+        register.register(new PublishMaidPhotoTool(false));
+        register.register(new PublishMaidPhotoTool(true));
         register.register(new SetMaidSpaceVisibilityTool());
+        register.register(new ListMaidSpacePostsTool());
         register.register(new CommentMaidSpaceTool());
         register.register(new ReplyMaidSpaceTool());
         register.register(new com.huhutalk.core.chat.MaidAgreementTool());

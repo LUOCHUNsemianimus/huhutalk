@@ -8,11 +8,13 @@ import com.google.gson.GsonBuilder;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.huhutalk.HuhuTalk;
+import com.huhutalk.client.chat.GroupMediaClient;
 import com.huhutalk.common.MaidStableIdHelper;
 import com.huhutalk.common.chat.GroupChat.Actor;
 import com.huhutalk.common.chat.GroupChat.Group;
 import com.huhutalk.common.chat.GroupChat.Message;
 import com.huhutalk.common.chat.GroupChat.Mention;
+import com.huhutalk.common.chat.GroupChat.MessageType;
 import com.huhutalk.common.chat.GroupChat.Scheduling;
 import com.huhutalk.common.contact.PlayerIdentity;
 import com.huhutalk.core.chat.PlayerTextMessageStore;
@@ -27,6 +29,7 @@ import com.huhutalk.core.social.SocialPolicyStore.WorldPolicy;
 import com.huhutalk.core.space.SpaceService;
 import com.huhutalk.init.HuhuTalkItems;
 import com.huhutalk.integration.maid.MaidSocialModel;
+import com.huhutalk.network.C2SVisionSelectionPacket;
 import com.huhutalk.network.GroupChatPayloads.Action;
 import com.huhutalk.network.GroupChatPayloads.Request;
 import com.huhutalk.network.GroupChatPayloads.Response;
@@ -62,6 +65,11 @@ import net.neoforged.neoforge.network.PacketDistributor;
 import net.neoforged.neoforge.network.connection.ConnectionType;
 import net.neoforged.neoforge.network.registration.NetworkRegistry;
 
+import javax.imageio.ImageIO;
+import java.awt.Color;
+import java.awt.Font;
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -70,10 +78,13 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.regex.Pattern;
 
 import static com.huhutalk.debug.SocialLifeFactsAcceptanceDriver.expectedWorld;
 import static com.huhutalk.debug.SocialLifeFactsAcceptanceDriver.official;
@@ -84,17 +95,26 @@ import static com.huhutalk.debug.SocialLifeFactsAcceptanceDriver.world;
 public final class SocialGroupAcceptanceDriver {
     private static final String PROFILE = "social-group";
     private static final String MODEL = "deepseek-v4-flash";
+    private static final String VISION_SITE = "deepseek";
+    private static final String VISION_MODEL = "deepseek-v4-flash-vision-exp";
     private static final String PUBLIC_FACT = "试验田记录：东边小麦只浇了靠水渠的右半边，左半边留作对照。";
     private static final String QUESTION = "@酒狐 今天东边小麦哪半边浇过水？请结合试验田记录，可以请禾苗补充灌溉记录。";
     private static final String PRIVATE_CANARY = "CANARY_GROUP_PRIVATE_825";
+    private static final String OPEN_QUESTION = "你们对旧风车有什么想法？请用英语回复，并回应上一位的看法（如果有）。";
+    private static final String IMAGE_CAPTION =
+            "大家看看，图中是哪一种 Minecraft 生物？请把它下方的字母和数字也写出来。";
+    private static final String IMAGE_SIGN = "MOSS 47";
+    private static final Pattern LATIN_WORD = Pattern.compile("[a-zA-Z]+");
     private static final String OBSERVER = "huhutalk_social_group_acceptance";
     private static final Scheduling BASE_SCHEDULING = new Scheduling(false, 0, 2);
     private static final Scheduling PLAYER_SCHEDULING = new Scheduling(false, 2, 2);
     private static final Scheduling OPENING_SCHEDULING = new Scheduling(true, 0, 2);
     private static final Gson JSON = new GsonBuilder().setPrettyPrinting().serializeNulls().create();
-    private static final List<String> CHECKS = List.of("group-transport", "group-transcript", "group-selection", "group-budget");
+    private static final List<String> CHECKS = List.of("group-transport", "group-transcript", "group-selection", "group-budget",
+            "group-open-discussion", "group-maid-memory", "group-vision");
     private static final ConcurrentLinkedQueue<Response> CLIENT_RECEIPTS = new ConcurrentLinkedQueue<>();
     private static volatile Request outbound;
+    private static volatile ImageUpload outboundImage;
     private static volatile boolean stopClient;
     private static boolean done;
     private static Run run;
@@ -145,6 +165,20 @@ public final class SocialGroupAcceptanceDriver {
                 PacketDistributor.sendToServer(payload);
             }
         }
+        var image = outboundImage;
+        if (image != null) {
+            outboundImage = null;
+            if (!NetworkRegistry.hasChannel(listener, C2SVisionSelectionPacket.TYPE.id())) {
+                image.result().completeExceptionally(new FixtureFailure("vision_selection_channel_unavailable"));
+                return;
+            }
+            PacketDistributor.sendToServer(new C2SVisionSelectionPacket(VISION_SITE, VISION_MODEL, ""));
+            GroupMediaClient.send(image.group(), MessageType.IMAGE, IMAGE_CAPTION, image.png())
+                    .whenComplete((unused, failure) -> {
+                        if (failure == null) image.result().complete(null);
+                        else image.result().completeExceptionally(failure);
+                    });
+        }
     }
 
     @SubscribeEvent
@@ -170,8 +204,12 @@ public final class SocialGroupAcceptanceDriver {
     }
 
     private enum Phase { SETUP, CREATE_PLAYER_GROUP, PUBLIC_SEED, PLAYER_SETTINGS, PLAYER_TURNS, PLAYER_HISTORY,
-        UNREACHABLE_TURN, ORDINARY_TURN,
-        CREATE_OPENING_GROUP, OPENING_COOLDOWN, OPENING_SETTINGS, OPENING_TURN, OPENING_HISTORY }
+        FOLLOW_UP_TURN, UNREACHABLE_FOLLOW_UP, UNREACHABLE_TURN, ORDINARY_TURN,
+        DISCUSSION_COOLDOWN, DISCUSSION_TURNS,
+        CREATE_OPENING_GROUP, OPENING_COOLDOWN, OPENING_SETTINGS, OPENING_TURN, OPENING_HISTORY,
+        IMAGE_COOLDOWN, IMAGE_TURN }
+
+    private record ImageUpload(UUID group, byte[] png, CompletableFuture<Void> result) {}
 
     private static final class Run {
         final MinecraftServer server;
@@ -197,8 +235,14 @@ public final class SocialGroupAcceptanceDriver {
         Group playerGroup;
         Group openingGroup;
         long openingEarliest;
+        long discussionEarliest;
+        Message foxMemory;
+        Message seedlingMemory;
         int playerBudgetUsed;
         boolean openingAttempted;
+        long imageEarliest;
+        long imageSequence;
+        ImageUpload imageUpload;
 
         Run(MinecraftServer server, ServerPlayer owner) throws IOException {
             this.server = server;
@@ -266,7 +310,36 @@ public final class SocialGroupAcceptanceDriver {
                     if (answer == null) return;
                     readTranscripts("player", playerGroup, answer);
                     verifyPlayer(answer.messages());
+                    sendClient(request(Action.SEND, playerGroup.id(), "你刚才说的是靠水渠的哪半边？", List.of()));
+                    moveTo(Phase.FOLLOW_UP_TURN, 85);
+                }
+                case FOLLOW_UP_TURN -> {
+                    var answer = takeClient();
+                    if (answer != null) require(ok(answer) && answer.messages().size() == 1, "follow_up_send_rejected");
+                    if (waitRequest != null || stops(playerGroup).size() < 3) return;
+                    var calls = events(playerGroup, "provider_submitted");
+                    var selection = selected(playerGroup).getLast();
+                    var result = events(playerGroup, "result").getLast();
+                    require(calls.size() == 2 && wineFoxActor.equals(actor(calls.getLast()))
+                            && calls.getLast().get("triggerSequence").getAsLong() == 4L
+                            && "conversation_follow_up".equals(reason(selection))
+                            && selection.get("followUpReplySequence").getAsLong() == 3L
+                            && reason(result).equals("committed") && result.get("committedSequence").getAsLong() == 5L,
+                            "unmentioned_follow_up_routed_incorrectly");
                     wineFox.getMaidBauble().setStackInSlot(0, ItemStack.EMPTY);
+                    sendClient(request(Action.SEND, playerGroup.id(), "那你能再解释一下吗？", List.of()));
+                    moveTo(Phase.UNREACHABLE_FOLLOW_UP, 20);
+                }
+                case UNREACHABLE_FOLLOW_UP -> {
+                    var answer = takeClient();
+                    if (answer != null) require(ok(answer) && answer.messages().size() == 1, "unreachable_follow_up_send_rejected");
+                    if (waitRequest != null || stops(playerGroup).size() < 4) return;
+                    var stop = stops(playerGroup).getLast();
+                    require(events(playerGroup, "provider_submitted").size() == 2
+                            && stop.get("followUpReplySequence").getAsLong() == 5L
+                            && "maid_phone_not_equipped".equals(stop.getAsJsonObject("targetOutcomes")
+                                    .get(wineFoxActor.id().toString()).getAsString()),
+                            "unreachable_follow_up_called_a_provider_or_misreported");
                     sendClient(new Request(UUID.randomUUID(), Action.SEND_MENTIONS, playerGroup.id(), 0,
                             QUESTION, List.of(), null, null, List.of(new Mention(wineFoxActor, 0))));
                     moveTo(Phase.UNREACHABLE_TURN, 20);
@@ -274,22 +347,43 @@ public final class SocialGroupAcceptanceDriver {
                 case UNREACHABLE_TURN -> {
                     var answer = takeClient();
                     if (answer != null) require(ok(answer) && answer.messages().size() == 1, "unreachable_send_rejected");
-                    if (waitRequest != null || stops(playerGroup).size() < 3) return;
-                    require(events(playerGroup, "provider_submitted").size() == 1
+                    if (waitRequest != null || stops(playerGroup).size() < 5) return;
+                    require(events(playerGroup, "provider_submitted").size() == 2
                             && "maid_phone_not_equipped".equals(stops(playerGroup).getLast()
                                     .getAsJsonObject("targetOutcomes").get(wineFoxActor.id().toString()).getAsString()),
                             "unreachable_mention_called_a_provider_or_misreported");
-                    sendClient(request(Action.SEND, playerGroup.id(), "今天东边小麦哪半边浇过水？", List.of()));
+                    sendClient(request(Action.SEND, playerGroup.id(), "大家，今天东边小麦哪半边浇过水？", List.of()));
                     moveTo(Phase.ORDINARY_TURN, 85);
                 }
                 case ORDINARY_TURN -> {
                     var answer = takeClient();
                     if (answer != null) require(ok(answer) && answer.messages().size() == 1, "ordinary_send_rejected");
-                    if (waitRequest != null || stops(playerGroup).size() < 4) return;
+                    if (waitRequest != null || stops(playerGroup).size() < 6) return;
                     var dispatched = events(playerGroup, "provider_submitted");
-                    require(dispatched.size() == 2 && actor(dispatched.getLast()).equals(seedlingActor)
+                    require(dispatched.size() == 3 && actor(dispatched.getLast()).equals(seedlingActor)
                             && !stops(playerGroup).getLast().has("targetOutcomes"), "ordinary_turn_selection_changed");
+                    budget.put("playerProviderCalls", callCounts(dispatched));
                     wineFox.getMaidBauble().setStackInSlot(0, new ItemStack(HuhuTalkItems.PHONE_WATCH.get()));
+                    foxMemory = GroupChatService.sendAsMaid(server, wineFox, playerGroup.id(), UUID.randomUUID(),
+                            "旧风车旁边可以摆花盆。");
+                    seedlingMemory = GroupChatService.sendAsMaid(server, seedling, playerGroup.id(), UUID.randomUUID(),
+                            "旧风车朝向东边的水渠。");
+                    for (int i = 0; i < 12; i++) {
+                        GroupChatService.sendAsMaid(server, wineFox, playerGroup.id(), UUID.randomUUID(), "……");
+                    }
+                    discussionEarliest = dispatched.getLast().get("timestampMillis").getAsLong() + 21_000;
+                    moveTo(Phase.DISCUSSION_COOLDOWN, 30);
+                }
+                case DISCUSSION_COOLDOWN -> {
+                    if (System.currentTimeMillis() < discussionEarliest) return;
+                    sendClient(request(Action.SEND, playerGroup.id(), OPEN_QUESTION, List.of()));
+                    moveTo(Phase.DISCUSSION_TURNS, 140);
+                }
+                case DISCUSSION_TURNS -> {
+                    var answer = takeClient();
+                    if (answer != null) require(ok(answer) && answer.messages().size() == 1, "open_discussion_send_rejected");
+                    if (waitRequest != null || stops(playerGroup).size() < 7) return;
+                    verifyDiscussion();
                     playerBudgetUsed = policy.usedToday(System.currentTimeMillis());
                     sendClient(request(Action.CREATE, null, "小麦灌溉交流", List.of(
                             Actor.player(peer.player.getUUID()), wineFoxActor)));
@@ -339,6 +433,22 @@ public final class SocialGroupAcceptanceDriver {
                     if (answer == null) return;
                     readTranscripts("autonomous", openingGroup, answer);
                     verifyOpening(answer.messages());
+                    imageEarliest = System.currentTimeMillis() + Duration.ofSeconds(21).toMillis();
+                    moveTo(Phase.IMAGE_COOLDOWN, 35);
+                }
+                case IMAGE_COOLDOWN -> {
+                    if (System.currentTimeMillis() < imageEarliest) return;
+                    imageSequence = GroupChatService.maidHistory(server, wineFox, playerGroup.id(), 0)
+                            .messages().getLast().sequence() + 1;
+                    imageUpload = new ImageUpload(playerGroup.id(), visionPng(), new CompletableFuture<>());
+                    Files.write(output().resolve("group-vision-input.png"), imageUpload.png());
+                    outboundImage = imageUpload;
+                    moveTo(Phase.IMAGE_TURN, 190);
+                }
+                case IMAGE_TURN -> {
+                    require(!imageUpload.result().isCompletedExceptionally(), "group_image_upload_rejected");
+                    if (!imageUpload.result().isDone() || imageEvents("stop").isEmpty()) return;
+                    verifyVision();
                     finish(null);
                 }
             }
@@ -368,6 +478,7 @@ public final class SocialGroupAcceptanceDriver {
             owner.teleportTo(center.getX() + 0.5, center.getY(), center.getZ() - 1.5);
             wineFox = maid(level, owner, "酒狐", "酒狐熟悉东边试验田的小麦和水渠，讲话简短，尊重已公布的记录。");
             seedling = maid(level, peer.player, "禾苗", "禾苗熟悉小麦灌溉、水渠、东边试验田与记录，喜欢补充对照细节。");
+            wineFox.getAiChatManager().chatLanguage = "en_us";
             wineFox.setPos(center.getX() - 0.5, center.getY(), center.getZ() + 0.5);
             seedling.setPos(center.getX() + 1.5, center.getY(), center.getZ() + 0.5);
             require(level.addFreshEntity(wineFox) && level.addFreshEntity(seedling), "fixture_maids_not_spawned");
@@ -444,10 +555,50 @@ public final class SocialGroupAcceptanceDriver {
             require("committed".equals(stops(playerGroup).getLast().getAsJsonObject("targetOutcomes")
                     .get(wineFoxActor.id().toString()).getAsString()), "directed_outcome_mismatch");
             var firstReply = messages.get(2);
+            require(chineseReply(firstReply.text()), "directed_reply_ignored_player_language");
+            require(firstReply.text().contains("右"), "directed_reply_missing_public_fact");
             require(pushed(clientPushes, playerGroup, firstReply) && pushed(peerPushes, playerGroup, firstReply),
                     "group_reply_missing_on_player_delivery");
             checks.put("group-transport", true);
             checks.put("group-transcript", true);
+        }
+
+        void verifyDiscussion() throws IOException {
+            var dispatches = selected(playerGroup);
+            require(dispatches.size() == 5, "open_discussion_expected_two_calls");
+            var first = dispatches.get(3);
+            var second = dispatches.get(4);
+            var history = GroupChatService.maidHistory(server, wineFox, playerGroup.id(), 0).messages();
+            var question = history.get(history.size() - 3);
+            var firstReply = history.get(history.size() - 2);
+            var secondReply = history.getLast();
+            require(question.text().equals(OPEN_QUESTION) && !firstReply.sender().equals(secondReply.sender())
+                    && firstReply.sender().equals(actor(first)) && secondReply.sender().equals(actor(second))
+                    && first.get("openDiscussion").getAsBoolean() && second.get("openDiscussion").getAsBoolean()
+                    && visible(first).contains(question.sequence()) && visible(second).contains(question.sequence())
+                    && visible(second).getLast() == firstReply.sequence() && secondReply.quote() != null
+                    && secondReply.quote().sequence() == firstReply.sequence(), "open_discussion_reply_context");
+            for (Message reply : List.of(firstReply, secondReply)) {
+                require(reply.text().matches("(?s).*[a-zA-Z]{3,}.*")
+                        && reply.text().codePoints().noneMatch(codePoint -> Character.UnicodeScript.of(codePoint)
+                        == Character.UnicodeScript.HAN)
+                        && !reply.text().contains(PRIVATE_CANARY), "open_discussion_language_or_privacy");
+            }
+            for (JsonObject selection : List.of(first, second)) {
+                var peerMemory = actor(selection).equals(wineFoxActor) ? seedlingMemory : foxMemory;
+                require(!visible(selection).contains(peerMemory.sequence())
+                        && selection.getAsJsonArray("memoryIds").asList().stream().anyMatch(
+                        id -> id.getAsString().equals(playerGroup.id() + ":" + peerMemory.sequence())),
+                        "peer_memory_missing_from_request");
+            }
+            write("group-open-discussion.json", Map.of("question", question, "firstReply", firstReply,
+                    "secondReply", secondReply, "selections", List.of(first, second)));
+            var kicked = peer.ask(request(Action.KICK, playerGroup.id(), "", List.of(wineFoxActor)));
+            require(kicked.status() == Status.DENIED, "non_owner_removed_group_maid");
+            write("group-maid-memory.json", Map.of("sourceMessages", List.of(foxMemory, seedlingMemory),
+                    "selections", List.of(first, second), "unauthorizedRemoval", kicked.status()));
+            checks.put("group-open-discussion", true);
+            checks.put("group-maid-memory", true);
         }
 
         void verifyOpening(List<Message> messages) throws IOException {
@@ -478,6 +629,40 @@ public final class SocialGroupAcceptanceDriver {
             }
             checks.put("group-selection", true);
             checks.put("group-budget", true);
+        }
+
+        List<JsonObject> imageEvents(String event) {
+            return events(playerGroup, event).stream().filter(line -> line.has("triggerSequence")
+                    && line.get("triggerSequence").getAsLong() == imageSequence).toList();
+        }
+
+        void verifyVision() throws IOException {
+            var history = GroupChatService.maidHistory(server, wineFox, playerGroup.id(), 0).messages();
+            var turn = history.stream().filter(message -> message.sequence() >= imageSequence).toList();
+            var visionAttempts = imageEvents("vision_attempt");
+            var visionResults = imageEvents("vision_result");
+            var replies = imageEvents("provider_submitted");
+            write("group-vision.json", Map.of("turn", turn, "visionAttempts", visionAttempts,
+                    "visionResults", visionResults, "replyCalls", replies, "expectedImageSign", IMAGE_SIGN));
+            require(!turn.isEmpty() && turn.getFirst().type() == MessageType.IMAGE
+                    && turn.getFirst().text().equals(IMAGE_CAPTION)
+                    && turn.stream().skip(1).allMatch(message -> !message.sender().equals(Actor.player(owner.getUUID()))),
+                    "image_did_not_start_its_own_turn");
+            require(visionAttempts.size() == 1 && visionResults.size() == 1
+                    && reason(visionResults.getFirst()).equals("available")
+                    && visionResults.getFirst().get("imageId").getAsString().equals(playerGroup.id() + ":" + imageSequence),
+                    "image_observation_missing_or_repeated");
+            require(VISION_SITE.equals(visionAttempts.getFirst().get("provider").getAsString())
+                    && VISION_MODEL.equals(visionAttempts.getFirst().get("model").getAsString()), "image_vision_route_mismatch");
+            require(replies.size() == 2 && !actor(replies.getFirst()).equals(actor(replies.getLast()))
+                    && trace.indexOf(visionResults.getFirst()) < trace.indexOf(replies.getFirst()),
+                    "image_observation_did_not_feed_both_reply_attempts");
+            require(turn.stream().skip(1).anyMatch(message -> {
+                String reply = message.text().toLowerCase(Locale.ROOT);
+                return chineseReply(reply) && (reply.contains("苦力怕") || reply.contains("爬行者") || reply.contains("creeper"))
+                        && reply.matches("(?s).*moss[\\s-]*47.*");
+            }), "group_reply_missing_visual_details");
+            checks.put("group-vision", true);
         }
 
         void updateTrace() throws IOException {
@@ -683,7 +868,9 @@ public final class SocialGroupAcceptanceDriver {
             String file = id + ".json";
             if (!Files.isRegularFile(output().resolve(file))) write(file,
                     Map.of("status", "not_run", "reason", failure == null ? "missing" : failure));
-            checks.put(id, Map.of("status", Boolean.TRUE.equals(results.get(id)) ? "passed" : "failed", "evidence", List.of(file)));
+            var evidence = id.equals("group-vision") && Files.isRegularFile(output().resolve("group-vision-input.png"))
+                    ? List.of(file, "group-vision-input.png") : List.of(file);
+            checks.put(id, Map.of("status", Boolean.TRUE.equals(results.get(id)) ? "passed" : "failed", "evidence", evidence));
         }
         var report = new LinkedHashMap<String, Object>();
         report.put("schema", 1);
@@ -696,6 +883,36 @@ public final class SocialGroupAcceptanceDriver {
     }
 
     private static Path output() { return Path.of(System.getProperty("huhutalk.acceptanceOutput")); }
+
+    private static byte[] visionPng() throws IOException {
+        var image = new BufferedImage(400, 400, BufferedImage.TYPE_INT_RGB);
+        var graphics = image.createGraphics();
+        try {
+            graphics.setColor(new Color(0xE8E4D8));
+            graphics.fillRect(0, 0, 400, 400);
+            int[] greens = {0x91C658, 0x68A343, 0x79B74C, 0x9BCD67, 0x579839};
+            for (int y = 0; y < 8; y++) {
+                for (int x = 0; x < 8; x++) {
+                    graphics.setColor(new Color(greens[(x * 3 + y * 7 + x * y) % greens.length]));
+                    graphics.fillRect(72 + 32 * x, 30 + 32 * y, 32, 32);
+                }
+            }
+            graphics.setColor(new Color(0x152514));
+            graphics.fillRect(104, 94, 64, 64);
+            graphics.fillRect(232, 94, 64, 64);
+            graphics.fillRect(168, 158, 64, 64);
+            graphics.fillRect(136, 190, 32, 64);
+            graphics.fillRect(232, 190, 32, 64);
+            graphics.setFont(new Font(Font.MONOSPACED, Font.BOLD, 56));
+            int width = graphics.getFontMetrics().stringWidth(IMAGE_SIGN);
+            graphics.drawString(IMAGE_SIGN, (400 - width) / 2, 360);
+        } finally {
+            graphics.dispose();
+        }
+        var bytes = new ByteArrayOutputStream();
+        require(ImageIO.write(image, "png", bytes), "group_vision_fixture_png_write_failed");
+        return bytes.toByteArray();
+    }
 
     private static void write(String name, Object value) throws IOException {
         Files.createDirectories(output());
@@ -710,6 +927,11 @@ public final class SocialGroupAcceptanceDriver {
 
     private static void require(boolean condition, String code) {
         if (!condition) throw new FixtureFailure(code);
+    }
+
+    private static boolean chineseReply(String text) {
+        long han = text.codePoints().filter(cp -> Character.UnicodeScript.of(cp) == Character.UnicodeScript.HAN).count();
+        return han >= 4 && han > LATIN_WORD.matcher(text).results().count();
     }
 
     private static final class FixtureFailure extends IllegalStateException {

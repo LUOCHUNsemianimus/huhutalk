@@ -13,6 +13,7 @@ import org.slf4j.LoggerFactory;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -27,12 +28,12 @@ import java.util.UUID;
  *   <li><b>同一时刻两条消息</b>：复活叙事和补给叙事撞在同一轮，玩家收到两段割裂的对话；</li>
  *   <li>语气/长度约束各自拼，合并时还会重复两遍。</li>
  * </ul>
- * 总线把"要她说的话"变成**事件**：按 (玩家, 女仆) 归拢、到点合并成**一次**注入，
+ * 总线把"要她说的话"变成**事件**：按 (玩家, 女仆) 归拢、到点按来源各合并成**一次**注入，
  * 并允许更重的事件**吸收**较轻的同类事件（见 {@link Kind} 与 {@link #withdrawAny}）。
  *
  * <h2>三条规则</h2>
  * <ol>
- *   <li><b>合并</b>：同一 (玩家, 女仆) 在同一轮 flush 里到点的多个事件拼成一条系统文本，
+ *   <li><b>合并</b>：同一 (玩家, 女仆) 在同一轮 flush 里到点的同来源事件拼成一条系统文本，
  *       收尾语取最重的那个；共享的语气/长度约束只出现一次。</li>
  *   <li><b>挂起（hold）</b>：当一件更重要的事正在判定中（例如"他在补给期间死了，正在等救援结果"），
  *       可以先把轻的那条（"补给用尽"）按住不许播；等结论出来再决定吸收还是放出。
@@ -84,21 +85,14 @@ public final class MaidNarrativeBus {
     private record Key(UUID playerId, String stableId) {
     }
 
-    /** 一条待播报事件 */
-    private static final class Event {
-        final Kind kind;
-        final String text;
-        final String memoryFact;
-        final String closing;
-        final long dueTick;
+    enum Source {
+        AUTONOMOUS, EXPLICIT
+    }
 
-        Event(Kind kind, String text, @Nullable String memoryFact, String closing, long dueTick) {
-            this.kind = kind;
-            this.text = text;
-            this.memoryFact = memoryFact;
-            this.closing = closing;
-            this.dueTick = dueTick;
-        }
+    record Event(Kind kind, String text, String closing, long dueTick, Source source) {
+    }
+
+    record Dispatch(Source source, String text, String closing, List<Kind> kinds) {
     }
 
     /** (玩家, 女仆) → 待播报事件（按到期时间） */
@@ -128,6 +122,16 @@ public final class MaidNarrativeBus {
      */
     public static void submit(UUID playerId, String stableId, Kind kind, String systemText,
                               @Nullable String memoryFact, String closing, int delayTicks) {
+        submit(playerId, stableId, kind, systemText, memoryFact, closing, delayTicks, Source.AUTONOMOUS);
+    }
+
+    public static void submitManualSupplySwitch(UUID playerId, String stableId, String systemText,
+                                                String memoryFact, String closing) {
+        submit(playerId, stableId, Kind.SUPPLY_MODE_SWITCH, systemText, memoryFact, closing, 0, Source.EXPLICIT);
+    }
+
+    private static void submit(UUID playerId, String stableId, Kind kind, String systemText,
+                               @Nullable String memoryFact, String closing, int delayTicks, Source source) {
         if (playerId == null || stableId == null || stableId.isBlank()
                 || systemText == null || systemText.isBlank()) {
             return;
@@ -138,7 +142,7 @@ public final class MaidNarrativeBus {
         }
         long due = nowTick() + Math.max(0, delayTicks);
         PENDING.computeIfAbsent(new Key(playerId, stableId), k -> new ArrayList<>())
-                .add(new Event(kind, systemText, null, closing, due));
+                .add(new Event(kind, systemText, closing, due, source));
     }
 
     /**
@@ -240,7 +244,7 @@ public final class MaidNarrativeBus {
         return true;
     }
 
-    /** 把同一 (玩家, 女仆) 的一批事件合并成<b>一次</b>注入。 */
+    /** 同一 (玩家, 女仆) 的到期事件按来源合并。 */
     private static void flush(MinecraftServer server, Key key, List<Event> due) {
         ServerPlayer player = server.getPlayerList().getPlayer(key.playerId());
         if (player == null || !player.isAlive()) {
@@ -255,20 +259,36 @@ public final class MaidNarrativeBus {
             return;
         }
 
-        // 最重的那条决定收尾语
-        Event heaviest = due.getFirst();
-        for (Event e : due) {
-            if (e.kind.priority() > heaviest.kind.priority()) {
-                heaviest = e;
+        for (Dispatch dispatch : planDispatches(due)) {
+            LOGGER.info("[HuhuTalk][叙事] 播报：player={} maid={} 来源={} 事件={}",
+                    player.getName().getString(), key.stableId(), dispatch.source(), dispatch.kinds());
+            if (dispatch.source() == Source.AUTONOMOUS) {
+                MaidChatHandler.handleAutonomousNarration(player, key.stableId(), dispatch.text(), dispatch.closing());
+            } else if (maid.isOwnedBy(player)) {
+                MaidChatHandler.handleSystemInjection(player, key.stableId(), dispatch.text(), dispatch.closing(), true);
             }
         }
-        String text = due.size() == 1 ? due.getFirst().text : mergeTexts(due);
-        String closing = heaviest.closing;
+    }
 
-        LOGGER.info("[HuhuTalk][叙事] 播报：player={} maid={} 事件={} 合并数={}",
-                player.getName().getString(), key.stableId(),
-                due.stream().map(e -> e.kind.name()).toList(), due.size());
-        MaidChatHandler.handleSystemInjection(player, key.stableId(), text, closing, true);
+    static List<Dispatch> planDispatches(List<Event> due) {
+        Map<Source, List<Event>> bySource = new LinkedHashMap<>();
+        for (Event event : due) {
+            bySource.computeIfAbsent(event.source(), ignored -> new ArrayList<>()).add(event);
+        }
+        List<Dispatch> dispatches = new ArrayList<>(bySource.size());
+        for (var entry : bySource.entrySet()) {
+            List<Event> events = entry.getValue();
+            Event heaviest = events.getFirst();
+            for (Event event : events) {
+                if (event.kind.priority() > heaviest.kind.priority()) {
+                    heaviest = event;
+                }
+            }
+            String text = events.size() == 1 ? events.getFirst().text : mergeTexts(events);
+            dispatches.add(new Dispatch(entry.getKey(), text, heaviest.closing,
+                    events.stream().map(Event::kind).toList()));
+        }
+        return dispatches;
     }
 
     /**

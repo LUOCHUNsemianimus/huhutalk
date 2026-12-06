@@ -33,6 +33,12 @@ import static com.huhutalk.debug.MaidSpacePrivacyFixtureServer.read;
 import static com.huhutalk.debug.MaidSpacePrivacyFixtureServer.require;
 
 final class MaidAutoCommentAcceptance {
+    private static void editorClick(String part, String action) throws ReflectiveOperationException {
+        Object box = invoke(invoke(page(), "editorLayout"), part);
+        contentClick(number(box, "x") + number(box, "width") / 2.0,
+                number(box, "y") + number(box, "height") / 2.0, action);
+    }
+
     private enum Step {
         START, COMPOSE, EDIT, SUBMIT, OWNER_DISCUSSION, WAIT_BOB, OPEN, READ, CLOSE_DISCUSSION, PRIVATE_REPLY,
         REPLAY, REPLAY_REPLY, WAIT_REPLAY, FINAL
@@ -79,7 +85,7 @@ final class MaidAutoCommentAcceptance {
             case EDIT -> {
                 require(isPage("ComposePostPage") && field(page(), "visibility") == PlayerVisibility.PUBLIC,
                         "Expected a new phone draft with public visibility");
-                contentClick(midX(), number(page(), "pad") + 2, "edit the fixture post");
+                editorClick("body", "edit the fixture post");
                 require(mc.screen instanceof PhoneTextCaptureScreen, "Phone post editor did not accept text input");
                 var input = mc.screen;
                 for (char ch : scenario.body.toCharArray()) require(input.charTyped(ch, 0), "Phone rejected fixture text");
@@ -87,7 +93,7 @@ final class MaidAutoCommentAcceptance {
                                 && PhoneTextArea.class.cast(field(page(), "body")).value().equals(scenario.body),
                         "Fixture text was not committed to the phone draft");
                 if (scenario == Scenario.PRIVATE) {
-                    contentClick(midX(), number(page(), "visibilityTop") + 2, "set private post visibility");
+                    editorClick("visibility", "set private post visibility");
                 }
                 capture(scenario.file() + "-compose.png");
                 step = Step.SUBMIT;

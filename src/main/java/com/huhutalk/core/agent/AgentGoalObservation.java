@@ -153,7 +153,7 @@ final class AgentGoalObservation {
 
         // 观察数据先按同一轮世界状态算好，普通与紧凑输出共用，避免超预算时重扫世界。
         AgentOreObservation.ResourceScan scan =
-                AgentOreObservation.scanResources(level, origin, maid.getEyePosition());
+                AgentOreObservation.scanResources(level, origin, maid.getEyePosition(), AgentGoalService.isTeamGoal(goal));
         var places = AgentGoalService.observePlaces(goal, maid, scan);
         String bedPlace = AgentPlaceMemory.json(places, level, origin, maid.getEyePosition(), maid.getEyeHeight());
         // 首铁前置在规划快照中按当前背包/主手、已观测工作站和同一配方数据重算。
@@ -318,7 +318,14 @@ final class AgentGoalObservation {
         json.append(",\"bed_place\":").append(bedPlace);
         appendResources(json, scan, unknown);
         appendOres(json, scan.ironScan(), unknown);
-        AgentCraftAction.appendCraftable(json, level, maid, unknown);
+        var production = new StringBuilder();
+        if (AgentGoalService.isTeamGoal(goal)) {
+            AgentAnimalAction.appendObserved(production, level, maid);
+            AgentCropAction.appendObserved(production, level, maid);
+            com.huhutalk.core.social.GroupTeamDelegation.appendMaterials(production, level.getServer(), goal.id(), maid.getUUID());
+        }
+        AgentCraftAction.appendCraftable(production, level, maid, goal, unknown);
+        json.append(production);
         json.append(",\"first_ingot_prerequisites\":").append(prerequisites.toJson(false));
         // 最近一次生产动作与当前熔炉任务都是服务端真实事实；旧目标结果由服务层清空。
         json.append(",\"last_resource_action\":")
@@ -377,17 +384,23 @@ final class AgentGoalObservation {
                     .append(",\"prospect_stairs\":").append(prospectStairs)
                     .append(",\"directional_drops\":").append(directionalDrops)
                     .append(",\"pickaxe_reserve\":").append(AgentPickaxeReserve.observation(level, maid, actionOptions, prospect.remaining()))
-                    .append(",\"backpack\":\"unknown\",")
-                    .append("\"nearby\":\"unknown\",")
+                    .append(",\"nearby\":\"unknown\",")
                     .append(compactCoordinates(scout, scan, placeScan,
                             prerequisites.tableMemory(), prospectJson, resourceMemory, knownTargets))
                     .append(",\"bed_place\":").append(bedPlace)
-                    .append(",\"ores\":\"unknown\",\"craftable\":\"unknown\",")
+                    .append(",\"ores\":\"unknown\",")
                     .append("\"active_smelt\":\"unknown\",\"first_ingot_prerequisites\":")
                     .append(prerequisites.toJson(true))
                     .append(",\"last_resource_action\":")
-                    .append(resourceActionJson == null ? "null" : resourceActionJson)
-                    .append(",\"unknown\":[\"observation_truncated\"]}");
+                    .append(resourceActionJson == null ? "null" : resourceActionJson);
+            if (AgentGoalService.isTeamGoal(goal)) {
+                appendMainHand(minimal, maid);
+                appendBackpack(minimal, maid, unknown);
+                minimal.append(production);
+            } else {
+                minimal.append(",\"backpack\":\"unknown\",\"craftable\":\"unknown\"");
+            }
+            minimal.append(",\"unknown\":[\"observation_truncated\"]}");
             return minimal.toString();
         }
         return result;
@@ -509,7 +522,18 @@ final class AgentGoalObservation {
             }
             first = false;
             json.append("{\"item\":\"").append(AgentGoalJson.escape(requirement.itemId()))
-                    .append("\",\"required\":").append(requirement.count()).append('}');
+                    .append("\",\"required\":").append(requirement.count());
+            if (!requirement.storedEnchantments().isEmpty()) {
+                json.append(",\"stored_enchantments\":{");
+                boolean firstEnchantment = true;
+                for (var entry : requirement.storedEnchantments().entrySet()) {
+                    if (!firstEnchantment) json.append(',');
+                    firstEnchantment = false;
+                    json.append('"').append(AgentGoalJson.escape(entry.getKey())).append("\":").append(entry.getValue());
+                }
+                json.append('}');
+            }
+            json.append('}');
         }
         json.append("]}");
     }
@@ -1070,7 +1094,7 @@ final class AgentGoalObservation {
                     .append(",\"y\":").append(pos.getY())
                     .append(",\"z\":").append(pos.getZ()).append("}}");
         }
-        json.append("],\"sample_semantics\":\"bounded loaded log/vanilla-stone/crafting-table/")
+        json.append("],\"sample_semantics\":\"bounded loaded log/vanilla-stone/observed-ore/crafting-table/")
                 .append("furnace block states with a clear conservative air corridor from the ")
                 .append("maid's eyes; occluded samples are omitted; not reachable or obtained\"}");
     }

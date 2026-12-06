@@ -1,6 +1,7 @@
 package com.huhutalk.phone.pages;
 
 import com.huhutalk.common.space.SpaceSubject;
+import com.huhutalk.client.NotificationManager;
 
 import com.huhutalk.api.phone.ui.PhoneImages;
 import com.huhutalk.api.phone.ui.PhoneList;
@@ -230,7 +231,7 @@ public class ContactListPage extends PhonePage {
         if (button == org.lwjgl.glfw.GLFW.GLFW_MOUSE_BUTTON_LEFT
                 && action == org.lwjgl.glfw.GLFW.GLFW_PRESS
                 && PlayerHeader.hitAvatar(x, y, topBarHeight())) {
-            PhoneOverlay.openSettingsDrawer();
+            SelfProfilePage.open();
             return true;
         }
         return false;
@@ -416,7 +417,7 @@ public class ContactListPage extends PhonePage {
         var connection = Minecraft.getInstance().getConnection();
         String status = PhoneText.tr(connection != null && connection.getPlayerInfo(player.id()) != null
                 ? "gui.huhutalk.maid_status.online" : "gui.huhutalk.maid_status.offline");
-        renderContactLabels(g, x, y, w, player.name(), status);
+        renderContactLabels(g, x, y, w, NotificationManager.playerDisplayName(player.id(), player.name()), status);
     }
 
     private static int favoriteSize(Font font) {

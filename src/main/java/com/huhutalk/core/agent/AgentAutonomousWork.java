@@ -27,7 +27,16 @@ public final class AgentAutonomousWork {
 
     public static void onMaidTick(MaidTickEvent event) {
         EntityMaid maid = event.getMaid();
-        if (maid.level() instanceof ServerLevel) reconcile(maid);
+        if (maid.level() instanceof ServerLevel) {
+            AgentNativeFishing.tick(maid);
+            AgentNativeHunt.beforeMaidTick(maid);
+            reconcile(maid);
+            com.huhutalk.core.social.GroupTeamDelegation.reconcileGuard(maid);
+        }
+    }
+
+    static ResourceLocation previousMode(EntityMaid maid) {
+        return ResourceLocation.tryParse(maid.getPersistentData().getCompound(KEY).getString("previous"));
     }
 
     static boolean hasActivePath(EntityMaid maid) {
@@ -36,8 +45,8 @@ public final class AgentAutonomousWork {
     }
 
     static boolean ownsTask(EntityMaid maid, AgentGoal goal) {
-        return maid.getTask() == TaskAutonomousWork.INSTANCE
-                && goal.id().equals(maid.getPersistentData().getCompound(KEY).getString("goal"));
+        return goal.id().equals(maid.getPersistentData().getCompound(KEY).getString("goal"))
+                && (maid.getTask() == TaskAutonomousWork.INSTANCE || AgentNativeFishing.ownsTask(maid, goal.id()) || AgentNativeHunt.ownsTask(maid, goal.id()));
     }
 
     static void reconcile(EntityMaid maid) {
@@ -48,6 +57,8 @@ public final class AgentAutonomousWork {
             return;
         }
         CompoundTag token = persistent.getCompound(KEY);
+        if (AgentNativeFishing.ownsTask(maid, token.getString("goal"))
+                || AgentNativeHunt.ownsTask(maid, token.getString("goal"))) return;
         if (maid.getTask() != TaskAutonomousWork.INSTANCE) {
             persistent.remove(KEY);
             return;
@@ -55,6 +66,8 @@ public final class AgentAutonomousWork {
         AgentGoal goal = AgentGoalService.goalFor(level.getServer(), maid.getUUID());
         if (goal != null && ownsTask(maid, goal)
                 && AgentGoalService.keepsIronReturnTask(level.getServer(), goal, maid)) return;
+        if (AgentGoalService.isTeamGoal(goal) && ownsTask(maid, goal) && !goal.status().terminal()
+                && com.huhutalk.core.social.GroupTeamDelegation.hasAssignment(level.getServer(), goal.id(), maid.getUUID())) return;
         if (goal != null && token.getString("goal").equals(goal.id()) && !goal.status().terminal()
                 && AgentGoalService.invalidReasonForTick(goal, maid, level.getServer(), level.getServer().overworld().getGameTime()) == null) return;
         if (hasActivePath(maid)

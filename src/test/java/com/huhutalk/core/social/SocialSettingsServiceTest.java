@@ -36,6 +36,38 @@ public class SocialSettingsServiceTest {
 
     @Rule public TemporaryFolder temporary = new TemporaryFolder();
 
+    @Test public void extendedBudgetPersistsAndRejectsLegacyOverwrite() throws IOException {
+        var folder = temporary.newFolder().toPath();
+        var store = new SocialPolicyStore(folder);
+        assertEquals(Status.FORBIDDEN, budget(store, false, "", Field.WORLD_UNLIMITED, 0).status());
+        assertEquals(Status.FORBIDDEN, budget(store, true, maid.maidId(), Field.WORLD_BUDGET_PAUSED, 1).status());
+        var original = apply(store, true, "", Field.DAILY_LIMIT, 23).snapshot().world();
+        budget(store, true, "", Field.WORLD_BUDGET_PAUSED, 1);
+        assertEquals(original.withBudget(23, true, true),
+                budget(store, true, "", Field.WORLD_UNLIMITED, 0).snapshot().world());
+        assertEquals(Status.UNAVAILABLE, apply(store, true, "", Field.DAILY_LIMIT, 19).status());
+        assertEquals(Status.OK, apply(store, true, "", Field.WORLD_VOICE, 1).status());
+
+        var reopened = new SocialPolicyStore(folder);
+        assertEquals(original.withBudget(23, true, true), reopened.world());
+        assertTrue(reopened.ownerRestrictions(actor).worldVoice());
+        assertEquals(original.withBudget(23, true, false),
+                budget(reopened, true, "", Field.WORLD_BUDGET_PAUSED, 0).snapshot().world());
+        budget(reopened, true, "", Field.WORLD_BUDGET_PAUSED, 1);
+        assertEquals(original.withBudget(0, false, true),
+                budget(reopened, true, "", Field.DAILY_LIMIT, 0).snapshot().world());
+        assertEquals(original.withBudget(0, false, false),
+                budget(reopened, true, "", Field.WORLD_BUDGET_PAUSED, 0).snapshot().world());
+        assertEquals(Admission.LIMIT, reopened.reserveOuting(maid, UUID.randomUUID(), NOW).admission());
+    }
+
+    private Receipt budget(SocialPolicyStore store, boolean admin, String maidId, Field field, int value)
+            throws IOException {
+        return SocialSettingsService.apply(store, actor, admin, owned,
+                new Request(UUID.randomUUID(), ResourceLocation.withDefaultNamespace("overworld"), maidId, field, value),
+                NOW, true);
+    }
+
     @Test public void worldChangesNeedAdminAndZeroPreservesUsageAndDeduplication() throws IOException {
         var world = temporary.newFolder().toPath();
         var store = new SocialPolicyStore(world);
@@ -63,6 +95,21 @@ public class SocialSettingsServiceTest {
         assertEquals(0, reopened.usedToday(NOW + DAY));
         assertEquals(Admission.DUPLICATE, reopened.reserveOuting(maid, episode, NOW + DAY).admission());
         assertEquals(Admission.LIMIT, reopened.reserveOuting(maid, UUID.randomUUID(), NOW + DAY).admission());
+    }
+
+    @Test public void friendlyResourcesDefaultOnAndOnlyWorldAdminCanDisable() throws IOException {
+        var world = temporary.newFolder().toPath();
+        var store = new SocialPolicyStore(world);
+        assertTrue(apply(store, false, "", Field.READ, 0).snapshot().world().friendlyResources());
+        assertEquals(Status.FORBIDDEN, apply(store, false, "", Field.WORLD_FRIENDLY_RESOURCES, 0).status());
+        assertEquals(Status.FORBIDDEN, apply(store, true, maid.maidId(), Field.WORLD_FRIENDLY_RESOURCES, 0).status());
+        assertEquals(Status.INVALID, apply(store, true, "", Field.WORLD_FRIENDLY_RESOURCES, 2).status());
+        var disabled = apply(store, true, "", Field.WORLD_FRIENDLY_RESOURCES, 0);
+        assertEquals(Status.OK, disabled.status());
+        assertFalse(disabled.snapshot().world().friendlyResources());
+        var restored = new SocialPolicyStore(world);
+        assertFalse(apply(restored, false, "", Field.READ, 0).snapshot().world().friendlyResources());
+        assertFalse(apply(restored, true, "", Field.DAILY_LIMIT, 8).snapshot().world().friendlyResources());
     }
 
     @Test public void maidReadAndWriteRecheckOwnerAndOnlyUpdateOneField() throws IOException {
@@ -139,6 +186,21 @@ public class SocialSettingsServiceTest {
         assertFalse(reopened.activityPermissions(new Scope(actor, "another-maid")).autonomousOuting());
         assertFalse(apply(reopened, false, "", Field.SOCIAL, 0).snapshot().effective().social());
         assertFalse(reopened.activityPermissions(maid).pauseWork());
+    }
+
+    @Test public void teamRecruitmentDefaultsOffAndRequiresWorldAdmin() throws IOException {
+        var root = temporary.newFolder().toPath();
+        var store = new SocialPolicyStore(root);
+        assertFalse(store.world().teamRecruitment());
+        assertEquals(Status.FORBIDDEN, apply(store, false, "", Field.WORLD_TEAM_RECRUITMENT, 1).status());
+        assertEquals(Status.FORBIDDEN, apply(store, true, maid.maidId(), Field.WORLD_TEAM_RECRUITMENT, 1).status());
+        assertEquals(Status.INVALID, apply(store, true, "", Field.WORLD_TEAM_RECRUITMENT, 2).status());
+        assertTrue(apply(store, true, "", Field.WORLD_TEAM_RECRUITMENT, 1).snapshot().world().teamRecruitment());
+        assertFalse(store.world().freeWorld());
+        assertEquals(Status.OK, apply(store, true, "", Field.FREE_WORLD, 1).status());
+        assertTrue(new SocialPolicyStore(root).world().teamRecruitment());
+        assertFalse(apply(store, true, "", Field.WORLD_TEAM_RECRUITMENT, 0).snapshot().world().teamRecruitment());
+        assertTrue(new SocialPolicyStore(root).world().freeWorld());
     }
 
     @Test public void worldOwnerAndMaidChannelControlsAreIndependent() throws IOException {

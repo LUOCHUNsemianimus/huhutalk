@@ -31,6 +31,14 @@ public class FeedPage extends SpaceTimelinePage {
         }
     }
 
+    public void coverForDemo() {
+        detachForDemo();
+    }
+
+    public void closeIfDemoCovered() {
+        if (demoCovered) onClose();
+    }
+
     @Override void clear() {
         super.clear();
         var mc = Minecraft.getInstance();
@@ -95,7 +103,7 @@ public class FeedPage extends SpaceTimelinePage {
         var player = Minecraft.getInstance().player;
         int pad = pad();
         if (player != null && hit(pad, pad, identityHeight(), identityHeight(), x, y)) {
-            PhoneOverlay.openSettingsDrawer();
+            SelfProfilePage.open();
             return true;
         }
         if (!SpaceClient.available()) return false;

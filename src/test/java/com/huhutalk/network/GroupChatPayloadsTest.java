@@ -1,11 +1,15 @@
 package com.huhutalk.network;
 
+import com.huhutalk.common.chat.ConversationArchive;
+import com.huhutalk.common.chat.GroupChat;
 import com.huhutalk.common.chat.GroupChat.Actor;
 import com.huhutalk.common.chat.GroupChat.Group;
 import com.huhutalk.common.chat.GroupChat.Member;
 import com.huhutalk.common.chat.GroupChat.Message;
 import com.huhutalk.common.chat.GroupChat.MessageType;
 import com.huhutalk.common.chat.GroupChat.Mention;
+import com.huhutalk.core.archive.ArchiveRole;
+import com.huhutalk.core.chat.PhoneMessageQuote;
 import com.huhutalk.network.GroupChatPayloads.Action;
 import com.huhutalk.network.GroupChatPayloads.InboxRequest;
 import com.huhutalk.network.GroupChatPayloads.InboxResponse;
@@ -29,6 +33,185 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
 
 public class GroupChatPayloadsTest {
+    @Test public void groupPostReferenceRoundTripsAndLegacyRowsRetainTheirPosition() {
+        var request = new GroupSpaceForwardPayloads.Request(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID());
+        roundTrip(GroupSpaceForwardPayloads.Request.CODEC, request);
+        roundTrip(GroupSpaceForwardPayloads.Result.CODEC,
+                new GroupSpaceForwardPayloads.Result(request.id(), GroupSpaceForwardPayloads.Outcome.NOT_FOUND));
+        var modern = new Message(7, Actor.player(UUID.randomUUID()), "", 42, MessageType.SPACE_POST, request.postId());
+        roundTrip(Response.CODEC, new Response(request.id(), Status.OK, List.of(), List.of(), List.of(modern), false));
+
+        var legacy = GroupChatPayloads.legacyMessage(modern);
+        assertEquals(MessageType.TEXT, legacy.type());
+        assertEquals(null, legacy.attachment());
+        assertEquals(modern.sequence(), legacy.sequence());
+        assertEquals(modern.sender(), legacy.sender());
+        assertEquals(modern.timestampMillis(), legacy.timestampMillis());
+        roundTrip(Response.CODEC, new Response(request.id(), Status.OK, List.of(), List.of(), List.of(legacy), false));
+    }
+
+    @Test public void unavailablePostUsesOnlyTheReservedAttachmentAndPreservesOrdinaryText() {
+        var sender = Actor.player(UUID.randomUUID());
+        var postId = new UUID(0L, 1L);
+        var visible = new Message(1, sender, GroupChat.SPACE_POST_PLACEHOLDER, 42, MessageType.SPACE_POST, postId);
+        var unavailable = new Message(2, sender, GroupChat.SPACE_POST_UNAVAILABLE, 42,
+                MessageType.SPACE_POST, GroupChat.UNAVAILABLE_SPACE_POST_ID);
+        var ordinary = new Message(3, sender, GroupChat.SPACE_POST_UNAVAILABLE, 42);
+        var rows = List.of(visible, unavailable, ordinary);
+        roundTrip(Response.CODEC, new Response(UUID.randomUUID(), Status.OK, List.of(), List.of(), rows, false));
+        for (var row : rows) {
+            var buf = new RegistryFriendlyByteBuf(Unpooled.buffer(), RegistryAccess.EMPTY);
+            try {
+                GroupChatPayloads.writeTimelineMessage(buf, row);
+                assertEquals(row, GroupChatPayloads.readTimelineMessage(buf));
+                assertEquals(0, buf.readableBytes());
+            } finally {
+                buf.release();
+            }
+        }
+        assertEquals(new UUID(0L, 0L), unavailable.attachment());
+        assertEquals(postId, visible.attachment());
+        assertEquals(null, ordinary.attachment());
+        assertEquals(new Message(2, sender, ordinary.text(), 42), GroupChatPayloads.legacyMessage(unavailable));
+    }
+
+    @Test public void legacySchedulingKeepsItsWireLayout() {
+        var id = new UUID(0, 1);
+        var group = new UUID(0, 2);
+        var expected = new com.huhutalk.common.chat.GroupChat.Scheduling(false, 2, 1);
+        var updated = new com.huhutalk.common.chat.GroupChat.Scheduling(true, 4, 2);
+        var request = new Request(id, Action.UPDATE_SCHEDULING, group, 0, "", List.of(), expected, updated);
+        var buf = new RegistryFriendlyByteBuf(Unpooled.buffer(), RegistryAccess.EMPTY);
+        try {
+            GroupChatPayloads.SchedulingRequest.CODEC.encode(buf, new GroupChatPayloads.SchedulingRequest(request));
+            assertEquals(id, buf.readUUID());
+            assertEquals(Action.UPDATE_SCHEDULING, buf.readEnum(Action.class));
+            assertEquals(group, buf.readUUID());
+            org.junit.Assert.assertArrayEquals(new byte[] {0, 2, 1, 1, 4, 2}, remaining(buf));
+            Response.CODEC.encode(buf, new Response(id, Status.OK, List.of(), List.of(), List.of(), false, updated));
+            org.junit.Assert.assertTrue(buf.readBoolean());
+            assertEquals(id, buf.readUUID());
+            org.junit.Assert.assertArrayEquals(new byte[] {0, 0, 0, 0, 0, 1, 4, 2}, remaining(buf));
+        } finally {
+            buf.release();
+        }
+    }
+
+    private static byte[] remaining(RegistryFriendlyByteBuf buf) {
+        byte[] bytes = new byte[buf.readableBytes()];
+        buf.readBytes(bytes);
+        return bytes;
+    }
+
+    @Test public void textSchedulingRoundTripsReadSaveRestoreAndLegacyDisabledState() {
+        var id = UUID.randomUUID();
+        var group = UUID.randomUUID();
+        var disabled = new com.huhutalk.common.chat.GroupChat.TextProfileSnapshot(
+                new com.huhutalk.common.chat.GroupChat.TextProfile(0, 1),
+                com.huhutalk.common.chat.GroupChat.TextProfileSource.LEGACY_GROUP, true);
+        var next = new com.huhutalk.common.chat.GroupChat.TextProfile(5, 3);
+        roundTrip(GroupTextSchedulingPayloads.Request.CODEC,
+                new GroupTextSchedulingPayloads.Request(id, group, null, null));
+        roundTrip(GroupTextSchedulingPayloads.Request.CODEC,
+                new GroupTextSchedulingPayloads.Request(id, group, disabled, next));
+        roundTrip(GroupTextSchedulingPayloads.Request.CODEC,
+                new GroupTextSchedulingPayloads.Request(id, group, disabled, null));
+        roundTrip(GroupTextSchedulingPayloads.Result.CODEC,
+                new GroupTextSchedulingPayloads.Result(id, group, Status.OK, disabled, true));
+        roundTrip(GroupTextSchedulingPayloads.Result.CODEC,
+                new GroupTextSchedulingPayloads.Result(id, group, Status.DENIED, null, false));
+    }
+
+    @Test public void highBudgetOptionalCodecRoundTrips() {
+        var id = UUID.randomUUID(); var group = UUID.randomUUID();
+        var off = new GroupAutonomyPayloads.HighSnapshot(false, false, false);
+        var disabled = new GroupAutonomyPayloads.HighSnapshot(true, false, true);
+        roundTrip(GroupAutonomyPayloads.HighRequest.CODEC, new GroupAutonomyPayloads.HighRequest(id, group, null, null));
+        roundTrip(GroupAutonomyPayloads.HighRequest.CODEC, new GroupAutonomyPayloads.HighRequest(id, group, off, true));
+        roundTrip(GroupAutonomyPayloads.HighRequest.CODEC, new GroupAutonomyPayloads.HighRequest(id, group, disabled, false));
+        roundTrip(GroupAutonomyPayloads.HighResult.CODEC, new GroupAutonomyPayloads.HighResult(id, group, Status.OK, disabled, false));
+        roundTrip(GroupAutonomyPayloads.HighResult.CODEC, new GroupAutonomyPayloads.HighResult(id, group, Status.CONFLICT, null, false));
+    }
+
+    @Test public void autonomyRoundTripsReadSaveRestoreAndLegacyDisabledState() {
+        var id = UUID.randomUUID();
+        var group = UUID.randomUUID();
+        var disabled = new com.huhutalk.common.chat.GroupChat.AutonomySnapshot(
+                new com.huhutalk.common.chat.GroupChat.AutonomyProfile(30, false, 0),
+                com.huhutalk.common.chat.GroupChat.AutonomySource.LEGACY_GROUP, true);
+        var next = new com.huhutalk.common.chat.GroupChat.AutonomyProfile(60, true, 4);
+        roundTrip(GroupAutonomyPayloads.Request.CODEC,
+                new GroupAutonomyPayloads.Request(id, group, null, null));
+        roundTrip(GroupAutonomyPayloads.Request.CODEC,
+                new GroupAutonomyPayloads.Request(id, group, disabled, next));
+        roundTrip(GroupAutonomyPayloads.Request.CODEC,
+                new GroupAutonomyPayloads.Request(id, group, disabled, null));
+        roundTrip(GroupAutonomyPayloads.Result.CODEC,
+                new GroupAutonomyPayloads.Result(id, group, Status.OK, disabled, false));
+        roundTrip(GroupAutonomyPayloads.Result.CODEC,
+                new GroupAutonomyPayloads.Result(id, group, Status.DENIED, null, false));
+    }
+
+    @Test public void firstMaidArchiveMessageCanBeDeliveredAndQuotedAtSequenceZero() {
+        var stableId = UUID.randomUUID().toString();
+        var messageId = UUID.randomUUID().toString();
+        var requestId = UUID.randomUUID();
+        var row = new ConversationArchive.Row(messageId, 0, "Maid", "Private reply");
+        var original = ConversationArchive.Quote.from(row);
+        var maid = new ConversationArchive.Scope(ConversationArchive.Kind.MAID, stableId);
+
+        roundTrip(S2CMaidChatResponsePacket.STREAM_CODEC,
+                new S2CMaidChatResponsePacket(stableId, row.text(), "", null, original));
+        roundTrip(C2SMaidChatPacket.STREAM_CODEC,
+                new C2SMaidChatPacket(stableId, "Follow-up", true, true, original.id(), requestId));
+        roundTrip(ConversationTimelinePayloads.Read.CODEC, new ConversationTimelinePayloads.Read(requestId,
+                maid, ConversationArchive.Direction.AROUND, original.sequence(), original.id()));
+        roundTrip(ConversationTimelinePayloads.Read.CODEC, new ConversationTimelinePayloads.Read(requestId,
+                maid, ConversationArchive.Direction.NEWER, original.sequence(), null));
+        var maidRow = new ConversationTimelinePayloads.MaidRow(row, false, 100, null, null, null);
+        roundTrip(ConversationTimelinePayloads.Result.CODEC, new ConversationTimelinePayloads.Result(requestId,
+                ConversationArchivePayloads.Status.OK,
+                new ConversationTimelinePayloads.MaidWindow(new ConversationArchive.Window<>(List.of(maidRow), false, false))));
+
+        var legacyQuote = new PhoneMessageQuote(messageId, ArchiveRole.MAID, PhoneMessageQuote.Kind.TEXT, row.text(), 100);
+        roundTrip(S2CMaidChatResponsePacket.STREAM_CODEC,
+                new S2CMaidChatResponsePacket(stableId, "Legacy quote reply", "", legacyQuote));
+        for (var kind : List.of(ConversationArchive.Kind.GROUP, ConversationArchive.Kind.PLAYER)) {
+            var scope = new ConversationArchive.Scope(kind, stableId);
+            assertThrows(IllegalArgumentException.class, () -> new ConversationTimelinePayloads.Read(requestId,
+                    scope, ConversationArchive.Direction.NEWER, 0, null));
+        }
+    }
+
+    @Test public void realQuoteRoundTripsWithArchiveWindowAndNormalGroupDelivery() {
+        UUID groupId = UUID.randomUUID();
+        UUID requestId = UUID.randomUUID();
+        var actor = Actor.player(UUID.randomUUID());
+        var row = new com.huhutalk.common.chat.ConversationArchive.Row(groupId + ":1", 1, "Alice", "Actual original");
+        var quote = com.huhutalk.common.chat.ConversationArchive.Quote.from(row);
+        var scope = new com.huhutalk.common.chat.ConversationArchive.Scope(
+                com.huhutalk.common.chat.ConversationArchive.Kind.GROUP, groupId.toString());
+        var read = new ConversationArchivePayloads.Read(requestId, scope, "", 0, row.id());
+        roundTrip(ConversationArchivePayloads.Read.CODEC, read);
+        roundTrip(ConversationArchivePayloads.Result.CODEC, new ConversationArchivePayloads.Result(requestId,
+                ConversationArchivePayloads.Status.OK, read.page(List.of(row))));
+        roundTrip(OptionsRequest.CODEC, new OptionsRequest(new Request(requestId, Action.SEND_QUOTE, groupId,
+                0, "A reply", List.of(), null, null, List.of(), row.id())));
+        var reply = new Message(3, actor, "A reply", 200, MessageType.TEXT, null, quote);
+        var attachment = new Message(2, Actor.maid(UUID.randomUUID()), "", 100, MessageType.IMAGE, UUID.randomUUID(), quote);
+        roundTrip(Response.CODEC, new Response(null, Status.OK, List.of(), List.of(), List.of(attachment, reply), false));
+        var playerQuote = new com.huhutalk.common.chat.ConversationArchive.Quote(UUID.randomUUID().toString(),
+                1, "Alice", "Actual original");
+        var playerReply = new com.huhutalk.common.chat.PlayerTextMessage(UUID.randomUUID(), 2, actor.id(),
+                "Reply", 50).withQuote(playerQuote);
+        roundTrip(S2CPlayerTextPacket.STREAM_CODEC, new S2CPlayerTextPacket(S2CPlayerTextPacket.Kind.DELIVERY,
+                S2CPlayerTextPacket.Status.OK, requestId, groupId, List.of(playerReply)));
+        roundTrip(C2SPlayerTextSendPacket.STREAM_CODEC,
+                new C2SPlayerTextSendPacket(requestId, groupId, "Reply", UUID.fromString(playerQuote.id())));
+        roundTrip(C2SMaidChatPacket.STREAM_CODEC, new C2SMaidChatPacket(groupId.toString(), "Reply", true, false,
+                playerQuote.id()));
+    }
+
     @Test public void groupMediaUsesBoundedChunksAndTheNormalHistoryAndInboxEnvelopes() {
         UUID request = UUID.randomUUID();
         UUID gid = UUID.randomUUID();
@@ -46,6 +229,9 @@ public class GroupChatPayloadsTest {
         roundTrip(InboxResponse.CODEC, new InboxResponse(request, List.of(new Summary(group, voice, 14, 1)), false));
         roundTrip(GroupMediaPayloads.Packet.CODEC, GroupMediaPayloads.Packet.readRequest(request, gid, voice.sequence(), voice.attachment()));
         roundTrip(GroupMediaPayloads.Packet.CODEC, GroupMediaPayloads.Packet.begin(request, gid, MessageType.IMAGE, "Caption", image.length, hash));
+        roundTrip(GroupMediaPayloads.Capture.CODEC,
+                new GroupMediaPayloads.Capture(request, gid, UUID.randomUUID().toString(), 23, UUID.randomUUID()));
+        roundTrip(GroupMediaPayloads.Packet.CODEC, GroupMediaPayloads.Packet.captureBegin(request, gid, image.length, hash));
         var chunk = GroupMediaPayloads.Packet.chunk(request, gid, 0, image);
         var encoded = buffer();
         try {

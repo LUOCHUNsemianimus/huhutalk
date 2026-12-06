@@ -1,17 +1,12 @@
 package com.huhutalk.client.voice;
 
-import com.github.tartaricacid.touhoulittlemaid.ai.manager.site.AvailableSites;
-import com.github.tartaricacid.touhoulittlemaid.ai.service.ResponseCallback;
-import com.github.tartaricacid.touhoulittlemaid.ai.service.stt.STTApiType;
-import com.github.tartaricacid.touhoulittlemaid.ai.service.stt.STTConfig;
-import com.github.tartaricacid.touhoulittlemaid.ai.service.stt.STTSite;
-import com.github.tartaricacid.touhoulittlemaid.client.sound.record.MicrophoneManager;
-import com.github.tartaricacid.touhoulittlemaid.config.subconfig.AIConfig;
 import com.huhutalk.HuhuTalk;
 import com.huhutalk.common.voice.VoiceActivityDetector;
 import com.huhutalk.common.voice.VoiceCallCaptureState;
 import com.huhutalk.common.voice.VoiceDeviceSlots;
 import com.huhutalk.core.voice.VoiceAudioInfo;
+import com.huhutalk.integration.maid.MaidModPresence;
+import com.huhutalk.integration.maid.client.MaidCallSpeechBridge;
 import net.minecraft.client.Minecraft;
 
 import javax.sound.sampled.AudioFormat;
@@ -19,7 +14,6 @@ import javax.sound.sampled.AudioSystem;
 import javax.sound.sampled.DataLine;
 import javax.sound.sampled.Mixer;
 import javax.sound.sampled.TargetDataLine;
-import java.net.http.HttpRequest;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
@@ -29,14 +23,14 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
 /**
  * 实时通话的本地录音、VAD 与 STT 入口。
  *
  * <p>录音使用 JavaSound {@link TargetDataLine}，格式固定为 16 kHz / mono / 16-bit LE，
- * 每 20ms 一帧。设备选择直接复用 TLM 的
- * {@link MicrophoneManager#getMicrophoneInfo(AudioFormat)}，从而遵从
+ * 每 20ms 一帧。设备选择通过女仆集成桥复用 TLM 的麦克风选择，从而遵从
  * {@code AIConfig.STT_MICROPHONE}。完整一句先封成合法 WAV，再通过 prepared ticket
  * 让 TLM 原有 STTClient（ALIYUN/TENCENT/SILICONFLOW）发送请求；mixin 在
  * {@code MicrophoneManager.startRecord} HEAD 消费该 WAV 并取消第二路真实录音。</p>
@@ -136,6 +130,16 @@ public final class CallSpeechInput {
         }
     }
 
+    /** Recognizes a VAD utterance supplied by the caller's already open PCM capture. */
+    public void recognizePcm(byte[] pcm, Listener listener) {
+        if (pcm == null || pcm.length == 0 || pcm.length > MAX_WAV_PCM_BYTES) return;
+        long token = capture.begin();
+        if (token == 0L) return;
+        Job next = new Job(token, 0, 0, listener);
+        job = next;
+        if (capture.prepare(token)) beginRecognition(next, buildWav(pcm));
+    }
+
     /** 取消当前整段采集/识别，并让旧 token 的所有晚到回调失效。 */
     public void cancel() {
         Job current = job;
@@ -190,13 +194,17 @@ public final class CallSpeechInput {
             if (!isCurrent(current)) {
                 return;
             }
+            if (!MaidModPresence.isLoaded()) {
+                postFailure(current, "message.huhutalk.voice_call.no_mic");
+                return;
+            }
             // 设备/打开中线程的全局准入。满 2 个时立即失败，绝不排队等待或新建线程。
             lease = VoiceDeviceSlots.tryAcquire();
             if (lease == null) {
                 postFailure(current, "message.huhutalk.voice_call.mic_busy");
                 return;
             }
-            Mixer.Info info = MicrophoneManager.getMicrophoneInfo(FORMAT);
+            Mixer.Info info = MaidCallSpeechBridge.microphoneInfo(FORMAT);
             if (info == null) {
                 postFailure(current, "message.huhutalk.voice_call.no_mic");
                 return;
@@ -297,8 +305,9 @@ public final class CallSpeechInput {
                 || capture.phase() != VoiceCallCaptureState.Phase.PREPARING) {
             return;
         }
-        STTSite site = resolveSite();
-        if (site == null) {
+        BiConsumer<Consumer<String>, Runnable> recognizer = MaidModPresence.isLoaded()
+                ? MaidCallSpeechBridge.configuredRecognizer() : null;
+        if (recognizer == null) {
             failJob(current, "message.huhutalk.voice_call.stt_unavailable");
             return;
         }
@@ -308,25 +317,20 @@ public final class CallSpeechInput {
         current.recognitionDeadlineNanos = System.nanoTime()
                 + TimeUnit.MILLISECONDS.toNanos(RECOGNITION_TIMEOUT_MILLIS);
         AtomicBoolean finished = new AtomicBoolean(false);
-        ResponseCallback<String> callback = new ResponseCallback<>() {
-            @Override
-            public void onSuccess(String text) {
-                if (finished.compareAndSet(false, true)) {
-                    post(() -> finishTranscript(current, text));
-                }
+        Consumer<String> onSuccess = text -> {
+            if (finished.compareAndSet(false, true)) {
+                post(() -> finishTranscript(current, text));
             }
-
-            @Override
-            public void onFailure(HttpRequest request, Throwable throwable, int errorCode) {
-                if (finished.compareAndSet(false, true)) {
-                    postFailure(current, "message.huhutalk.voice_call.recognition_failed");
-                }
+        };
+        Runnable onFailure = () -> {
+            if (finished.compareAndSet(false, true)) {
+                postFailure(current, "message.huhutalk.voice_call.recognition_failed");
             }
         };
         Prepared prepared = new Prepared(this, current, wav);
         try {
             PREPARED.set(prepared);
-            site.client().startRecord(new STTConfig(), callback);
+            recognizer.accept(onSuccess, onFailure);
         } catch (RuntimeException exception) {
             failJob(current, "message.huhutalk.voice_call.stt_unavailable");
             return;
@@ -425,22 +429,6 @@ public final class CallSpeechInput {
             // 不新增线程、不使用 CallerRuns、不在主线程同步 close。只有执行器被外部
             // shutdown 或出现异常状态才可能到这里，保留现场并记录固定告警。
             HuhuTalk.LOGGER.warn("[HuhuTalk] call mic close queue rejected; device left open");
-        }
-    }
-
-    private static STTSite resolveSite() {
-        try {
-            if (!AIConfig.STT_ENABLED.get()) {
-                return null;
-            }
-            STTApiType type = AIConfig.STT_TYPE.get();
-            if (type == null) {
-                return null;
-            }
-            STTSite site = AvailableSites.getSTTSite(type.getName());
-            return site != null && site.enabled() ? site : null;
-        } catch (Throwable throwable) {
-            return null;
         }
     }
 

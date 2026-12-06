@@ -63,14 +63,40 @@ public final class AgentDecisionLoop {
         }
         PerServer state = state(server);
         synchronized (state) {
-            state.runs.put(goal.maidUuid(), new GoalRun(goal));
+            state.runs.put(goal.maidUuid(), new GoalRun(server, goal));
+        }
+    }
+
+    static boolean hasQueuedSmelt(MinecraftServer server, UUID maid, String goal) {
+        GoalRun run = findRun(server, maid, goal);
+        return run != null && (run.pendingReview != null && !run.pendingReview.invalidated()
+                && run.pendingReview.decision().action() == GoalRun.Action.SMELT
+                || run.pendingLookDecision != null && run.pendingLookDecision.action() == GoalRun.Action.SMELT);
+    }
+
+    static void suspend(MinecraftServer server, UUID maid, String goal, boolean interrupted) {
+        var state = state(server);
+        synchronized (state) {
+            var run = findRun(server, maid, goal);
+            if (run != null) {
+                run.suspend(interrupted);
+            }
+        }
+    }
+
+    static void resumePaused(MinecraftServer server, AgentGoal goal) {
+        var state = state(server);
+        synchronized (state) {
+            if (findRun(server, goal.maidUuid(), goal.id()) == null) {
+                state.runs.put(goal.maidUuid(), new GoalRun(server, goal));
+            }
         }
     }
 
     static void resumeAfterCave(MinecraftServer server, AgentGoal goal, EntityMaid maid) {
         PerServer state = state(server);
         synchronized (state) {
-            state.runs.computeIfAbsent(goal.maidUuid(), ignored -> new GoalRun(goal));
+            state.runs.computeIfAbsent(goal.maidUuid(), ignored -> new GoalRun(server, goal));
         }
     }
 
@@ -119,6 +145,15 @@ public final class AgentDecisionLoop {
         return true;
     }
 
+    static boolean returnTeamWorker(AgentGoalService.BackgroundContext context) {
+        var run = findRun(context.level().getServer(), context.maid().getUUID(), context.goal().id());
+        if (run == null || run.testTransport != null) return false;
+        if (run.acquisition == null) run.acquisition = new AgentAcquisition(context.now());
+        AgentGoalService.pollNavigationOutcome(context.level().getServer(), context.maid().getUUID(), context.goal().id())
+                .ifPresent(outcome -> run.acquisition.navigationFinished(context, outcome));
+        return run.acquisition.returnAlongSurvey(context);
+    }
+
     static void tickGoal(MinecraftServer server, UUID maidId, String goalId, AgentBackgroundPlanner.Transport transport) {
         if (server == null || !server.isSameThread() || transport == null) return;
         GoalRun run = findRun(server, maidId, goalId);
@@ -127,6 +162,8 @@ public final class AgentDecisionLoop {
 
     private static void tickRun(MinecraftServer server, PerServer state, GoalRun run,
                                 AgentBackgroundPlanner.Transport transport) {
+        if (AgentGoalService.isPaused(server, run.maidId, run.goalId)
+                || AgentGoalService.locationWalkingBack(server, run.maidId, run.goalId)) return;
         java.util.Optional<AgentGoalService.BackgroundContext> maybe =
                 AgentGoalService.backgroundContext(server, run.maidId, run.goalId);
         if (maybe.isEmpty()) {
@@ -139,20 +176,41 @@ public final class AgentDecisionLoop {
         AgentGoalService.BackgroundContext context = maybe.get();
         long now = context.now();
 
+        boolean team = AgentGoalService.isTeamGoal(context.goal());
+        if (!team && AgentPrivateSupply.waiting(context)) return;
+        if (team) run.deadlineTick = context.goal().createdGameTime() + AgentGoalService.goalTtl(server, context.goal());
         run.onTick(now);
+        boolean navigationRunning = AgentGoalService.hasRunningNavigation(server, run.maidId, run.goalId);
+        boolean reachRunning = AgentGoalService.hasRunningReachInteraction(server, run.maidId, run.goalId);
+        boolean teamBatch = AgentGoalService.hasPendingTeamBatch(context);
+        if (team && run.acquisition == null && run.testTransport == null) run.acquisition = new AgentAcquisition(now);
+        if (run.acquisition != null) {
+            run.acquisition.keepSurveyChunk(context);
+        }
+        if (team && !AgentWorkWalk.highPriorityAllowsYield(context.maid())) return;
         run.observePendingReview(context);
         if (AgentGoalService.hasRunningProspectStairs(server, run.maidId, run.goalId)) return;
         if (AgentFirstIngotPrerequisites.caveControlsPlanning(AgentGoalService.isSingleIronIngotGoal(context.goal()),
                 context.goal().caveRoute() == null ? null : context.goal().caveRoute().phase())) {
             return;
         }
-        boolean navigationRunning = AgentGoalService.hasRunningNavigation(server, run.maidId, run.goalId);
         if (!run.isInFlight()) {
             AgentGoalService.pollResourceOutcome(server, run.maidId, run.goalId)
-                    .ifPresent(outcome -> run.onResourceOutcome(outcome, now));
+                    .ifPresent(outcome -> {
+                        if (run.acquisition != null) run.acquisition.resourceFinished(outcome, now);
+                        if (run.acquisition == null || run.acquisition.modelOwnsTurn()) run.onResourceOutcome(outcome, now);
+                    });
             AgentGoalService.pollNavigationOutcome(server, run.maidId, run.goalId)
-                    .ifPresent(outcome -> run.onNavigationOutcome(outcome, now, navigationRunning));
+                    .ifPresent(outcome -> {
+                        if (run.acquisition != null) run.acquisition.navigationFinished(context, outcome);
+                        if (run.acquisition == null || run.acquisition.modelOwnsTurn()) {
+                            run.onNavigationOutcome(outcome, now, navigationRunning);
+                        }
+                    });
         }
+        if (run.acquisition != null && !navigationRunning && !reachRunning && !teamBatch && !run.isInFlight()
+                && run.acquisition.recoverFooting(context)) return;
+        if (team && AgentGoalService.teamReturnReady(context.goal(), context.maid())) return;
         // 原生/外部导航临时占用路径时只观察并等待空闲，不停止/抢占该路径，也不在
         // 占用期间反复请求模型；解除后基于最新观察继续原目标。等待有界，过期进入
         // 独立的 navigation_contended_timeout 原因。
@@ -163,8 +221,21 @@ public final class AgentDecisionLoop {
         } else {
             run.onNavigationIdle(now);
         }
-        if (!run.canRequestPlan(now, navigationRunning || isBusy(context)
-                || AgentGoalService.hasRunningReachInteraction(server, run.maidId, run.goalId))) {
+        boolean phoneBusy = isBusy(context);
+        boolean busy = navigationRunning || phoneBusy || teamBatch || reachRunning;
+        if (run.acquisition != null && !phoneBusy && !teamBatch && !externalNavigationBusy && !run.isInFlight()) {
+            run.acquisition.trackLocationSearch(context, navigationRunning, reachRunning);
+        }
+        if (run.acquisition != null && !phoneBusy && !teamBatch && !externalNavigationBusy && !run.isInFlight()
+                && (navigationRunning || reachRunning)) {
+            run.acquisition.trackScoutProgress(context, navigationRunning, reachRunning);
+        }
+        if (!busy && !externalNavigationBusy && !run.isInFlight() && run.acquisition != null
+                && run.testTransport == null && run.acquisition.tick(context)) {
+            run.acquisition.trackScoutProgress(context, false, false);
+            return;
+        }
+        if (!run.canRequestPlan(now, busy || AgentGoalService.isTeamGoal(context.goal()) && externalNavigationBusy)) {
             return;
         }
         boolean held = returnUnverified(context.goal());
@@ -185,6 +256,7 @@ public final class AgentDecisionLoop {
         }
         if (look == AgentGoalService.LookGate.WAIT) return;
         if (!held && look == AgentGoalService.LookGate.CLEAR && run.pendingReview == null && !run.interactionHandoff
+                && !AgentGoalService.isTeamGoal(context.goal())
                 && AgentGoalService.maybeStartFirstIngotCave(server, run.maidId, run.goalId)) {
             return;
         }
@@ -195,16 +267,31 @@ public final class AgentDecisionLoop {
             return;
         }
         String prior = run.statusReason();
+        if (AgentBackgroundPlanner.worldBudgetPaused(server, context, transport)) {
+            run.retryAtTick = now + 20;
+            return;
+        }
         long requestId = run.beginPlan(now);
         if (requestId < 0L) {
             return;
         }
+        if (run.acquisition != null) run.acquisition.requestedModel();
         run.captureReturnAuthorization(requestId, held);
         run.captureScoutOptions(requestId, snapshot.get().observationJson());
         // 请求计数在真正发网络请求前先落入目标存档；正常回读不会重置同一目标用量。
         AgentGoalService.persistPlanningBudget(server, run.maidId, run.goalId,
                 run.planningBudget());
-        AgentBackgroundPlanner.request(server, snapshot.get(), requestId, prior, transport);
+        AgentBackgroundPlanner.request(server, snapshot.get(), requestId, prior, transport, run);
+    }
+
+    static void deferUnsentTeamPlan(MinecraftServer server, GoalRun run, long request, int reservedUsed) {
+        if (!server.isSameThread() || findRun(server, run.maidId, run.goalId) != run) return;
+        var context = AgentGoalService.backgroundContext(server, run.maidId, run.goalId);
+        if (context.isEmpty() || !AgentGoalService.isTeamGoal(context.get().goal())
+                || context.get().goal().planningBudget().used() != reservedUsed) return;
+        if (run.deferUnsentPlan(request, reservedUsed, context.get().now())) {
+            AgentGoalService.persistPlanningBudget(server, run.maidId, run.goalId, run.planningBudget());
+        }
     }
 
     static boolean returnUnverified(AgentGoal goal) {
@@ -212,12 +299,12 @@ public final class AgentDecisionLoop {
                 && goal.caveRoute().phase() == AgentCaveRoute.Phase.RETURN_UNVERIFIED;
     }
 
-    /** 普通手机聊天/语音通话优先：后台规划在它们结束前不派发。 */
-    private static boolean isBusy(AgentGoalService.BackgroundContext context) {
+    /** 普通手机聊天与音频通话优先，视频会话与后台规划并行。 */
+    static boolean isBusy(AgentGoalService.BackgroundContext context) {
         if (HuhuTalkChatCallback.isPhoneChatActive(context.maid())) {
             return true;
         }
-        return VoiceCallService.hasActiveCallForMaid(context.goal().stableId());
+        return VoiceCallService.blocksAgentWork(context.level().getServer(), context.goal().stableId());
     }
 
     /** 后台模型回调（已在服务端主线程）交付一个结构化决策。 */
@@ -247,6 +334,14 @@ public final class AgentDecisionLoop {
         }
         AgentGoalService.BackgroundContext context = maybe.get();
         long now = context.now();
+        if (AgentGoalService.teamReturnReady(context.goal(), context.maid())) {
+            run.onDeferred(requestId, now);
+            return;
+        }
+        if (AgentGoalService.isTeamGoal(context.goal()) && !AgentWorkWalk.highPriorityAllowsYield(context.maid())) {
+            run.onDeferred(requestId, now);
+            return;
+        }
         if (AgentGoalService.hasRunningProspectStairs(server, maidId, goalId)) {
             run.onDeferred(requestId, now);
             return;
@@ -272,7 +367,7 @@ public final class AgentDecisionLoop {
             run.onNavigationOutcome(outcome, now, navigationRunning);
             return;
         }
-        boolean busy = navigationRunning || isBusy(context)
+        boolean busy = navigationRunning || isBusy(context) || AgentGoalService.hasPendingTeamBatch(context)
                 || AgentGoalService.hasRunningReachInteraction(server, maidId, goalId);
         // 只有外部/原生导航在占用：本次决策不执行、不记真实动作失败，进入有界的
         // 等待；空闲后按同一目标与代次重新规划。晚到的旧决策由代次校验丢弃。
@@ -380,6 +475,16 @@ public final class AgentDecisionLoop {
                             server, maidId, id, requested.recipe());
                     return new GoalRun.ExecResult(attempt.ok(), attempt.reason());
                 }
+                case REQUEST_MATERIAL -> {
+                    if (AgentGoalService.isTeamGoal(context.goal())) {
+                        boolean reserved = com.huhutalk.core.social.GroupTeamDelegation.reserveMaterial(
+                                server, id, maidId, requested.item(), requested.steps());
+                        return new GoalRun.ExecResult(reserved, reserved ? "team_material_reserved" : "team_material_unavailable");
+                    }
+                    boolean accepted = AgentPrivateSupply.request(context, requested.item(), requested.steps());
+                    return new GoalRun.ExecResult(accepted,
+                            accepted ? "private_material_wait" : "private_material_unavailable");
+                }
                 case PLACE -> {
                     AgentGoalService.ResourceAttempt attempt = AgentGoalService.placeForGoal(
                             server, maidId, id, requested.item(),
@@ -426,6 +531,15 @@ public final class AgentDecisionLoop {
         String executedSubgoal = actionSubgoal;
         run.onDecision(requestId, checkedDecision, now, (id, requested) -> {
             var receipt = executor.execute(id, requested);
+            if (AgentGoalService.isTeamGoal(context.goal()) && receipt != null) {
+                var fact = new com.google.gson.JsonObject();
+                fact.addProperty("action", requested.action().name());
+                fact.addProperty("accepted", receipt.accepted());
+                fact.addProperty("reason", receipt.reason());
+                fact.addProperty("action_id", receipt.actionId());
+                com.huhutalk.core.social.GroupTeamDelegation.recordExecution(
+                        server, id, maidId, requestId, fact.toString());
+            }
             if (receipt != null && receipt.accepted()) {
                 run.rememberAcceptedIntent(executedSubgoal, requested, receipt.actionId());
                 if (requested.action() == GoalRun.Action.LOOK_AROUND) run.lookAround.finishExplicit();
@@ -579,7 +693,7 @@ public final class AgentDecisionLoop {
         }
     }
 
-    private static GoalRun findRun(MinecraftServer server, UUID maidId, String goalId) {
+    static GoalRun findRun(MinecraftServer server, UUID maidId, String goalId) {
         if (server == null || maidId == null || goalId == null || !server.isSameThread()) {
             return null;
         }
@@ -657,6 +771,7 @@ public final class AgentDecisionLoop {
             PROSPECT_STAIRS,
             EQUIP,
             CRAFT,
+            REQUEST_MATERIAL,
             PLACE,
             SMELT,
             REACH_INTERACT,
@@ -727,6 +842,11 @@ public final class AgentDecisionLoop {
                         "", null);
             }
 
+            static Decision requestMaterial(String item, int quantity) {
+                return new Decision(Action.REQUEST_MATERIAL, null, null, null, item, null, null, null,
+                        "", null, null, null, quantity);
+            }
+
             static Decision place(String item, int x, int y, int z) {
                 return new Decision(Action.PLACE, x, y, z, item, null, null, null, "", null);
             }
@@ -759,8 +879,12 @@ public final class AgentDecisionLoop {
             }
 
             static Decision milk(BlockPos position, UUID entityId) {
+                return reachAnimal(AgentReachInteract.Interaction.MILK, position, entityId);
+            }
+
+            static Decision reachAnimal(AgentReachInteract.Interaction interaction, BlockPos position, UUID entityId) {
                 return new Decision(Action.REACH_INTERACT, position.getX(), position.getY(), position.getZ(),
-                        null, null, null, null, "", "milk", entityId);
+                        null, null, null, null, "", interaction.id(), entityId);
             }
 
             static Decision wait(String reason) {
@@ -790,7 +914,7 @@ public final class AgentDecisionLoop {
 
         final UUID maidId;
         final String goalId;
-        private final long deadlineTick;
+        private long deadlineTick;
         /** 只有已核验唯一 1 铁锭目标才允许把真实生产里程碑转成奖励额度。 */
         private final boolean firstIron;
         private boolean scaffoldDelegation;
@@ -828,6 +952,7 @@ public final class AgentDecisionLoop {
         }
         private record PendingReview(Decision decision, String identity, boolean invalidated) { }
         private PendingReview pendingReview;
+        private AgentAcquisition acquisition;
         private ReviewedTarget confirmedTarget;
         private String confirmedActionId;
         private String acceptedReachActionId;
@@ -1041,9 +1166,17 @@ public final class AgentDecisionLoop {
         private String lastTerminalStatus = "";
         private String lastTerminalReason = "";
 
+        GoalRun(MinecraftServer server, AgentGoal goal) {
+            this(goal, AgentGoalService.goalTtl(server, goal));
+        }
+
         GoalRun(AgentGoal goal) {
+            this(goal, goal.isTeamOrder() ? AgentGoal.TEAM_TTL_TICKS : AgentGoal.TTL_TICKS);
+        }
+
+        private GoalRun(AgentGoal goal, long ttl) {
             this(goal.maidUuid(), goal.id(), goal.createdGameTime(), goal.planningBudget(),
-                    AgentFirstIngotPrerequisites.appliesTo(goal));
+                    AgentFirstIngotPrerequisites.appliesTo(goal), ttl);
             scaffoldDelegation = AgentScaffoldOrder.parse(goal.requestText()) != null;
         }
 
@@ -1053,9 +1186,14 @@ public final class AgentDecisionLoop {
 
         GoalRun(UUID maidId, String goalId, long createdGameTime,
                 AgentFirstIngotBudget.Progress planningBudget, boolean firstIron) {
+            this(maidId, goalId, createdGameTime, planningBudget, firstIron, AgentGoalService.GOAL_TTL_TICKS);
+        }
+
+        private GoalRun(UUID maidId, String goalId, long createdGameTime,
+                        AgentFirstIngotBudget.Progress planningBudget, boolean firstIron, long ttl) {
             this.maidId = maidId;
             this.goalId = goalId;
-            this.deadlineTick = createdGameTime + AgentGoalService.GOAL_TTL_TICKS;
+            this.deadlineTick = createdGameTime + ttl;
             this.retryAtTick = createdGameTime;
             this.firstIron = firstIron;
             this.planningBudget = normalizeBudget(planningBudget);
@@ -1323,6 +1461,12 @@ public final class AgentDecisionLoop {
                 return;
             }
             if (phase == Phase.WAITING && now > waitUntilTick) {
+                if (acquisition != null && !navigationContended) {
+                    phase = Phase.AWAITING_FIRST;
+                    retryAtTick = now;
+                    statusReason = "acquisition_resuming_after_wait";
+                    return;
+                }
                 // 有界等待到期只进入 blocked，不重复发起请求；真实新事实（导航终态）才唤醒。
                 phase = Phase.BLOCKED;
                 activeRequestId = -1L;
@@ -1354,6 +1498,16 @@ public final class AgentDecisionLoop {
                 return;
             }
             fail("model:" + normalize(reason), now);
+        }
+
+        boolean deferUnsentPlan(long request, int reservedUsed, long now) {
+            if (isStale(request) || reservedUsed <= 0 || planningBudget.used() != reservedUsed) return false;
+            planningBudget = new AgentFirstIngotBudget.Progress(reservedUsed - 1, planningBudget.claimed());
+            activeRequestId = -1;
+            phase = Phase.AWAITING_FIRST;
+            retryAtTick = now + 20;
+            statusReason = "deferred_world_budget";
+            return true;
         }
 
         /** 普通手机聊天在结果返回时已开始：让出优先级并稍后重问，不产生世界写入。 */
@@ -1575,6 +1729,16 @@ public final class AgentDecisionLoop {
                         statusReason = "equipped";
                     } else {
                         fail("equip:" + normalize(result == null ? "no_result" : result.reason()), now);
+                    }
+                }
+                case REQUEST_MATERIAL -> {
+                    ExecResult result = executor.execute(goalId, decision);
+                    if (result != null && result.accepted()) {
+                        phase = Phase.AWAITING_FIRST;
+                        retryAtTick = now + 20;
+                        statusReason = result.reason();
+                    } else {
+                        fail("request_material:" + normalize(result == null ? "no_result" : result.reason()), now);
                     }
                 }
                 case CRAFT -> {
@@ -1828,6 +1992,19 @@ public final class AgentDecisionLoop {
             activeRequestId = -1L;
             retryAtTick = now;
             statusReason = reason;
+        }
+
+        void suspend(boolean interrupted) {
+            activeRequestId = -1L;
+            pendingReview = null;
+            pendingLookDecision = null;
+            pendingLookSubgoal = null;
+            lookAround.finishExplicit();
+            if (acquisition != null) acquisition.clearPausedWalk();
+            if (phase == Phase.PLANNING || phase == Phase.WAITING && (interrupted || navigationContended)) {
+                phase = Phase.AWAITING_FIRST;
+                navigationContended = false;
+            }
         }
 
         void cancel(String reason) {

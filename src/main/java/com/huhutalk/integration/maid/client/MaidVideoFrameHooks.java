@@ -19,6 +19,7 @@ public final class MaidVideoFrameHooks {
     public static void updateView(DeltaTracker deltaTracker) {
         if (MaidModPresence.isLoaded()) {
             VideoCallView.update(deltaTracker);
+            VideoCallView.updateGroupMaidCameras(deltaTracker);
         }
     }
 }

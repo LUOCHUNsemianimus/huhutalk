@@ -2,14 +2,17 @@ package com.huhutalk.core.agent;
 
 import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.FallingBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.pathfinder.Path;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 
 import java.util.ArrayList;
@@ -661,13 +664,76 @@ final class AgentScoutObservation {
 
     /** Dry supported footing with collision-free body space, including non-colliding vegetation. */
     static boolean isUsableStand(ServerLevel level, BlockPos stand) {
+        return Double.isFinite(standHeight(level, stand));
+    }
+
+    static double standHeight(ServerLevel level, BlockPos stand) {
         if (level == null || stand == null || !level.isInWorldBounds(stand.below())
-                || !level.isInWorldBounds(stand.above()) || !level.getWorldBorder().isWithinBounds(stand)) return false;
+                || !level.isInWorldBounds(stand.above()) || !level.getWorldBorder().isWithinBounds(stand)) return Double.NaN;
         LevelChunk chunk = level.getChunkSource().getChunkNow(stand.getX() >> 4, stand.getZ() >> 4);
-        if (chunk == null || !isSafeSupport(chunk.getBlockState(stand.below()))) return false;
-        BlockPos head = stand.above();
-        return isClearBodyCell(level, stand, chunk.getBlockState(stand))
-                && isClearBodyCell(level, head, chunk.getBlockState(head));
+        if (chunk == null) return Double.NaN;
+        var feet = chunk.getBlockState(stand);
+        if (isDangerous(feet) || !feet.getFluidState().isEmpty()
+                || !isClearBodyCell(level, stand.above(), chunk.getBlockState(stand.above()))) return Double.NaN;
+        var shape = feet.getCollisionShape(level, stand);
+        if (shape.isEmpty()) {
+            var below = chunk.getBlockState(stand.below());
+            return isSafeSupport(below) && supportHeight(level, stand.below(), below) == 1
+                    ? stand.getY() : Double.NaN;
+        }
+        double height = supportHeight(level, stand, feet);
+        if (height <= 0 || height >= 1 || feet.getBlock() instanceof FallingBlock) return Double.NaN;
+        // Snow layers need a supporting block. A bottom slab is itself the support.
+        if (feet.is(Blocks.SNOW) && !AgentProductionRoute.solidSupport(level, stand.below())) return Double.NaN;
+        if (height > .2 && !isClearBodyCell(level, stand.above(2), chunk.getBlockState(stand.above(2)))) return Double.NaN;
+        return stand.getY() + height;
+    }
+
+    private static double supportHeight(ServerLevel level, BlockPos cell, BlockState state) {
+        var shape = state.getCollisionShape(level, cell);
+        if (shape.isEmpty()) return 0;
+        double top = shape.max(Direction.Axis.Y);
+        return shape.toAabbs().stream().anyMatch(box -> box.maxY == top
+                && box.minX <= .2 && box.maxX >= .8 && box.minZ <= .2 && box.maxZ >= .8) ? top : 0;
+    }
+
+    static final class MaidFooting {
+        private MaidFooting() {}
+
+        static boolean isGroundedStand(ServerLevel level, EntityMaid maid) {
+            if (maid.isInLiquid() || maid.isPassenger() || maid.isSleeping()) return false;
+            if (!maid.onGround()) {
+                if (maid.fallDistance != 0 || maid.getDeltaMovement().lengthSqr() > 1.0E-8) return false;
+                double height = standHeight(level, maid.blockPosition());
+                if (!Double.isFinite(height) || Math.abs(maid.getY() - height) > 1.0E-4) return false;
+            }
+            var body = maid.getBoundingBox().deflate(1.0E-5);
+            var tread = new AABB(body.minX, maid.getY() - .0625, body.minZ,
+                    body.maxX, maid.getY() + 1.0E-5, body.maxZ);
+            boolean supported = false;
+            for (BlockPos cell : BlockPos.betweenClosed(BlockPos.containing(tread.minX, tread.minY, tread.minZ),
+                    BlockPos.containing(tread.maxX, body.maxY, tread.maxZ))) {
+                var state = AgentProductionRoute.loaded(level, cell);
+                // On a bank the edge of the footprint can overhang water. The dry cells
+                // must still supply real collision support and the body must be clear.
+                if (state != null && cell.getY() + 1 <= maid.getY() + 1.0E-5
+                        && state.getFluidState().is(net.minecraft.tags.FluidTags.WATER)
+                        && state.getFluidState().isSource() && state.getCollisionShape(level, cell).isEmpty()) {
+                    continue;
+                }
+                if (state == null || isDangerous(state) || !state.getFluidState().isEmpty()
+                        || state.getBlock() instanceof FallingBlock) return false;
+                if (!state.isAir() && state.getCollisionShape(level, cell).toAabbs().stream()
+                        .anyMatch(box -> box.move(cell).intersects(tread))) supported = true;
+            }
+            return supported && !level.getBlockCollisions(maid, body).iterator().hasNext();
+        }
+    }
+
+    static boolean isClearFeetCell(ServerLevel level, BlockPos pos, BlockState state) {
+        if (isClearBodyCell(level, pos, state)) return true;
+        // A shallow snow layer is a walkable rise over ground. Powder snow stays hazardous.
+        return state.is(Blocks.SNOW) && state.getCollisionShape(level, pos).max(Direction.Axis.Y) <= 0.5;
     }
 
     private static boolean isClearBodyCell(ServerLevel level, BlockPos pos, BlockState state) {

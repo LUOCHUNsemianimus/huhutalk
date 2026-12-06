@@ -282,6 +282,17 @@ public final class VoiceCallSmokeBackend {
         private final String baseUrl;
         private volatile int synthesisRequests;
         private volatile int audioDownloads;
+        private volatile long lastSynthesisNanos;
+        private final java.util.concurrent.ConcurrentLinkedQueue<String> synthesisTexts = new java.util.concurrent.ConcurrentLinkedQueue<>();
+        private final java.util.concurrent.ConcurrentHashMap<Integer, SynthesisHold> markedAudio = new java.util.concurrent.ConcurrentHashMap<>();
+        private volatile SynthesisHold hold;
+
+        record SynthesisHold(int index, String marker, byte[] audio, java.util.concurrent.CompletableFuture<Void> arrived,
+                             java.util.concurrent.CompletableFuture<Void> released,
+                             java.util.concurrent.CompletableFuture<Void> downloaded) {
+            void release() { released.complete(null); }
+        }
+
         private volatile byte[] dialogueMp3;
         private final java.util.List<String> dialogueRequests = new java.util.concurrent.CopyOnWriteArrayList<>();
         private volatile int dialogueDownloads;
@@ -342,7 +353,25 @@ public final class VoiceCallSmokeBackend {
             return audioDownloads;
         }
 
+        java.util.List<String> synthesisTexts() { return java.util.List.copyOf(synthesisTexts); }
+        long lastSynthesisNanos() { return lastSynthesisNanos; }
+
+        SynthesisHold holdSynthesis(String marker) {
+            int index = markedAudio.size() + 1;
+            // ID3 padding distinguishes the same fixture tone on the wire for each model turn.
+            byte[] tagged = new byte[mp3.length + 10 + index];
+            byte[] header = {'I', 'D', '3', 4, 0, 0, 0, 0, 0, (byte) index};
+            System.arraycopy(header, 0, tagged, 0, header.length);
+            System.arraycopy(mp3, 0, tagged, 10 + index, mp3.length);
+            var gate = new SynthesisHold(index, marker, tagged, new java.util.concurrent.CompletableFuture<>(),
+                    new java.util.concurrent.CompletableFuture<>(), new java.util.concurrent.CompletableFuture<>());
+            markedAudio.put(index, gate);
+            hold = gate;
+            return gate;
+        }
+
         public void close() {
+            if (hold != null) hold.release();
             try {
                 server.stop(0);
             } catch (Throwable ignored) {
@@ -352,15 +381,17 @@ public final class VoiceCallSmokeBackend {
         }
 
         private void handleSynthesis(HttpExchange exchange) throws IOException {
+            lastSynthesisNanos = System.nanoTime();
             synthesisRequests++;
-            byte[] body = exchange.getRequestBody().readAllBytes();
+            byte[] request = exchange.getRequestBody().readAllBytes();
+            var input = com.google.gson.JsonParser.parseString(new String(request, StandardCharsets.UTF_8))
+                    .getAsJsonObject().getAsJsonObject("input");
+            String text = input.get("text").getAsString();
+            synthesisTexts.add(text);
             if (dialogueMp3 != null || dialogueLive) {
-                com.google.gson.JsonObject request = com.google.gson.JsonParser.parseString(
-                        new String(body, StandardCharsets.UTF_8)).getAsJsonObject();
-                String text = request.getAsJsonObject("input").get("text").getAsString();
                 dialogueRequests.add(text);
-                String instruction = request.getAsJsonObject("input").has("instruction")
-                        ? request.getAsJsonObject("input").get("instruction").getAsString() : "";
+                String instruction = input.has("instruction")
+                        ? input.get("instruction").getAsString() : "";
                 dialogueInstructions.add(instruction);
                 if (dialogueLive) {
                     if (!liveClaimed.compareAndSet(false, true)) {
@@ -387,15 +418,26 @@ public final class VoiceCallSmokeBackend {
                     }
                 }
             }
-            String json = "{\"output\":{\"audio\":{\"url\":\"" + baseUrl + "/audio\"}}}";
+            var gate = hold;
+            String audioPath = "/audio";
+            if (gate != null && text.contains(gate.marker())) {
+                gate.arrived().complete(null);
+                gate.released().completeOnTimeout(null, 15, java.util.concurrent.TimeUnit.SECONDS).join();
+                audioPath += "?" + gate.index();
+            }
+            String json = "{\"output\":{\"audio\":{\"url\":\"" + baseUrl + audioPath + "\"}}}";
             respond(exchange, 200, json.getBytes(StandardCharsets.UTF_8), "application/json");
         }
 
         private void handleAudio(HttpExchange exchange) throws IOException {
             audioDownloads++;
-            byte[] dialogue = dialogueMp3;
+            String query = exchange.getRequestURI().getQuery();
+            var marked = query == null ? null : markedAudio.get(Integer.parseInt(query));
+            byte[] dialogue = marked == null ? dialogueMp3 : null;
             if (dialogue != null) dialogueDownloads++;
-            respond(exchange, 200, dialogue != null ? dialogue : mp3, "audio/mpeg");
+            byte[] audio = marked != null ? marked.audio() : dialogue != null ? dialogue : mp3;
+            respond(exchange, 200, audio, "audio/mpeg");
+            if (marked != null) marked.downloaded().complete(null);
         }
 
         private static void respond(HttpExchange exchange, int status, byte[] body,

@@ -60,6 +60,12 @@ public class GalleryPage extends PhonePage {
     /** 已选中的照片文件名；用 LinkedHashSet 保证"删除 N 张"的计数确定 */
     private final Set<String> selected = new LinkedHashSet<>();
 
+    private final java.util.function.Consumer<String> pick;
+
+    public GalleryPage() { this(null); }
+
+    GalleryPage(java.util.function.Consumer<String> pick) { this.pick = pick; }
+
     @Override
     protected String title() {
         return PhoneText.tr("gui.huhutalk.gallery.title");
@@ -213,6 +219,11 @@ public class GalleryPage extends PhonePage {
             return false;
         }
         String key = items.get(index);
+        if (pick != null) {
+            PhoneOverlay.popPage();
+            pick.accept(key);
+            return true;
+        }
         if (selecting) {
             // 选中态：点击 = 多选（再点一次取消）
             if (!selected.remove(key)) {
@@ -236,6 +247,7 @@ public class GalleryPage extends PhonePage {
      */
     @Override
     public boolean onLongPress(double relX, double relY) {
+        if (pick != null) return false;
         // ⚠ 坐标换算：onLongPress 是 IPhonePage 级的方法，收到的是**手机内容区**坐标
         //   （原点在手机内容区左上角，顶栏也在里面）；而 indexAt 与 onContentClick 一样
         //   吃的是 PhonePage 的**内容坐标**（原点在顶栏下方）。少减这一次 contentTop()，

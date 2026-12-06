@@ -96,9 +96,12 @@ public class MessageListPage extends PhonePage {
      */
     private record Row(String maidId, PlayerConversationClient.Conversation player,
                        PlayerConversationClient.TimelineRow latest, Summary group, long activity, boolean pinned) {}
+    private DemoSpacePages demoOwner;
+    private com.huhutalk.client.space.DemoConversationSource demoSource;
+    private List<com.huhutalk.api.phone.demo.DemoPhoneHost.Conversation> demoRows = List.of();
     private List<Row> conversationIds = List.of();
     private Map<String, String> nameMap = Map.of();
-    private boolean createMenu;
+    private final AnchoredMenuMotion createMenu = new AnchoredMenuMotion();
 
     private final PhoneList<Row> list = new PhoneList<>() {
         @Override
@@ -114,20 +117,37 @@ public class MessageListPage extends PhonePage {
         @Override
         protected void renderItem(GuiGraphics g, int index, Row row,
                                   int x, int y, int w, int h, boolean hovered) {
-            if (row.group() != null) renderGroup(g, x, y, w, row.group());
+            if (demoOwner != null) {
+                var conversation = demoRows.get(index);
+                int avatar = avatarSize(font()), top = y + (itemH() - avatar) / 2;
+                demoOwner.avatar(g, demoOwner.source.subject(conversation.peerActorId()), x + PhoneText.px(6), top, avatar, AVATAR_PLACEHOLDER);
+                String preview = PhoneText.tr("gui.huhutalk.messages.no_content");
+                if (!conversation.messages().isEmpty()) {
+                    var m = conversation.messages().getLast();
+                    preview = switch (m.type()) {
+                        case TEXT -> m.content();
+                        case EMOTE -> PhoneText.tr("gui.huhutalk.chat.preview.emote");
+                        case IMAGE -> PhoneText.tr("gui.huhutalk.chat.preview.image");
+                        case FILE -> PhoneText.tr(m.authorId().equals(conversation.localActorId())
+                                ? "gui.huhutalk.chat.preview.file_sent" : "gui.huhutalk.chat.preview.file_pending");
+                    };
+                }
+                renderConversationText(g, x, y, w, top, avatar, demoOwner.source.actor(conversation.peerActorId()).displayName(), preview);
+            } else if (row.group() != null) renderGroup(g, x, y, w, row.group());
             else if (row.player() != null) renderPlayer(g, x, y, w, row.player(), row.latest());
             else renderEntry(g, x, y, w, row.maidId());
         }
 
         @Override
         protected void onItemClick(int index, Row row) {
+            if (demoOwner != null) { demoOwner.openConversation(demoRows.get(index)); return; }
             if (row.group() != null) {
                 PhoneOverlay.pushPage(GroupChatPage.chat(row.group().group()));
                 return;
             }
             if (row.player() != null) {
                 var player = row.player();
-                PhoneOverlay.pushPage(new ChatPage(player.peer(), playerName(player)));
+                PhoneOverlay.pushPage(new ChatPage(player.peer(), playerAccountName(player)));
                 return;
             }
             String stableId = row.maidId();
@@ -156,9 +176,15 @@ public class MessageListPage extends PhonePage {
         }
     }
 
+    MessageListPage(DemoSpacePages owner, com.huhutalk.client.space.DemoConversationSource source) {
+        this.demoOwner = owner;
+        this.demoSource = source;
+    }
+
     @Override
     public void onOpen() {
-        createMenu = false;
+        createMenu.reset();
+        if (demoOwner != null) { refreshConversations(); return; }
         GroupAvatar.refreshStickers();
         GroupInboxClient.refresh();
         refreshConversations();
@@ -167,10 +193,17 @@ public class MessageListPage extends PhonePage {
         }
     }
 
+    @Override public void onClose() { createMenu.reset(); }
+
     // ==================== 数据 ====================
 
     /** 重新读取会话列表与名字表（渲染每帧一次；点击前再一次）。 */
     private void refreshConversations() {
+        if (demoOwner != null) {
+            demoRows = demoSource.conversations();
+            conversationIds = demoRows.stream().map(c -> new Row(null, null, null, null, 0, false)).toList();
+            return;
+        }
         var rows = new ArrayList<Row>();
         var level = Minecraft.getInstance().level;
         long now = System.currentTimeMillis();
@@ -250,7 +283,7 @@ public class MessageListPage extends PhonePage {
     /** 顶层 tab 页没有「返回上一页」这回事（切 tab 由底部导航负责）。 */
     @Override
     protected boolean showBackButton() {
-        return false;
+        return demoOwner != null;
     }
 
     /** 顶栏显式锁成品牌色，与聊天 / 联系人 / 设置是同一台手机。 */
@@ -269,16 +302,17 @@ public class MessageListPage extends PhonePage {
 
     @Override
     protected boolean onTopBarClick(double x, double y, int button, int action) {
+        if (demoOwner != null) return false;
         if (button == GLFW.GLFW_MOUSE_BUTTON_LEFT && action == GLFW.GLFW_PRESS
                 && GroupChatPage.available() && x >= width() - topBarHeight()) {
-            if (GroupInboxClient.available()) createMenu = !createMenu;
+            if (GroupInboxClient.available()) createMenu.setOpen(!createMenu.open());
             else PhoneOverlay.pushPage(new GroupChatPage());
             return true;
         }
         if (button == org.lwjgl.glfw.GLFW.GLFW_MOUSE_BUTTON_LEFT
                 && action == org.lwjgl.glfw.GLFW.GLFW_PRESS
                 && PlayerHeader.hitAvatar(x, y, topBarHeight())) {
-            PhoneOverlay.openSettingsDrawer();
+            SelfProfilePage.open();
             return true;
         }
         return false;
@@ -286,6 +320,7 @@ public class MessageListPage extends PhonePage {
 
     @Override
     protected void renderTopBarExtras(GuiGraphics g, int baseX, int baseY, int w, int barH, int textY) {
+        if (demoOwner != null) return;
         PlayerHeader.render(g, baseX, baseY, barH, textY, colors().topBarText());
         if (GroupChatPage.available()) {
             int linkWidth = topBarHeight();
@@ -318,24 +353,36 @@ public class MessageListPage extends PhonePage {
             list.setViewport(0, 0, w, h);
             list.render(g, originX, originY);
         }
-        if (createMenu) {
-            int left = originX + w - menuWidth();
+        if (createMenu.active()) {
             int rowH = menuRowHeight();
-            PhoneShapes.fillRoundedRect(g, left, originY, menuWidth(), 2 * rowH, PhoneText.px(3), colors().cardBg());
-            PhoneText.drawLeftIn(g, font(), GroupChatPage.tr("create"), left, originY, menuWidth(), rowH,
-                    PhoneText.px(6), colors().textPrimary(), PhoneText.scale(0.95f));
-            PhoneText.drawLeftIn(g, font(), GroupChatPage.tr("nearby"), left, originY + rowH, menuWidth(), rowH,
-                    PhoneText.px(6), colors().textPrimary(), PhoneText.scale(0.95f));
+            int menuW = menuWidth();
+            var layout = createMenu.frame(Math.max(0, w - topBarHeight() / 2f), -topBarHeight() / 2f,
+                    w - menuW, 0, menuW, 2 * rowH, h);
+            if (layout != null) {
+                g.pose().pushPose();
+                try {
+                    layout.translate(g, originX, originY);
+                    PhoneShapes.fillRoundedRect(g, 0, 0, menuW, 2 * rowH, PhoneText.px(3), colors().cardBg());
+                    PhoneText.drawLeftIn(g, font(), GroupChatPage.tr("create"), 0, 0, menuW, rowH,
+                            PhoneText.px(6), colors().textPrimary(), PhoneText.scale(0.95f));
+                    PhoneText.drawLeftIn(g, font(), GroupChatPage.tr("nearby"), 0, rowH, menuW, rowH,
+                            PhoneText.px(6), colors().textPrimary(), PhoneText.scale(0.95f));
+                } finally {
+                    g.pose().popPose();
+                }
+            }
         }
     }
 
     @Override
     protected boolean onContentClick(double localX, double localY, int button, int action) {
-        if (createMenu) {
+        if (createMenu.active()) {
             if (action == GLFW.GLFW_PRESS && button == GLFW.GLFW_MOUSE_BUTTON_LEFT) {
-                createMenu = false;
-                if (localX >= width() - menuWidth() && localY >= 0 && localY < 2 * menuRowHeight()) {
-                    PhoneOverlay.pushPage(GroupChatPage.creation(localY >= menuRowHeight()));
+                int row = createMenu.rowAt(localX, localY, menuRowHeight(), width(), contentViewHeight());
+                createMenu.setOpen(false);
+                if (row >= 0) {
+                    createMenu.reset();
+                    PhoneOverlay.pushPage(GroupChatPage.creation(row == 1));
                 }
             }
             return true;
@@ -352,6 +399,10 @@ public class MessageListPage extends PhonePage {
     }
 
     private static String playerName(PlayerConversationClient.Conversation player) {
+        return NotificationManager.playerDisplayName(player.peer(), playerAccountName(player));
+    }
+
+    private static String playerAccountName(PlayerConversationClient.Conversation player) {
         return player.name() == null || player.name().isBlank() ? PhoneText.tr("gui.huhutalk.call.unknown_name") : player.name();
     }
 

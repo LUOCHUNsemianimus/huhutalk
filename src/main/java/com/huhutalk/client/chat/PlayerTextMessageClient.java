@@ -53,11 +53,14 @@ public final class PlayerTextMessageClient {
                 && NetworkRegistry.hasChannel(connection, S2CPlayerTextPacket.TYPE.id());
     }
     public static boolean send(UUID requestId, UUID peer, String text) {
+        return send(requestId, peer, text, null);
+    }
+    public static boolean send(UUID requestId, UUID peer, String text, UUID quote) {
         if (requestId == null || peer == null || text == null || text.isBlank() || text.length() > 2048 || !available(C2SPlayerTextSendPacket.TYPE)) return false;
         Pending next = new Pending(S2CPlayerTextPacket.Kind.SEND, peer, 0, 0);
         Pending previous = pending.putIfAbsent(requestId, next);
         if (previous != null && !previous.equals(next)) return false;
-        PacketDistributor.sendToServer(new C2SPlayerTextSendPacket(requestId, peer, text)); return true;
+        PacketDistributor.sendToServer(new C2SPlayerTextSendPacket(requestId, peer, text, quote)); return true;
     }
     public static boolean history(UUID requestId, UUID peer, long afterSequence, int limit) {
         if (requestId == null || peer == null || afterSequence < 0 || limit < 1 || limit > 100 || !available(C2SPlayerTextHistoryPacket.TYPE)) return false;

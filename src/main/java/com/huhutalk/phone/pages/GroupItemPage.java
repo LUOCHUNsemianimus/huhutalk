@@ -45,7 +45,20 @@ public final class GroupItemPage extends FileTransferPage {
                 dirty();
             });
     private final ClientPacketListener session = Minecraft.getInstance().getConnection();
+    private static ClientPacketListener lastRequestSession;
+    private static long lastRequestTime;
+    private boolean initialInspect;
     private boolean selectingTargets;
+
+    static boolean reserveRequest(long now) {
+        var connection = Minecraft.getInstance().getConnection();
+        if (connection == lastRequestSession && now - lastRequestTime < TimeUnit.MILLISECONDS.toNanos(150)) {
+            return false;
+        }
+        lastRequestSession = connection;
+        lastRequestTime = now;
+        return true;
+    }
     private TransferRequest pending;
     private TransferRequest retry;
     private TransferResult details;
@@ -87,16 +100,26 @@ public final class GroupItemPage extends FileTransferPage {
             page.feedback = GroupChatPage.tr("timeout");
             dirty();
         }
+        if (page.initialInspect && page.idle() && reserveRequest(System.nanoTime())) {
+            page.initialInspect = false;
+            page.request(Operation.INSPECT, null);
+        }
         if (page.search.focused()) dirty();
     }
 
     public static void receive(TransferResult response, Player player) {
-        if (player != Minecraft.getInstance().player || !(PhoneOverlay.getCurrentPage() instanceof GroupItemPage page)
+        if (player != Minecraft.getInstance().player) return;
+        if (PhoneOverlay.getCurrentPage() instanceof GroupChatPage timeline) {
+            timeline.receiveItem(response);
+            return;
+        }
+        if (!(PhoneOverlay.getCurrentPage() instanceof GroupItemPage page)
                 || !page.sameSession() || page.pending == null || !page.pending.request().equals(response.request())
                 || !page.group.id().equals(response.group())) return;
         Operation operation = page.pending.operation();
         page.pending = null;
-        if (response.state() != null) page.details = response;
+        if (response.state() != null || response.result() == Result.DENIED
+                || operation == Operation.INSPECT) page.details = response.state() == null ? null : response;
         if (response.result() == Result.OK && operation == Operation.SEND) {
             page.composer.transferClearAll();
             page.sent.run();
@@ -113,7 +136,7 @@ public final class GroupItemPage extends FileTransferPage {
     private boolean idle() { return pending == null && sameSession() && available(); }
 
     @Override public void onOpen() {
-        if (!composing() && idle()) request(Operation.INSPECT, null);
+        if (!composing() && idle()) initialInspect = true;
     }
 
     private void request(Operation operation, Actor claimant) {
@@ -133,6 +156,8 @@ public final class GroupItemPage extends FileTransferPage {
         }
         deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8);
         feedback = "";
+        lastRequestSession = session;
+        lastRequestTime = System.nanoTime();
         PacketDistributor.sendToServer(pending);
         dirty();
     }

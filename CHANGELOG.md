@@ -1,5 +1,34 @@
 # 更新日志 / Changelog
 
+## 1.2.0 — 2026-12-06
+
+### 手机社交与多人联机 / Phone and multiplayer
+
+- 玩家和女仆共用手机联系人、私聊、群聊与通话界面。玩家可互发文字、语音、图片、表情和物品，也可进行语音或视频通话。
+  Players and maids share the phone's contacts, chats, groups and call screens. Player-to-player conversations support text, voice messages, images, stickers, items, and voice and video calls.
+- 群聊新增带头像的邀请名单和真实附件气泡。群通话可选择邀请对象，最小化后可恢复同一通话；改进全屏布局、远端画面稳定性、前后相机和手持手机显示。
+  Group chats now have avatar-based invitations and native attachment bubbles. Group calls can be minimized and resumed, with improvements to fullscreen layout, remote video stability, cameras and handheld rendering.
+- 新增自定义表情管理，移除无女仆资源时的旧占位图标。改进聊天历史、资料页、相册和手机内通知。
+  Manage custom stickers, with a clearer empty state when maid assets are unavailable. Chat history, profile pages, albums and phone notifications have also been improved.
+
+### 自主模型和动态 / Autonomous models and posts
+
+- 新增统一的「自主模型调度」设置。可选模型和付费来源，设置调用额度或选择不限，并单独暂停。面板显示实际调用量和配置缺失原因。
+  The new Autonomous Model Scheduling settings bring together model and payer selection, custom or unlimited call budgets, an independent pause control, and actual usage.
+- 群聊支持设置参与人数和每位女仆的发言次数。女仆可根据可见群历史接话、等待玩家或主动开启话题。「我的预算充足」提供更自由的模型调度预设。
+  Set group participation and per-maid reply limits. Maids can use visible conversation history to choose who speaks next, wait for players, or start a conversation. An ample-budget preset allows more flexible model-driven scheduling.
+- 在权限和配置允许时，群聊可衔接私聊、动态、视频来电或受限外出。动态支持可点击的转发卡片、好友提醒，以及可配置的评论、回复和点赞范围与时机。
+  Where enabled and authorized, group chat can lead to private messages, posts, incoming video calls or restricted outings. Posts support clickable shares, friend reminders, and configurable comment, reply and like behavior.
+- 改进女仆任务的观察、进度、取消和状态恢复，以及部分采集、耕作、制作与交付流程。
+  Improved maid task observation, progress, cancellation and recovery, along with selected gathering, farming, crafting and delivery flows.
+
+### 安装与升级 / Installation and upgrade
+
+- **Minecraft 1.21.1 · NeoForge 21.1.243 或更高的 1.21.1 版本 · Java 21。** 多人服请同步升级客户端与服务端，升级前备份世界与配置。
+  **Minecraft 1.21.1 · NeoForge 21.1.243 or later for 1.21.1 · Java 21.** Update both client and server for multiplayer and back up worlds and configuration first.
+- 车万女仆 1.5.0+ 是女仆相关功能的可选依赖。玩家联机通信可在未安装车万女仆时使用。模型功能需要配置可用的服务，实际费用由配置的服务提供方计收。
+  Touhou Little Maid 1.5.0+ is optional and enables maid features. Player communication works without it. Model features require a configured provider, whose pricing applies to actual requests.
+
 ## 1.1.1 — 2026-10-29
 
 本节汇总 1.1.0 之后的手机归档、历史检索与引用改动。
