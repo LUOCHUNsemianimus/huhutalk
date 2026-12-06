@@ -7,6 +7,7 @@ import com.huhutalk.client.NotificationManager;
 import com.huhutalk.client.settings.HuhuTalkClientSettings;
 import com.huhutalk.phone.IPhonePage;
 import com.huhutalk.phone.PhoneOverlay;
+import com.huhutalk.api.phone.ui.PhoneImages;
 import com.huhutalk.api.phone.ui.PhoneShapes;
 import com.huhutalk.api.phone.ui.PhoneText;
 import com.mojang.blaze3d.platform.NativeImage;
@@ -100,7 +101,12 @@ public class MainPage implements IPhonePage {
     /** 女仆表情资源命名空间与目录（与聊天页一致） */
     private static final String EMOJI_NAMESPACE = "touhou_little_maid";
     private static final String EMOJI_DIR = "textures/chat_bubble/maid_emoji";
-    /** HuhuTalk APP 图标贴图（三档可选：高清 symbol2 / 低清 symbol / 狐狸 emoji） */
+    private static final ResourceLocation ICON_TALK =
+            ResourceLocation.fromNamespaceAndPath("huhutalk", "textures/icon/huhutalk_app.png");
+    private static final ResourceLocation ICON_MANUAL =
+            ResourceLocation.fromNamespaceAndPath("huhutalk", "textures/icon/manual_app.png");
+    private static final int ILLUSTRATED_ICON_SIZE = 1254;
+    /** 旧版高清标记和低清标记。 */
     private static final ResourceLocation ICON_SYMBOL2 =
             ResourceLocation.fromNamespaceAndPath("huhutalk", "textures/huhutalk_symbol.png");
     private static final int ICON_SYMBOL2_SIZE = 256;
@@ -365,7 +371,7 @@ public class MainPage implements IPhonePage {
      */
     private static List<AppInfo> buildApps() {
         List<AppInfo> list = new ArrayList<>();
-        // 0 HuhuTalk：狐狸 emoji 居中（2.25 倍），点击进入 App 内容区（消息页 + 底部导航）。底色用 #de6f8d
+        // 0 HuhuTalk：点击进入 App 内容区（消息页 + 底部导航）。
         // 恒定占 SLOT_TALK，不参与后续的「游戏内热切换」。
         list.add(new AppInfo(SLOT_TALK, KEY_TALK, AppBehavior.TALK, true,
                 "HuhuTalk", 0xFFDE6F8D, "🦊", true, 2.25f, 0xFFFFFFFF, true, false, null));
@@ -373,7 +379,8 @@ public class MainPage implements IPhonePage {
         //   显式申请槽位 1。留空而不是先占住，是为了让「我们自己的 App 也能走公开注册通路」这条验证成立。
         // 2 手册：手机内置手册（拆分前，「设置」图标指向的就是这个页面）
         list.add(new AppInfo(2, KEY_MANUAL, AppBehavior.MANUAL, false,
-                "手册", 0xFFEFEBE9, "📖", true, 2.0f, 0xFF5D4037, true, false, ManualPage::new));
+                "手册", 0xFFEFEBE9, "📖", true, 2.0f, 0xFF5D4037, true, false, false,
+                ManualPage::new, ICON_MANUAL, ILLUSTRATED_ICON_SIZE, ILLUSTRATED_ICON_SIZE, 0.94f));
         // 5 设置：设置 App 主页（用公开骨架 PhonePage 画，配色跟主题）。
         //   目前只有「识图模型」一栏（见 SettingsAppPage）；底部导航那个老设置页不受影响。
         //   图标用 256×256 贴图（assets/huhutalk/textures/icon/settings.png）；
@@ -567,7 +574,7 @@ public class MainPage implements IPhonePage {
             int r = Math.max(4, iconW / 4);
             PhoneShapes.fillRoundedRect(graphics, x, y, iconW, iconH, r, app.color | 0xFF000000);
 
-            // 图标中心内容：HuhuTalk 按玩家选择的风格（高清/低清贴图或狐狸 emoji），其它用文字/emoji
+            // HuhuTalk 的图标风格与桌面管理页共用解析结果。
             // 判据是 behavior 而不是名字——名字是给玩家看的文案，改名/挪位不该让图标画法失联
             if (app.behavior == AppBehavior.TALK) {
                 String style = HuhuTalkClientSettings.getHuhutalkIconStyle();
@@ -581,17 +588,13 @@ public class MainPage implements IPhonePage {
                     int foxY = y + (iconH - ch) / 2;
                     PhoneText.draw(graphics, font, fox, foxX, foxY, 0xFFFFFFFF, cs);
                 } else {
-                    // 贴图：高清 symbol2 / 低清 symbol，占图标方块 ICON_FILL_RATIO（1.0=铺满，边对上方框）
-                    boolean legacy = "symbol".equals(style);
-                    ResourceLocation tex = legacy ? ICON_SYMBOL : ICON_SYMBOL2;
-                    int srcSize = legacy ? ICON_SYMBOL_SIZE : ICON_SYMBOL2_SIZE;
+                    TalkIcon icon = talkIcon(style);
                     int iconDraw = (int) (iconW * ICON_FILL_RATIO);
                     int inset = Math.max(0, (iconW - iconDraw) / 2);
-                    graphics.blit(tex, x + inset, y + inset, iconDraw, iconDraw,
-                            0.0f, 0.0f, srcSize, srcSize, srcSize, srcSize);
+                    PhoneImages.draw(graphics, icon.texture(), x + inset, y + inset, iconDraw, iconDraw,
+                            icon.size(), icon.size());
                 }
             } else if (app.iconTexture != null) {
-                // 附属模组注册的 App：贴图图标（内置 App 各有各的画法，走不到这里）。
                 // 非正方形贴图按较长边贴合、短边留白，不拉伸；iconFill < 1 时四周整体留白。
                 float fill = app.iconFill <= 0f ? 1.0f : app.iconFill;
                 int box = Math.max(1, Math.round(iconW * fill));
@@ -912,23 +915,28 @@ public class MainPage implements IPhonePage {
             int tw = a.iconTexWidth;
             int th = a.iconTexHeight;
             if (a.behavior == AppBehavior.TALK) {
-                // 主应用的图标在桌面上是「按设置里的风格」现算的（高清贴图 / 低清贴图 / 狐狸 emoji），
-                // 不走 AppInfo.iconTexture（那条字段是附属模组注册的 App 专用）。
-                // 管理页必须与桌面长得一模一样，所以在这里把风格解析成结果。
                 String style = HuhuTalkClientSettings.getHuhutalkIconStyle();
                 if ("fox".equals(style)) {
                     tex = null;
-                } else if ("symbol".equals(style)) {
-                    tex = ICON_SYMBOL;
-                    tw = th = ICON_SYMBOL_SIZE;
                 } else {
-                    tex = ICON_SYMBOL2;
-                    tw = th = ICON_SYMBOL2_SIZE;
+                    TalkIcon icon = talkIcon(style);
+                    tex = icon.texture();
+                    tw = th = icon.size();
                 }
             }
             return new DesktopSlot(a.slot, a.key, displayName(a.key, a.name), a.color, a.center, a.emoji, a.centerScale,
                     a.centerColor, tex, tw, th, a.iconFill, KEY_TALK.equals(a.key));
         }
+    }
+
+    private record TalkIcon(ResourceLocation texture, int size) {}
+
+    private static TalkIcon talkIcon(String style) {
+        return switch (style) {
+            case "symbol" -> new TalkIcon(ICON_SYMBOL, ICON_SYMBOL_SIZE);
+            case "classic_hd" -> new TalkIcon(ICON_SYMBOL2, ICON_SYMBOL2_SIZE);
+            default -> new TalkIcon(ICON_TALK, ILLUSTRATED_ICON_SIZE);
+        };
     }
 
     /**

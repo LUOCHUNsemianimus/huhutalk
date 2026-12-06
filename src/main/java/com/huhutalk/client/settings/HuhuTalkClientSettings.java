@@ -595,9 +595,9 @@ public final class HuhuTalkClientSettings {
         save();
     }
 
-    /** 设置主界面 HuhuTalk 图标风格：symbol2 / symbol / fox（非法值回退 symbol2） */
+    /** symbol2 是随版本更新的默认样式，classic_hd 保留旧版高清标记。 */
     public static void setHuhutalkIconStyle(String style) {
-        if ("symbol".equals(style) || "fox".equals(style) || "symbol2".equals(style)) {
+        if ("symbol".equals(style) || "fox".equals(style) || "symbol2".equals(style) || "classic_hd".equals(style)) {
             huhutalkIconStyle = style;
         } else {
             huhutalkIconStyle = "symbol2";

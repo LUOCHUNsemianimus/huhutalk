@@ -19,6 +19,7 @@ import com.huhutalk.client.MaidStatusCache;
 import com.huhutalk.client.NotificationManager;
 import com.huhutalk.common.space.SpaceSubject;
 import com.huhutalk.client.PhotoLibrary;
+import com.huhutalk.client.render.CallIcon;
 import com.huhutalk.client.render.LandscapePhoneViewfinder;
 import com.huhutalk.client.render.SelfieCameraTarget;
 import com.huhutalk.client.render.PhoneScreenTarget;
@@ -2820,15 +2821,11 @@ public class ChatPage implements PhoneCameraHost {
 
     // ==================== 附加栏工具（第5个"+"，传文件等） ====================
 
-    /**
-     * 附加栏内的工具（图标 emoji + <b>语言键</b>）。目前第一个工具是"传文件"，后续可继续追加。
-     * <p>名称在显示时用 {@link PhoneText#tr} 解析，绝不缓存静态译文：切语言下一帧即生效。
-     */
-    private static final String[][] EXTRA_TOOLS = {
-            {"📃", "gui.huhutalk.file_transfer.title"},
-            {"🔊", "gui.huhutalk.chat.voice_preview_title"},
-            {"☎", "gui.huhutalk.chat.tool_audio_call"},
-            {"📹", "gui.huhutalk.chat.tool_video_call"}
+    private static final String[] EXTRA_TOOL_LABELS = {
+            "gui.huhutalk.file_transfer.title",
+            "gui.huhutalk.chat.voice_preview_title",
+            "gui.huhutalk.chat.tool_audio_call",
+            "gui.huhutalk.chat.tool_video_call"
     };
     static final int EXTRA_TOOL_FILE_TRANSFER = 0;
     static final int EXTRA_TOOL_VOICE_PREVIEW = 1;
@@ -2853,12 +2850,27 @@ public class ChatPage implements PhoneCameraHost {
             boolean muted = playerId == null ? VoiceCallClient.muted() : PlayerCallMediaClient.isMuted();
             return PhoneText.tr(muted ? "gui.huhutalk.call.unmute" : "gui.huhutalk.call.mute");
         }
-        if (tool == EXTRA_TOOL_AUDIO_CALL || tool == EXTRA_TOOL_VIDEO_CALL) {
+        if (groupTools == null && (tool == EXTRA_TOOL_AUDIO_CALL || tool == EXTRA_TOOL_VIDEO_CALL)) {
             var phase = callToolPhase();
             if (phase == CallToolPhase.WAITING) return PhoneText.tr("gui.huhutalk.call.cancel_outgoing");
             if (phase == CallToolPhase.CONNECTED && tool == EXTRA_TOOL_AUDIO_CALL) return PhoneText.tr("gui.huhutalk.call.hangup");
         }
-        return PhoneText.tr(EXTRA_TOOLS[tool][1]);
+        return PhoneText.tr(EXTRA_TOOL_LABELS[tool]);
+    }
+
+    private CallIcon extraToolIcon(int tool) {
+        return switch (tool) {
+            case EXTRA_TOOL_FILE_TRANSFER -> CallIcon.FILE;
+            case EXTRA_TOOL_VOICE_PREVIEW -> CallIcon.SPEAKER;
+            case EXTRA_TOOL_AUDIO_CALL -> groupTools == null
+                    && (callToolPhase() == CallToolPhase.WAITING || callToolPhase() == CallToolPhase.CONNECTED)
+                    ? CallIcon.HANGUP : CallIcon.ANSWER;
+            case EXTRA_TOOL_VIDEO_CALL -> groupTools == null && callToolPhase() == CallToolPhase.WAITING
+                    ? CallIcon.HANGUP : CallIcon.VIDEO;
+            case EXTRA_TOOL_CALL_MUTE -> (playerId == null ? VoiceCallClient.muted() : PlayerCallMediaClient.isMuted())
+                    ? CallIcon.MIC_MUTED : CallIcon.MIC;
+            default -> throw new IllegalArgumentException("Unknown chat tool: " + tool);
+        };
     }
 
     /** 附加栏工具的圆角方框理想边长：跟随默认字体行高变化（约两倍行高），不写死像素。 */
@@ -2925,17 +2937,10 @@ public class ChatPage implements PhoneCameraHost {
             if (x < baseX || x + tileS > baseX + w || y < pTop || y + tileS > pBottom) {
                 continue;
             }
-            PhoneShapes.fillRoundedRect(g, x, y, tileS, tileS, Math.max(3, tileS / 5), 0xFFFFFFFF);
-            String icon = tools[i] == EXTRA_TOOL_CALL_MUTE ? "♪" : EXTRA_TOOLS[tools[i]][0];
-            float ts = PhoneText.scale(1.5f);
-            int iconW = font.width(icon);
-            if (iconW > 0 && iconW * ts > tileS) {
-                // 窄屏缩到格内，避免图标压到相邻格/标签。
-                ts = tileS / (float) iconW;
-            }
-            PhoneText.draw(g, font, icon,
-                    x + (tileS - font.width(icon) * ts) / 2f,
-                    y + (tileS - lh() * ts) / 2f, 0xFFDE6F8D, ts);
+            CallIcon icon = extraToolIcon(tools[i]);
+            int background = icon == CallIcon.HANGUP ? 0xFFFFBAC6 : 0xFFFFE7EF;
+            PhoneShapes.fillRoundedRect(g, x, y, tileS, tileS, Math.max(3, tileS / 5), background);
+            icon.drawCentered(g, x, y, tileS, tileS, Math.max(1, tileS * 4 / 5));
             // 名称按单格实际宽度截断，绝不超过磁贴边界。
             String toolName = PhoneText.truncate(font, extraToolLabel(tools[i]), tileS,
                     PhoneText.scale(0.8f));

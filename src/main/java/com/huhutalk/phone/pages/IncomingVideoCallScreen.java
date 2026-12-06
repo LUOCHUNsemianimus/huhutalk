@@ -62,7 +62,8 @@ public final class IncomingVideoCallScreen {
             PhoneText.drawCenteredIn(g, mc.font, subtitle, x, top + avatar + gap + nameHeight,
                     width, nameHeight, 0xFFE0E0E0, scale);
         }
-        if (!outgoing) button(width, height, true).draw(g, x, y, Icon.ANSWER, pending ? VideoCallControls.DISABLED : 0xFF248657, false);
+        if (!outgoing) button(width, height, true).draw(g, x, y, Icon.ANSWER,
+                pending ? VideoCallControls.DISABLED : VideoCallControls.ANSWER, false);
         button(width, height, false).draw(g, x, y, Icon.HANGUP, pending ? VideoCallControls.DISABLED : VideoCallControls.HANGUP, false);
     }
 

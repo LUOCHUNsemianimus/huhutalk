@@ -6,6 +6,7 @@ import com.huhutalk.phone.pages.VideoCallControls.Button;
 import com.huhutalk.phone.pages.VideoCallControls.Icon;
 import com.huhutalk.api.phone.ui.PhoneText;
 import com.huhutalk.client.render.VideoCallView;
+import com.huhutalk.client.render.CallIcon;
 import com.huhutalk.client.settings.HuhuTalkClientSettings;
 import com.huhutalk.client.voice.GroupVideoClient;
 import com.huhutalk.client.voice.VoiceCallClient;
@@ -366,7 +367,7 @@ public final class VideoCallPage extends PhonePage {
             int color = icon == Icon.HANGUP ? VideoCallControls.HANGUP
                     : muted ? VideoCallControls.MUTED : VideoCallControls.NEUTRAL;
             if (icon == Icon.FLIP && (isPlayerCall() || isGroupCall() ? PlayerCallVideoCapture.isRear() : playerRearCamera)) {
-                color = colors().accent();
+                color = VideoCallControls.MUTED;
             }
             if (isPlayerCall() && icon == Icon.HANGUP && PlayerCallClient.pending() != null) {
                 color = VideoCallControls.DISABLED;
@@ -399,7 +400,10 @@ public final class VideoCallPage extends PhonePage {
         centerText(graphics, state.name(), x + titleInset, y + margin, titleWidth, flipSize / 2, 0.85F);
         String subtitle = voice ? VoiceCallPage.formatElapsed(GroupVideoClient.elapsedMillis())
                 : PhoneText.tr("gui.huhutalk.group_video.participants", state.members().size());
-        centerText(graphics, subtitle, x + titleInset, y + margin + flipSize / 2, titleWidth, flipSize / 2, 0.8F);
+        int rosterY = y + margin + flipSize / 2;
+        int rosterHeight = flipSize - flipSize / 2;
+        drawLabeledControl(graphics, CallIcon.MEMBERS, subtitle, x + titleInset, rosterY,
+                titleWidth, rosterHeight, VideoCallControls.NEUTRAL, 0.8F);
 
         int pageCount = GroupVideoLayout.pageCount(state.members().size());
         int controlsY = controlButton(Icon.HANGUP, width, height).y();
@@ -407,8 +411,9 @@ public final class VideoCallPage extends PhonePage {
         var floor = GroupVideoClient.floorState();
         if (floor != null) {
             int buttonWidth = (width - 2 * margin) / 3;
-            drawGroupButton(graphics, PhoneText.tr("gui.huhutalk.group_video.interrupt"),
-                    x + margin, y + gridTop, buttonWidth, px(18), true);
+            drawLabeledControl(graphics, CallIcon.INTERRUPT,
+                    PhoneText.tr("gui.huhutalk.group_video.interrupt"), x + margin, y + gridTop,
+                    buttonWidth, px(18), VideoCallControls.NEUTRAL, 0.85F);
             if (floor.manage()) {
                 drawGroupButton(graphics, PhoneText.tr(floor.enabled() ? "gui.huhutalk.group_video.idle_on"
                         : "gui.huhutalk.group_video.idle_off"), x + margin + buttonWidth, y + gridTop,
@@ -508,11 +513,20 @@ public final class VideoCallPage extends PhonePage {
             invitationCall = state.call();
             invitationButtonsDrawn = true;
             int margin = px(8), half = width / 2;
-            drawGroupButton(graphics, PhoneText.tr("gui.huhutalk.group_video.join"),
-                    x + margin, y + height / 2, half - 2 * margin, px(22), true);
-            drawGroupButton(graphics, PhoneText.tr("gui.huhutalk.group_video.decline"),
-                    x + half + margin, y + height / 2, width - half - 2 * margin, px(22), true);
+            drawLabeledControl(graphics, CallIcon.ANSWER, PhoneText.tr("gui.huhutalk.group_video.join"),
+                    x + margin, y + height / 2, half - 2 * margin, px(22), VideoCallControls.ANSWER, 0.85F);
+            drawLabeledControl(graphics, CallIcon.HANGUP, PhoneText.tr("gui.huhutalk.group_video.decline"),
+                    x + half + margin, y + height / 2, width - half - 2 * margin, px(22),
+                    VideoCallControls.HANGUP, 0.85F);
         }
+    }
+
+    private void drawLabeledControl(GuiGraphics graphics, CallIcon icon, String label, int x, int y,
+                                    int w, int h, int background, float scale) {
+        if (w <= 0 || h <= 0) return;
+        PhoneShapes.fillRoundedRect(graphics, x, y, w, h, Math.min(h / 2, px(6)), background);
+        icon.drawWithLabel(graphics, Minecraft.getInstance().font, label, x, y, w, h,
+                0xFF282127, PhoneText.scale(scale));
     }
 
     private void drawGroupButton(GuiGraphics graphics, String label, int x, int y, int w, int h, boolean enabled) {

@@ -546,17 +546,19 @@ public class SettingsPage extends PhonePage {
         return switch (HuhuTalkClientSettings.getHuhutalkIconStyle()) {
             case "symbol" -> PhoneText.tr("gui.huhutalk.phone_settings.icon_style.legacy");
             case "fox" -> PhoneText.tr("gui.huhutalk.phone_settings.icon_style.fox");
+            case "classic_hd" -> PhoneText.tr("gui.huhutalk.phone_settings.icon_style.classic_hd");
             default -> PhoneText.tr("gui.huhutalk.phone_settings.icon_style.hd");
         };
     }
 
-    /** 在 高清图标 / 低清图标 / 狐狸emoji 三档间循环 */
+    /** 循环切换默认图标、旧版高清标记、低清标记与狐狸表情。 */
     private void cycleIconStyle() {
         String cur = HuhuTalkClientSettings.getHuhutalkIconStyle();
         String next = switch (cur) {
             case "symbol" -> "fox";
             case "fox" -> "symbol2";
-            default -> "symbol";
+            case "classic_hd" -> "symbol";
+            default -> "classic_hd";
         };
         HuhuTalkClientSettings.setHuhutalkIconStyle(next);
     }

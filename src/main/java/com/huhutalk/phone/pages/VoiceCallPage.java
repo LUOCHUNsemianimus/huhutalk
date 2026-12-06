@@ -2,6 +2,7 @@ package com.huhutalk.phone.pages;
 
 import com.huhutalk.api.phone.ui.PhonePage;
 import com.huhutalk.api.phone.ui.PhoneImages;
+import com.huhutalk.client.render.CallIcon;
 import com.huhutalk.client.voice.PlayerCallClient;
 import com.huhutalk.client.voice.PlayerCallMediaClient;
 import com.huhutalk.common.voice.PlayerCallState;
@@ -231,16 +232,21 @@ public final class VoiceCallPage extends PhonePage {
             int x = originX + button.x();
             int y = originY + scrollY(button.y());
             int color = switch (button.action()) {
-                case HANGUP -> 0xFFE05252;
-                case DIAL, REDIAL -> 0xFF7FA8C9;
-                default -> 0xFF9B8FA4;
+                case HANGUP -> VideoCallControls.HANGUP;
+                case DIAL, REDIAL -> VideoCallControls.ANSWER;
+                case UNMUTE -> VideoCallControls.MUTED;
+                default -> VideoCallControls.NEUTRAL;
             };
             PhoneShapes.fillRoundedRect(g, x, y, button.w(), button.h(), PhoneText.px(CARD_R), color);
-            String label = PhoneText.truncate(font, buttonLabel(button.action()),
-                    Math.max(1, button.w() - PhoneText.px(8)), s);
-            PhoneText.draw(g, font, label,
-                    x + (button.w() - PhoneText.width(font, label, s)) / 2f,
-                    y + (button.h() - lineH) / 2f + 1, 0xFFFFFFFF, s);
+            CallIcon icon = switch (button.action()) {
+                case DIAL, REDIAL, RETURN -> CallIcon.ANSWER;
+                case HANGUP -> CallIcon.HANGUP;
+                case MUTE -> CallIcon.MIC;
+                case UNMUTE -> CallIcon.MIC_MUTED;
+                case INTERRUPT -> CallIcon.INTERRUPT;
+                case VIDEO -> CallIcon.VIDEO;
+            };
+            icon.drawWithLabel(g, font, buttonLabel(button.action()), x, y, button.w(), button.h(), 0xFF282127, s);
         }
 
         if (playerId == null) {
