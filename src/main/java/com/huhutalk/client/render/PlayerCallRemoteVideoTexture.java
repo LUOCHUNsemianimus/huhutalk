@@ -43,6 +43,7 @@ public final class PlayerCallRemoteVideoTexture {
     private ResourceLocation location;
     private DynamicTexture texture;
     private int width, height;
+    private long installedFrames;
 
     private PlayerCallRemoteVideoTexture() {}
 
@@ -140,6 +141,7 @@ public final class PlayerCallRemoteVideoTexture {
             texture.setPixels(pixels);
             texture.upload();
         }
+        installedFrames++;
         PhoneScreenTarget.markDirty();
     }
 

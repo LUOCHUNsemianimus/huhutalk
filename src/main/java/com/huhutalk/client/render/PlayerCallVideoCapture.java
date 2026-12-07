@@ -13,9 +13,12 @@ import com.mojang.logging.LogUtils;
 import java.awt.image.BufferedImage;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.DeltaTracker;
@@ -36,7 +39,13 @@ public final class PlayerCallVideoCapture {
     private static final int WIDTH = 320, HEIGHT = 480;
     private static final Logger LOGGER = LogUtils.getLogger();
     private static final AtomicBoolean BUSY = new AtomicBoolean();
-    private static final AtomicBoolean MAID_ENCODER_BUSY = new AtomicBoolean();
+    private static final Semaphore MAID_ENCODER_SLOTS = new Semaphore(4);
+    private static final Set<UUID> PENDING_MAID_FRAMES = ConcurrentHashMap.newKeySet();
+    private static final ExecutorService MAID_ENCODER = Executors.newFixedThreadPool(2, r -> {
+        Thread thread = new Thread(r, "huhutalk-group-maid-video");
+        thread.setDaemon(true);
+        return thread;
+    });
     private static final ExecutorService ENCODER = Executors.newSingleThreadExecutor(r -> {
         Thread thread = new Thread(r, "huhutalk-player-video");
         thread.setDaemon(true);
@@ -233,22 +242,35 @@ public final class PlayerCallVideoCapture {
         return true;
     }
 
-    static boolean canEncodeGroupMaid() { return !MAID_ENCODER_BUSY.get(); }
+    static boolean hasGroupMaidEncoderCapacity() {
+        return MAID_ENCODER_SLOTS.availablePermits() > 0;
+    }
+
+    static boolean canEncodeGroupMaid(UUID maid) {
+        return !PENDING_MAID_FRAMES.contains(maid);
+    }
 
     static void encodeGroupMaid(NativeImage pixels, UUID call, UUID maid) {
-        if (!MAID_ENCODER_BUSY.compareAndSet(false, true)) {
+        if (!MAID_ENCODER_SLOTS.tryAcquire()) {
             pixels.close();
             return;
         }
-        ENCODER.execute(() -> {
+        if (!PENDING_MAID_FRAMES.add(maid)) {
+            MAID_ENCODER_SLOTS.release();
+            pixels.close();
+            return;
+        }
+        MAID_ENCODER.execute(() -> {
             try (pixels) {
                 var image = new BufferedImage(pixels.getWidth(), pixels.getHeight(), BufferedImage.TYPE_INT_RGB);
                 try {
+                    int[] row = new int[image.getWidth()];
                     for (int y = 0; y < image.getHeight(); y++) {
-                        for (int x = 0; x < image.getWidth(); x++) {
+                        for (int x = 0; x < row.length; x++) {
                             int abgr = pixels.getPixelRGBA(x, y);
-                            image.setRGB(x, y, (abgr & 255) << 16 | (abgr & 0xff00) | (abgr >> 16 & 255));
+                            row[x] = (abgr & 255) << 16 | (abgr & 0xff00) | (abgr >> 16 & 255);
                         }
+                        image.setRGB(0, y, row.length, 1, row, 0, row.length);
                     }
                     byte[] jpeg = PlayerCallVideoCodec.encode(image);
                     Minecraft.getInstance().execute(() -> GroupVideoClient.publishMaidJpeg(call, maid, jpeg));
@@ -258,7 +280,8 @@ public final class PlayerCallVideoCapture {
             } catch (IOException failure) {
                 LOGGER.warn("HuhuTalk group maid camera JPEG encoding failed", failure);
             } finally {
-                MAID_ENCODER_BUSY.set(false);
+                PENDING_MAID_FRAMES.remove(maid);
+                MAID_ENCODER_SLOTS.release();
             }
         });
     }

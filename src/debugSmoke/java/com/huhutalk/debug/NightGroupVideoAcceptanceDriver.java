@@ -1,5 +1,7 @@
 package com.huhutalk.debug;
 
+import com.huhutalk.client.settings.HuhuTalkClientSettings;
+
 import com.huhutalk.client.chat.GroupDialoguePaymentClient;
 import com.huhutalk.common.voice.VoiceIds;
 import com.huhutalk.core.social.GroupChatScheduler;
@@ -266,6 +268,15 @@ public final class NightGroupVideoAcceptanceDriver {
     private final Map<String, Object> checks = new LinkedHashMap<>();
     private final Map<String, Object> evidence = new LinkedHashMap<>();
     private final boolean loopbackOnly = "1".equals(System.getenv("HUHUTALK_NIGHT_GROUP_VIDEO_LOOPBACK_ONLY"));
+    private final boolean fpsFixture = "1".equals(System.getenv("HUHUTALK_GROUP_VIDEO_FPS_FIXTURE"));
+    private static final int[] FPS_FIXTURE_MODES = {15, 60, 0};
+    private static final String FPS_FIXTURE_CHECK = "four-party-maid-video-fps";
+    private final List<Map<String, Object>> fpsSamples = new ArrayList<>();
+    private Field installedFrames;
+    private long fpsWarmupUntil;
+    private long fpsSampleStarted;
+    private long fpsRendered;
+    private Map<String, Long> fpsBaseline;
     private NightGroupVideoLoopback loopback;
     private boolean milestoneStarted;
     private volatile Phase phase = Phase.CONNECT;
@@ -413,8 +424,9 @@ public final class NightGroupVideoAcceptanceDriver {
         if (!enabled() || DRIVER.completed) return;
         Minecraft mc = Minecraft.getInstance();
         try {
+            if (DRIVER.fpsFixture && DRIVER.phase == Phase.FOUR) DRIVER.fpsRendered++;
             if (DRIVER.phase == Phase.INVITE && DRIVER.soloCameraSample < 3) DRIVER.captureSoloCamera(mc);
-            if (DRIVER.phase == Phase.TWO && DRIVER.memberCount() == 2 && DRIVER.resumeStep < 9) {
+            if (!DRIVER.fpsFixture && DRIVER.phase == Phase.TWO && DRIVER.memberCount() == 2 && DRIVER.resumeStep < 9) {
                 DRIVER.exerciseResume(mc);
             }
             if (DRIVER.phase == Phase.FOUR_CANCEL && DRIVER.cancelStep == 3) DRIVER.exerciseSponsorCancel(mc);
@@ -478,11 +490,19 @@ public final class NightGroupVideoAcceptanceDriver {
             case DIAL -> dial();
             case INVITE -> acceptInvite();
             case TWO -> {
-                if (resumeStep == 9 && memberCount() == 2 && voiceRoutes(false)) schedule("two-members", 2, 0, Phase.ADD_FOUR);
+                if (fpsFixture && memberCount() == 2) {
+                    enter(Phase.ADD_FOUR);
+                } else if (resumeStep == 9 && memberCount() == 2 && voiceRoutes(false)) {
+                    schedule("two-members", 2, 0, Phase.ADD_FOUR);
+                }
             }
             case ADD_FOUR -> addMaids(2, Phase.FOUR);
             case FOUR -> {
-                if (memberCount() == 4 && exerciseFloor(mc)) schedule("four-grid", 4, 0, Phase.ADD_NINE);
+                if (fpsFixture) {
+                    if (memberCount() == 4) measureFourPartyFps(mc);
+                } else if (memberCount() == 4 && exerciseFloor(mc)) {
+                    schedule("four-grid", 4, 0, Phase.ADD_NINE);
+                }
             }
             case FOUR_CANCEL -> {
                 if (floorRestoring) {
@@ -4443,6 +4463,75 @@ public final class NightGroupVideoAcceptanceDriver {
     private int offPagePacketsAtHost() {
         return scene.maids().stream().mapToInt(hostMedia::videoPacketsFrom).sum()
                 + hostMedia.videoPacketsFrom(Actor.player(scene.players().getFirst()));
+    }
+
+    private void measureFourPartyFps(Minecraft mc) throws IOException, ReflectiveOperationException {
+        if (PhoneOverlay.getCurrentPage() != callPage || PhoneOverlay.hasActiveAnimation()) return;
+        require(GroupVideoClient.cameras().size() == 2, "Four-party scene must capture two owned maid cameras");
+        long now = System.nanoTime();
+        int target = FPS_FIXTURE_MODES[fpsSamples.size()];
+        if (fpsWarmupUntil == 0L) {
+            HuhuTalkClientSettings.setVideoCallFps(target);
+            fpsWarmupUntil = now + TimeUnit.SECONDS.toNanos(2);
+            return;
+        }
+        if (now < fpsWarmupUntil) return;
+        if (remoteTextures == null) {
+            remoteTextures = field(PlayerCallRemoteVideoTexture.class, "GROUP");
+            installedFrames = field(PlayerCallRemoteVideoTexture.class, "installedFrames");
+        }
+        var counters = fourPartyCounters(mc);
+        if (fpsSampleStarted == 0L) {
+            if (counters.values().stream().anyMatch(count -> count == 0)) return;
+            fpsSampleStarted = now;
+            fpsBaseline = counters;
+            return;
+        }
+        double seconds = (now - fpsSampleStarted) / 1_000_000_000.0;
+        if (seconds < 6) return;
+        var rates = new LinkedHashMap<String, Double>();
+        counters.forEach((name, count) -> rates.put(name, (count - fpsBaseline.get(name)) / seconds));
+        fpsSamples.add(Map.of("setting", target == 0 ? "unlimited" : Integer.toString(target),
+                "seconds", seconds, "framesPerSecond", rates));
+        write("four-party-maid-video-fps.json", Map.of("participants", "local player, loopback player, two maids",
+                "remotePlayerFeed", "fixture sends rendered game frames at 2 Hz", "samples", fpsSamples));
+        if (fpsSamples.size() < FPS_FIXTURE_MODES.length) {
+            fpsSampleStarted = 0L;
+            fpsWarmupUntil = 0L;
+            return;
+        }
+        require(rates.get("maid1Displayed") >= 12 && rates.get("maid2Displayed") >= 12,
+                "Unlimited video did not sustain 12 displayed FPS per maid: " + rates);
+        @SuppressWarnings("unchecked")
+        var high = (Map<String, Double>) fpsSamples.get(1).get("framesPerSecond");
+        require(high.get("maid1Displayed") >= 12 && high.get("maid2Displayed") >= 12,
+                "60 FPS setting did not sustain 12 displayed FPS per maid: " + high);
+        try (var image = Screenshot.takeScreenshot(mc.getMainRenderTarget())) {
+            image.writeToFile(output().resolve("four-party-maid-video-fps.png"));
+        }
+        pass(FPS_FIXTURE_CHECK, "four-party-maid-video-fps.json", "four-party-maid-video-fps.png");
+        GroupVideoClient.action(groupId, Action.HANGUP);
+        finish(mc, null);
+    }
+
+    private Map<String, Long> fourPartyCounters(Minecraft mc) throws IllegalAccessException {
+        var feeds = (Map<?, ?>) remoteTextures.get(null);
+        var counters = new LinkedHashMap<String, Long>();
+        counters.put("worldRendered", fpsRendered);
+        counters.put("localPlayerRelayed", peerMedia.getFirst().videoFramesFrom(Actor.player(mc.player.getUUID())));
+        Actor peer = Actor.player(scene.players().getFirst());
+        counters.put("loopbackPlayerDisplayed", displayedFrames(feeds, peer));
+        for (int i = 0; i < 2; i++) {
+            Actor maid = scene.maids().get(i);
+            counters.put("maid" + (i + 1) + "Relayed", hostMedia.videoFramesFrom(maid));
+            counters.put("maid" + (i + 1) + "Displayed", displayedFrames(feeds, maid));
+        }
+        return counters;
+    }
+
+    private long displayedFrames(Map<?, ?> feeds, Actor actor) throws IllegalAccessException {
+        Object feed = feeds.get(actor);
+        return feed == null ? 0 : installedFrames.getLong(feed);
     }
 
     private void end(Minecraft mc) throws IOException {

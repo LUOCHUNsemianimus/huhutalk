@@ -263,6 +263,11 @@ final class NightGroupVideoMediaProbe extends ChannelDuplexHandler {
     int speechPackets() { return speechPackets; }
     int videoPacketsFrom(Actor actor) { return videoPackets.getOrDefault(actor, 0); }
 
+    long videoFramesFrom(Actor actor) {
+        var video = videos.get(actor);
+        return video == null ? 0 : video.frames;
+    }
+
     Map<Actor, String> videoHashes() {
         var hashes = new LinkedHashMap<Actor, String>();
         videos.forEach((actor, video) -> {
@@ -294,6 +299,7 @@ final class NightGroupVideoMediaProbe extends ChannelDuplexHandler {
         private long sequence = -1;
         private int next;
         private String hash;
+        private long frames;
 
         void accept(PlayerCallMediaFrame frame) throws IOException {
             if (frame.fragmentIndex() == 0) {
@@ -307,9 +313,12 @@ final class NightGroupVideoMediaProbe extends ChannelDuplexHandler {
                 byte[] jpeg = bytes.toByteArray();
                 String digest = NightGroupVideoMediaProbe.hash(jpeg);
                 if (!digest.equals(hash)) {
-                    PlayerCallVideoCodec.decode(jpeg).flush();
+                    if (!"1".equals(System.getenv("HUHUTALK_GROUP_VIDEO_FPS_FIXTURE"))) {
+                        PlayerCallVideoCodec.decode(jpeg).flush();
+                    }
                     hash = digest;
                 }
+                frames++;
             }
         }
     }

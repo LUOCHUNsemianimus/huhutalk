@@ -8,6 +8,8 @@
   Players and maids share the phone's contacts, chats, groups and call screens. Player-to-player conversations support text, voice messages, images, stickers, items, and voice and video calls.
 - 群聊新增带头像的邀请名单和真实附件气泡。群通话可选择邀请对象，最小化后可恢复同一通话；改进全屏布局、远端画面稳定性、前后相机和手持手机显示。
   Group chats now have avatar-based invitations and native attachment bubbles. Group calls can be minimized and resumed, with improvements to fullscreen layout, remote video stability, cameras and handheld rendering.
+- 群视频中的每路女仆画面现在独立使用通话帧率设置，包括 15、30、60 和不限速。四方实测时，两路女仆在 60 帧和不限速档均跟上了测试机当时的游戏帧率。
+  Each maid camera in a group video call now follows the call frame-rate setting independently, including 15, 30, 60, and Unlimited. Both maid feeds kept up with the test client's render rate in the 60 FPS and Unlimited modes during a four-participant playtest.
 - 新增自定义表情管理，移除无女仆资源时的旧占位图标。改进聊天历史、资料页、相册和手机内通知。
   Manage custom stickers, with a clearer empty state when maid assets are unavailable. Chat history, profile pages, albums and phone notifications have also been improved.
 - 更新通话按钮、操作提示和桌面图标。修复鼠标侧键按住录音、个人资料 3D 模型缺少皮肤外层，以及女仆视频静默时的默认口型。

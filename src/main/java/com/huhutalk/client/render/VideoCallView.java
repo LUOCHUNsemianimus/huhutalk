@@ -11,6 +11,7 @@ import com.huhutalk.phone.PhoneOverlay;
 import com.huhutalk.phone.pages.VideoCallPage;
 import com.mojang.blaze3d.pipeline.TextureTarget;
 import com.huhutalk.client.voice.GroupVideoClient;
+import com.huhutalk.network.GroupVideoPayloads.MaidCamera;
 import net.minecraft.client.Screenshot;
 import com.mojang.logging.LogUtils;
 import net.minecraft.client.DeltaTracker;
@@ -22,6 +23,9 @@ import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.packs.resources.ResourceManager;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Entity;
+
+import java.util.Objects;
+import java.util.UUID;
 
 /** Renders visible call previews on this client. Audio stays in the existing call session. */
 public final class VideoCallView {
@@ -45,8 +49,8 @@ public final class VideoCallView {
     private static long failureDeadline;
     private static boolean renderingMaid;
     private static TextureTarget groupMaidTarget;
-    private static long nextGroupMaidFrame;
-    private static int groupMaidIndex;
+    private static final GroupMaidFrameSchedule GROUP_MAID_FRAMES = new GroupMaidFrameSchedule();
+    private static UUID groupMaidCall;
     /** 上一帧采用的画面档位/帧率，用于切换时立刻释放禁用画路并复位调度。 */
     private static boolean lastRealistic;
     private static int lastFps;
@@ -364,34 +368,48 @@ public final class VideoCallView {
     public static void updateGroupMaidCameras(DeltaTracker deltaTracker) {
         var mc = Minecraft.getInstance();
         var cameras = GroupVideoClient.cameras();
-        if (mc.level == null || mc.player == null || cameras.isEmpty()) {
+        UUID call = GroupVideoClient.callId();
+        if (!Objects.equals(call, groupMaidCall)) {
+            GROUP_MAID_FRAMES.clear();
+            groupMaidCall = call;
+        }
+        if (call == null || mc.level == null || mc.player == null || cameras.isEmpty()) {
             if (groupMaidTarget != null) {
                 groupMaidTarget.destroyBuffers();
                 groupMaidTarget = null;
                 mc.getMainRenderTarget().bindWrite(true);
             }
-            groupMaidIndex = 0;
-            nextGroupMaidFrame = 0;
+            GROUP_MAID_FRAMES.clear();
             return;
         }
-        long now = System.nanoTime();
-        if (now - nextGroupMaidFrame < 0 || mc.isPaused() || mc.noRender
-                || SelfieCameraTarget.isRendering() || !PlayerCallVideoCapture.canEncodeGroupMaid()) return;
-        int fps = HuhuTalkClientSettings.getVideoCallFps();
-        nextGroupMaidFrame = now + NANOS_PER_SECOND / (fps > 0 ? Math.min(fps, 10) : 10);
-        var camera = cameras.get(Math.floorMod(groupMaidIndex++, cameras.size()));
+        if (mc.isPaused() || mc.noRender || SelfieCameraTarget.isRendering()) return;
+        GROUP_MAID_FRAMES.beginFrame(cameras, System.nanoTime(), HuhuTalkClientSettings.getVideoCallFps());
+        while (PlayerCallVideoCapture.hasGroupMaidEncoderCapacity()) {
+            var camera = GROUP_MAID_FRAMES.next();
+            if (camera == null) break;
+            if (PlayerCallVideoCapture.canEncodeGroupMaid(camera.maid())) captureGroupMaid(mc, deltaTracker, call, camera);
+        }
+    }
+
+    private static void captureGroupMaid(Minecraft mc, DeltaTracker deltaTracker, UUID call, MaidCamera camera) {
         if (!(mc.level.getEntity(camera.entity()) instanceof EntityMaid maid) || !maid.getUUID().equals(camera.entityId())
-                || !matches(maid, camera.maid().toString(), mc)) return;
+                || !matches(maid, camera.maid().toString(), mc)) {
+            GROUP_MAID_FRAMES.backOff(camera, FAILURE_BACKOFF);
+            return;
+        }
         try {
             if (groupMaidTarget == null) groupMaidTarget = new TextureTarget(320, 480, true, Minecraft.ON_OSX);
             MaidVideoCamera.probe(mc, maid, deltaTracker);
             renderingMaid = true;
             if (SelfieCameraTarget.renderVideoFrame(groupMaidTarget, maid, deltaTracker, null, false, null)) {
                 PlayerCallVideoCapture.encodeGroupMaid(Screenshot.takeScreenshot(groupMaidTarget),
-                        GroupVideoClient.callId(), camera.maid());
+                        call, camera.maid());
+                GROUP_MAID_FRAMES.captured(camera);
+            } else {
+                GROUP_MAID_FRAMES.backOff(camera, FAILURE_BACKOFF);
             }
         } catch (RuntimeException failure) {
-            nextGroupMaidFrame = now + FAILURE_BACKOFF;
+            GROUP_MAID_FRAMES.backOff(camera, FAILURE_BACKOFF);
             LogUtils.getLogger().warn("HuhuTalk group maid camera render failed", failure);
         } finally {
             renderingMaid = false;
