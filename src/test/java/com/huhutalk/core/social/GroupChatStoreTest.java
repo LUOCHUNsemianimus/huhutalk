@@ -1358,6 +1358,15 @@ public class GroupChatStoreTest {
                 GroupChat.MessageType.TEXT, "Original", null), head.messages().getFirst());
         assertEquals(1, head.messages().get(1).quote().sequence());
         assertNull(head.messages().getLast().quote());
+        var projected = GroupChatIdentityProjection.lines(head.messages(), first.actor());
+        assertEquals(GroupChatIdentityProjection.Role.SELF, projected.getFirst().speaker());
+        assertEquals(GroupChatIdentityProjection.Role.PLAYER, projected.get(1).speaker());
+        assertEquals(first.actor(), projected.get(1).quotedAuthor().actor());
+        assertNull(projected.getLast().quotedAuthor());
+        var sameName = GroupChatIdentityProjection.identity(second.actor(), first.name(), first.actor());
+        assertEquals(GroupChatIdentityProjection.Role.OTHER_MAID, sameName.role());
+        assertEquals(projected.getFirst().author(), sameName.name());
+        assertFalse(projected.getFirst().sender().equals(sameName.actor()));
         assertThrows(UnsupportedOperationException.class, () -> head.messages().clear());
         var tail = reopened.authorizedHistory(id, first, List.of(first), 4, Long.MAX_VALUE);
         assertEquals(java.util.stream.LongStream.rangeClosed(5, 42).boxed().toList(), historySequences(tail));

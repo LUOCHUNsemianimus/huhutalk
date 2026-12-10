@@ -378,7 +378,27 @@ final class GroupChatStore {
     }
 
     record HistoryLine(Actor sender, String author, long sequence, long timestampMillis, MessageType type,
-                       String text, ConversationArchive.Quote quote) {}
+                       String text, ConversationArchive.Quote quote, Actor quoteSender) {
+        HistoryLine(Actor sender, String author, long sequence, long timestampMillis, MessageType type,
+                    String text, ConversationArchive.Quote quote) {
+            this(sender, author, sequence, timestampMillis, type, text, quote, null);
+        }
+    }
+
+    // The scheduler has already intersected these rows with the required audiences.
+    List<HistoryLine> identityRows(UUID group, List<Message> visible) throws IOException {
+        var document = load(group);
+        var bySequence = new HashMap<Long, Message>();
+        for (var row : visible) bySequence.put(row.sequence(), row);
+        return visible.stream().map(row -> {
+            var reference = row.quote();
+            var source = reference == null ? null : bySequence.get(reference.sequence());
+            if (source != null && !archiveId(group, source.sequence()).equals(reference.id())) source = null;
+            return new HistoryLine(row.sender(), author(document, row), row.sequence(), row.timestampMillis(),
+                    row.type(), row.text(), source == null ? null : ConversationArchive.Quote.from(archiveRow(document, source)),
+                    source == null ? null : source.sender());
+        }).toList();
+    }
 
     record AuthorizedHistory(long committedThrough, List<HistoryLine> messages) {
         AuthorizedHistory {
@@ -496,13 +516,15 @@ final class GroupChatStore {
             if (entry.privatePermission != null || !history.visibleAuthor(entry.message.sender())) continue;
             var message = entry.message;
             var quote = message.quote();
+            Actor quoteSender = null;
             if (quote != null) {
                 var source = publicQuoteSource(document, floor, quote.id(), quote.sequence());
                 quote = source == null || !history.visibleAuthor(source.sender())
                         ? null : ConversationArchive.Quote.from(archiveRow(document, source));
+                if (quote != null) quoteSender = source.sender();
             }
             messages.add(new HistoryLine(message.sender(), author(document, message), message.sequence(),
-                    message.timestampMillis(), message.type(), message.text(), quote));
+                    message.timestampMillis(), message.type(), message.text(), quote, quoteSender));
         }
         return new AuthorizedHistory(committedThrough, messages);
     }
