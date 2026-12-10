@@ -34,8 +34,10 @@ import java.util.Locale;
  *       配置，但<b>不含</b>其前面的 {@code MaidVideoCamera.probe} 前置挂点探针）；</li>
  *   <li><b>模式与档位</b>：video 窗口标签带 {@code mode=realistic/performance} 与
  *       {@code fps=...}，来自本帧同一份画面/帧率配置；</li>
- *   <li><b>实际渲染分支</b>：取 {@code SelfieCameraTarget} 当次 {@code configureShaderCrop}
- *       的真实分支，区分光影裁切、Iris 未启用直渲和主靶尺寸不足回退；不表示性能或“真实模式”。</li>
+ *   <li><b>实际渲染分支</b>：真实/性能档取 {@code SelfieCameraTarget} 当次
+ *       {@code configureShaderCrop} 的真实分支，区分光影裁切、Iris 未启用直渲和主靶尺寸不足回退；
+ *       极高性能前摄则由 {@link VideoCallPortrait} 直接记为 {@code portrait/entity-offscreen}，
+ *       此时 worldTarget 就是 Feed 自己的输出靶，不借用主靶，也不表示性能或“真实模式”。</li>
  * </ul>
  *
  * <p>数据有界：每类最多保留 {@link Samples#CAPACITY} 个单调时钟样本，其余只累计计数与均值；

@@ -8,7 +8,6 @@ import com.huhutalk.client.render.DesktopIconTexture;
 import com.huhutalk.client.settings.HuhuTalkClientSettings;
 import com.huhutalk.phone.IPhonePage;
 import com.huhutalk.phone.PhoneOverlay;
-import com.huhutalk.api.phone.ui.PhoneImages;
 import com.huhutalk.api.phone.ui.PhoneShapes;
 import com.huhutalk.api.phone.ui.PhoneText;
 import com.mojang.blaze3d.platform.NativeImage;
@@ -95,6 +94,7 @@ public class MainPage implements IPhonePage {
      * 名称只在这里的 {@link #builtinNameKey(String)} 里映射到语言键。
      */
     private static final String KEY_MANUAL = "manual";
+    private static final String KEY_ASK_AI = "ask_ai";
     /** 图标下方名称的灰字颜色 */
     private static final int LABEL_COLOR = 0xFF7A7A7A;
     /** 桌面中央表情边长 = 手机内容宽度 × 该比例 */
@@ -202,6 +202,9 @@ public class MainPage implements IPhonePage {
         }
         if (KEY_MANUAL.equals(key)) {
             return "gui.huhutalk.app.manual";
+        }
+        if (KEY_ASK_AI.equals(key)) {
+            return "gui.huhutalk.app.ask_ai";
         }
         // 内置性质的「相机 / 图库」走公开注册通路（PhoneApp id = 稳定存档 key），
         // 这里只加它们的显示名映射；其余外部 App 的注册名一律原样。
@@ -381,6 +384,9 @@ public class MainPage implements IPhonePage {
         list.add(new AppInfo(2, KEY_MANUAL, AppBehavior.MANUAL, false,
                 "手册", 0xFFEFEBE9, "📖", true, 2.0f, 0xFF5D4037, true, false, false,
                 ManualPage::new, ICON_MANUAL, DesktopIconTexture.SIZE, DesktopIconTexture.SIZE, 0.94f));
+        list.add(new AppInfo(4, KEY_ASK_AI, AppBehavior.PLAIN, false,
+                "Ask AI", 0xFFEAE4F4, "AI", false, 1.45f, 0xFFFFFFFF, true, false, false,
+                AskAiPage::new, AskAiPage.ICON, DesktopIconTexture.SIZE, DesktopIconTexture.SIZE, 0.94f));
         // 5 设置：设置 App 主页（用公开骨架 PhonePage 画，配色跟主题）。
         //   目前只有「识图模型」一栏（见 SettingsAppPage）；底部导航那个老设置页不受影响。
         //   图标用 256×256 贴图（assets/huhutalk/textures/icon/settings.png）；
@@ -591,7 +597,7 @@ public class MainPage implements IPhonePage {
                     TalkIcon icon = talkIcon(style);
                     int iconDraw = (int) (iconW * ICON_FILL_RATIO);
                     int inset = Math.max(0, (iconW - iconDraw) / 2);
-                    PhoneImages.draw(graphics, icon.texture(), x + inset, y + inset, iconDraw, iconDraw,
+                    DesktopIconTexture.draw(graphics, icon.texture(), x + inset, y + inset, iconDraw, iconDraw,
                             icon.size(), icon.size());
                 }
             } else if (app.iconTexture != null) {
@@ -606,10 +612,7 @@ public class MainPage implements IPhonePage {
                 }
                 int dx = x + (iconW - drawW) / 2;
                 int dy = y + (iconH - drawH) / 2;
-                ResourceLocation texture = app.behavior == AppBehavior.MANUAL
-                        ? DesktopIconTexture.get(app.iconTexture) : app.iconTexture;
-                graphics.blit(texture, dx, dy, drawW, drawH,
-                        0.0f, 0.0f, app.iconTexWidth, app.iconTexHeight,
+                DesktopIconTexture.draw(graphics, desktopTexture(app), dx, dy, drawW, drawH,
                         app.iconTexWidth, app.iconTexHeight);
             } else {
                 float cs = PhoneText.scale(app.centerScale);
@@ -913,8 +916,7 @@ public class MainPage implements IPhonePage {
         }
 
         static DesktopSlot of(AppInfo a) {
-            ResourceLocation tex = a.behavior == AppBehavior.MANUAL
-                    ? DesktopIconTexture.get(a.iconTexture) : a.iconTexture;
+            ResourceLocation tex = desktopTexture(a);
             int tw = a.iconTexWidth;
             int th = a.iconTexHeight;
             if (a.behavior == AppBehavior.TALK) {
@@ -930,6 +932,11 @@ public class MainPage implements IPhonePage {
             return new DesktopSlot(a.slot, a.key, displayName(a.key, a.name), a.color, a.center, a.emoji, a.centerScale,
                     a.centerColor, tex, tw, th, a.iconFill, KEY_TALK.equals(a.key));
         }
+    }
+
+    private static ResourceLocation desktopTexture(AppInfo app) {
+        return app.behavior == AppBehavior.MANUAL || KEY_ASK_AI.equals(app.key)
+                ? DesktopIconTexture.get(app.iconTexture) : app.iconTexture;
     }
 
     private record TalkIcon(ResourceLocation texture, int size) {}

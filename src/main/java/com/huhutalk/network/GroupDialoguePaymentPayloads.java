@@ -174,6 +174,16 @@ public final class GroupDialoguePaymentPayloads {
         @Override public Type<PersonalRequest> type() { return TYPE; }
     }
 
+    /** Optional carrier for the personal DeepSeek SET_LLM credential; replies reuse {@link PersonalReceipt}. */
+    public record DeepSeekRequest(Request request) implements CustomPacketPayload {
+        public static final Type<DeepSeekRequest> TYPE = paymentType("group_payment_deepseek_request");
+        private static final StreamCodec<FriendlyByteBuf, Request> BODY = Request.codec(false);
+        public static final StreamCodec<FriendlyByteBuf, DeepSeekRequest> CODEC = StreamCodec.of(
+                (buf, value) -> BODY.encode(buf, value.request()), buf -> new DeepSeekRequest(BODY.decode(buf)));
+
+        @Override public Type<DeepSeekRequest> type() { return TYPE; }
+    }
+
     public record PersonalReceipt(Receipt receipt) implements CustomPacketPayload {
         public static final Type<PersonalReceipt> TYPE = paymentType("group_payment_personal_receipt");
         public static final StreamCodec<FriendlyByteBuf, PersonalReceipt> CODEC = StreamCodec.of((buf, value) -> {
@@ -236,8 +246,11 @@ public final class GroupDialoguePaymentPayloads {
         return new Receipt(exchange, result, null, null, null, null);
     }
 
-    private static Receipt manage(ServerPlayer player, Request request, Long credentialVersion, boolean budget) {
+    private static Receipt manage(ServerPlayer player, Request request, Long credentialVersion, boolean budget,
+                                  boolean deepSeek) {
         if (!GroupChatScheduler.paymentConnection(player)) return error(request.exchange(), Result.UNTRUSTED);
+        if (deepSeek && (budget || credentialVersion != null || request.group() != null
+                || request.action() != Action.SET_LLM)) return error(request.exchange(), Result.INVALID);
         if ((credentialVersion != null && request.group() != null) || (budget && request.group() == null))
             return error(request.exchange(), Result.INVALID);
         var connection = player.connection.getConnection();
@@ -292,7 +305,8 @@ public final class GroupDialoguePaymentPayloads {
                 if (action == Action.ENABLE || action == Action.DISABLE || action == Action.RESUME)
                     return error(request.exchange(), Result.INVALID);
                 var slot = action == Action.SET_LLM || action == Action.CLEAR_LLM ? Slot.LLM : Slot.TTS;
-                var provider = slot == Slot.LLM ? Provider.DASHSCOPE_LLM : Provider.DASHSCOPE_TTS;
+                var provider = slot == Slot.LLM
+                        ? (deepSeek ? Provider.DEEPSEEK_LLM : Provider.DASHSCOPE_LLM) : Provider.DASHSCOPE_TTS;
                 if (!payments.changeCredential(player, slot, request.version(), provider.id(), request.secret()))
                     return error(request.exchange(), Result.STALE);
             }
@@ -311,12 +325,13 @@ public final class GroupDialoguePaymentPayloads {
     public static void register(PayloadRegistrar registrar) {
         var optional = registrar.versioned("huhutalk-group-payment-v2").optional();
         var budget = registrar.versioned("huhutalk-group-payment-budget-v1").optional();
+        var deepSeek = registrar.versioned("huhutalk-group-payment-deepseek-v1").optional();
         budget.playToServer(BudgetRequest.TYPE, BudgetRequest.CODEC, (packet, context) ->
                 context.enqueueWork(() -> {
                     if (context.player() instanceof ServerPlayer player
                             && NetworkRegistry.hasChannel(player.connection, BudgetRequest.TYPE.id())
                             && NetworkRegistry.hasChannel(player.connection, BudgetReceipt.TYPE.id())) {
-                        context.reply(new BudgetReceipt(manage(player, packet.request(), null, true)));
+                        context.reply(new BudgetReceipt(manage(player, packet.request(), null, true, false)));
                     }
                 }));
         budget.playToClient(BudgetReceipt.TYPE, BudgetReceipt.CODEC, (packet, context) -> {
@@ -325,15 +340,22 @@ public final class GroupDialoguePaymentPayloads {
                 context.enqueueWork(() -> GroupDialoguePaymentClient.receiveBudget(packet.receipt(), player));
             }
         });
+        deepSeek.playToServer(DeepSeekRequest.TYPE, DeepSeekRequest.CODEC, (packet, context) ->
+                context.enqueueWork(() -> {
+                    if (context.player() instanceof ServerPlayer player
+                            && NetworkRegistry.hasChannel(player.connection, PersonalReceipt.TYPE.id())) {
+                        context.reply(new PersonalReceipt(manage(player, packet.request(), null, false, true)));
+                    }
+                }));
         optional.playToServer(Request.TYPE, Request.CODEC, (packet, context) -> context.enqueueWork(() -> {
-            if (context.player() instanceof ServerPlayer player) context.reply(manage(player, packet, null, false));
+            if (context.player() instanceof ServerPlayer player) context.reply(manage(player, packet, null, false, false));
         }));
         optional.playToServer(PersonalRequest.TYPE, PersonalRequest.CODEC, (packet, context) ->
                 context.enqueueWork(() -> {
                     if (context.player() instanceof ServerPlayer player
                             && net.neoforged.neoforge.network.registration.NetworkRegistry.hasChannel(
                                     player.connection, PersonalReceipt.TYPE.id())) {
-                        context.reply(new PersonalReceipt(manage(player, packet.request(), packet.credentialVersion(), false)));
+                        context.reply(new PersonalReceipt(manage(player, packet.request(), packet.credentialVersion(), false, false)));
                     }
                 }));
         optional.playToClient(PersonalReceipt.TYPE, PersonalReceipt.CODEC, (packet, context) -> {

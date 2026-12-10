@@ -4471,7 +4471,7 @@ public final class NightGroupVideoAcceptanceDriver {
         long now = System.nanoTime();
         int target = FPS_FIXTURE_MODES[fpsSamples.size()];
         if (fpsWarmupUntil == 0L) {
-            HuhuTalkClientSettings.setVideoCallFps(target);
+            HuhuTalkClientSettings.setGroupVideoCallFps(target);
             fpsWarmupUntil = now + TimeUnit.SECONDS.toNanos(2);
             return;
         }

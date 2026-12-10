@@ -4,7 +4,9 @@ import com.huhutalk.HuhuTalk;
 import com.huhutalk.api.phone.ui.PhonePage;
 import com.huhutalk.client.PhotoLibrary;
 import com.huhutalk.client.space.SpaceImagePicker;
+import com.huhutalk.api.phone.ui.PhoneDropdown;
 import com.huhutalk.api.phone.ui.PhoneShapes;
+import com.huhutalk.api.phone.ui.PhoneStepper;
 import com.huhutalk.api.phone.ui.PhoneSwitch;
 import com.huhutalk.api.phone.ui.PhoneText;
 import com.huhutalk.api.phone.ui.PhoneTextArea;
@@ -95,7 +97,7 @@ import java.util.concurrent.TimeUnit;
 @EventBusSubscriber(modid = HuhuTalk.MOD_ID, value = Dist.CLIENT)
 public final class GroupChatPage extends PhonePage {
     private enum View { GROUPS, CREATE, CONTACT_CREATE, NEARBY, ADD_MAIDS, INVITE, CHAT, MEMBERS, SCHEDULING }
-    private enum SettingsView { OVERVIEW, ALL_MEMBERS, MANAGE }
+    private enum SettingsView { OVERVIEW, ALL_MEMBERS }
 
     private final DemoSpacePages demoOwner;
     private final com.huhutalk.client.space.DemoGroupSource.View demo;
@@ -285,7 +287,24 @@ public final class GroupChatPage extends PhonePage {
             java.util.function.Consumer<GroupAutonomyPayloads.Result> callback) {}
     private Response deferred;
     private Request retry;
-    private record OrdinaryRow(String text, Runnable click) {}
+    private record OrdinaryRow(String text, Runnable click, Boolean checked, PhoneDropdown menu) {
+        private OrdinaryRow(String text, Runnable click) {
+            this(text, click, null, null);
+        }
+    }
+
+    private record ScheduleSwitch(int x, int y, int width, int height, Runnable click) {}
+
+    private final PhoneSwitch scheduleSwitch = new PhoneSwitch();
+    private final List<ScheduleSwitch> scheduleSwitches = new ArrayList<>();
+    private final List<PhoneDropdown> scheduleMenus = new ArrayList<>();
+    private final PhoneDropdown ordinaryMenu = new PhoneDropdown().onChange(index -> ordinaryMode = OrdinaryMode.values()[index]);
+    private final PhoneDropdown idleMenu = new PhoneDropdown().onChange(index -> idleRosterMode =
+            index == 0 ? OrdinaryMode.ALL : OrdinaryMode.SELECTED);
+    private final PhoneDropdown waitMenu = new PhoneDropdown().onChange(index ->
+            sendWaitPolicy(GroupAutonomyPayloads.WaitPolicy.values()[index]));
+    private final PhoneDropdown playerRoundsMenu = new PhoneDropdown().onChange(index -> setLegacyRounds(true, index));
+    private final PhoneDropdown idleRoundsMenu = new PhoneDropdown().onChange(index -> setLegacyRounds(false, index));
     private GroupOrdinaryParticipationPayloads.Request pendingIdleRoster;
     private GroupOrdinaryParticipationPayloads.Snapshot idleRoster;
     private OrdinaryMode idleRosterMode;
@@ -299,6 +318,12 @@ public final class GroupChatPage extends PhonePage {
     private Player ordinaryPlayer;
     private long ordinaryDeadline;
     private String ordinaryStatus = tr("loading");
+    private enum SchedulingForm { LEGACY, ORDINARY, OPENING, CONTINUATION, HISTORY, ASK }
+    private SchedulingForm schedulingForm = SchedulingForm.LEGACY;
+    private boolean openGroupHelpWhenReady;
+
+    private record OrdinaryDraft(long version, OrdinaryMode mode, List<UUID> selected) {}
+    private OrdinaryDraft refreshingOrdinaryDraft;
 
     private TextProfileSnapshot textSnapshot;
     private TextProfile textDraft;
@@ -355,6 +380,7 @@ public final class GroupChatPage extends PhonePage {
     private long groupDialFirstFrame;
     private SettingsView settingsView = SettingsView.OVERVIEW;
     private SettingsView memberListBack = SettingsView.OVERVIEW;
+    private boolean standaloneMembers;
     private final PhoneSwitch muteSwitch = new PhoneSwitch();
     private final PhoneTextArea nameInput = new PhoneTextArea().visibleLines(1).maxLength(GroupChat.MAX_NAME);
     private Action editingName;
@@ -411,7 +437,55 @@ public final class GroupChatPage extends PhonePage {
     }
 
     private static void openScheduling(Group group) {
-        PhoneOverlay.pushPage(new GroupChatPage(View.SCHEDULING, group));
+        var settings = new GroupChatPage(View.SCHEDULING, group);
+        var session = Minecraft.getInstance().getConnection();
+        settings.session = session;
+        boolean ordinary = settings.supportsOrdinaryParticipation() || settings.supportsTextScheduling()
+                || settings.supportsScheduling();
+        boolean opening = settings.supportsScheduling() || settings.supportsAutonomy()
+                || settings.supportsIdleRoster() || settings.supportsIdleQuota();
+        boolean continuation = settings.supportsHighBudget() || settings.supportsCadence() || settings.supportsWaitPolicy();
+        var home = new GroupSchedulingHomePage(group, session);
+        home.sections(List.of(
+                new GroupSchedulingHomePage.Section("arrangement", List.of(
+                        new GroupSchedulingHomePage.Entry("ordinary", ordinary
+                            ? () -> openSchedulingForm(group, SchedulingForm.ORDINARY) : null),
+                        new GroupSchedulingHomePage.Entry("opening", opening
+                            ? () -> openSchedulingForm(group, SchedulingForm.OPENING) : null))),
+                new GroupSchedulingHomePage.Section("conversation", List.of(
+                        new GroupSchedulingHomePage.Entry("continuation", continuation
+                            ? () -> openSchedulingForm(group, SchedulingForm.CONTINUATION) : null),
+                        new GroupSchedulingHomePage.Entry("history", settings.supportsHistory()
+                                ? () -> openSchedulingForm(group, SchedulingForm.HISTORY) : null))),
+                new GroupSchedulingHomePage.Section("other", List.of(
+                        new GroupSchedulingHomePage.Entry("payment",
+                                GroupDialoguePaymentClient.available(session) && GroupDialoguePaymentClient.secure(session)
+                                        ? () -> GroupDialoguePaymentPage.open(group.id()) : null,
+                                GroupDialoguePaymentClient.available(session)
+                                        ? "payment.help.insecure" : "payment.help.outdated")
+                                .withValue(home::sponsorValue),
+                        new GroupSchedulingHomePage.Entry("sharing", GroupMediaOutletPage.supported(session)
+                                ? () -> PhoneOverlay.pushPage(new GroupMediaOutletPage(group.id(), session)) : null),
+                        new GroupSchedulingHomePage.Entry("outing", GroupOutingPage.available()
+                                ? () -> PhoneOverlay.pushPage(new GroupOutingPage(group)) : null),
+                        new GroupSchedulingHomePage.Entry("ask", settings.supportsQuestionFacts()
+                                ? () -> openSchedulingForm(group, SchedulingForm.ASK) : null))),
+                new GroupSchedulingHomePage.Section("members", List.of(
+                        new GroupSchedulingHomePage.Entry("member_list", () -> openMemberList(group))))));
+        PhoneOverlay.pushPage(home);
+    }
+
+    private static void openMemberList(Group group) {
+        var page = new GroupChatPage(View.MEMBERS, group);
+        page.settingsView = SettingsView.ALL_MEMBERS;
+        page.standaloneMembers = true;
+        PhoneOverlay.pushPage(page);
+    }
+
+    private static void openSchedulingForm(Group group, SchedulingForm form) {
+        var page = new GroupChatPage(View.SCHEDULING, group);
+        page.schedulingForm = form;
+        PhoneOverlay.pushPage(page);
     }
 
     static GroupChatPage chat(Group group) { return new GroupChatPage(View.CHAT, group); }
@@ -561,7 +635,16 @@ public final class GroupChatPage extends PhonePage {
                 if (supportsOptions()) request(Action.OPTIONS, group.id(), 0, "", List.of(), false);
             }
             case NEARBY -> { }
-            case SCHEDULING -> loadScheduling();
+            case SCHEDULING -> {
+                switch (schedulingForm) {
+                    case LEGACY -> loadScheduling();
+                    case ORDINARY -> loadOrdinaryReplySettings();
+                    case OPENING -> loadOpeningSettings();
+                    case CONTINUATION -> loadContinuationSettings();
+                    case HISTORY -> sendHistory(null, null);
+                    case ASK -> loadGroupHelp();
+                }
+            }
         }
     }
 
@@ -582,6 +665,9 @@ public final class GroupChatPage extends PhonePage {
     }
 
     @Override public void onClose() {
+        scheduleMenus.forEach(menu -> menu.setExpanded(false).finishExpansion());
+        scheduleMenus.clear();
+        scheduleSwitches.clear();
         resetOrdinaryParticipation();
         forwardBubbles.close();
         forwardAttempt = null;
@@ -682,6 +768,14 @@ public final class GroupChatPage extends PhonePage {
         GroupItemPage.tick();
         GroupOutingPage.tick();
         if (PhoneOverlay.getCurrentPage() instanceof GroupDialoguePaymentPage payment) payment.tickReadRetry();
+        if (PhoneOverlay.getCurrentPage() instanceof GroupSchedulingHomePage manage) manage.tick();
+        // 群问问 AI 的只读回执由本页路由；超时和页面打开后的会话变化也复用客户端 tick。
+        if (PhoneOverlay.getCurrentPage() instanceof AskAiPage ask) {
+            ask.tickGroupRead();
+            // 桌面群名预检也在同一 tick 串行推进页面，保持每次只发一个未决 UUID。
+            ask.tickGroupDirectory();
+            return;
+        }
         if (!(PhoneOverlay.getCurrentPage() instanceof GroupChatPage page) || page.demo != null) return;
         if (!page.sameSession()) {
             page.invalidateBudgetReads();
@@ -742,6 +836,12 @@ public final class GroupChatPage extends PhonePage {
                 page.dirty();
             }
             page.tickSponsorRead(now);
+            if (page.schedulingForm == SchedulingForm.ASK && page.openGroupHelpWhenReady
+                    && !page.groupHelpLoading() && page.groupSettingsAvailable()) {
+                page.openGroupHelpWhenReady = false;
+                page.openScopedGroupHelp();
+                return;
+            }
         }
         if (page.view == View.SCHEDULING && page.pendingIdleQuota != null && now - page.idleQuotaDeadline >= 0) {
             page.pendingIdleQuota = null;
@@ -848,6 +948,13 @@ public final class GroupChatPage extends PhonePage {
 
     public static void receive(Response response, Player player) {
         GroupInboxClient.receive(response, player);
+        // 桌面问问 AI 的群目录回执：只在实际本地玩家、当前仍是同一 Ask 页面且请求 UUID
+        // 就是该页未决目录请求时窄分流；正常群页面路由继续保留。
+        if (player == Minecraft.getInstance().player
+                && PhoneOverlay.getCurrentPage() instanceof AskAiPage ask
+                && ask.awaitsGroupDirectory(response.request())) {
+            ask.receiveGroupDirectory(response);
+        }
         if (player == Minecraft.getInstance().player
                 && PhoneOverlay.getCurrentPage() instanceof GroupChatPage page && page.sameSession()) {
             if (response.request() == null && page.callOrigin != null && page.callOrigin.sameSession()) {
@@ -875,8 +982,13 @@ public final class GroupChatPage extends PhonePage {
     }
 
     public static void receiveTextScheduling(GroupTextSchedulingPayloads.Result result, Player player) {
-        if (player != Minecraft.getInstance().player
-                || !(PhoneOverlay.getCurrentPage() instanceof GroupChatPage page)
+        if (player != Minecraft.getInstance().player) return;
+        // 群问问 AI 使用同一只读请求；只有当前页面就是它时才窄分流，避免抢占群设置页回执。
+        if (PhoneOverlay.getCurrentPage() instanceof AskAiPage ask) {
+            ask.receiveGroupTextScheduling(result);
+            return;
+        }
+        if (!(PhoneOverlay.getCurrentPage() instanceof GroupChatPage page)
                 || !page.current() || !page.sameSession() || page.group == null) return;
         var pending = page.pendingTextScheduling;
         if (pending == null || !pending.id().equals(result.id()) || !pending.group().equals(result.group())) return;
@@ -972,9 +1084,9 @@ public final class GroupChatPage extends PhonePage {
                 : tr("wait_policy_value", waitPolicyName(snapshot.policy()), snapshot.version()), null));
         if (!waitPolicyStatus.isEmpty()) rows.add(new OrdinaryRow(waitPolicyStatus, null));
         if (snapshot != null && waitPolicyCanEdit && pendingWaitPolicy == null) {
-            for (var policy : GroupAutonomyPayloads.WaitPolicy.values()) {
-                if (policy != snapshot.policy()) rows.add(new OrdinaryRow(waitPolicyName(policy), () -> sendWaitPolicy(policy)));
-            }
+            waitMenu.options(java.util.Arrays.stream(GroupAutonomyPayloads.WaitPolicy.values())
+                    .map(GroupChatPage::waitPolicyName).toArray(String[]::new)).selected(snapshot.policy().ordinal());
+            rows.add(new OrdinaryRow("", null, null, waitMenu));
         }
         if (pendingWaitPolicy == null) rows.add(new OrdinaryRow(tr("wait_policy_refresh"), () -> sendWaitPolicy(null)));
         return rows;
@@ -1278,7 +1390,7 @@ public final class GroupChatPage extends PhonePage {
                 savedScheduling = draftScheduling = response.scheduling();
                 if (request.action() == Action.UPDATE_SCHEDULING) {
                     status = tr("scheduling_saved");
-                    sendIdleQuota(null, null);
+                    if (schedulingForm != SchedulingForm.OPENING || !openingQuotaChanged()) sendIdleQuota(null, null);
                 }
             }
             case OPTIONS, SET_MUTED, CLEAR_HISTORY, KICK -> {
@@ -1538,9 +1650,15 @@ public final class GroupChatPage extends PhonePage {
         return sameSession() && NetworkRegistry.hasChannel(session, SchedulingRequest.TYPE.id());
     }
 
+    private boolean supportsQuestionFacts() {
+        return supportsScheduling() || supportsTextScheduling() || supportsOrdinaryParticipation()
+                || supportsHighBudget() || supportsAutonomy() || supportsHistory() || supportsCadence()
+                || supportsIdleRoster() || supportsIdleQuota() || supportsWaitPolicy();
+    }
+
     private boolean hasScheduling() {
-        return GroupOutingPage.available() || supportsScheduling() || supportsTextScheduling() || supportsAutonomy()
-                || supportsHighBudget() || supportsIdleQuota() || supportsIdleRoster() || supportsWaitPolicy() || supportsHistory()
+        return GroupOutingPage.available() || supportsQuestionFacts()
+                || supportsIdleQuota() || supportsIdleRoster() || supportsWaitPolicy() || supportsHistory()
                 || GroupMediaOutletPage.supported(session);
     }
 
@@ -1799,7 +1917,7 @@ public final class GroupChatPage extends PhonePage {
         int members = autonomyDraft.existingMembers();
         renderSchedulingStepper(g, x, y + 7 * h, tr("autonomy_idle", seconds),
                 seconds > 1, seconds < Integer.MAX_VALUE);
-        button(g, autonomyGreeting(autonomyDraft), x, y + 8 * h, w, true);
+        drawScheduleSwitchAbsolute(g, tr("autonomy_greeting_label"), x, y + 8 * h, autonomyDraft.greeting());
         renderSchedulingStepper(g, x, y + 9 * h, tr("autonomy_members", members),
                 members > 0, members < GroupChat.MAX_MEMBERS);
         int half = w / 2;
@@ -1828,7 +1946,7 @@ public final class GroupChatPage extends PhonePage {
         if (row == 7 && delta != 0) {
             int step = net.minecraft.client.gui.screens.Screen.hasShiftDown() ? 60 : 1;
             seconds = Math.clamp(seconds + delta * (long) step, 1, Integer.MAX_VALUE);
-        } else if (row == 8) {
+        } else if (row == 8 && x >= scheduleSwitchLeft() && x < rowWidth() - pad()) {
             greeting = !greeting;
         } else if (row == 9 && delta != 0) {
             members = Math.clamp(members + delta, 0, GroupChat.MAX_MEMBERS);
@@ -1862,10 +1980,13 @@ public final class GroupChatPage extends PhonePage {
             textDraft = textSnapshot.profile();
             textCanEdit = result.canEdit();
             textStatus = expected == null ? "" : tr("scheduling_saved");
-            if (expected != null) sendIdleQuota(null, null);
             if (expected != null) {
-                resetOrdinaryParticipation();
-                sendOrdinaryParticipation(null);
+                if (schedulingForm == SchedulingForm.ORDINARY) refreshOrdinaryAfterQuotaChange();
+                else {
+                    sendIdleQuota(null, null);
+                    resetOrdinaryParticipation();
+                    sendOrdinaryParticipation(null);
+                }
             }
             dirty();
         })) {
@@ -1873,6 +1994,549 @@ public final class GroupChatPage extends PhonePage {
         } else {
             clearTextProfile(tr("scheduling_channel_unavailable"));
         }
+    }
+
+    private void loadOrdinaryReplySettings() {
+        if (supportsTextScheduling()) sendTextProfile(null, null);
+        else if (supportsScheduling()) request(Action.SCHEDULING, group.id(), 0, "", List.of(), false);
+        sendOrdinaryParticipation(null);
+    }
+
+    private void refreshOrdinaryAfterQuotaChange() {
+        if (pendingOrdinary != null || !supportsOrdinaryParticipation()) return;
+        if (ordinarySnapshot != null && ordinarySelectionChanged(ordinarySnapshot)) {
+            refreshingOrdinaryDraft = new OrdinaryDraft(ordinarySnapshot.version(), ordinaryMode, ordinarySelection());
+        }
+        sendOrdinaryParticipation(null);
+    }
+
+    private List<UUID> ordinarySelection() {
+        if (ordinaryMode != OrdinaryMode.SELECTED) return List.of();
+        return group.members().stream().filter(member -> member.actor().kind() == GroupChat.Kind.MAID)
+                .map(member -> member.actor().id()).filter(ordinarySelected::contains).toList();
+    }
+
+    private boolean ordinarySelectionChanged(GroupOrdinaryParticipationPayloads.Snapshot state) {
+        return state.mode() != ordinaryMode || !Set.copyOf(state.selected()).equals(Set.copyOf(ordinarySelection()));
+    }
+
+    private SpaceSettingsLayout.Layout ordinaryReplyLayout() {
+        var people = new ArrayList<SpaceSettingsLayout.Row>();
+        var quota = new ArrayList<SpaceSettingsLayout.Row>();
+        if (!current() || !available() || removed) {
+            people.add(SpaceSettingsLayout.note(tr("directory.disconnected")));
+        } else {
+            ordinaryPeopleRows(people);
+            ordinaryQuotaRows(quota);
+        }
+        return SpaceSettingsLayout.layout(font(), width(), scrollOffset(), List.of(
+                SpaceSettingsLayout.group(tr("ordinary_page.people"), people, List.of()),
+                SpaceSettingsLayout.group(tr("ordinary_page.quota"), quota, List.of())));
+    }
+
+    private void ordinaryPeopleRows(List<SpaceSettingsLayout.Row> rows) {
+        if (!supportsOrdinaryParticipation()) {
+            rows.add(SpaceSettingsLayout.note(tr("directory.unsupported")));
+            return;
+        }
+        var state = ordinarySnapshot;
+        if (state == null) {
+            rows.add(SpaceSettingsLayout.note(ordinaryStatus));
+            rows.add(SpaceSettingsLayout.action(tr("refresh"), () -> sendOrdinaryParticipation(null))
+                    .enabled(pendingOrdinary == null));
+            return;
+        }
+        boolean editable = state.canEdit() && canEditScheduling();
+        ordinaryMenu.options(java.util.Arrays.stream(OrdinaryMode.values())
+                .map(mode -> tr("ordinary_page.mode_" + mode.name().toLowerCase(Locale.ROOT)))
+                .toArray(String[]::new)).selected(ordinaryMode.ordinal());
+        ordinaryMenu.setEnabled(editable);
+        rows.add(editable ? SpaceSettingsLayout.control(tr("ordinary_page.mode"), ordinaryMenu)
+                : SpaceSettingsLayout.control(tr("ordinary_page.mode"),
+                        tr("ordinary_page.mode_" + state.mode().name().toLowerCase(Locale.ROOT)), null));
+        rows.add(SpaceSettingsLayout.note(tr("ordinary_page.capacity", state.capacity())));
+        if (!editable) rows.add(SpaceSettingsLayout.note(tr("scheduling_read_only")));
+        if (state.version() == 0) rows.add(SpaceSettingsLayout.note(tr("ordinary_page.fallback")));
+        if (state.reason() != null) {
+            rows.add(SpaceSettingsLayout.note(tr(switch (state.reason()) {
+                case DISABLED -> "ordinary_disabled";
+                case NO_ELIGIBLE -> "ordinary_no_eligible";
+                case MISSING_CREDENTIAL -> "ordinary_missing_credential";
+                case SPONSOR_DISABLED -> "ordinary_sponsor_disabled";
+                case SPONSOR_REVOKED -> "ordinary_sponsor_revoked";
+                case DAILY_LIMIT -> "ordinary_daily_limit";
+                case UNAVAILABLE -> "ordinary_unavailable";
+            })));
+        }
+        if (ordinaryMode == OrdinaryMode.SELECTED) {
+            if (ordinarySelection().isEmpty()) rows.add(SpaceSettingsLayout.note(tr("ordinary_page.empty")));
+            for (var member : group.members()) {
+                if (member.actor().kind() != GroupChat.Kind.MAID) continue;
+                UUID id = member.actor().id();
+                boolean selected = ordinarySelected.contains(id);
+                if (!editable && !selected) continue;
+                String label = tr(state.eligible().contains(id) ? "ordinary_page.eligible" : "ordinary_page.ineligible",
+                        member.name());
+                var toggle = new PhoneSwitch().on(selected).onChange(on -> {
+                    if (on) ordinarySelected.add(id);
+                    else ordinarySelected.remove(id);
+                });
+                toggle.setEnabled(editable);
+                rows.add(SpaceSettingsLayout.control(label, toggle));
+            }
+        }
+        if (!ordinaryStatus.isEmpty()) rows.add(SpaceSettingsLayout.note(ordinaryStatus));
+        if (editable) {
+            boolean changed = ordinarySelectionChanged(state);
+            rows.add(SpaceSettingsLayout.action(tr("ordinary_page.save_people"), () -> sendOrdinaryParticipation(
+                    new GroupOrdinaryParticipationPayloads.Change(state.version(), ordinaryMode, ordinarySelection())))
+                    .enabled(changed || state.version() == 0));
+            rows.add(SpaceSettingsLayout.action(tr("cancel"), () -> {
+                ordinaryMode = state.mode();
+                ordinarySelected = new LinkedHashSet<>(state.selected());
+                ordinaryMenu.setExpanded(false);
+            }).enabled(changed));
+        }
+        rows.add(SpaceSettingsLayout.action(tr("refresh"), () -> {
+            if (ordinarySelectionChanged(state)) {
+                refreshingOrdinaryDraft = new OrdinaryDraft(state.version(), ordinaryMode, ordinarySelection());
+            }
+            sendOrdinaryParticipation(null);
+        }));
+    }
+
+    private void ordinaryQuotaRows(List<SpaceSettingsLayout.Row> rows) {
+        if (supportsTextScheduling()) {
+            if (textSnapshot == null) {
+                rows.add(SpaceSettingsLayout.note(textStatus.isEmpty() ? tr("loading") : textStatus));
+                rows.add(SpaceSettingsLayout.action(tr("refresh"), () -> sendTextProfile(null, null))
+                        .enabled(pendingTextScheduling == null));
+                return;
+            }
+            boolean editable = canEditTextProfile();
+            rows.add(ordinaryNumber(tr("ordinary_page.max_maids"), textDraft.participants(), 1,
+                    GroupChat.MAX_MEMBERS, editable, value -> textDraft = new TextProfile(value, textDraft.repliesPerParticipant())));
+            rows.add(ordinaryNumber(tr("ordinary_page.max_replies"), textDraft.repliesPerParticipant(), 1,
+                    Integer.MAX_VALUE, editable, value -> textDraft = new TextProfile(textDraft.participants(), value)));
+            rows.add(SpaceSettingsLayout.note(tr(textSnapshot.source() == TextProfileSource.GROUP_OVERRIDE
+                    ? "ordinary_page.group_source" : "ordinary_page.default_source")));
+            if (textSnapshot.disabled()) rows.add(SpaceSettingsLayout.note(tr("text_profile_disabled")));
+            if (ordinarySnapshot != null && ordinarySnapshot.highBudget()) {
+                rows.add(SpaceSettingsLayout.note(tr("ordinary_page.followups_note")));
+            }
+            if (!editable) rows.add(SpaceSettingsLayout.note(tr("scheduling_read_only")));
+            if (!textStatus.isEmpty()) rows.add(SpaceSettingsLayout.note(textStatus));
+            if (editable) {
+                rows.add(SpaceSettingsLayout.action(tr("ordinary_page.save_quota"),
+                        () -> sendTextProfile(textSnapshot, textDraft)).enabled(canSaveTextProfile()));
+                rows.add(SpaceSettingsLayout.action(tr("cancel"),
+                        () -> textDraft = textSnapshot.profile()).enabled(!textDraft.equals(textSnapshot.profile())));
+                rows.add(SpaceSettingsLayout.action(tr("ordinary_page.use_default"),
+                        () -> sendTextProfile(textSnapshot, null)).enabled(canRestoreTextProfile()));
+            }
+        } else if (supportsScheduling()) {
+            if (draftScheduling == null) {
+                rows.add(SpaceSettingsLayout.note(status.isEmpty() ? tr("loading") : status));
+                rows.add(SpaceSettingsLayout.action(tr("refresh"),
+                        () -> request(Action.SCHEDULING, group.id(), 0, "", List.of(), false)).enabled(idle()));
+                return;
+            }
+            boolean editable = idle() && canEditScheduling();
+            rows.add(ordinaryNumber(tr("ordinary_page.compat_count"), draftScheduling.playerRounds(),
+                    0, GroupChat.MAX_ROUNDS, editable, value -> setLegacyRounds(true, value)));
+            rows.add(SpaceSettingsLayout.note(tr("ordinary_page.compat")));
+            if (!editable) rows.add(SpaceSettingsLayout.note(tr("scheduling_read_only")));
+            if (!status.isEmpty()) rows.add(SpaceSettingsLayout.note(status));
+            if (editable) {
+                rows.add(SpaceSettingsLayout.action(tr("ordinary_page.save_quota"), () -> send(new Request(
+                        UUID.randomUUID(), Action.UPDATE_SCHEDULING, group.id(), 0, "", List.of(),
+                        savedScheduling, draftScheduling))).enabled(canSaveScheduling()));
+                rows.add(SpaceSettingsLayout.action(tr("cancel"), () -> draftScheduling = savedScheduling)
+                        .enabled(canSaveScheduling()));
+            }
+        } else {
+            rows.add(SpaceSettingsLayout.note(tr("directory.unsupported")));
+        }
+    }
+
+    private static SpaceSettingsLayout.Row ordinaryNumber(String label, int value, int min, int max,
+                                                           boolean editable, java.util.function.IntConsumer change) {
+        if (!editable) return SpaceSettingsLayout.control(label, Integer.toString(value), null);
+        double[] steps;
+        if (value <= min) steps = new double[]{value, value + 1};
+        else if (value >= max) steps = new double[]{value - 1, value};
+        else steps = new double[]{value - 1, value, value + 1};
+        var stepper = new PhoneStepper().steps(steps).setValue(value)
+                .onChange(next -> change.accept(next.intValue()));
+        return SpaceSettingsLayout.control(label, Integer.toString(value), stepper);
+    }
+
+    private boolean clickSchedulingForm(double x, double y, int button, int action) {
+        if (button != GLFW.GLFW_MOUSE_BUTTON_LEFT || action != GLFW.GLFW_PRESS
+                || !current() || removed || y < 0 || y >= contentViewHeight()) return false;
+        var layout = schedulingFormLayout();
+        for (var row : layout.rows()) {
+            if (row.widget() != null && row.widget().mousePressed(x, y, button)) {
+                dirty();
+                return true;
+            }
+            if (row.action() != null && row.hit(x, y)) {
+                row.action().run();
+                dirty();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private SpaceSettingsLayout.Layout advancedSettingsLayout(List<SpaceSettingsLayout.Row> rows) {
+        var visible = !current() || !available() || removed
+                ? List.of(SpaceSettingsLayout.note(tr("directory.disconnected"))) : rows;
+        return SpaceSettingsLayout.layout(font(), width(), scrollOffset(),
+                List.of(SpaceSettingsLayout.group("", visible, List.of())));
+    }
+
+    private List<SpaceSettingsLayout.Row> historySettingsRows() {
+        if (!supportsHistory()) return List.of(SpaceSettingsLayout.note(tr("directory.unsupported")));
+        if (historySnapshot == null) return loadingSchedulingRows(historyStatus, () ->
+                sendHistory(null, null), pendingHistory != null);
+        var rows = new ArrayList<SpaceSettingsLayout.Row>();
+        boolean editable = canEditHistory();
+        int size = historyDraft.compressionTokens();
+        String sizeLabel = size == 0 ? tr("history_auto") : tr("advanced_page.size_value", size);
+        if (editable) {
+            int step = HistoryProfile.MIN_TOKENS;
+            int smaller = Math.max(0, size - step);
+            if (smaller < step) smaller = 0;
+            int larger = Math.min(size + step, HistoryProfile.MAX_TOKENS);
+            double[] steps = size == 0 ? new double[]{0, larger}
+                    : size == larger ? new double[]{smaller, size} : new double[]{smaller, size, larger};
+            var stepper = new PhoneStepper().steps(steps).setValue(size).onChange(value ->
+                    historyDraft = new HistoryProfile(value.intValue(), historyDraft.recentMessages()));
+            rows.add(SpaceSettingsLayout.control(tr("advanced_page.size"), sizeLabel, stepper));
+        } else rows.add(SpaceSettingsLayout.control(tr("advanced_page.size"), sizeLabel, null));
+        rows.add(ordinaryNumber(tr("advanced_page.recent"), historyDraft.recentMessages(),
+                HistoryProfile.MIN_RECENT, HistoryProfile.MAX_RECENT, editable,
+                recent -> historyDraft = new HistoryProfile(historyDraft.compressionTokens(), recent)));
+        rows.add(SpaceSettingsLayout.note(tr("advanced_page.history_help")));
+        if (!historyStatus.isEmpty()) rows.add(SpaceSettingsLayout.note(historyStatus));
+        if (editable) {
+            rows.add(SpaceSettingsLayout.action(tr("advanced_page.save_history"),
+                    () -> sendHistory(historySnapshot.version(), historyDraft)).enabled(canSaveHistory()));
+            rows.add(SpaceSettingsLayout.action(tr("cancel"),
+                    () -> historyDraft = historySnapshot.profile()).enabled(canSaveHistory()));
+        } else if (pendingHistory == null) rows.add(SpaceSettingsLayout.note(tr("scheduling_read_only")));
+        return rows;
+    }
+
+    private void loadGroupHelp() {
+        openGroupHelpWhenReady = true;
+        if (supportsScheduling()) request(Action.SCHEDULING, group.id(), 0, "", List.of(), false);
+        if (supportsTextScheduling()) sendTextProfile(null, null);
+        if (supportsAutonomy()) sendAutonomy(null, null);
+        if (supportsHighBudget()) sendHighBudget(false);
+        if (supportsCadence()) sendCadence(null, null);
+        if (supportsIdleQuota()) sendIdleQuota(null, null);
+        if (supportsOrdinaryParticipation()) sendOrdinaryParticipation(null);
+        if (supportsIdleRoster()) sendIdleRoster(null);
+        if (supportsWaitPolicy()) sendWaitPolicy(null);
+        if (supportsHistory()) sendHistory(null, null);
+    }
+
+    private boolean groupHelpLoading() {
+        return pending != null || pendingOrdinary != null || pendingTextScheduling != null || pendingAutonomy != null
+                || pendingHigh != null || pendingIdleRoster != null || pendingIdleQuota != null
+                || pendingCadence != null || pendingWaitPolicy != null || pendingHistory != null;
+    }
+
+    private List<SpaceSettingsLayout.Row> groupHelpRows() {
+        return loadingSchedulingRows(tr(groupHelpLoading() ? "advanced_page.reading_group" : "advanced_page.group_unavailable"),
+                this::loadGroupHelp, groupHelpLoading());
+    }
+
+    private void openScopedGroupHelp() {
+        PhoneOverlay.popPage();
+        PhoneOverlay.pushPage(AskAiPage.forGroup(group.id().toString()));
+    }
+
+    private boolean hasSchedulingForm() {
+        return schedulingForm != SchedulingForm.LEGACY;
+    }
+
+    private SpaceSettingsLayout.Layout schedulingFormLayout() {
+        return switch (schedulingForm) {
+            case ORDINARY -> ordinaryReplyLayout();
+            case OPENING -> openingSettingsLayout();
+            case CONTINUATION -> continuationSettingsLayout();
+            case HISTORY -> advancedSettingsLayout(historySettingsRows());
+            case ASK -> advancedSettingsLayout(groupHelpRows());
+            case LEGACY -> throw new IllegalStateException("Legacy scheduling does not use the settings form");
+        };
+    }
+
+    private void loadOpeningSettings() {
+        if (supportsScheduling()) request(Action.SCHEDULING, group.id(), 0, "", List.of(), false);
+        if (supportsAutonomy() && pendingAutonomy == null) sendAutonomy(null, null);
+        if (supportsIdleRoster()) sendIdleRoster(null);
+        if (supportsIdleQuota()) sendIdleQuota(null, null);
+    }
+
+    private SpaceSettingsLayout.Layout openingSettingsLayout() {
+        var groups = new ArrayList<SpaceSettingsLayout.Group>();
+        if (!current() || !available() || removed) {
+            groups.add(SpaceSettingsLayout.group("", List.of(SpaceSettingsLayout.note(tr("directory.disconnected"))), List.of()));
+        } else {
+            groups.add(SpaceSettingsLayout.group(tr("opening_page.enable"), openingToggleRows(), List.of()));
+            groups.add(SpaceSettingsLayout.group(tr("opening_page.timing"), openingTimingRows(), List.of()));
+            groups.add(SpaceSettingsLayout.group(tr("opening_page.people"), openingPeopleRows(), List.of()));
+            groups.add(SpaceSettingsLayout.group(tr("opening_page.quota"), openingQuotaRows(), List.of()));
+        }
+        return SpaceSettingsLayout.layout(font(), width(), scrollOffset(), groups);
+    }
+
+    private void loadContinuationSettings() {
+        if (supportsHighBudget()) sendHighBudget(false);
+        if (supportsCadence()) sendCadence(null, null);
+        if (supportsWaitPolicy()) sendWaitPolicy(null);
+        if (supportsScheduling()) request(Action.SCHEDULING, group.id(), 0, "", List.of(), false);
+        clearBudgetReads();
+        budgetScope = currentBudgetScope();
+        readWorldBudget();
+        readSponsorSource(true);
+    }
+
+    private SpaceSettingsLayout.Layout continuationSettingsLayout() {
+        var groups = new ArrayList<SpaceSettingsLayout.Group>();
+        if (!current() || !available() || removed) {
+            groups.add(SpaceSettingsLayout.group("", List.of(SpaceSettingsLayout.note(tr("directory.disconnected"))), List.of()));
+        } else {
+            groups.add(SpaceSettingsLayout.group(tr("directory.continuation"), continuationToggleRows(),
+                    List.of(SpaceSettingsLayout.note(tr("continuation_page.help")))));
+            groups.add(SpaceSettingsLayout.group(tr("continuation_page.interval"), continuationCadenceRows(), List.of()));
+            groups.add(SpaceSettingsLayout.group(tr("continuation_page.wait"), continuationPolicyRows(), List.of()));
+        }
+        return SpaceSettingsLayout.layout(font(), width(), scrollOffset(), groups);
+    }
+
+    private List<SpaceSettingsLayout.Row> continuationToggleRows() {
+        if (!supportsHighBudget()) return List.of(SpaceSettingsLayout.note(tr("directory.unsupported")));
+        if (highSnapshot == null) return loadingSchedulingRows(highStatus, () ->
+                sendHighBudget(false), pendingHigh != null);
+        var rows = new ArrayList<SpaceSettingsLayout.Row>();
+        boolean editable = pendingHigh == null && highCanEdit && canEditScheduling();
+        rows.add(settingsToggle(tr("continuation_page.allow"), highSnapshot.enabled(), editable,
+                () -> sendHighBudget(true)));
+        boolean constrainedWorld = worldBudget != null && (worldBudget.state().equals("budget_paused")
+                || worldBudget.state().equals("budget_activity_off") || budgetReached(worldBudget));
+        boolean constrainedSponsor = sponsorBudget != null && (budgetReached(sponsorBudget)
+                || sponsorBudget.state().equals("budget_paused") || sponsorBudget.state().equals("budget_sponsor_off"));
+        boolean cannotOpen = savedScheduling != null && (!savedScheduling.opening() || savedScheduling.autonomousRounds() == 0);
+        if (highSnapshot.enabled()) {
+            boolean limited = !highSnapshot.effective() || constrainedWorld || constrainedSponsor || cannotOpen;
+            rows.add(SpaceSettingsLayout.note(tr(limited ? "continuation_page.limited" : "high_effective")));
+            if (highSnapshot.disabled()) rows.add(SpaceSettingsLayout.note(tr("continuation_page.world_disabled")));
+            if (constrainedWorld) rows.add(SpaceSettingsLayout.note(tr("continuation_page.world_budget")));
+            if (constrainedSponsor) rows.add(SpaceSettingsLayout.note(tr("continuation_page.sponsor_budget")));
+            if (cannotOpen) rows.add(SpaceSettingsLayout.note(tr("continuation_page.no_opening")));
+        }
+        if (!highStatus.isEmpty()) rows.add(SpaceSettingsLayout.note(highStatus));
+        if (pendingHigh == null && !canEditScheduling()) rows.add(SpaceSettingsLayout.note(tr("scheduling_read_only")));
+        return rows;
+    }
+
+    private static boolean budgetReached(BudgetDisplay display) {
+        return display.state().equals("budget_usage") && display.used() >= display.limit();
+    }
+
+    private List<SpaceSettingsLayout.Row> continuationCadenceRows() {
+        if (!supportsCadence()) return List.of(SpaceSettingsLayout.note(tr("directory.unsupported")));
+        if (cadenceSnapshot == null) return loadingSchedulingRows(cadenceStatus, () ->
+                sendCadence(null, null), pendingCadence != null);
+        var rows = new ArrayList<SpaceSettingsLayout.Row>();
+        boolean editable = cadenceCanEdit && pendingCadence == null && canEditScheduling();
+        String value = tr("continuation_page.seconds", cadenceSnapshot.seconds());
+        rows.add(editable ? SpaceSettingsLayout.nav(tr("continuation_page.minimum"), () -> value, this::editCadence)
+                : SpaceSettingsLayout.control(tr("continuation_page.minimum"), value, null));
+        if (!cadenceStatus.isEmpty()) rows.add(SpaceSettingsLayout.note(cadenceStatus));
+        if (editable) rows.add(SpaceSettingsLayout.action(tr("ordinary_page.use_default"),
+                () -> sendCadence(cadenceSnapshot, null))
+                .enabled(cadenceSnapshot.source() == GroupAutonomyPayloads.CadenceSource.GROUP));
+        rows.add(SpaceSettingsLayout.action(tr("refresh"), () -> sendCadence(null, null)).enabled(pendingCadence == null));
+        return rows;
+    }
+
+    private List<SpaceSettingsLayout.Row> continuationPolicyRows() {
+        if (!supportsWaitPolicy()) return List.of(SpaceSettingsLayout.note(tr("directory.unsupported")));
+        if (waitPolicySnapshot == null) return loadingSchedulingRows(waitPolicyStatus, () ->
+                sendWaitPolicy(null), pendingWaitPolicy != null);
+        var rows = new ArrayList<SpaceSettingsLayout.Row>();
+        boolean editable = waitPolicyCanEdit && pendingWaitPolicy == null && canEditScheduling();
+        var current = waitPolicySnapshot.policy();
+        waitMenu.options(java.util.Arrays.stream(GroupAutonomyPayloads.WaitPolicy.values())
+                .map(GroupChatPage::continuationPolicyName).toArray(String[]::new)).selected(current.ordinal());
+        waitMenu.setEnabled(editable);
+        rows.add(editable ? SpaceSettingsLayout.control(tr("continuation_page.choice"), waitMenu)
+                : SpaceSettingsLayout.control(tr("continuation_page.choice"), continuationPolicyName(current), null));
+        if (current == GroupAutonomyPayloads.WaitPolicy.RESUME_SAME_SPONSOR) {
+            rows.add(SpaceSettingsLayout.note(tr("continuation_page.same_payer_help")));
+        }
+        if (!waitPolicyStatus.isEmpty()) rows.add(SpaceSettingsLayout.note(waitPolicyStatus));
+        rows.add(SpaceSettingsLayout.action(tr("refresh"), () -> sendWaitPolicy(null)).enabled(pendingWaitPolicy == null));
+        return rows;
+    }
+
+    private static String continuationPolicyName(GroupAutonomyPayloads.WaitPolicy policy) {
+        return tr("continuation_page.policy_" + policy.name().toLowerCase(Locale.ROOT));
+    }
+
+    private List<SpaceSettingsLayout.Row> openingToggleRows() {
+        if (!supportsScheduling()) return List.of(SpaceSettingsLayout.note(tr("directory.unsupported")));
+        if (draftScheduling == null) return loadingSchedulingRows(status, () ->
+                request(Action.SCHEDULING, group.id(), 0, "", List.of(), false), pending != null);
+        var rows = new ArrayList<SpaceSettingsLayout.Row>();
+        boolean editable = idle() && canEditScheduling();
+        rows.add(settingsToggle(tr("opening_page.allow"), draftScheduling.opening(), editable,
+                this::toggleLegacyOpening));
+        rows.add(ordinaryNumber(tr("opening_page.rounds"), draftScheduling.autonomousRounds(),
+                0, GroupChat.MAX_ROUNDS, editable, value -> setLegacyRounds(false, value)));
+        rows.add(SpaceSettingsLayout.note(tr("opening_page.rounds_help")));
+        if (editable) {
+            rows.add(SpaceSettingsLayout.action(tr("opening_page.save_open"), () -> send(new Request(
+                    UUID.randomUUID(), Action.UPDATE_SCHEDULING, group.id(), 0, "", List.of(),
+                    savedScheduling, draftScheduling))).enabled(canSaveScheduling()));
+            rows.add(SpaceSettingsLayout.action(tr("cancel"), () -> draftScheduling = savedScheduling)
+                    .enabled(canSaveScheduling()));
+        } else if (pending == null) rows.add(SpaceSettingsLayout.note(tr("scheduling_read_only")));
+        if (!status.isEmpty()) rows.add(SpaceSettingsLayout.note(status));
+        return rows;
+    }
+
+    private List<SpaceSettingsLayout.Row> openingTimingRows() {
+        if (!supportsAutonomy()) return List.of(SpaceSettingsLayout.note(tr("directory.unsupported")));
+        if (autonomySnapshot == null) return loadingSchedulingRows(autonomyStatus, () ->
+                sendAutonomy(null, null), pendingAutonomy != null);
+        var rows = new ArrayList<SpaceSettingsLayout.Row>();
+        boolean editable = canEditAutonomy();
+        rows.add(ordinaryNumber(tr("opening_page.wait_seconds"), autonomyDraft.openingIdleSeconds(),
+                1, Integer.MAX_VALUE, editable, value -> autonomyDraft = new AutonomyProfile(
+                        value, autonomyDraft.greeting(), autonomyDraft.existingMembers())));
+        rows.add(settingsToggle(tr("opening_page.greeting"), autonomyDraft.greeting(), editable, () ->
+                autonomyDraft = new AutonomyProfile(autonomyDraft.openingIdleSeconds(),
+                        !autonomyDraft.greeting(), autonomyDraft.existingMembers())));
+        rows.add(ordinaryNumber(tr("opening_page.greeting_count"), autonomyDraft.existingMembers(),
+                0, GroupChat.MAX_MEMBERS, editable, value -> autonomyDraft = new AutonomyProfile(
+                        autonomyDraft.openingIdleSeconds(), autonomyDraft.greeting(), value)));
+        if (editable) {
+            rows.add(SpaceSettingsLayout.action(tr("opening_page.save_timing"),
+                    () -> sendAutonomy(autonomySnapshot, autonomyDraft)).enabled(canSaveAutonomy()));
+            rows.add(SpaceSettingsLayout.action(tr("cancel"),
+                    () -> autonomyDraft = autonomySnapshot.profile()).enabled(canSaveAutonomy()));
+            rows.add(SpaceSettingsLayout.action(tr("ordinary_page.use_default"),
+                    () -> sendAutonomy(autonomySnapshot, null)).enabled(canRestoreAutonomy()));
+        } else if (pendingAutonomy == null) rows.add(SpaceSettingsLayout.note(tr("scheduling_read_only")));
+        if (!autonomyStatus.isEmpty()) rows.add(SpaceSettingsLayout.note(autonomyStatus));
+        return rows;
+    }
+
+    private List<UUID> openingSelection() {
+        return idleRosterMode != OrdinaryMode.SELECTED ? List.of()
+                : group.members().stream().filter(member -> member.actor().kind() == GroupChat.Kind.MAID)
+                .map(member -> member.actor().id()).filter(idleRosterSelected::contains).toList();
+    }
+
+    private List<SpaceSettingsLayout.Row> openingPeopleRows() {
+        if (!supportsIdleRoster()) return List.of(SpaceSettingsLayout.note(tr("directory.unsupported")));
+        if (idleRoster == null) return loadingSchedulingRows(idleRosterStatus, () ->
+                sendIdleRoster(null), pendingIdleRoster != null);
+        var rows = new ArrayList<SpaceSettingsLayout.Row>();
+        boolean editable = pendingIdleRoster == null && idleRoster.canEdit() && canEditScheduling();
+        String all = tr("ordinary_page.mode_all");
+        String picked = tr("ordinary_page.mode_selected");
+        idleMenu.options(all, picked).selected(idleRosterMode == OrdinaryMode.ALL ? 0 : 1);
+        idleMenu.setEnabled(editable);
+        rows.add(editable ? SpaceSettingsLayout.control(tr("opening_page.mode"), idleMenu)
+                : SpaceSettingsLayout.control(tr("opening_page.mode"),
+                        idleRoster.mode() == OrdinaryMode.ALL ? all : picked, null));
+        if (idleRosterMode == OrdinaryMode.SELECTED) {
+            if (openingSelection().isEmpty()) rows.add(SpaceSettingsLayout.note(tr("opening_page.empty")));
+            for (var member : group.members()) {
+                if (member.actor().kind() != GroupChat.Kind.MAID) continue;
+                UUID id = member.actor().id();
+                boolean selected = idleRosterSelected.contains(id);
+                if (!editable && !selected) continue;
+                String label = tr(idleRoster.eligible().contains(id)
+                        ? "ordinary_page.eligible" : "ordinary_page.ineligible", member.name());
+                rows.add(settingsToggle(label, selected, editable, () -> {
+                    if (!idleRosterSelected.add(id)) idleRosterSelected.remove(id);
+                }));
+            }
+        }
+        if (!idleRosterStatus.isEmpty()) rows.add(SpaceSettingsLayout.note(idleRosterStatus));
+        if (editable) {
+            boolean changed = idleRosterMode != idleRoster.mode()
+                    || !Set.copyOf(openingSelection()).equals(Set.copyOf(idleRoster.selected()));
+            rows.add(SpaceSettingsLayout.action(tr("opening_page.save_people"), () -> sendIdleRoster(
+                    new GroupOrdinaryParticipationPayloads.Change(idleRoster.version(), idleRosterMode,
+                            openingSelection()))).enabled(changed));
+            rows.add(SpaceSettingsLayout.action(tr("cancel"), () -> {
+                idleRosterMode = idleRoster.mode();
+                idleRosterSelected.clear();
+                idleRosterSelected.addAll(idleRoster.selected());
+                idleMenu.setExpanded(false);
+            }).enabled(changed));
+        } else if (pendingIdleRoster == null) rows.add(SpaceSettingsLayout.note(tr("scheduling_read_only")));
+        rows.add(SpaceSettingsLayout.action(tr("refresh"), () -> sendIdleRoster(null)).enabled(pendingIdleRoster == null));
+        return rows;
+    }
+
+    private TextProfile openingQuotaInitial() {
+        var profile = idleQuotaSnapshot.profile();
+        return profile == null ? new TextProfile(1, 1)
+                : new TextProfile(Math.max(1, profile.participants()), profile.repliesPerParticipant());
+    }
+
+    private boolean openingQuotaChanged() {
+        return idleQuotaSnapshot != null && idleQuotaDraft != null && !idleQuotaDraft.equals(openingQuotaInitial());
+    }
+
+    private List<SpaceSettingsLayout.Row> openingQuotaRows() {
+        if (!supportsIdleQuota()) return List.of(SpaceSettingsLayout.note(tr("directory.unsupported")));
+        if (idleQuotaSnapshot == null) return loadingSchedulingRows(idleQuotaStatus, () ->
+                sendIdleQuota(null, null), pendingIdleQuota != null);
+        var rows = new ArrayList<SpaceSettingsLayout.Row>();
+        boolean editable = idleQuotaEditable && canEditScheduling();
+        var shown = editable ? idleQuotaDraft : idleQuotaSnapshot.profile();
+        if (shown == null) shown = openingQuotaInitial();
+        rows.add(ordinaryNumber(tr("ordinary_page.max_maids"), shown.participants(), 1, GroupChat.MAX_MEMBERS,
+                editable, value -> idleQuotaDraft = new TextProfile(value, idleQuotaDraft.repliesPerParticipant())));
+        rows.add(ordinaryNumber(tr("ordinary_page.max_replies"), shown.repliesPerParticipant(), 1, Integer.MAX_VALUE,
+                editable, value -> idleQuotaDraft = new TextProfile(idleQuotaDraft.participants(), value)));
+        rows.add(SpaceSettingsLayout.note(tr(switch (idleQuotaSnapshot.source()) {
+            case IDLE_OVERRIDE -> "ordinary_page.group_source";
+            case TEXT_FALLBACK -> "opening_page.same_as_replies";
+            case LEGACY_SINGLE -> "opening_page.default_one";
+        })));
+        if (!idleQuotaStatus.isEmpty()) rows.add(SpaceSettingsLayout.note(idleQuotaStatus));
+        if (editable) {
+            rows.add(SpaceSettingsLayout.action(tr("ordinary_page.save_quota"),
+                    () -> sendIdleQuota(idleQuotaSnapshot, idleQuotaDraft)).enabled(canSaveIdleQuota()));
+            rows.add(SpaceSettingsLayout.action(tr("cancel"),
+                    () -> idleQuotaDraft = openingQuotaInitial()).enabled(openingQuotaChanged()));
+            rows.add(SpaceSettingsLayout.action(tr("ordinary_page.use_default"),
+                    () -> sendIdleQuota(idleQuotaSnapshot, null)).enabled(idleQuotaHasOverride()));
+        } else rows.add(SpaceSettingsLayout.note(tr("scheduling_read_only")));
+        return rows;
+    }
+
+    private static List<SpaceSettingsLayout.Row> loadingSchedulingRows(String status, Runnable refresh, boolean busy) {
+        return List.of(SpaceSettingsLayout.note(status.isEmpty() ? tr("loading") : status),
+                SpaceSettingsLayout.action(tr("refresh"), refresh).enabled(!busy));
+    }
+
+    private static SpaceSettingsLayout.Row settingsToggle(String label, boolean value, boolean editable, Runnable action) {
+        if (!editable) return SpaceSettingsLayout.control(label, tr(value ? "scheduling_on" : "scheduling_off"), null);
+        var toggle = new PhoneSwitch().on(value).onChange(next -> action.run());
+        return SpaceSettingsLayout.control(label, toggle, action);
     }
 
     private boolean canEditTextProfile() {
@@ -1923,10 +2587,14 @@ public final class GroupChatPage extends PhonePage {
         if (result.status() == Status.OK && (snapshot == null || (request.change() != null
                 && snapshot.version() <= request.change().expectedVersion()))) return;
         page.pendingOrdinary = null;
+        var refreshDraft = page.refreshingOrdinaryDraft;
+        page.refreshingOrdinaryDraft = null;
         if (result.status() == Status.OK) {
             page.ordinarySnapshot = snapshot;
-            page.ordinaryMode = snapshot.mode();
-            page.ordinarySelected = new java.util.LinkedHashSet<>(snapshot.selected());
+            boolean retainDraft = refreshDraft != null && snapshot.canEdit()
+                    && refreshDraft.version() == snapshot.version();
+            page.ordinaryMode = retainDraft ? refreshDraft.mode() : snapshot.mode();
+            page.ordinarySelected = new LinkedHashSet<>(retainDraft ? refreshDraft.selected() : snapshot.selected());
             page.ordinaryStatus = request.change() == null ? "" : tr("scheduling_saved");
         } else if (result.status() == Status.CONFLICT && request.change() != null) {
             page.sendOrdinaryParticipation(null);
@@ -1970,10 +2638,9 @@ public final class GroupChatPage extends PhonePage {
             rows.add(new OrdinaryRow(tr("ordinary_short", state.capacity(), state.participants()), null));
         }
         if (editable) {
-            for (var mode : OrdinaryMode.values()) {
-                rows.add(new OrdinaryRow(tr(mode == ordinaryMode ? "ordinary_chosen" : "ordinary_choose",
-                        ordinaryModeName(mode)), () -> ordinaryMode = mode));
-            }
+            ordinaryMenu.options(java.util.Arrays.stream(OrdinaryMode.values())
+                    .map(GroupChatPage::ordinaryModeName).toArray(String[]::new)).selected(ordinaryMode.ordinal());
+            rows.add(new OrdinaryRow("", null, null, ordinaryMenu));
         } else {
             rows.add(new OrdinaryRow(tr("scheduling_read_only"), null));
         }
@@ -2003,7 +2670,7 @@ public final class GroupChatPage extends PhonePage {
                         editable ? () -> {
                             if (selected) selection.remove(id);
                             else selection.add(id);
-                        } : null));
+                        } : null, selected, null));
             }
         }
     }
@@ -2061,10 +2728,9 @@ public final class GroupChatPage extends PhonePage {
         rows.add(new OrdinaryRow(tr("idle_roster_applied", ordinaryModeName(idleRoster.mode())), null));
         boolean editable = idleRoster.canEdit() && pendingIdleRoster == null;
         if (editable) {
-            for (var mode : List.of(OrdinaryMode.ALL, OrdinaryMode.SELECTED)) {
-                rows.add(new OrdinaryRow(tr(mode == idleRosterMode ? "ordinary_chosen" : "ordinary_choose",
-                        ordinaryModeName(mode)), () -> idleRosterMode = mode));
-            }
+            idleMenu.options(ordinaryModeName(OrdinaryMode.ALL), ordinaryModeName(OrdinaryMode.SELECTED))
+                    .selected(idleRosterMode == OrdinaryMode.ALL ? 0 : 1);
+            rows.add(new OrdinaryRow("", null, null, idleMenu));
         } else if (!idleRoster.canEdit()) {
             rows.add(new OrdinaryRow(tr("scheduling_read_only"), null));
         }
@@ -2093,6 +2759,7 @@ public final class GroupChatPage extends PhonePage {
     }
 
     private void resetOrdinaryParticipation() {
+        refreshingOrdinaryDraft = null;
         pendingOrdinary = null;
         ordinarySnapshot = null;
         ordinarySelected.clear();
@@ -2416,20 +3083,26 @@ public final class GroupChatPage extends PhonePage {
             case MEMBERS -> tr(switch (settingsView) {
                 case OVERVIEW -> "settings";
                 case ALL_MEMBERS -> "settings_members";
-                case MANAGE -> "manage";
             });
-            case SCHEDULING -> group.name();
+            case SCHEDULING -> switch (schedulingForm) {
+                case LEGACY -> group.name();
+                case ORDINARY -> tr("directory.ordinary");
+                case OPENING -> tr("directory.opening");
+                case CONTINUATION -> tr("directory.continuation");
+                case HISTORY -> tr("directory.history");
+                case ASK -> tr("directory.ask");
+            };
         };
     }
 
     @Override protected int topBarBackground() { return BRAND_TOPBAR_BG; }
 
     @Override protected int pageBackground() {
-        return view == View.MEMBERS ? colors().pageBgList() : super.pageBackground();
+        return view == View.MEMBERS || hasSchedulingForm() ? colors().pageBgList() : super.pageBackground();
     }
 
     @Override protected double scrollSpeed() {
-        return view == View.MEMBERS ? SettingsPage.SCROLL_SPEED : super.scrollSpeed();
+        return view == View.MEMBERS || hasSchedulingForm() ? SettingsPage.SCROLL_SPEED : super.scrollSpeed();
     }
 
     @Override protected void renderTopBar(GuiGraphics g, int x, int y, int w) {
@@ -2484,6 +3157,7 @@ public final class GroupChatPage extends PhonePage {
             return true;
         }
         if (callOrigin != null) return false;
+        if (view == View.MEMBERS && settingsView == SettingsView.ALL_MEMBERS && standaloneMembers) return false;
         if (view == View.MEMBERS && settingsView != SettingsView.OVERVIEW) {
             showSettings(settingsView == SettingsView.ALL_MEMBERS ? memberListBack : SettingsView.OVERVIEW);
             return true;
@@ -2519,12 +3193,13 @@ public final class GroupChatPage extends PhonePage {
             case NEARBY -> 0;
             case MEMBERS -> group.members().size();
             case SCHEDULING -> (GroupOutingPage.available() ? 1 : 0) + historyRows() + autonomyRows() + textProfileRows() + schedulingParticipationRows().size() + legacySchedulingRows()
-                    + HIGH_BUDGET_ROWS + cadenceRows() + SPONSOR_SOURCE_ROWS + idleQuotaRows() + waitPolicyRows().size() + 1;
+                    + HIGH_BUDGET_ROWS + cadenceRows() + SPONSOR_SOURCE_ROWS + idleQuotaRows() + waitPolicyRows().size() + 2;
             case CHAT -> messages.size();
         };
     }
 
     @Override protected int contentHeight() {
+        if (hasSchedulingForm()) return schedulingFormLayout().totalHeight();
         if (demo != null || view == View.CHAT) {
             int h = contentViewHeight();
             int bottom = historyBottom(h);
@@ -2536,10 +3211,16 @@ public final class GroupChatPage extends PhonePage {
         }
         if (view == View.CONTACT_CREATE) return rowsTop() + rowCount() * rowHeight() + rowHeight() + pad();
         if (view == View.MEMBERS) return settingsHeight();
-        return rowsTop() + rowCount() * rowHeight();
+        int dropdownExtra = view == View.SCHEDULING
+                ? scheduleMenus.stream().mapToInt(PhoneDropdown::expandedHeight).max().orElse(0) : 0;
+        return rowsTop() + rowCount() * rowHeight() + dropdownExtra;
     }
 
     @Override protected void renderContent(GuiGraphics g, int x, int y, int w, int h, float tick) {
+        if (hasSchedulingForm()) {
+            SpaceSettingsLayout.render(g, font(), schedulingFormLayout(), x, y, colors());
+            return;
+        }
         if (demo != null) {
             refreshDemoRows();
             renderChat(g, x, y, w, h);
@@ -2641,6 +3322,7 @@ public final class GroupChatPage extends PhonePage {
 
     private void renderRows(GuiGraphics g, int x, int y, int h) {
         int top = scrollY(rowsTop());
+        if (view == View.SCHEDULING) scheduleSwitches.clear();
         switch (view) {
             case GROUPS -> {
                 for (Group listed : groups.values()) {
@@ -2678,24 +3360,25 @@ public final class GroupChatPage extends PhonePage {
                     renderTextProfile(g, x, y + top);
                     top += textProfileRows() * rowHeight();
                 }
+                var oldMenus = List.copyOf(scheduleMenus);
+                scheduleMenus.clear();
                 for (var ordinary : schedulingParticipationRows()) {
-                    if (ordinary.click() == null) label(g, ordinary.text(), x, y + top, rowWidth(), rowHeight());
-                    else button(g, ordinary.text(), x, y + top, rowWidth(), true);
+                    drawScheduleRow(g, x, y, top, ordinary);
                     top += rowHeight();
                 }
                 if (legacySchedulingRows() > 0) {
-                    String[] rows = {
-                            tr("scheduling_opening", tr(draftScheduling.opening() ? "scheduling_on" : "scheduling_off")),
-                            tr(highBudgetEffective() ? "high_normal_rounds" : "scheduling_player_rounds",
-                                    draftScheduling.playerRounds()),
-                            tr("scheduling_autonomous_rounds", draftScheduling.autonomousRounds())
-                    };
-                    for (int i = 0; i < rows.length; i++) {
-                        if (i == 1 && supportsTextScheduling()) continue;
-                        if (canEditScheduling()) button(g, rows[i], x, y + top, rowWidth(), idle());
-                        else label(g, rows[i], x, y + top, rowWidth(), rowHeight());
+                    boolean edit = canEditScheduling() && idle();
+                    drawScheduleRow(g, x, y, top, new OrdinaryRow(tr("scheduling_opening_label"),
+                            edit ? this::toggleLegacyOpening : null, draftScheduling.opening(), null));
+                    top += rowHeight();
+                    if (!supportsTextScheduling()) {
+                        drawLegacyRounds(g, x, y, top, playerRoundsMenu, draftScheduling.playerRounds(),
+                                "scheduling_player_rounds", edit);
                         top += rowHeight();
                     }
+                    drawLegacyRounds(g, x, y, top, idleRoundsMenu, draftScheduling.autonomousRounds(),
+                            "scheduling_autonomous_rounds", edit);
+                    top += rowHeight();
                 }
                 int rh = rowHeight();
                 label(g, tr("high_title"), x, y + top, rowWidth(), rh);
@@ -2703,8 +3386,9 @@ public final class GroupChatPage extends PhonePage {
                         ? tr(highSnapshot == null ? "loading" : highSnapshot.disabled() ? "high_disabled"
                                 : highSnapshot.effective() ? "high_effective" : highSnapshot.enabled() ? "high_limited" : "high_off") : highStatus,
                         x, y + top + rh, rowWidth(), rh);
-                button(g, tr(highSnapshot != null && highSnapshot.enabled() ? "high_turn_off" : "high_turn_on"),
-                        x, y + top + 2 * rh, rowWidth(), supportsHighBudget() && pendingHigh == null && highCanEdit);
+                drawScheduleRow(g, x, y, top + 2 * rh, new OrdinaryRow(tr("high_switch_label"),
+                        supportsHighBudget() && pendingHigh == null && highCanEdit ? () -> sendHighBudget(true) : null,
+                        highSnapshot != null && highSnapshot.enabled(), null));
                 label(g, tr(highBudgetEffective() ? "high_override" : "high_normal"),
                         x, y + top + 3 * rh, rowWidth(), rh);
                 for (int row = 4; row < HIGH_BUDGET_ROWS; row++) {
@@ -2720,11 +3404,17 @@ public final class GroupChatPage extends PhonePage {
                 if (supportsIdleQuota()) renderIdleQuota(g, x, y + top);
                 top += idleQuotaRows() * rh;
                 for (var row : waitPolicyRows()) {
-                    if (row.click() == null) label(g, row.text(), x, y + top, rowWidth(), rh);
-                    else button(g, row.text(), x, y + top, rowWidth(), true);
+                    drawScheduleRow(g, x, y, top, row);
                     top += rh;
                 }
                 button(g, tr("media_outlets.title"), x, y + top, rowWidth(), idle());
+                button(g, tr("ask_settings"), x, y + top + rh, rowWidth(), groupSettingsAvailable());
+                for (var menu : oldMenus) {
+                    if (!scheduleMenus.contains(menu)) menu.setExpanded(false).finishExpansion();
+                }
+                for (var menu : scheduleMenus) {
+                    if (menu.expanded() || menu.animating()) menu.render(g, x - pad(), y);
+                }
             }
             case CHAT, MEMBERS -> { }
         }
@@ -3440,21 +4130,8 @@ public final class GroupChatPage extends PhonePage {
     }
 
     private List<SettingSection> settingsSections() {
-        if (settingsView == SettingsView.MANAGE) {
-            var rows = new ArrayList<SettingRow>();
-            if (hasScheduling()) rows.add(settingsLink("scheduling", "", idle(),
-                    () -> openScheduling(group)));
-            if (canKick()) rows.add(new SettingRow(tr("view_members", group.members().size()), "", false, idle(), false,
-                    this::showAllMembers));
-            return List.of(new SettingSection("", rows));
-        }
         var info = new ArrayList<SettingRow>();
-        if (GroupOutingPage.available()) {
-            info.add(settingsLink("outing_title", "", idle() && !removed,
-                    () -> PhoneOverlay.pushPage(new GroupOutingPage(group))));
-        }
-        info.add(new SettingRow(GroupDialoguePaymentPage.tr("sponsor"), "", false, idle() && !removed, false,
-                () -> GroupDialoguePaymentPage.open(group.id())));
+        info.add(settingsLink("manage", "", idle() && !removed, () -> openScheduling(group)));
         info.add(settingsLink("group_name", group.name(), idle() && supportsNames() && canEditScheduling(),
                 () -> editName(Action.RENAME, group.name())));
         info.add(settingsLink("my_nickname", ownNickname(), idle() && supportsNames() && group.member(self()) != null,
@@ -3468,8 +4145,6 @@ public final class GroupChatPage extends PhonePage {
                 }));
             }));
         }
-        if (hasScheduling() || canKick()) info.add(settingsLink("manage", "", idle(),
-                () -> showSettings(SettingsView.MANAGE)));
         var sections = new ArrayList<SettingSection>();
         sections.add(new SettingSection(tr("group_info"), info));
         if (supportsOptions()) {
@@ -4176,6 +4851,7 @@ public final class GroupChatPage extends PhonePage {
     }
 
     @Override protected boolean onContentClick(double x, double y, int button, int action) {
+        if (hasSchedulingForm()) return clickSchedulingForm(x, y, button, action);
         if (demo != null) return clickDemoMedia(x, y, button, action);
         if (groupDial != null) {
             if (IncomingVideoCallScreen.cancelClicked(width(), contentViewHeight(), x, y, button, action)) {
@@ -4210,6 +4886,7 @@ public final class GroupChatPage extends PhonePage {
             return true;
         }
         if (y < rowsTop() || y >= (view == View.CONTACT_CREATE ? controls : contentViewHeight())) return false;
+        if (view == View.SCHEDULING && clickScheduleControl(x, y, button)) return true;
         int row = (logicalY(y) - rowsTop()) / rowHeight();
         if (view == View.GROUPS) {
             if (row < groups.size()) {
@@ -4217,12 +4894,7 @@ public final class GroupChatPage extends PhonePage {
                 if (forwardPost != null) {
                     forwardTo(selectedGroup);
                 } else if (selectForScheduling) {
-                    if (hasScheduling()) {
-                        openScheduling(selectedGroup);
-                    } else {
-                        status = tr("scheduling_channel_unavailable");
-                        dirty();
-                    }
+                    openScheduling(selectedGroup);
                 } else {
                     PhoneOverlay.pushPage(chat(selectedGroup));
                 }
@@ -4256,8 +4928,8 @@ public final class GroupChatPage extends PhonePage {
             row -= textProfileRows();
             var ordinary = schedulingParticipationRows();
             if (row < ordinary.size()) {
-                var click = ordinary.get(row).click();
-                if (click != null) click.run();
+                var entry = ordinary.get(row);
+                if (entry.checked() == null && entry.click() != null) entry.click().run();
                 dirty();
                 return true;
             }
@@ -4265,10 +4937,7 @@ public final class GroupChatPage extends PhonePage {
             int legacyRows = legacySchedulingRows();
             if (row >= legacyRows) {
                 int afterLegacy = row - legacyRows;
-                if (afterLegacy < HIGH_BUDGET_ROWS) {
-                    if (afterLegacy == 2) sendHighBudget(true);
-                    return true;
-                }
+                if (afterLegacy < HIGH_BUDGET_ROWS) return true;
                 int cadenceRow = afterLegacy - HIGH_BUDGET_ROWS;
                 if (cadenceRow < cadenceRows()) {
                     if (cadenceRow == 3) editCadence();
@@ -4296,22 +4965,17 @@ public final class GroupChatPage extends PhonePage {
                     if (idle()) PhoneOverlay.pushPage(new GroupMediaOutletPage(group.id(), session));
                     return true;
                 }
+                if (waitPolicyRow == waitRows.size() + 1) {
+                    if (groupSettingsAvailable()) {
+                        PhoneOverlay.pushPage(AskAiPage.forGroup(group.id().toString()));
+                    }
+                    return true;
+                }
                 if (waitPolicyRow > waitRows.size()) return false;
                 var click = waitRows.get(waitPolicyRow).click();
                 if (click != null) click.run();
                 return true;
             }
-            if (supportsTextScheduling() && row >= 1) row++;
-            if (draftScheduling == null || !canEditScheduling() || row >= 3) return false;
-            var settings = draftScheduling;
-            draftScheduling = switch (row) {
-                case 0 -> new Scheduling(!settings.opening(), settings.playerRounds(), settings.autonomousRounds());
-                case 1 -> new Scheduling(settings.opening(), nextRound(settings.playerRounds()), settings.autonomousRounds());
-                case 2 -> new Scheduling(settings.opening(), settings.playerRounds(), nextRound(settings.autonomousRounds()));
-                default -> settings;
-            };
-            status = "";
-            dirty();
         }
         return true;
     }
@@ -4372,8 +5036,134 @@ public final class GroupChatPage extends PhonePage {
         }
     }
 
-    private static int nextRound(int current) {
-        return (current + 1) % (GroupChat.MAX_ROUNDS + 1);
+    private void toggleLegacyOpening() {
+        var settings = draftScheduling;
+        draftScheduling = new Scheduling(!settings.opening(), settings.playerRounds(), settings.autonomousRounds());
+        status = "";
+    }
+
+    private void setLegacyRounds(boolean forPlayer, int rounds) {
+        var settings = draftScheduling;
+        if (settings == null || !canEditScheduling() || !idle()) return;
+        draftScheduling = new Scheduling(settings.opening(), forPlayer ? rounds : settings.playerRounds(),
+                forPlayer ? settings.autonomousRounds() : rounds);
+        status = "";
+    }
+
+    private void drawLegacyRounds(GuiGraphics g, int x, int y, int top, PhoneDropdown menu, int value,
+                                  String key, boolean editable) {
+        String[] options = java.util.stream.IntStream.rangeClosed(0, GroupChat.MAX_ROUNDS)
+                .mapToObj(rounds -> tr(key, rounds)).toArray(String[]::new);
+        menu.options(options).selected(value);
+        menu.setEnabled(editable);
+        drawScheduleRow(g, x, y, top, new OrdinaryRow("", null, null, menu));
+    }
+
+    private void drawScheduleRow(GuiGraphics g, int x, int y, int top, OrdinaryRow row) {
+        if (row.menu() != null) {
+            var menu = row.menu();
+            menu.bounds(pad(), top, rowWidth(), rowHeight());
+            menu.colors(colors().cardBg(), menu.enabled() ? colors().textPrimary() : colors().textMuted(),
+                    colors().cardBg(), colors().accentSoft());
+            if (!menu.enabled() && menu.expanded()) menu.setExpanded(false).finishExpansion();
+            scheduleMenus.add(menu);
+            if (!menu.expanded() && !menu.animating()) menu.render(g, x - pad(), y);
+        } else if (row.checked() != null) {
+            drawScheduleSwitchAbsolute(g, row.text(), x, y + top, row.checked(), row.click() != null);
+            if (row.click() != null) scheduleSwitches.add(new ScheduleSwitch(pad() + scheduleSwitchLeft(),
+                    top + (rowHeight() - scheduleSwitch.preferredHeight(font())) / 2,
+                    scheduleSwitch.preferredWidth(font()), scheduleSwitch.preferredHeight(font()), row.click()));
+        } else if (row.click() == null) {
+            label(g, row.text(), x, y + top, rowWidth(), rowHeight());
+        } else {
+            button(g, row.text(), x, y + top, rowWidth(), true);
+        }
+    }
+
+    private int scheduleSwitchLeft() {
+        return rowWidth() - pad() - scheduleSwitch.preferredWidth(font());
+    }
+
+    private void drawScheduleSwitchAbsolute(GuiGraphics g, String text, int x, int y, boolean checked) {
+        drawScheduleSwitchAbsolute(g, text, x, y, checked, true);
+    }
+
+    private void drawScheduleSwitchAbsolute(GuiGraphics g, String text, int x, int y, boolean checked, boolean enabled) {
+        int height = scheduleSwitch.preferredHeight(font());
+        int left = scheduleSwitchLeft();
+        label(g, text, x, y, left - pad(), rowHeight());
+        scheduleSwitch.setValue(checked);
+        scheduleSwitch.colors(enabled ? colors().accent() : colors().textMuted(), colors().neutralBg());
+        scheduleSwitch.bounds(left, (rowHeight() - height) / 2, scheduleSwitch.preferredWidth(font()), height);
+        scheduleSwitch.render(g, x, y);
+    }
+
+    private boolean clickScheduleControl(double x, double y, int button) {
+        for (var menu : scheduleMenus) {
+            if (!menu.expanded()) continue;
+            if (!menu.mousePressed(x, y, button)) menu.setExpanded(false);
+            dirty();
+            return true;
+        }
+        for (var menu : scheduleMenus) {
+            if (menu.mousePressed(x, y, button)) {
+                dirty();
+                return true;
+            }
+        }
+        for (var toggle : scheduleSwitches) {
+            if (hit(toggle.x(), toggle.y(), toggle.width(), toggle.height(), x, y)) {
+                toggle.click().run();
+                dirty();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean groupSettingsAvailable() {
+        return current() && !removed && (savedScheduling != null || textSnapshot != null
+                || ordinarySnapshot != null || highSnapshot != null || autonomySnapshot != null
+                || historySnapshot != null || cadenceSnapshot != null || idleRoster != null
+                || idleQuotaSnapshot != null || waitPolicySnapshot != null);
+    }
+
+    private String groupSettingsSummary() {
+        var facts = new ArrayList<String>();
+        facts.add(tr("advanced_page.group", group.name()));
+        if (savedScheduling != null) {
+            facts.add(tr("scheduling_opening", tr(savedScheduling.opening() ? "scheduling_on" : "scheduling_off")));
+            facts.add(tr("scheduling_autonomous_rounds", savedScheduling.autonomousRounds()));
+        }
+        if (textSnapshot != null) {
+            facts.add(tr("text_profile_n", textSnapshot.profile().participants(), GroupChat.MAX_MEMBERS));
+            facts.add(tr("text_profile_r", textSnapshot.profile().repliesPerParticipant()));
+        }
+        if (ordinarySnapshot != null) {
+            facts.add(tr("ordinary_applied", ordinaryModeName(ordinarySnapshot.mode()), ordinarySnapshot.capacity()));
+        }
+        if (highSnapshot != null) {
+            facts.add(tr("directory.continuation") + " " + tr(highSnapshot.effective() ? "high_effective"
+                    : highSnapshot.enabled() ? "high_limited" : "high_off"));
+        }
+        if (autonomySnapshot != null) {
+            var profile = autonomySnapshot.profile();
+            facts.add(tr("autonomy_idle", profile.openingIdleSeconds()));
+            facts.add(autonomyGreeting(profile));
+        }
+        if (idleRoster != null) facts.add(tr("idle_roster_applied", ordinaryModeName(idleRoster.mode())));
+        if (waitPolicySnapshot != null) facts.add(continuationPolicyName(waitPolicySnapshot.policy()));
+        if (cadenceSnapshot != null) facts.add(tr("advanced_page.saved_interval", cadenceSnapshot.seconds()));
+        if (idleQuotaSnapshot != null && idleQuotaSnapshot.profile() != null) {
+            var profile = idleQuotaSnapshot.profile();
+            facts.add(tr("advanced_page.saved_opening_count", profile.participants(), profile.repliesPerParticipant()));
+        }
+        if (historySnapshot != null) {
+            var history = historySnapshot.profile();
+            facts.add(tr("advanced_page.saved_history", history.compressionTokens() == 0
+                    ? tr("history_auto") : tr("advanced_page.size_value", history.compressionTokens()), history.recentMessages()));
+        }
+        return String.join("\n", facts);
     }
 
     private void toggle(Actor actor) {

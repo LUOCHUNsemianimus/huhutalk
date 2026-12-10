@@ -33,9 +33,8 @@ public class AgentGoalBeginTool implements ITool<AgentGoalBeginTool.Result> {
             Single-block orders can use the literal format 放置 圆石 x y z or 破坏 石头 x y z.
             Do NOT call this for casual chat, questions, or vague wishes.
             The server already has the master's actual request text for this phone turn.
-            For messages starting with %s or %s followed by a job, call this same tool.
-            The server reads the mode marker directly from the player's message.
-            For %s, supported gathering orders (1-64) include specific logs, stems, wood, planks,
+            New goals use unlimited perception. The player can ask directly without a prefix.
+            Supported gathering orders (1-64) include specific logs, stems, wood, planks,
             crops, sweet berries, sand, red sand, clay balls and clay blocks. One iron ingot
             (item minecraft:iron_ingot, count 1) is also supported.
             Supply the exact requested item registry ID and count. Ask for clarification if the
@@ -52,8 +51,7 @@ public class AgentGoalBeginTool implements ITool<AgentGoalBeginTool.Result> {
             The server starts background planning after your reply; do not repeatedly observe or
             try to complete the job inside this chat turn.
             The result contains the goal_id needed by huhutalk_agent_goal_observe/cancel.
-            """.formatted(AgentDelegation.LIMITED_PREFIX, AgentDelegation.UNLIMITED_PREFIX,
-                    AgentDelegation.UNLIMITED_PREFIX).trim();
+                        """.trim();
 
     @Override
     public String id() {

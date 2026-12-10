@@ -89,16 +89,57 @@ public final class HuhuTalkClientSettings {
      */
     private static boolean inkScreenEnabled = false;
     /**
-     * 视频画面档位：{@code false} = 性能（玩家主画面），{@code true} = 真实
-     * （女仆主画面 + 玩家小窗）。这是画面决策的唯一配置入口。
+     * 私聊女仆视频画质档位。这是画面决策的唯一配置入口。
+     * <p>
+     * 持久化时写入独立的 {@code videoCallQuality} 字段；旧配置只有
+     * {@code realisticVideoCall} 时按 true→真实、false/缺省→性能迁移。
+     * 旧的布尔 setter 仍只切换原二档，不改变外部调试夹具的语义。
      */
-    private static boolean realisticVideoCall;
+    public enum VideoCallQuality {
+        /** 性能：女仆前摄仍走完整世界离屏渲染，玩家自拍小窗按原规则出现。 */
+        PERFORMANCE("performance"),
+        /** 真实：女仆前后摄均走完整世界离屏渲染，并常驻玩家自拍小窗。 */
+        REALISTIC("realistic"),
+        /** 极高性能：女仆前摄只画活体人物与固定背景，女仆后摄仍保留真实世界视角。 */
+        ULTRA_PERFORMANCE("ultra_performance");
+
+        private final String id;
+
+        VideoCallQuality(String id) {
+            this.id = id;
+        }
+
+        public String id() {
+            return id;
+        }
+    }
+
+    private static VideoCallQuality videoCallQuality = VideoCallQuality.PERFORMANCE;
     /** 视频帧率默认档：15 FPS，缺失或非法值都回退到这里。 */
     public static final int DEFAULT_VIDEO_CALL_FPS = 15;
     /** 无限制档用 0 表示；其余合法档为 60 / 30 / 15。 */
     private static final int UNLIMITED_VIDEO_CALL_FPS = 0;
-    /** 视频帧率（与画面档位相互独立）；0 = 无限制。 */
+    /** 私聊视频帧率（与画面档位相互独立）；0 = 无限制。 */
     private static int videoCallFps = DEFAULT_VIDEO_CALL_FPS;
+    /**
+     * 群视频帧率（与私聊独立）；0 = 无限制。
+     * <p>
+     * 旧配置文件没有该字段，读盘时继承当时的 {@link #videoCallFps}，
+     * 于是升级后群聊沿用私聊原值；字段存在且合法时才使用专用值。
+     */
+    private static int groupVideoCallFps = DEFAULT_VIDEO_CALL_FPS;
+    /**
+     * 「群视频默认使用游戏视角」：开启后，自己新加入/新开始的群视频默认从主游戏帧（后摄）
+     * 发送，省去前摄额外的世界渲染；通话中仍可用翻转按钮切回前摄。
+     * <p>
+     * 只影响群视频的初始朝向：私聊、女仆镜头与既有发送链路都不变。旧配置没有该字段时
+     * 读盘按关闭处理。
+     */
+    private static boolean groupVideoDefaultRear = false;
+    private static boolean privatePlayerVideoShaders = true;
+    private static boolean privateMaidVideoShaders = true;
+    private static boolean groupPlayerVideoShaders = true;
+    private static boolean groupMaidVideoShaders = true;
     /**
      * 手机内独立光标的鼠标灵敏度（0.05~2.0）。
      * <p>
@@ -241,18 +282,68 @@ public final class HuhuTalkClientSettings {
     /** 「墨水屏」开关：默认关闭（关闭 = 光影下沿用 Iris 晚绘） */
     public static boolean isInkScreenEnabled() { return inkScreenEnabled; }
 
-    public static boolean isRealisticVideoCall() { return realisticVideoCall; }
+    /** 私聊女仆视频画质档位；缺省/非法持久化值在读取时已迁移。 */
+    public static VideoCallQuality getVideoCallQuality() { return videoCallQuality; }
 
-    public static void setRealisticVideoCall(boolean enabled) {
-        realisticVideoCall = enabled;
+    /** 设置私聊女仆视频画质并落盘；{@code null} 回到性能档。 */
+    public static void setVideoCallQuality(VideoCallQuality quality) {
+        videoCallQuality = quality == null ? VideoCallQuality.PERFORMANCE : quality;
         save();
     }
 
-    /** 视频帧率：0 = 无限制，其余为 60 / 30 / 15；缺失或非法值回退 15。 */
+    /** 是否真实档；始终等价于 {@code getVideoCallQuality() == REALISTIC}。 */
+    public static boolean isRealisticVideoCall() {
+        return videoCallQuality == VideoCallQuality.REALISTIC;
+    }
+
+    /** 旧二档调试入口：true→真实、false→性能，不触碰极高性能档。 */
+    public static void setRealisticVideoCall(boolean enabled) {
+        setVideoCallQuality(enabled ? VideoCallQuality.REALISTIC : VideoCallQuality.PERFORMANCE);
+    }
+
+    /** 私聊视频帧率：0 = 无限制，其余为 60 / 30 / 15；缺失或非法值回退 15。 */
     public static int getVideoCallFps() { return videoCallFps; }
 
+    /** 保持原有无参 setter 的私聊访问语义（既有外部调用和调试夹具都走这里）。 */
     public static void setVideoCallFps(int fps) {
         videoCallFps = normalizeVideoCallFps(fps);
+        save();
+    }
+
+    /** 群视频帧率：0 = 无限制，其余为 60 / 30 / 15；缺失或非法值回退 15。 */
+    public static int getGroupVideoCallFps() { return groupVideoCallFps; }
+
+    /** 群视频帧率专用 setter；与私聊配置互不影响。 */
+    public static void setGroupVideoCallFps(int fps) {
+        groupVideoCallFps = normalizeVideoCallFps(fps);
+        save();
+    }
+
+    /** 「群视频默认使用游戏视角」开关：默认关闭，缺失该字段的老配置也按关闭处理。 */
+    public static boolean isGroupVideoDefaultRear() { return groupVideoDefaultRear; }
+
+    /** 设置「群视频默认使用游戏视角」并落盘；只影响新开始群视频的初始朝向。 */
+    public static void setGroupVideoDefaultRear(boolean enabled) {
+        groupVideoDefaultRear = enabled;
+        save();
+    }
+
+    public static boolean isVideoShadersEnabled(boolean group, boolean maid) {
+        if (group) {
+            return maid ? groupMaidVideoShaders : groupPlayerVideoShaders;
+        }
+        return maid ? privateMaidVideoShaders : privatePlayerVideoShaders;
+    }
+
+    public static void setVideoShadersEnabled(boolean group, boolean maid, boolean enabled) {
+        if (group) {
+            if (maid) groupMaidVideoShaders = enabled;
+            else groupPlayerVideoShaders = enabled;
+        } else if (maid) {
+            privateMaidVideoShaders = enabled;
+        } else {
+            privatePlayerVideoShaders = enabled;
+        }
         save();
     }
 
@@ -778,8 +869,23 @@ public final class HuhuTalkClientSettings {
             inkScreenEnabled = data.inkScreenEnabled != null && data.inkScreenEnabled;
             // 画面档位与帧率各自独立：旧文件可能只有 realisticVideoCall，或两者都缺失/被手改成
             // 非法值。这里逐项安全回退（缺省 false / 15），不让一个坏字段把整份设置判为损坏。
-            realisticVideoCall = readBoolean(data.realisticVideoCall, false);
+            // 三档画质优先读新字段；缺失/非法时才按旧布尔迁移（true→真实，false/缺省→性能）。
+            VideoCallQuality storedQuality = readVideoCallQuality(data.videoCallQuality);
+            videoCallQuality = storedQuality != null ? storedQuality
+                    : (readBoolean(data.realisticVideoCall, false)
+                            ? VideoCallQuality.REALISTIC : VideoCallQuality.PERFORMANCE);
             videoCallFps = normalizeVideoCallFps(readInt(data.videoCallFps, DEFAULT_VIDEO_CALL_FPS));
+            // 群帧率：字段缺失（旧配置）时继承刚读出的私聊原值；字段存在则按同一归一化规则，
+            // 非法新值回退默认 15，不静默沿用私聊值。
+            groupVideoCallFps = data.groupVideoCallFps == null
+                    ? videoCallFps
+                    : normalizeVideoCallFps(readInt(data.groupVideoCallFps, DEFAULT_VIDEO_CALL_FPS));
+            // 可空 Boolean + 缺失时按 false：老配置没有该字段时保持默认关闭。
+            groupVideoDefaultRear = data.groupVideoDefaultRear != null && data.groupVideoDefaultRear;
+            privatePlayerVideoShaders = readBoolean(data.privatePlayerVideoShaders, true);
+            privateMaidVideoShaders = readBoolean(data.privateMaidVideoShaders, true);
+            groupPlayerVideoShaders = readBoolean(data.groupPlayerVideoShaders, true);
+            groupMaidVideoShaders = readBoolean(data.groupMaidVideoShaders, true);
             phoneCursorSensitivity = data.phoneCursorSensitivity == null
                     ? 1.2f : Math.max(0.05f, Math.min(2.0f, data.phoneCursorSensitivity));
             if (data.huhutalkIconStyle != null) setHuhutalkIconStyle(data.huhutalkIconStyle);
@@ -906,6 +1012,24 @@ public final class HuhuTalkClientSettings {
         return fallback;
     }
 
+    /**
+     * 从手改/旧版 JSON 安全读取画质档位：只接受 {@link VideoCallQuality#id()} 字符串；
+     * 缺失、null、未知名称都返回 {@code null}，由调用方走旧布尔迁移。
+     */
+    private static VideoCallQuality readVideoCallQuality(JsonElement element) {
+        if (element == null || !element.isJsonPrimitive()
+                || !element.getAsJsonPrimitive().isString()) {
+            return null;
+        }
+        String id = element.getAsString().trim();
+        for (VideoCallQuality quality : VideoCallQuality.values()) {
+            if (quality.id().equals(id)) {
+                return quality;
+            }
+        }
+        return null;
+    }
+
     /** 从手改/旧版 JSON 安全读取整数；非数字、非整数文本或越界值都回退 {@code fallback}。 */
     private static int readInt(JsonElement element, int fallback) {
         if (element == null || !element.isJsonPrimitive()) {
@@ -949,8 +1073,15 @@ public final class HuhuTalkClientSettings {
             data.uiFontScale = uiFontScale;
             data.screenBrightness = screenBrightness;
             data.inkScreenEnabled = inkScreenEnabled;
-            data.realisticVideoCall = new JsonPrimitive(realisticVideoCall);
+            data.realisticVideoCall = new JsonPrimitive(videoCallQuality == VideoCallQuality.REALISTIC);
+            data.videoCallQuality = new JsonPrimitive(videoCallQuality.id());
             data.videoCallFps = new JsonPrimitive(videoCallFps);
+            data.groupVideoCallFps = new JsonPrimitive(groupVideoCallFps);
+            data.groupVideoDefaultRear = groupVideoDefaultRear;
+            data.privatePlayerVideoShaders = new JsonPrimitive(privatePlayerVideoShaders);
+            data.privateMaidVideoShaders = new JsonPrimitive(privateMaidVideoShaders);
+            data.groupPlayerVideoShaders = new JsonPrimitive(groupPlayerVideoShaders);
+            data.groupMaidVideoShaders = new JsonPrimitive(groupMaidVideoShaders);
             data.phoneCursorSensitivity = phoneCursorSensitivity;
             data.huhutalkIconStyle = huhutalkIconStyle;
             data.maidGroups = maidGroups;
@@ -1005,8 +1136,18 @@ public final class HuhuTalkClientSettings {
         Boolean inkScreenEnabled;
         /** 可空：缺失/非法时回退 false（性能档）；仍保留旧的布尔持久化表示 */
         JsonElement realisticVideoCall;
+        /** 可空：三档画质名（performance/realistic/ultra_performance）；缺失时按旧布尔迁移 */
+        JsonElement videoCallQuality;
         /** 可空：缺失/非法时回退 15；0 = 无限制，其余为 60 / 30 / 15 */
         JsonElement videoCallFps;
+        /** 群视频帧率；可空（旧配置缺失时继承 videoCallFps），非法时回退 15 */
+        JsonElement groupVideoCallFps;
+        /** 可空：缺失/非 true 时默认关闭（老配置文件没有该字段）。 */
+        Boolean groupVideoDefaultRear;
+        JsonElement privatePlayerVideoShaders;
+        JsonElement privateMaidVideoShaders;
+        JsonElement groupPlayerVideoShaders;
+        JsonElement groupMaidVideoShaders;
         Float phoneCursorSensitivity; // 可空：缺失时默认 1.2
         String huhutalkIconStyle; // 可空：缺失时默认 symbol2
         Map<String, String> maidGroups;

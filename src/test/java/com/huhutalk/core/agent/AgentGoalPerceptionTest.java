@@ -14,6 +14,7 @@ import java.util.UUID;
 import static com.huhutalk.core.agent.AgentGoal.PerceptionMode.LIMITED;
 import static com.huhutalk.core.agent.AgentGoal.PerceptionMode.UNLIMITED;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 public class AgentGoalPerceptionTest {
@@ -22,14 +23,14 @@ public class AgentGoalPerceptionTest {
     private static final String REQUEST = "帮我获取1个铁锭";
 
     @Test
-    public void onlyTheLeadingPlayerMarkerSelectsUnlimited() {
-        assertEquals(new AgentDelegation(LIMITED, REQUEST), AgentDelegation.fromPhoneText(REQUEST));
-        assertEquals(new AgentDelegation(LIMITED, REQUEST),
+    public void newPhoneGoalsUseUnlimitedWithOrWithoutLegacyMarkers() {
+        assertEquals(new AgentDelegation(UNLIMITED, REQUEST), AgentDelegation.fromPhoneText(REQUEST));
+        assertEquals(new AgentDelegation(UNLIMITED, REQUEST),
                 AgentDelegation.fromPhoneText("【有限感知】 " + REQUEST));
         assertEquals(new AgentDelegation(UNLIMITED, REQUEST),
                 AgentDelegation.fromPhoneText("  【不限感知】 " + REQUEST));
         String mention = "请解释【不限感知】";
-        assertEquals(new AgentDelegation(LIMITED, mention), AgentDelegation.fromPhoneText(mention));
+        assertEquals(new AgentDelegation(UNLIMITED, mention), AgentDelegation.fromPhoneText(mention));
         assertTrue(AgentDelegation.fromPhoneText("【不限感知】 ").request().isBlank());
     }
 
@@ -75,6 +76,19 @@ public class AgentGoalPerceptionTest {
         var observation = JsonParser.parseString(
                 AgentGoalObservation.heldReturnObservation(restored, BlockPos.ZERO, null)).getAsJsonObject();
         assertEquals("unlimited", observation.getAsJsonObject("goal").get("perception_mode").getAsString());
+    }
+
+    @Test
+    public void multipleMaterialsStayTogetherAfterReload() {
+        var contract = AgentGoalProgress.Contract.verified(List.of(
+                new AgentGoalProgress.Requirement("minecraft:oak_log", 3),
+                new AgentGoalProgress.Requirement("minecraft:wheat", 2)));
+        var goal = AgentGoal.begin("multi-material", OWNER, "maid-stable", MAID, Level.OVERWORLD,
+                "拿3个橡木原木和2个小麦", 100L, contract, AgentGoalProgress.Baseline.of(Map.of()),
+                new AgentGoal.Origin(Level.OVERWORLD, BlockPos.ZERO), UNLIMITED);
+        var restored = restore(save(goal));
+        assertEquals(contract, restored.contract());
+        assertFalse(AgentMaterialRun.isLocationOrder(restored));
     }
 
     @Test

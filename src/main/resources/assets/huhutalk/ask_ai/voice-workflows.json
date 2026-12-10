@@ -1,0 +1,219 @@
+{
+  "schemaVersion": 1,
+  "scope": {
+    "id": "voice.workflows",
+    "status": "shipped_local_match",
+    "boundary": {
+      "zh_cn": "本资源只声明三条操作说明：在语音平台生成（设计）音色、复刻（克隆）音色，以及把已有 voice ID 绑定到单只女仆。它作为随包静态知识参与问问 AI 的本地匹配，与设置事实共用同一次请求的条数和正文字符预算，不读取玩家当前设置、凭据、权限或音频，也不发起任何语音请求；宽泛的“音色”问题由既有概览或反问承接。",
+      "en_us": "This resource declares only three operation guides: generating (designing) a voice on the voice platform, cloning a voice, and binding an existing voice ID to one maid. It is shipped static knowledge for Ask AI's local matching and shares the same per-request record count and body character budget as setting facts. It reads no current settings, credentials, permissions or audio and sends no voice request. Broad questions about a voice are left to the existing overview or follow-up."
+    }
+  },
+  "records": [
+    {
+      "id": "voice.design.generate",
+      "title": {
+        "zh_cn": "生成（设计）音色",
+        "en_us": "Generate (design) a voice"
+      },
+      "path": {
+        "zh_cn": "手机桌面 → 设置 App → AI → 语音平台 → 音色设计",
+        "en_us": "Phone desktop → Settings app → AI → Voice platform → Voice design"
+      },
+      "requirements": {
+        "zh_cn": "需要服务器上的语音平台编辑权限和可用的对应 Qwen（百炼）语音凭据；独立 Key 留空不会回退旧阿里云 Key。客户端和服务端都要支持该语音平台。",
+        "en_us": "Requires voice-platform edit permission on the server and usable Qwen (Bailian) credentials; an empty independent key does not fall back to the legacy Aliyun key. Both client and server must support this platform."
+      },
+      "steps": {
+        "zh_cn": [
+          "在语音平台展开「音色设计」。",
+          "填写 Prefix：1–10 位 ASCII 英文字母或数字，例如 maid01。",
+          "填写非空且至多 500 字符的声音描述（性别、年龄、音色、语气、语速等）。",
+          "填写 15–200 字符的试听文本。",
+          "点「创建音色」，等待服务端向云端创建。"
+        ],
+        "en_us": [
+          "Expand Voice design on the voice platform.",
+          "Enter a Prefix of 1–10 ASCII letters or digits, e.g. maid01.",
+          "Enter a non-empty sound description of at most 500 characters (gender, age, timbre, tone, speed).",
+          "Enter preview text of 15–200 characters.",
+          "Click Create voice and wait for the server to create it."
+        ]
+      },
+      "success": {
+        "zh_cn": "页面显示「已创建音色：<voice ID>」，可用「复制 ID」取得该 ID。试听只在有预览音频时可用，不等于绑定。设计与克隆固定使用 Flash 模型。",
+        "en_us": "The page shows Created voice: <voice ID>; use Copy ID to get it. Play created works only with preview audio; previewing is not binding. Design uses the Flash model."
+      },
+      "failures": {
+        "zh_cn": [
+          "没有平台编辑权限：按钮不可用或服务端拒绝。",
+          "缺少凭据、独立 Key 为空或云端凭据失败：创建失败。",
+          "Prefix 不是 1–10 位字母或数字、描述为空或超过 500 字符、试听文本不在 15–200 字符内：提示检查输入。",
+          "云端或网络失败、创建超时、并发槽位被占用：显示失败。",
+          "音色已创建但本地元数据保存失败：仍会显示 ID 和保存警告，请先复制 ID。"
+        ],
+        "en_us": [
+          "No platform edit permission: the button is disabled or the server rejects it.",
+          "Missing credentials, an empty independent key or a cloud credential failure: creation fails.",
+          "Invalid Prefix, empty description over 500 characters, or preview text outside 15–200 characters: the page asks to check the input.",
+          "Cloud or network failure, timeout or a busy creation slot: failure is shown.",
+          "Created but local metadata save failed: the ID and a warning still appear; copy the ID first."
+        ]
+      },
+      "aliases": {
+        "zh_cn": [
+          "生成音色",
+          "创建音色",
+          "设计音色",
+          "音色设计",
+          "做一个音色",
+          "做个音色"
+        ],
+        "en_us": [
+          "generate a voice",
+          "create a voice",
+          "voice design",
+          "design a voice",
+          "voice generation",
+          "make a voice"
+        ]
+      }
+    },
+    {
+      "id": "voice.clone",
+      "title": {
+        "zh_cn": "复刻（克隆）音色",
+        "en_us": "Clone a voice"
+      },
+      "path": {
+        "zh_cn": "手机桌面 → 设置 App → AI → 语音平台 → 音色克隆",
+        "en_us": "Phone desktop → Settings app → AI → Voice platform → Voice clone"
+      },
+      "requirements": {
+        "zh_cn": "需要服务器上的语音平台编辑权限和可用的对应 Qwen（百炼）语音凭据，服务端也要支持该操作。请使用你有权使用的干净人声样本：本地文件需为 5–60 秒、至多 2 MiB 的 16-bit PCM WAV 或 MP3；WAV 仅接受 16/22.05/24/32/44.1/48 kHz、单声道或双声道。也可改填绝对 HTTPS 音频 URL。",
+        "en_us": "Requires voice-platform edit permission and usable Qwen (Bailian) credentials on a server that supports this operation. Use a clean voice sample you have the right to use. A local file must be 5–60 seconds, at most 2 MiB, 16-bit PCM WAV or MP3; WAV allows 16/22.05/24/32/44.1/48 kHz, mono or stereo. An absolute HTTPS URL may be used instead."
+      },
+      "steps": {
+        "zh_cn": [
+          "在语音平台展开「音色克隆」。",
+          "选择来源：「HTTPS URL」或「本地文件」。",
+          "填写 Prefix：1–10 位 ASCII 英文字母或数字。",
+          "URL 模式填绝对 HTTPS 音频地址；本地模式填完整路径。",
+          "点「开始克隆」。本地路径只在客户端读取并校验，实际音频内容会提交给语音生成服务。"
+        ],
+        "en_us": [
+          "Expand Voice clone on the voice platform.",
+          "Choose HTTPS URL or Local file.",
+          "Enter a Prefix of 1–10 ASCII letters or digits.",
+          "For HTTPS URL enter an absolute HTTPS address; for Local file enter the full path.",
+          "Click Start cloning. This client only reads and checks a local path; the audio content is sent to the voice generation service."
+        ]
+      },
+      "success": {
+        "zh_cn": "服务器和云端接受后，页面显示「已创建音色：<voice ID>」，可用「复制 ID」取得该 ID。得到的是新音色 ID，绑定给某只女仆是另一件事。克隆与设计一样固定使用 Flash 模型。",
+        "en_us": "Once the server and cloud accept it, the page shows Created voice: <voice ID>; use Copy ID. The result is a new voice ID; binding it to a maid is a separate step. Cloning also uses the Flash model."
+      },
+      "failures": {
+        "zh_cn": [
+          "没有平台编辑权限：请求被拒绝。",
+          "Prefix、URL 或本地路径为空：提示检查输入。",
+          "本地文件不可读、超过 2 MiB、时长不在 5–60 秒、不是 16-bit PCM WAV 或 MP3，或 WAV 采样率/声道不受支持：读取或校验失败。",
+          "URL 不是绝对 HTTPS、带用户信息、片段或非 443 端口：校验失败。",
+          "凭据缺失、云端或网络失败、超时、并发槽位被占用：创建失败。"
+        ],
+        "en_us": [
+          "No platform edit permission: the request is rejected.",
+          "Empty Prefix, URL or local path: the page asks to check the input.",
+          "Local file unreadable, over 2 MiB, outside 5–60 seconds, not 16-bit PCM WAV or MP3, or unsupported WAV sample rate/channels: validation fails.",
+          "URL not absolute HTTPS, or with userinfo, fragment or non-443 port: validation fails.",
+          "Missing credentials, cloud or network failure, timeout or a busy creation slot: creation fails."
+        ]
+      },
+      "aliases": {
+        "zh_cn": [
+          "复刻音色",
+          "克隆音色",
+          "音色克隆",
+          "音色复刻",
+          "复刻一个音色",
+          "克隆一个音色"
+        ],
+        "en_us": [
+          "clone a voice",
+          "voice clone",
+          "voice cloning",
+          "clone voice",
+          "replicate a voice",
+          "voice replication"
+        ]
+      }
+    },
+    {
+      "id": "voice.maid.bind",
+      "title": {
+        "zh_cn": "绑定女仆音色",
+        "en_us": "Bind a maid voice"
+      },
+      "path": {
+        "zh_cn": "手机 → 联系人 → 目标女仆的资料 → 音色设置",
+        "en_us": "Phone → Contacts → target maid's profile → Voice settings"
+      },
+      "requirements": {
+        "zh_cn": "已加载时只有该女仆的主人能保存；未加载时沿用联系人簿归属判断。这里不需要平台编辑权限，保存时也不会向云端验证 ID 是否可用。已有完整有效的 voice ID 可直接粘贴，无需从本模组生成或复制。",
+        "en_us": "Only the maid's owner may save; when the maid is not loaded, contact-book ownership decides. No platform edit permission is needed here, and saving does not verify the ID with the cloud. Paste any complete valid existing voice ID; it does not need to come from this mod."
+      },
+      "steps": {
+        "zh_cn": [
+          "打开目标女仆的资料，进入「音色设置」。",
+          "在「该女仆的独立 voice ID」里粘贴有效的 voice ID。",
+          "可选填写该女仆的独立表达场景，然后点「保存」。",
+          "核对当前有效音色是否为新 ID；「试听」可选，不影响保存。"
+        ],
+        "en_us": [
+          "Open the target maid's profile and enter Voice settings.",
+          "Paste a valid voice ID into This maid's own voice ID.",
+          "Optionally set the maid's own expression, then click Save.",
+          "Check the effective voice shows the new ID; Preview is optional and does not affect saving."
+        ]
+      },
+      "success": {
+        "zh_cn": "保存成功后页面显示「已保存」，当前有效音色变为该 ID。留空 voice ID 再保存会清除独立覆盖并继承全局默认。语音平台的「设为默认」只改全局默认，不等于给单只女仆绑定。",
+        "en_us": "After saving, the page shows Saved and the effective voice becomes that ID. Saving a blank voice ID clears the override and inherits the global default. Set as default on the voice platform changes only the global default, not a maid's binding."
+      },
+      "failures": {
+        "zh_cn": [
+          "不是当前主人：保存按钮不可用或服务端拒绝。",
+          "voice ID 含不允许字符或过长：保存失败。",
+          "保存写入失败或选择数量达到上限：保留原状态并报错。",
+          "恢复默认会同时清除该女仆的音色与表达覆盖，页面提示「音色与表达均继承全局」。"
+        ],
+        "en_us": [
+          "You are not this maid's owner: Save is disabled or the server rejects it.",
+          "The voice ID has disallowed characters or is too long: saving fails.",
+          "A write failure or the selection limit is reached: the old state is kept and an error appears.",
+          "Restore default clears both the maid's voice and expression overrides; the page says both inherit the global defaults."
+        ]
+      },
+      "aliases": {
+        "zh_cn": [
+          "绑定女仆音色",
+          "绑定音色",
+          "女仆音色",
+          "设置女仆音色",
+          "给女仆设置音色",
+          "女仆换音色",
+          "给女仆换音色"
+        ],
+        "en_us": [
+          "bind a maid voice",
+          "bind maid voice",
+          "bind a maid's voice",
+          "maid voice",
+          "maid's voice",
+          "assign a voice to a maid",
+          "set a maid's voice",
+          "bind voice to maid"
+        ]
+      }
+    }
+  ]
+}

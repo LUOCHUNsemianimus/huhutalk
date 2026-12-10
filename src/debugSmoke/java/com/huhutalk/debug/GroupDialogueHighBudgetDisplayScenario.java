@@ -172,7 +172,7 @@ final class GroupDialogueHighBudgetDisplayScenario {
                         || !field(settings, "highCanEdit", Boolean.class)) return false;
                 int toggle = highToggleRow(settings);
                 if (sample == 0 && step == Step.READ && !high.enabled()) {
-                    if (clickSchedulingRow(settings, toggle, width() / 2)) advance(Step.ENABLED);
+                    if (clickSchedulingRow(settings, toggle, groupScheduleSwitchCenter(settings))) advance(Step.ENABLED);
                     return false;
                 }
                 if (!high.enabled()) return false;

@@ -155,6 +155,9 @@ public final class GroupPhoneUiAcceptanceDriver {
     private static final Map<String, Object> PASSED = new LinkedHashMap<>();
 
     private static final boolean LEGACY_CREATE = Boolean.getBoolean("huhutalk.acceptanceLegacyGroupCreate");
+    private static final boolean GROUP_SETTINGS_ONLY = Boolean.getBoolean("huhutalk.acceptancePerGroupSettings");
+    private static GroupPhonePerGroupSettingsScenario settingsScenario;
+    private static final boolean SPACE_SETTINGS_ONLY = Boolean.getBoolean("huhutalk.acceptanceSpaceSettingsOnly");
     private static final GroupPhoneLegacyCreationScenario LEGACY_SCENARIO = new GroupPhoneLegacyCreationScenario();
 
     private enum Step {
@@ -181,7 +184,7 @@ public final class GroupPhoneUiAcceptanceDriver {
         RECIPIENT_CAPTURE, APPLY_RECIPIENT, FILE_HOME_CAPTURE, FILE_SEND, FILE_OPEN, FILE_DETAIL, FILE_CLAIMED, FILE_REOPENED,
         MEDIA_SEND, MEDIA_INLINE, MEDIA_ORIGINAL,
         STICKER_SEND, STICKER_INLINE, PLAYER_MEDIA_OPEN, PLAYER_MEDIA_INLINE, MAID_MEDIA_INLINE, SPACE_PARTICIPATION, SPACE_TIMING, WORLD_BUDGET, PLAYER_INVITE, PLAYER_FILE, PLAYER_FILE_UNAVAILABLE, SPACE_FORWARD, PRIVATE_FILE, PRIVATE_SPACE_FORWARD, SPACE_PARTICIPATION_RESULTS, SPACE_REMINDER_COMPOSER, SPACE_SMART_TIMING, SPACE_RANDOM_LIKE, SPACE_MODEL_SOURCE,
-        VIDEO_SETUP, VIDEO_CHAT, VIDEO_TOOL, VIDEO_PICKER, VIDEO_CONFIRM, VIDEO_DIAL, VIDEO_JOINED,
+        PER_GROUP_SETTINGS, VIDEO_SETUP, VIDEO_CHAT, VIDEO_TOOL, VIDEO_PICKER, VIDEO_CONFIRM, VIDEO_DIAL, VIDEO_JOINED,
         VIDEO_MINIMIZE, VIDEO_MINIMIZED, VIDEO_RESUMED, VIDEO_ENDED
     }
 
@@ -310,6 +313,16 @@ public final class GroupPhoneUiAcceptanceDriver {
                 worldBudget.enterLimit(mc);
                 return;
             }
+            if (step == Step.PER_GROUP_SETTINGS && settingsScenario != null && settingsScenario.settingsTextEditing()
+                    && mc.screen instanceof PhoneTextCaptureScreen) {
+                tick(mc);
+                return;
+            }
+            if (step == Step.PER_GROUP_SETTINGS && settingsScenario != null && settingsScenario.paymentEditing()
+                    && mc.screen instanceof PhoneTextCaptureScreen) {
+                settingsScenario.typePaymentInput(mc);
+                return;
+            }
             if (step != Step.SETUP && mc.screen != null) return;
             if (step != Step.SETUP && step != Step.OPEN_PHONE && !phoneReady()) return;
             tick(mc);
@@ -413,7 +426,9 @@ public final class GroupPhoneUiAcceptanceDriver {
                 if (!setup.isDone()) return;
                 fixture = setup.join();
                 Files.createDirectories(output());
-                mc.options.guiScale().set(2);
+                int guiScale = GROUP_SETTINGS_ONLY
+                        ? Integer.getInteger("huhutalk.acceptancePerGroupGuiScale", 2) : 2;
+                mc.options.guiScale().set(guiScale);
                 mc.options.fov().set(70);
                 mc.options.hideGui = false;
                 mc.getWindow().setWindowed(1920, 1200);
@@ -430,12 +445,27 @@ public final class GroupPhoneUiAcceptanceDriver {
             }
             case OPEN_TALK -> {
                 if (!(page instanceof MainPage)) return;
+                if (GROUP_SETTINGS_ONLY) {
+                    settingsScenario = new GroupPhonePerGroupSettingsScenario(fixture.first(), fixture.second());
+                    advance(Step.PER_GROUP_SETTINGS);
+                    return;
+                }
+                if (SPACE_SETTINGS_ONLY) {
+                    participationScenario = new GroupPhoneSpaceParticipationScenario();
+                    advance(Step.SPACE_PARTICIPATION);
+                    return;
+                }
                 var icon = MainPage.appIconCenterScreen(MainPage.SLOT_TALK);
                 require(icon != null, "HuhuTalk desktop icon is missing");
                 clickLocal(icon[0] - PhoneOverlay.getPhoneX(), icon[1] - PhoneOverlay.getPhoneY());
                 require(PhoneOverlay.getCurrentPage() instanceof MessageListPage,
                         "HuhuTalk desktop icon did not open the inbox");
                 advance(LEGACY_CREATE ? Step.LEGACY_CREATE : Step.SELF_PROFILE);
+            }
+            case PER_GROUP_SETTINGS -> {
+                if (!settingsScenario.tick(mc, page)) return;
+                markPassed(GroupPhonePerGroupSettingsScenario.CHECK, GroupPhonePerGroupSettingsScenario.SHOTS);
+                finish(mc, null);
             }
             case LEGACY_CREATE -> {
                 if (!LEGACY_SCENARIO.tick(mc, fixture.first())) return;
@@ -1196,7 +1226,7 @@ public final class GroupPhoneUiAcceptanceDriver {
                 if (draft.openingIdleSeconds() < AUTONOMY_OVERRIDE.openingIdleSeconds()) {
                     clickSchedulingRow(settings, 7, plus);
                 } else if (!draft.greeting()) {
-                    clickSchedulingRow(settings, 8, pad + rowWidth / 2);
+                    clickSchedulingRow(settings, 8, groupScheduleSwitchCenter(settings));
                 } else if (draft.existingMembers() < AUTONOMY_OVERRIDE.existingMembers()) {
                     clickSchedulingRow(settings, 9, plus);
                 } else {
@@ -1868,12 +1898,12 @@ public final class GroupPhoneUiAcceptanceDriver {
                 advance(Step.SPACE_PARTICIPATION);
             }
             case SPACE_PARTICIPATION -> {
-                if (invitePreparation == null) {
+                if (!SPACE_SETTINGS_ONLY && invitePreparation == null) {
                     var server = mc.getSingleplayerServer();
                     var owner = mc.player.getUUID();
                     invitePreparation = server.submit(() -> new GroupPhoneInviteScenario(server, owner, fixture.first()));
                 }
-                if (invitePreparation.isDone() && !invitePreparation.isCompletedExceptionally()) {
+                if (invitePreparation != null && invitePreparation.isDone() && !invitePreparation.isCompletedExceptionally()) {
                     invitePreparation.join().observeReadiness();
                 }
                 if (!participationScenario.tick(mc)) return;
@@ -1884,6 +1914,10 @@ public final class GroupPhoneUiAcceptanceDriver {
             case SPACE_TIMING -> {
                 if (!timingScenario.tick(mc)) return;
                 markPassed(GroupPhoneSpaceTimingScenario.CHECK, GroupPhoneSpaceTimingScenario.SHOTS);
+                if (SPACE_SETTINGS_ONLY) {
+                    advance(Step.SPACE_PARTICIPATION_RESULTS);
+                    return;
+                }
                 if (Boolean.getBoolean("huhutalk.fixture.worldBudgetAdmin")) {
                     worldBudget = new GroupPhoneWorldBudgetScenario();
                     advance(Step.WORLD_BUDGET);
@@ -1972,6 +2006,12 @@ public final class GroupPhoneUiAcceptanceDriver {
                 }
                 if (!participationResults.tick(mc)) return;
                 markPassed(GroupPhoneSpaceParticipationScenario.Results.CHECK, GroupPhoneSpaceParticipationScenario.Results.SHOTS);
+                if (SPACE_SETTINGS_ONLY) {
+                    randomLikeScenario = new GroupPhoneSpaceRandomLikeScenario(participationPreparation.join(),
+                            participationResults.completed(), List.copyOf(FIXTURE_MAIDS));
+                    advance(Step.SPACE_RANDOM_LIKE);
+                    return;
+                }
                 reminderComposer = new GroupPhoneReminderComposerScenario(participationPreparation.join());
                 advance(Step.SPACE_REMINDER_COMPOSER);
             }
@@ -1991,6 +2031,10 @@ public final class GroupPhoneUiAcceptanceDriver {
             case SPACE_RANDOM_LIKE -> {
                 if (!randomLikeScenario.tick(mc)) return;
                 markPassed(GroupPhoneSpaceRandomLikeScenario.CHECK, GroupPhoneSpaceRandomLikeScenario.SHOTS);
+                if (SPACE_SETTINGS_ONLY) {
+                    finish(mc, null);
+                    return;
+                }
                 modelSource = new GroupPhoneSpaceModelSourceScenario(participationPreparation.join());
                 advance(Step.SPACE_MODEL_SOURCE);
             }
@@ -3124,7 +3168,7 @@ public final class GroupPhoneUiAcceptanceDriver {
             throw new UncheckedIOException(failure);
         }
         try {
-            if (!LEGACY_CREATE) sponsorFixture = GroupPhoneSponsorSourceScenario.Fixture.install(owner);
+            if (!LEGACY_CREATE && !GROUP_SETTINGS_ONLY) sponsorFixture = GroupPhoneSponsorSourceScenario.Fixture.install(owner);
         } catch (IOException failure) {
             throw new UncheckedIOException(failure);
         }
@@ -3295,6 +3339,11 @@ public final class GroupPhoneUiAcceptanceDriver {
 
     static boolean clickTextProfileRow(GroupChatPage settings, int row, int x) throws ReflectiveOperationException {
         return clickSchedulingRow(settings, layout(settings, "autonomyRows") + row, x);
+    }
+
+    static int groupScheduleSwitchCenter(GroupChatPage settings) throws ReflectiveOperationException {
+        int left = layout(settings, "scheduleSwitchLeft");
+        return left + (layout(settings, "rowWidth") - left + layout(settings, "pad")) / 2;
     }
 
     static boolean clickSchedulingRow(GroupChatPage settings, int row, int x) throws ReflectiveOperationException {
@@ -4080,6 +4129,7 @@ public final class GroupPhoneUiAcceptanceDriver {
     }
 
     private static void finish(Minecraft mc, Throwable failure) {
+        if (settingsScenario != null) settingsScenario.restoreChannels();
         if (setup != null) setup.whenComplete((result, problem) -> {
             if (sponsorFixture != null) sponsorFixture.close();
         });
@@ -4145,6 +4195,10 @@ public final class GroupPhoneUiAcceptanceDriver {
                 PASSED.getOrDefault(GroupPhoneSpaceRandomLikeScenario.CHECK,
                         Map.of("status", step == Step.SPACE_RANDOM_LIKE ? "failed" : "not_run",
                                 "evidence", List.of())));
+        if (GROUP_SETTINGS_ONLY) {
+            String check = GroupPhonePerGroupSettingsScenario.CHECK;
+            checks.put(check, PASSED.getOrDefault(check, Map.of("status", "failed", "evidence", List.of())));
+        }
         for (String check : CHECKS) {
             checks.put(check, PASSED.getOrDefault(check, Map.of("status", "not_run", "evidence", List.of())));
         }

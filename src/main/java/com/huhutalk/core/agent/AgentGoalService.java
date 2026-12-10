@@ -236,13 +236,15 @@ public final class AgentGoalService {
         if (book == null && AgentBookOrder.mentionsBook(request) && !contract.isVerified()) {
             return AgentGoalJson.error("invalid_enchanted_book_order");
         }
-        boolean unlimited = delegation.mode() == AgentGoal.PerceptionMode.UNLIMITED
-                && !isBookContract(contract);
-        AgentMaterialRun.Order material = unlimited
-                ? AgentMaterialRun.Order.resolve(parameters.item(), parameters.count()) : null;
-        if (unlimited && material == null) {
-            return AgentGoalJson.error("material_item_and_count_required");
+        boolean specialOrder = isBookContract(contract) || isCaveCommand(request)
+                || AgentSingleBlockOrder.startsWithCommand(request) || AgentScaffoldOrder.startsWithCommand(request);
+        var material = specialOrder ? null : materialOrder(contract);
+        if (!specialOrder && material == null && !contract.isVerified()
+                && (!parameters.item().isBlank() || parameters.count() != 0)) {
+            material = AgentMaterialRun.Order.resolve(parameters.item(), parameters.count());
+            if (material == null) return AgentGoalJson.error("material_item_and_count_required");
         }
+        boolean automaticMaterial = material != null;
         if (AgentSingleBlockOrder.startsWithCommand(request) && AgentSingleBlockOrder.parse(request) == null) {
             return AgentGoalJson.error("single_block_order_required");
         }
@@ -253,12 +255,12 @@ public final class AgentGoalService {
         if (AgentGroupMining.isMining(maid)) {
             return AgentGoalJson.error("group_activity_in_progress");
         }
-        if (unlimited && validation.owner().level() != maid.level()) {
+        if (automaticMaterial && validation.owner().level() != maid.level()) {
             return AgentGoalJson.error("dimension_mismatch");
         }
-        var frozen = unlimited ? material.contract() : contract;
+        var frozen = automaticMaterial ? material.contract() : contract;
         var baseline = inventorySnapshot(maid, bookLevels(frozen));
-        if (unlimited && !baseline.valid()) return AgentGoalJson.error(baseline.reason());
+        if (automaticMaterial && !baseline.valid()) return AgentGoalJson.error(baseline.reason());
         PerServer state = state(validation.server());
         synchronized (state) {
             purgeExpired(validation.server(), state);
@@ -295,7 +297,7 @@ public final class AgentGoalService {
                     maid.level().dimension(), request, now, frozen, baseline,
                     new AgentGoal.Origin(validation.owner().level().dimension(),
                             validation.owner().blockPosition()), delegation.mode());
-            if (!unlimited && (isCaveCommand(request) || isRawIronContract(frozen))) {
+            if (!automaticMaterial && (isCaveCommand(request) || isRawIronContract(frozen))) {
                 goal = goal.withCaveRoute(AgentCaveRoute.fresh(maid.blockPosition()));
                 state.caveActions.put(maid.getUUID(), new AgentCaveRouteAction(goal.id()));
             }
@@ -311,15 +313,15 @@ public final class AgentGoalService {
             state.prospectStairs.remove(maid.getUUID());
             state.goals.put(maid.getUUID(), goal);
             state.materialReceipts.remove(maid.getUUID());
-            if (unlimited) {
+            if (automaticMaterial) {
                 state.materialRuns.put(maid.getUUID(), new AgentMaterialRun(goal, material,
                         validation.server().getLevel(goal.dimension()), maid));
             }
             AgentAutonomousWork.enter(maid, goal);
-            if (!unlimited) enqueueVerification(state, maid.getUUID());
+            if (!automaticMaterial) enqueueVerification(state, maid.getUUID());
             persist(validation.server(), goal);
             // 目标登记成功即交给后台续跑；首轮会等普通手机回合结束后才派发。
-            if (!unlimited && goal.caveRoute() == null)
+            if (!automaticMaterial && goal.caveRoute() == null)
                 AgentDecisionLoop.onGoalBegun(validation.server(), goal, maid);
             return "{\"ok\":true,\"status\":\"begun\",\"goal_id\":\""
                     + AgentGoalJson.escape(goal.id()) + "\",\"goal\":{\"status\":\"active\""
@@ -848,7 +850,7 @@ public final class AgentGoalService {
                 String binding = goalBindingReason(goal, v);
                 if (binding != null) return AgentGoalJson.error(binding);
                 if (!goal.id().equals(goalId)) return AgentGoalJson.error("goal_id_mismatch");
-                if (goal.perceptionMode() == AgentGoal.PerceptionMode.UNLIMITED)
+                if (isTeamGoal(goal) || usesPrivateMaterialRun(goal))
                     return AgentGoalJson.error("material_automatic_action", goalId);
                 if (goal.status().terminal()) return AgentGoalJson.error("goal_not_active");
                 String invalid = goalInvalidReason(goal, v);
@@ -961,7 +963,7 @@ public final class AgentGoalService {
             if (!goal.id().equals(goalId)) {
                 return AgentGoalJson.error("goal_id_mismatch");
             }
-            if (goal.perceptionMode() == AgentGoal.PerceptionMode.UNLIMITED)
+            if (isTeamGoal(goal) || usesPrivateMaterialRun(goal))
                 return AgentGoalJson.error("material_automatic_action", goalId);
             if (goal.status().terminal()) {
                 return AgentGoalJson.error("goal_not_active");
@@ -3573,7 +3575,7 @@ public final class AgentGoalService {
                         terminalStatusFor(invalid), invalid, maid, now);
                 return AgentGoalJson.error("goal_invalidated");
             }
-            if (goal.perceptionMode() == AgentGoal.PerceptionMode.UNLIMITED
+            if (isTeamGoal(goal) || usesPrivateMaterialRun(goal)
                     || AgentSingleBlockOrder.parse(goal.requestText()) != null || AgentAnimalAction.isMilkGoal(goal.contract())) {
                 return AgentGoalJson.error("action_not_authorized_for_goal", goal.id());
             }
@@ -6005,8 +6007,7 @@ public final class AgentGoalService {
                     markTerminal(server, state, goal, AgentGoal.Status.INVALIDATED, "maid_task_changed", maid, now);
                     return;
                 }
-                var requirement = goal.contract().requirements().getFirst();
-                var order = AgentMaterialRun.Order.resolve(requirement.itemId(), requirement.count());
+                var order = materialOrder(goal.contract());
                 state.materialRuns.putIfAbsent(maidId, new AgentMaterialRun(goal, order, server.getLevel(goal.dimension()), maid));
                 return;
             }
@@ -8269,7 +8270,13 @@ public final class AgentGoalService {
 
     private static boolean usesPrivateMaterialRun(AgentGoal goal) {
         return goal.perceptionMode() == AgentGoal.PerceptionMode.UNLIMITED && !isTeamGoal(goal)
-                && !isBookContract(goal.contract());
+                && materialOrder(goal.contract()) != null;
+    }
+
+    static AgentMaterialRun.Order materialOrder(AgentGoalProgress.Contract contract) {
+        if (!contract.isVerified() || contract.requirements().size() != 1) return null;
+        var requirement = contract.requirements().getFirst();
+        return AgentMaterialRun.Order.resolve(requirement.itemId(), requirement.count());
     }
 
     private static Map<String, Integer> bookLevels(AgentGoalProgress.Contract contract) {

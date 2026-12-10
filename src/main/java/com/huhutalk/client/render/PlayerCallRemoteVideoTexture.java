@@ -28,13 +28,15 @@ public final class PlayerCallRemoteVideoTexture {
         thread.setDaemon(true);
         return thread;
     });
-    private static final PlayerCallRemoteVideoTexture PRIVATE = new PlayerCallRemoteVideoTexture();
+    private static final PlayerCallRemoteVideoTexture PRIVATE = new PlayerCallRemoteVideoTexture(false);
     private static final Map<Actor, PlayerCallRemoteVideoTexture> GROUP = new HashMap<>();
     private static UUID groupCall;
     private static long sequence;
 
     private final Object lock = new Object();
     private final PlayerCallVideoCadence cadence = new PlayerCallVideoCadence();
+    /** 本路画面来自群通话还是私聊；决定接收解码节流读哪一份帧率配置。 */
+    private final boolean group;
     private BufferedImage decoded;
     private long revision;
     private boolean decoding;
@@ -45,7 +47,9 @@ public final class PlayerCallRemoteVideoTexture {
     private int width, height;
     private long installedFrames;
 
-    private PlayerCallRemoteVideoTexture() {}
+    private PlayerCallRemoteVideoTexture(boolean group) {
+        this.group = group;
+    }
 
     /** Called on the render thread before phone rendering. */
     public static void update() {
@@ -81,7 +85,7 @@ public final class PlayerCallRemoteVideoTexture {
             return true;
         });
         for (Actor id : visible) {
-            var feed = GROUP.computeIfAbsent(id, ignored -> new PlayerCallRemoteVideoTexture());
+            var feed = GROUP.computeIfAbsent(id, ignored -> new PlayerCallRemoteVideoTexture(true));
             feed.updateFeed(() -> GroupVideoClient.pollJpeg(id));
         }
     }
@@ -89,7 +93,10 @@ public final class PlayerCallRemoteVideoTexture {
     private void updateFeed(Supplier<byte[]> pollJpeg) {
         synchronized (lock) {
             long now = System.nanoTime();
-            if (!decoding && cadence.ready(now, HuhuTalkClientSettings.getVideoCallFps())) {
+            int fps = group
+                    ? HuhuTalkClientSettings.getGroupVideoCallFps()
+                    : HuhuTalkClientSettings.getVideoCallFps();
+            if (!decoding && cadence.ready(now, fps)) {
                 byte[] jpeg = pollJpeg.get();
                 if (jpeg != null) {
                     long token = revision;

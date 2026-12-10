@@ -2417,6 +2417,8 @@ public final class VideoPerformanceAcceptanceDriver {
             case 3 -> waitRestartScene(mc);
             case 4 -> afterRestartShot(mc);
             case 5 -> tickRestartMemory(mc);
+            case 6 -> waitUltraPortrait(mc);
+            case 7 -> afterUltraPortraitShot(mc);
             default -> failRun(mc, "phase_error", "unknown restart phase " + phase);
         }
     }
@@ -2486,6 +2488,47 @@ public final class VideoPerformanceAcceptanceDriver {
         irisRestartScene = irisState();
         realisticRestartScene = recordScene(mc, "realistic", "03-realistic-iris-restart.png",
                 realisticRestartAnalysis, realisticRestartEvidence);
+        HuhuTalkClientSettings.setVideoCallQuality(HuhuTalkClientSettings.VideoCallQuality.ULTRA_PERFORMANCE);
+        phase = 6;
+        ticks = 0;
+    }
+
+    private static void waitUltraPortrait(Minecraft mc) {
+        ticks++;
+        if (ticks % 10 != 0) {
+            return;
+        }
+        collectMetrics(mc);
+        MetricsAnalysis analysis = analyzeMetrics(metricsLines, "ultra_performance");
+        boolean irisOn = Boolean.TRUE.equals(irisState().get("shaderPackInUse"));
+        boolean portraitOnly = analysis.windowStartSeen && analysis.maidFeed && !analysis.playerFeed
+                && analysis.renderPaths.equals(Set.of("portrait/entity-offscreen"));
+        if (ticks >= 40 && irisOn && portraitOnly) {
+            requestShot("07-ultra-portrait-iris");
+            phase = 7;
+        } else if (ticks > IRIS_TIMEOUT_TICKS) {
+            failRun(mc, "ultra_portrait_missing", analysisSummary(analysis) + "; irisOn=" + irisOn);
+        }
+    }
+
+    private static void afterUltraPortraitShot(Minecraft mc) {
+        if (!shotDone) {
+            return;
+        }
+        collectMetrics(mc);
+        MetricsAnalysis analysis = analyzeMetrics(metricsLines, "ultra_performance");
+        try {
+            writeJson(outputDirectory().resolve("ultra-portrait-iris.json"), Map.of(
+                    "iris", irisState(), "maidFeed", analysis.maidFeed,
+                    "playerFeed", analysis.playerFeed, "renderPaths", analysis.renderPaths,
+                    "screenshot", "07-ultra-portrait-iris.png"));
+            writeText(outputDirectory().resolve("metrics-ultra-portrait-iris.log"),
+                    metricsLogText("ultra_performance"));
+        } catch (Exception exception) {
+            failRun(mc, "ultra_portrait_evidence_failed", exception.toString());
+            return;
+        }
+        HuhuTalkClientSettings.setRealisticVideoCall(true);
         // 与 initial 相同：真实档截图后先采通话窗，再真实挂断确认会话归零并采静置窗。
         beginMemoryWindows(mc);
         phase = 5;
@@ -5812,6 +5855,11 @@ public final class VideoPerformanceAcceptanceDriver {
         checks.put("settings-restart", check(settingsPassed ? "passed" : "failed",
                 settingsEvidence));
         checks.put("iris-comparison", check(irisPassed ? "passed" : "blocked", irisEvidence));
+        List<String> ultraEvidence = List.of("ultra-portrait-iris.json",
+                "metrics-ultra-portrait-iris.log", "07-ultra-portrait-iris.png");
+        checks.put("ultra-portrait-iris", check(
+                ultraEvidence.stream().allMatch(name -> nonEmpty(output.resolve(name))) ? "passed" : "failed",
+                ultraEvidence));
         checks.put("scene-position", check(scenePositionOk ? "passed" : "failed",
                 List.of(SCENE_POSITION_FILE, PHASE_INITIAL + SCENE_FIXTURE_PREFIX,
                         PHASE_RESTART + SCENE_FIXTURE_PREFIX)));

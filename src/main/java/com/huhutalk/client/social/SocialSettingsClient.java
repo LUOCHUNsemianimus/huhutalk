@@ -49,6 +49,14 @@ public final class SocialSettingsClient {
             return connection != null && level != null && player != null && connection.getConnection().isConnected();
         }
 
+        /**
+         * 最小只读能力查询：正则 READ 请求走常规回执频道，或由预算频道承载。
+         * 仅用于区分“旧服务端没有读取频道”，不改变服务端授权。
+         */
+        public boolean supportsRead() {
+            return supportsBudget() || supported();
+        }
+
         public boolean supportsSource() {
             return connected()
                     && NetworkRegistry.hasChannel(connection, SourceRequest.TYPE.id())

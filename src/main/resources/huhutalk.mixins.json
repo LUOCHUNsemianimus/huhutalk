@@ -27,6 +27,7 @@
     "LevelRendererSelfieAccessor",
     "LevelRendererGroupSelfieMixin",
     "CameraSelfieMixin",
+    "EntityRenderDispatcherPortraitAccessor",
     "HumanoidModelSelfieMixin",
     "ItemInHandLayerSelfieMixin",
     "ItemInHandRendererAccessor"

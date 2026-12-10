@@ -3,7 +3,7 @@ package com.huhutalk.phone.pages;
 import com.huhutalk.api.phone.ui.PhonePage;
 import com.huhutalk.api.phone.ui.PhoneShapes;
 import com.huhutalk.api.phone.ui.PhoneSwitch;
-import com.huhutalk.api.phone.ui.PhoneSlider;
+import com.huhutalk.api.phone.ui.PhoneDropdown;
 import com.huhutalk.api.phone.ui.PhoneText;
 import com.huhutalk.api.phone.ui.PhoneTextInput;
 import com.huhutalk.client.render.PhoneScreenTarget;
@@ -23,6 +23,7 @@ import net.minecraft.util.FormattedCharSequence;
 import org.lwjgl.glfw.GLFW;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
@@ -31,7 +32,7 @@ final class SocialSettingsPage extends PhonePage {
     static final String TITLE_KEY = "gui.huhutalk.social.title";
 
     private record Row(List<FormattedCharSequence> lines, int top, int height, Boolean checked, Runnable action,
-                       PhoneSlider slider) {
+                       PhoneDropdown dropdown) {
         Row(List<FormattedCharSequence> lines, int top, int height, Boolean checked, Runnable action) {
             this(lines, top, height, checked, action, null);
         }
@@ -45,8 +46,15 @@ final class SocialSettingsPage extends PhonePage {
     private final PhoneSwitch toggle = new PhoneSwitch();
     private final PhoneTextInput limit = new PhoneTextInput().maxLength(32)
             .onCommit(value -> PhoneScreenTarget.markDirty());
-    private final PhoneSlider sharing = preferenceSlider(Field.SHARING);
-    private final PhoneSlider outlet = preferenceSlider(Field.OUTLET);
+    private final PhoneDropdown activityMenu = menu(Field.ACTIVITY, 0);
+    private final PhoneDropdown interactionMenu = menu(Field.WORLD_SPACE_INTERACTION, 0);
+    private final PhoneDropdown budgetMenu = new PhoneDropdown().onChange(choice -> {
+        if (choice == 0) saveLimit();
+        else send(Field.WORLD_UNLIMITED, 0);
+    });
+    private final PhoneDropdown sharing = menu(Field.SHARING, -1);
+    private final PhoneDropdown outlet = menu(Field.OUTLET, -1);
+    private final List<PhoneDropdown> menus = List.of(activityMenu, interactionMenu, budgetMenu, sharing, outlet);
     private Session session;
     private Session openedIn;
     private CompletableFuture<Receipt> pending;
@@ -99,8 +107,7 @@ final class SocialSettingsPage extends PhonePage {
         clearSource();
         snapshot = null;
         confirmingFriendlyResources = false;
-        sharing.mouseReleased(0, 0, GLFW.GLFW_MOUSE_BUTTON_LEFT);
-        outlet.mouseReleased(0, 0, GLFW.GLFW_MOUSE_BUTTON_LEFT);
+        menus.forEach(menu -> menu.setExpanded(false).finishExpansion());
         status = "";
         session = null;
     }
@@ -170,25 +177,18 @@ final class SocialSettingsPage extends PhonePage {
         };
     }
 
-    private PhoneSlider preferenceSlider(Field field) {
-        return new PhoneSlider().onChange(value -> PhoneScreenTarget.markDirty()).onCommit(value -> {
-            if (snapshot == null) return;
-            int selected = choice(value);
-            int saved = field == Field.SHARING ? snapshot.preferences().sharing() : snapshot.preferences().outlet();
-            if (selected != saved) send(field, selected);
-            PhoneScreenTarget.markDirty();
-        });
+    private PhoneDropdown menu(Field field, int offset) {
+        return new PhoneDropdown().onChange(choice -> send(field, choice + offset));
     }
 
-    private static int choice(double value) {
-        return (int) Math.round(value * 2) - 1;
-    }
-
-    private void addPreference(List<Row> rows, String key, PhoneSlider slider, int saved) {
-        if (!slider.dragging()) slider.setValue((saved + 1) / 2.0);
-        String label = tr(key, tr(key + "_" + choice(slider.value())));
+    private void addMenu(List<Row> rows, String label, PhoneDropdown dropdown,
+                         int selected, boolean editable, String... options) {
         add(rows, label, null, null);
-        rows.add(new Row(List.of(), nextTop(rows), slider.preferredHeight(font()), null, null, slider));
+        dropdown.options(options).selected(selected);
+        dropdown.setEnabled(editable);
+        if (!editable && dropdown.expanded()) dropdown.setExpanded(false).finishExpansion();
+        int height = dropdown.preferredHeight(font()) + dropdown.expandedHeight();
+        rows.add(new Row(List.of(), nextTop(rows), height, null, null, dropdown));
     }
 
     private void saveLimit() {
@@ -237,25 +237,22 @@ final class SocialSettingsPage extends PhonePage {
         }
         if (snapshot != null) {
             var activity = snapshot.world().activity();
-            Activity[] activities = Activity.values();
             boolean editable = snapshot.canEditWorld() && pending == null;
-            var next = activities[(activity.ordinal() + 1) % activities.length];
             if (scope == Scope.WORLD) {
-                String name = PhoneText.tr("message.huhutalk.social.activity." + activity.name().toLowerCase(Locale.ROOT));
-                add(rows, tr(snapshot.canEditWorld() ? "cycle_activity" : "activity", name), null,
-                        editable ? () -> send(Field.ACTIVITY, next.ordinal()) : null);
+                addMenu(rows, tr("activity_label"), activityMenu, activity.ordinal(), editable,
+                        Arrays.stream(Activity.values()).map(SocialSettingsPage::activityLabel).toArray(String[]::new));
+                add(rows, tr("activity_hint_" + activity.name().toLowerCase(Locale.ROOT)), null, null);
                 var world = snapshot.world();
                 boolean budget = session.supportsBudget();
                 add(rows, tr("quota", snapshot.usedToday(), world.dailyLimit()), null, null);
                 add(rows, tr("quota_unit"), null, null);
                 if (budget) {
-                    add(rows, tr(world.unlimited() ? "budget_unlimited" : "budget_limited"), null, null);
-                    add(rows, tr(world.budgetPaused() ? "budget_paused" : "budget_active"), null, null);
+                    addMenu(rows, tr("budget_mode"), budgetMenu, world.unlimited() ? 1 : 0, editable,
+                            tr("budget_limited"), tr("budget_unlimited"));
+                    addChannel(rows, tr("budget_enabled"), world.budgetPaused(), Field.WORLD_BUDGET_PAUSED, editable);
                 }
-                if (activity == Activity.ACTIVE || world.freeWorld()) {
-                    addChannel(rows, tr("free_world", effective(world.freeWorldActive())),
-                            !world.freeWorld(), Field.FREE_WORLD, editable);
-                }
+                addChannel(rows, tr("free_world", effective(world.freeWorldActive())),
+                        !world.freeWorld(), Field.FREE_WORLD, editable);
                 addChannel(rows, tr("team_recruitment", effective(world.teamRecruitment() && world.freeWorldActive())),
                         !world.teamRecruitment(), Field.WORLD_TEAM_RECRUITMENT, editable);
                 boolean friendlyResources = world.friendlyResources();
@@ -264,30 +261,21 @@ final class SocialSettingsPage extends PhonePage {
                                 : () -> send(Field.WORLD_FRIENDLY_RESOURCES, 1)
                         : null);
                 add(rows, tr("friendly_resources_hint"), null, null);
-                if (world.freeWorldActive()) {
-                    addChannel(rows, tr("world_autonomous_outing"), !world.activities().autonomousOuting(),
-                            Field.WORLD_AUTONOMOUS_OUTING, editable);
-                    addChannel(rows, tr("world_pause_work"), !world.activities().pauseWork(),
-                            Field.WORLD_PAUSE_WORK, editable);
-                }
+                addChannel(rows, tr("world_autonomous_outing"), !world.activities().autonomousOuting(),
+                        Field.WORLD_AUTONOMOUS_OUTING, editable && world.freeWorldActive());
+                addChannel(rows, tr("world_pause_work"), !world.activities().pauseWork(),
+                        Field.WORLD_PAUSE_WORK, editable && world.freeWorldActive());
                 addChannel(rows, tr("world_private_chat"), world.blockPrivateChat(), Field.WORLD_PRIVATE_CHAT, editable);
                 addChannel(rows, tr("world_space_post"), world.blockSpacePost(), Field.WORLD_SPACE_POST, editable);
                 var interaction = world.interaction();
-                add(rows, tr("world_space_interaction", interactionLabel(interaction)), null, editable
-                        ? () -> send(Field.WORLD_SPACE_INTERACTION, (interaction.ordinal() + 1) % Interaction.values().length)
-                        : null);
+                addMenu(rows, tr("world_interaction_label"), interactionMenu, interaction.ordinal(), editable,
+                        Arrays.stream(Interaction.values()).map(SocialSettingsPage::interactionLabel).toArray(String[]::new));
                 if (snapshot.canEditWorld()) {
                     add(rows, tr("daily_limit"), null, null);
                     rows.add(new Row(List.of(), nextTop(rows), limit.preferredHeight(font()), null,
                             editable ? limit::startEditing : null));
                     add(rows, tr(budget ? "budget_save_limited" : "save_limit"), null,
                             editable ? this::saveLimit : null);
-                    if (budget) {
-                        add(rows, tr("budget_set_unlimited"), null, editable && !world.unlimited()
-                                ? () -> send(Field.WORLD_UNLIMITED, 0) : null);
-                        add(rows, tr(world.budgetPaused() ? "budget_resume" : "budget_pause"), null, editable
-                                ? () -> send(Field.WORLD_BUDGET_PAUSED, world.budgetPaused() ? 0 : 1) : null);
-                    }
                 } else {
                     add(rows, tr("read_only"), null, null);
                 }
@@ -330,11 +318,16 @@ final class SocialSettingsPage extends PhonePage {
                             !rules.activities().autonomousOuting(), Field.MAID_AUTONOMOUS_OUTING, pending == null);
                     addChannel(rows, tr("maid_pause_work", effective(permissions.pauseWork())),
                             !rules.activities().pauseWork(), Field.MAID_PAUSE_WORK, pending == null);
-                    addPreference(rows, "sharing", sharing, snapshot.preferences().sharing());
-                    addPreference(rows, "outlet", outlet, snapshot.preferences().outlet());
+                    addMenu(rows, tr("sharing_label"), sharing, snapshot.preferences().sharing() + 1, pending == null,
+                            tr("sharing_-1"), tr("sharing_0"), tr("sharing_1"));
+                    addMenu(rows, tr("outlet_label"), outlet, snapshot.preferences().outlet() + 1, pending == null,
+                            tr("outlet_-1"), tr("outlet_0"), tr("outlet_1"));
                 }
                 add(rows, tr(scope == Scope.OWNER ? "owner_hint" : "maid_hint"), null, null);
             }
+        }
+        if (scope == Scope.MAID && snapshot != null) {
+            add(rows, tr("ask_about_maid"), null, () -> PhoneOverlay.pushPage(new AskAiPage(maidId)));
         }
         if (!status.isEmpty()) add(rows, tr(status), null, null);
         if (pending != null) {
@@ -349,7 +342,11 @@ final class SocialSettingsPage extends PhonePage {
         add(rows, label, !blocked, editable ? () -> send(field, blocked ? 1 : 0) : null);
     }
 
-    private static String interactionLabel(Interaction interaction) {
+    static String activityLabel(Activity activity) {
+        return PhoneText.tr("message.huhutalk.social.activity." + activity.name().toLowerCase(Locale.ROOT));
+    }
+
+    static String interactionLabel(Interaction interaction) {
         return tr("interaction_" + interaction.name().toLowerCase(Locale.ROOT));
     }
 
@@ -384,9 +381,9 @@ final class SocialSettingsPage extends PhonePage {
         for (Row row : layout()) {
             int top = scrollY(row.top());
             if (top + row.height() <= 0 || top >= h) continue;
-            if (row.slider() != null) {
-                placeSlider(row, top);
-                row.slider().render(g, x, y);
+            if (row.dropdown() != null) {
+                placeMenu(row.dropdown(), top);
+                row.dropdown().render(g, x, y);
                 continue;
             }
             if (row.lines().isEmpty()) {
@@ -396,14 +393,12 @@ final class SocialSettingsPage extends PhonePage {
                 continue;
             }
             if (row.action() != null || row.checked() != null) {
-                PhoneShapes.fillRoundedRect(g, x + pad(), y + top, w - 2 * pad(), row.height(), pad(), colors().cardBg());
+                PhoneShapes.fillRoundedRect(g, x + pad(), y + top, w - 2 * pad(), row.height(), pad(),
+                        row.checked() == null ? colors().accentSoft() : colors().cardBg());
             }
             if (row.checked() != null) {
-                int switchW = toggle.preferredWidth(font());
-                int switchH = toggle.preferredHeight(font());
-                toggle.setEnabled(row.action() != null);
-                toggle.setValue(row.checked());
-                toggle.bounds(w - 2 * pad() - switchW, top + (row.height() - switchH) / 2, switchW, switchH);
+                placeSwitch(row, top);
+                toggle.colors(row.action() == null ? colors().textMuted() : colors().accent(), colors().neutralBg());
                 toggle.render(g, x, y);
             }
             int lineY = y + top + (row.height() - row.lines().size() * topBarLineHeight()) / 2;
@@ -415,37 +410,52 @@ final class SocialSettingsPage extends PhonePage {
         }
     }
 
-    private void placeSlider(Row row, int top) {
-        row.slider().setEnabled(pending == null);
-        row.slider().bounds(2 * pad(), top, width() - 4 * pad(), row.height());
+    private void placeMenu(PhoneDropdown menu, int top) {
+        menu.bounds(pad(), top, width() - 2 * pad(), menu.preferredHeight(font()));
+        menu.colors(colors().cardBg(), menu.enabled() ? colors().textPrimary() : colors().textMuted(),
+                colors().cardBg(), colors().accentSoft());
     }
 
-    @Override protected void onContentMoved(double x, double y) {
-        sharing.mouseDragged(x, y);
-        outlet.mouseDragged(x, y);
+    private void placeSwitch(Row row, int top) {
+        int switchW = toggle.preferredWidth(font());
+        int switchH = toggle.preferredHeight(font());
+        toggle.setEnabled(row.action() != null);
+        toggle.setValue(row.checked());
+        toggle.onChange(ignored -> row.action().run());
+        toggle.bounds(width() - 2 * pad() - switchW, top + (row.height() - switchH) / 2, switchW, switchH);
     }
 
     @Override protected boolean onContentClick(double x, double y, int button, int action) {
-        if (button == GLFW.GLFW_MOUSE_BUTTON_LEFT && action == GLFW.GLFW_RELEASE
-                && (sharing.dragging() || outlet.dragging())) {
-            sharing.mouseReleased(x, y, button);
-            outlet.mouseReleased(x, y, button);
-            return true;
-        }
         if (button != GLFW.GLFW_MOUSE_BUTTON_LEFT || action != GLFW.GLFW_PRESS || y < 0 || y >= contentViewHeight()) {
             return false;
         }
-        for (Row row : layout()) {
-            if (row.slider() != null) {
-                placeSlider(row, scrollY(row.top()));
-                if (row.slider().mousePressed(x, y, button)) return true;
-            }
-            if (row.action() != null && hit(pad(), scrollY(row.top()), width() - 2 * pad(), row.height(), x, y)) {
+        var rows = layout();
+        for (Row row : rows) {
+            int top = scrollY(row.top());
+            if (row.dropdown() != null) {
+                placeMenu(row.dropdown(), top);
+                if (row.dropdown().mousePressed(x, y, button)) {
+                    menus.stream().filter(menu -> menu != row.dropdown()).forEach(menu -> menu.setExpanded(false));
+                    PhoneScreenTarget.markDirty();
+                    return true;
+                }
+            } else if (row.checked() != null) {
+                placeSwitch(row, top);
+                if (toggle.mousePressed(x, y, button)) {
+                    PhoneScreenTarget.markDirty();
+                    return true;
+                }
+            } else if (row.action() != null && hit(pad(), top, width() - 2 * pad(), row.height(), x, y)) {
                 row.action().run();
                 PhoneScreenTarget.markDirty();
                 return true;
             }
         }
-        return false;
+        boolean expanded = menus.stream().anyMatch(PhoneDropdown::expanded);
+        if (expanded) {
+            menus.forEach(menu -> menu.setExpanded(false));
+            PhoneScreenTarget.markDirty();
+        }
+        return expanded;
     }
 }

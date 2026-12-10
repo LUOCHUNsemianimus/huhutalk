@@ -362,10 +362,10 @@ final class AgentMaterialRun {
     }
 
     static boolean isLocationOrder(AgentGoal goal) {
-        if (!goal.contract().isVerified() || AgentGoalService.isTeamGoal(goal)
-                || goal.perceptionMode() != AgentGoal.PerceptionMode.UNLIMITED) return false;
-        var item = goal.contract().requirements().getFirst().itemId();
-        var order = Order.resolve(item, goal.contract().requirements().getFirst().count());
+        if (AgentGoalService.isTeamGoal(goal) || goal.perceptionMode() != AgentGoal.PerceptionMode.UNLIMITED) {
+            return false;
+        }
+        var order = AgentGoalService.materialOrder(goal.contract());
         return order != null && !order.usesProduction();
     }
 

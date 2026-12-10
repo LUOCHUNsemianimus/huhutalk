@@ -1,11 +1,14 @@
 package com.huhutalk.phone.pages;
 
 import com.huhutalk.api.phone.ui.PhonePage;
+import com.huhutalk.api.phone.ui.PhoneShapes;
+import com.huhutalk.api.phone.ui.PhoneSwitch;
 import com.huhutalk.api.phone.ui.PhoneText;
 import com.huhutalk.api.phone.ui.PhoneTextInput;
 import com.huhutalk.client.chat.GroupDialoguePaymentClient;
 import com.huhutalk.core.social.groupdialogue.GroupPaymentService.CredentialStatus;
 import com.huhutalk.core.social.groupdialogue.GroupPaymentService.TextSource;
+import com.huhutalk.core.social.groupdialogue.GroupPaymentService.SponsorStatus;
 import com.huhutalk.network.GroupDialoguePaymentPayloads.Action;
 import com.huhutalk.network.GroupDialoguePaymentPayloads.Receipt;
 import com.huhutalk.network.GroupDialoguePaymentPayloads.Request;
@@ -34,17 +37,31 @@ final class GroupDialoguePaymentPage extends PhonePage {
     private final PhoneTextInput limit = new PhoneTextInput().maxLength(10);
     private final Consumer<Receipt> receiver = this::receive;
     private Receipt state;
+    private Receipt personalState;
+    private Action pendingAction;
+    private boolean pendingPersonal;
+    private boolean nextReadPersonal;
+    private boolean refreshPersonal;
+    private boolean readRetried;
     private SecretEditor editor;
     private String notice = "";
     static final long READ_RETRY_DELAY = 150_000_000L;
     private long deadline;
     private long readRetryAt;
-    private boolean retryGroupRead;
     private static final int UNLIMITED = -1;
     private Integer pendingLimit;
     private boolean open;
+    private Panel panel = Panel.NONE;
 
-    private record Row(String text, Runnable select) {}
+    private enum Panel { NONE, BUDGET, PAUSE, RESUME }
+
+    private final PhoneSwitch toggle = new PhoneSwitch();
+
+    private record Row(String text, Runnable select, Boolean checked) {
+        private Row(String text, Runnable select) {
+            this(text, select, null);
+        }
+    }
 
     GroupDialoguePaymentPage(UUID group) {
         this.group = group;
@@ -73,25 +90,28 @@ final class GroupDialoguePaymentPage extends PhonePage {
 
     @Override protected String title() { return tr(group == null ? "personal" : "sponsor"); }
     @Override protected boolean showBackButton() { return true; }
+    @Override protected int pageBackground() { return colors().pageBgList(); }
+    @Override protected int topBarBackground() { return BRAND_TOPBAR_BG; }
 
     @Override public void onOpen() {
         open = true;
-        retryGroupRead = group != null;
-        if (deadline == 0) send(Action.READ, 0, 0, null);
+        refresh();
     }
 
     @Override public void onClose() {
         open = false;
         readRetryAt = 0;
-        retryGroupRead = false;
         reset();
     }
 
     private void reset() {
         GroupDialoguePaymentClient.cancel(receiver);
         deadline = 0;
+        pendingAction = null;
         state = null;
+        personalState = null;
         pendingLimit = null;
+        panel = Panel.NONE;
         secret.value("");
         limit.value("");
         if (editor != null && Minecraft.getInstance().screen == editor) {
@@ -99,41 +119,105 @@ final class GroupDialoguePaymentPage extends PhonePage {
         }
     }
 
+    private boolean currentConnection() {
+        return connection == Minecraft.getInstance().getConnection()
+                && GroupDialoguePaymentClient.secure(connection);
+    }
+
+    private boolean ready() {
+        return open && currentConnection() && pendingAction == null && readRetryAt == 0;
+    }
+
+    private void refresh() {
+        readRetried = false;
+        refreshPersonal = group != null;
+        send(group == null, Action.READ, 0, 0, null);
+    }
+
     private void send(Action action, long version, int cap, String value) {
-        if (!open || deadline != 0) return;
+        send(group == null, action, version, cap, value);
+    }
+
+    private void send(boolean personal, Action action, long version, int cap, String value) {
+        if (!open || pendingAction != null) return;
         if (!GroupDialoguePaymentClient.available(connection)) {
             notice = tr("unavailable");
             return;
         }
-        if (!GroupDialoguePaymentClient.secure(connection)) {
+        if (!currentConnection()) {
             notice = tr("untrusted");
             return;
         }
-        if (action != Action.READ) retryGroupRead = false;
-        var request = new Request(UUID.randomUUID(), state == null ? null : state.token(),
-                GroupDialoguePaymentClient.nextOperation(), group, action, version, cap, value);
-        if (GroupDialoguePaymentClient.send(connection, request, state == null || state.llm() == null ? 0 : state.llm().version(), receiver)) {
-            deadline = System.nanoTime() + 8_000_000_000L;
-            notice = tr("loading");
-        } else notice = tr("unavailable");
+        Receipt previous = personal ? personalState : state;
+        var request = new Request(UUID.randomUUID(), previous == null ? null : previous.token(),
+                GroupDialoguePaymentClient.nextOperation(), personal ? null : group, action, version, cap, value);
+        boolean sent = action == Action.SET_LLM
+                ? GroupDialoguePaymentClient.sendDeepSeek(connection, request, receiver)
+                : GroupDialoguePaymentClient.send(connection, request,
+                        previous == null || previous.llm() == null ? 0 : previous.llm().version(), receiver);
+        if (!sent) {
+            notice = tr("unavailable");
+            return;
+        }
+        pendingAction = action;
+        pendingPersonal = personal;
+        deadline = System.nanoTime() + 8_000_000_000L;
+        notice = tr("loading");
+    }
+
+    private void queueRead(boolean personal, boolean retry) {
+        nextReadPersonal = personal;
+        readRetried = retry;
+        readRetryAt = System.nanoTime() + READ_RETRY_DELAY;
     }
 
     private void receive(Receipt receipt) {
+        Action action = pendingAction;
+        boolean personal = pendingPersonal;
         deadline = 0;
-        pendingLimit = null;
+        pendingAction = null;
         secret.value("");
-        state = receipt.result() == Result.OK ? receipt : null;
-        notice = receipt.result() == Result.OK ? "" : resultText(receipt.result());
-        if (retryGroupRead && receipt.result() == Result.SLOW_DOWN) {
-            readRetryAt = System.nanoTime() + READ_RETRY_DELAY;
+        if (receipt.result() == Result.OK) {
+            if (personal) {
+                personalState = receipt;
+                if (group == null) state = receipt;
+            } else {
+                state = receipt;
+            }
+            notice = "";
+            if (action != Action.READ) {
+                pendingLimit = null;
+                panel = Panel.NONE;
+            }
+        } else {
+            notice = resultText(receipt.result());
         }
-        retryGroupRead = false;
+        if (action == Action.READ && receipt.result() == Result.SLOW_DOWN && !readRetried) {
+            queueRead(personal, true);
+        } else if (group != null && action == Action.READ && !personal && refreshPersonal) {
+            refreshPersonal = false;
+            queueRead(true, false);
+        } else if (group != null && personal && action != Action.READ && receipt.result() == Result.OK) {
+            queueRead(false, false);
+        } else if (group == null && action == Action.SET_LLM && receipt.result() == Result.OK) {
+            queueRead(true, false);
+        }
+        PhoneOverlay.requestRedraw();
     }
 
     void tickReadRetry() {
-        if (readRetryAt == 0 || System.nanoTime() - readRetryAt < 0) return;
-        readRetryAt = 0;
-        send(Action.READ, 0, 0, null);
+        long now = System.nanoTime();
+        if (deadline != 0 && now - deadline >= 0) {
+            GroupDialoguePaymentClient.cancel(receiver);
+            deadline = 0;
+            pendingAction = null;
+            notice = tr("unavailable");
+            PhoneOverlay.requestRedraw();
+        }
+        if (readRetryAt != 0 && now - readRetryAt >= 0) {
+            readRetryAt = 0;
+            send(nextReadPersonal, Action.READ, 0, 0, null);
+        }
     }
 
     static String resultText(Result result) {
@@ -142,81 +226,123 @@ final class GroupDialoguePaymentPage extends PhonePage {
 
     private List<Row> rows() {
         var rows = new ArrayList<Row>();
-        if (connection != Minecraft.getInstance().getConnection() || !GroupDialoguePaymentClient.secure(connection)) {
-            reset();
+        if (!currentConnection()) {
             rows.add(new Row(tr("untrusted"), null));
             return rows;
         }
-        if (deadline != 0 && System.nanoTime() - deadline >= 0) {
-            reset();
-            notice = tr("unavailable");
-        }
         if (!notice.isEmpty()) rows.add(new Row(notice, null));
-        if (deadline != 0) return rows;
-        if (state != null) {
-            if (group == null) {
-                addTextSource(rows, "text_personal", state.textSource());
-                addCredential(rows, "llm", state.llm(), Action.SET_LLM, Action.CLEAR_LLM);
-                addCredential(rows, "tts", state.tts(), Action.SET_TTS, Action.CLEAR_TTS);
-                var recognition = state.recognition();
-                if (recognition != null) {
-                    rows.add(new Row(tr(recognition.enabled() ? "stt_on" : "stt_off"), null));
-                    if (recognition.destination() != null) {
-                        rows.add(new Row(tr("stt_cost", recognition.destination()), null));
-                    }
-                    if (recognition.enabled()) {
-                        rows.add(new Row(tr("stt_disable"), () -> send(Action.DISABLE_RECOGNITION,
-                                recognition.version(), 0, null)));
-                    } else if (recognition.mayEnable()) {
-                        rows.add(new Row(tr("stt_enable"), () -> send(Action.ENABLE_RECOGNITION,
-                                recognition.version(), 0, null)));
-                    }
+        if (pendingAction != null) return rows;
+        if (personalState != null) {
+            addCredential(rows, "llm", personalState.llm(), Action.SET_LLM, Action.CLEAR_LLM);
+            addCredential(rows, "tts", personalState.tts(), Action.SET_TTS, Action.CLEAR_TTS);
+            var recognition = personalState.recognition();
+            if (recognition != null) {
+                Runnable change = recognition.enabled()
+                        ? () -> send(Action.DISABLE_RECOGNITION, recognition.version(), 0, null)
+                        : recognition.mayEnable()
+                        ? () -> send(Action.ENABLE_RECOGNITION, recognition.version(), 0, null) : null;
+                rows.add(new Row(tr("stt_label"), change, recognition.enabled()));
+                if (recognition.destination() != null) {
+                    rows.add(new Row(tr("stt_cost", recognition.destination()), null));
                 }
-            } else {
-                var sponsor = state.sponsor();
-                boolean budget = GroupDialoguePaymentClient.budgetAvailable(connection);
-                addTextSource(rows, "text_sponsor", sponsor.textSource());
-                rows.add(new Row(tr(sponsor.paused() ? "paused" : sponsor.enabled() ? "enabled" : "disabled"), null));
-                if (sponsor.enabled() || sponsor.paused() || sponsor.unlimited() || sponsor.dailyLimit() > 0)
-                    rows.add(new Row(tr("budget", sponsor.unlimited() ? tr("unlimited") : sponsor.dailyLimit()), null));
-                if (budget) {
-                    rows.add(new Row(tr("confirmed", sponsor.confirmed()), null));
-                    rows.add(new Row(tr("unknown", sponsor.unknown()), null));
-                    rows.add(new Row(tr("reserved", sponsor.reserved()), null));
-                    rows.add(new Row(tr("other_limits"), null));
-                } else if (sponsor.dailyLimit() > 0) {
-                    rows.add(new Row(tr("used", sponsor.used(), sponsor.dailyLimit()), null));
-                }
-                if (sponsor.own() && (sponsor.enabled() || sponsor.paused())) rows.add(new Row(tr("own"), null));
-                rows.add(new Row(tr(sponsor.mayEnable() ? "can_enable" : "cannot_enable"), null));
-                if (sponsor.mayEnable()) {
-                    rows.add(new Row(tr("enter_limit"), limit::startEditing));
-                    if (budget) rows.add(new Row(tr("select_unlimited"), () -> {
-                        pendingLimit = UNLIMITED;
-                        notice = "";
-                    }));
-                    if (pendingLimit != null) {
-                        rows.add(new Row(tr("confirm_payer"), null));
-                        rows.add(new Row(tr("confirm", pendingLimit == UNLIMITED ? tr("unlimited") : pendingLimit),
-                                () -> send(Action.ENABLE, sponsor.version(), pendingLimit, null)));
-                    }
-                }
-                if (sponsor.mayDisable()) rows.add(new Row(tr(budget ? "pause" : "disable"),
-                        () -> send(Action.DISABLE, sponsor.version(), 0, null)));
-                if (sponsor.mayResume()) rows.add(new Row(tr("resume"),
-                        () -> send(Action.RESUME, sponsor.version(), 0, null)));
             }
         }
-        rows.add(new Row(tr("refresh"), () -> send(Action.READ, 0, 0, null)));
+        rows.add(new Row(tr("refresh"), this::refresh));
         return rows;
     }
 
-    private void addTextSource(List<Row> rows, String scope,
-                               TextSource source) {
-        if (source == null) return;
-        rows.add(new Row(tr(scope), null));
-        rows.add(new Row(textSourceState(source), null));
-        if (source.model() != null) rows.add(new Row(textSourceModel(source), null));
+    private SpaceSettingsLayout.Layout sponsorLayout() {
+        boolean canChange = ready();
+        var sponsor = state == null ? null : state.sponsor();
+        var globalRows = List.of(credentialRow("llm", personalState == null ? null : personalState.llm(), Action.SET_LLM),
+                credentialRow("tts", personalState == null ? null : personalState.tts(), Action.SET_TTS));
+        var groups = new ArrayList<SpaceSettingsLayout.Group>();
+        boolean oldServer = currentConnection() && GroupDialoguePaymentClient.available(connection)
+                && !GroupDialoguePaymentClient.deepSeekAvailable(connection);
+        groups.add(SpaceSettingsLayout.group(tr("global_setup"), globalRows,
+                List.of(SpaceSettingsLayout.note(tr(oldServer ? "deepseek_unavailable" : "inherited_help")))));
+
+        Runnable authorize = sponsor == null ? null : sponsor.enabled() && sponsor.mayDisable() ? () -> showPanel(Panel.PAUSE)
+                : sponsor.paused() && sponsor.mayResume() ? () -> showPanel(Panel.RESUME)
+                : sponsor.mayEnable() ? () -> showPanel(Panel.BUDGET) : null;
+        Runnable chooseLimit = sponsor != null && sponsor.mayEnable() ? () -> showPanel(Panel.BUDGET) : null;
+        String status = sponsor == null ? tr("not_read")
+                : tr(sponsor.paused() ? "status_paused" : sponsor.enabled() ? "status_on" : "status_off");
+        String cap = sponsor == null || !sponsor.enabled() && !sponsor.paused() && sponsor.dailyLimit() == 0
+                ? tr(sponsor == null ? "not_read" : "unset")
+                : sponsor.unlimited() ? tr("unlimited") : tr("count", sponsor.dailyLimit());
+        var local = new ArrayList<SpaceSettingsLayout.Row>();
+        local.add(setting(tr("this_group_sponsor"), status, canChange ? authorize : null));
+        local.add(setting(tr("this_group_cap"), cap, canChange ? chooseLimit : null));
+        if (panel != Panel.NONE && sponsor != null && canChange) addPanelRows(local, sponsor);
+
+        var notes = new ArrayList<SpaceSettingsLayout.Row>();
+        if (!currentConnection()) notes.add(SpaceSettingsLayout.note(tr("untrusted")));
+        else if (sponsor != null && !sponsor.mayEnable() && authorize == null) {
+            boolean hasText = personalState != null && personalState.llm() != null && personalState.llm().present();
+            notes.add(SpaceSettingsLayout.note(tr(hasText ? "group_permission_help" : "group_key_help")));
+        }
+        if (sponsor != null && (sponsor.enabled() || sponsor.paused()))
+            notes.add(SpaceSettingsLayout.note(tr("used_short", sponsor.used())));
+        if (currentConnection() && !notice.isEmpty()) {
+            notes.add(SpaceSettingsLayout.note(notice));
+            if (canChange) notes.add(SpaceSettingsLayout.action(tr("refresh"), this::refresh));
+        }
+        groups.add(SpaceSettingsLayout.group(tr("this_group_setup"), local, notes));
+        return SpaceSettingsLayout.layout(font(), width(), scrollOffset(), groups);
+    }
+
+    private SpaceSettingsLayout.Row credentialRow(String slot, CredentialStatus status, Action action) {
+        boolean editable = ready() && status != null
+                && (action != Action.SET_LLM || GroupDialoguePaymentClient.deepSeekAvailable(connection));
+        Runnable edit = editable ? () -> editSecret(action, status.version()) : null;
+        return setting(tr(slot + "_label"), credentialValue(status), edit);
+    }
+
+    private String credentialValue(CredentialStatus status) {
+        return tr(status == null ? "not_read" : status.inherited() ? "credential_inherited"
+                : status.present() ? "credential_configured" : "unset");
+    }
+
+    private static SpaceSettingsLayout.Row setting(String label, String value, Runnable action) {
+        return action == null ? SpaceSettingsLayout.control(label, value, null).enabled(false)
+                : SpaceSettingsLayout.nav(label, () -> value, action);
+    }
+
+    private void showPanel(Panel next) {
+        panel = next;
+        pendingLimit = null;
+        notice = "";
+    }
+
+    private void addPanelRows(List<SpaceSettingsLayout.Row> rows, SponsorStatus sponsor) {
+        switch (panel) {
+            case PAUSE -> rows.add(SpaceSettingsLayout.action(tr("pause"),
+                    () -> send(Action.DISABLE, sponsor.version(), 0, null)));
+            case RESUME -> rows.add(SpaceSettingsLayout.action(tr("resume"),
+                    () -> send(Action.RESUME, sponsor.version(), 0, null)));
+            case BUDGET -> {
+                rows.add(SpaceSettingsLayout.action(tr("enter_limit"), () -> {
+                    limit.value(pendingLimit != null && pendingLimit >= 0 ? Integer.toString(pendingLimit)
+                            : sponsor.dailyLimit() > 0 ? Integer.toString(sponsor.dailyLimit()) : "");
+                    limit.startEditing();
+                }));
+                if (GroupDialoguePaymentClient.budgetAvailable(connection)) {
+                    rows.add(SpaceSettingsLayout.action(tr("select_unlimited"), () -> {
+                        pendingLimit = UNLIMITED;
+                        notice = "";
+                    }));
+                }
+                if (pendingLimit != null) {
+                    rows.add(SpaceSettingsLayout.note(tr("confirm_payer")));
+                    rows.add(SpaceSettingsLayout.action(tr("confirm_cap", pendingLimit == UNLIMITED
+                            ? tr("unlimited") : tr("count", pendingLimit)),
+                            () -> send(Action.ENABLE, sponsor.version(), pendingLimit, null)));
+                }
+            }
+            case NONE -> { }
+        }
+        rows.add(SpaceSettingsLayout.action(tr("cancel_action"), () -> showPanel(Panel.NONE)));
     }
 
     static String textSourceState(TextSource source) {
@@ -229,9 +355,14 @@ final class GroupDialoguePaymentPage extends PhonePage {
     }
 
     private void addCredential(List<Row> rows, String slot, CredentialStatus status, Action save, Action clear) {
-        rows.add(new Row(tr(slot, status.present() ? status.provider() : tr("unset")), null));
+        if (status == null) return;
+        rows.add(new Row(tr(slot + "_label") + " · " + credentialValue(status), null));
+        if (save == Action.SET_LLM && !GroupDialoguePaymentClient.deepSeekAvailable(connection)) {
+            rows.add(new Row(tr("deepseek_unavailable"), null));
+            return;
+        }
         rows.add(new Row(tr(slot + "_save"), () -> editSecret(save, status.version())));
-        if (status.present()) rows.add(new Row(tr(slot + "_clear"),
+        if (status.present() && !status.inherited()) rows.add(new Row(tr(slot + "_clear"),
                 () -> send(clear, status.version(), 0, null)));
     }
 
@@ -239,7 +370,7 @@ final class GroupDialoguePaymentPage extends PhonePage {
         secret.value("").onCommit(value -> {
             secret.value("");
             if (value.isEmpty()) notice = tr("invalid");
-            else send(action, version, 0, value);
+            else send(true, action, version, 0, value.strip());
         });
         editor = new SecretEditor();
         Minecraft.getInstance().setScreen(editor);
@@ -282,24 +413,14 @@ final class GroupDialoguePaymentPage extends PhonePage {
 
     private static int rowHeight() { return PhoneText.px(30); }
 
-    @Override protected int contentHeight() { return rows().size() * rowHeight(); }
+    @Override protected int contentHeight() { return group == null ? rows().size() * rowHeight() : sponsorLayout().totalHeight(); }
 
     @Override protected void renderContent(GuiGraphics graphics, int x, int y, int w, int h, float partialTick) {
-        int top = scrollY(0);
         int pad = PhoneText.px(6);
-        for (Row row : rows()) {
-            float scale = PhoneText.scale(.8f);
-            var lines = font().split(Component.literal(row.text()), Math.max(1, (int) ((w - 2 * pad) / scale)));
-            var pose = graphics.pose();
-            pose.pushPose();
-            pose.translate(x + pad, y + top + Math.max(0, (rowHeight() - lines.size() * font().lineHeight * scale) / 2), 0);
-            pose.scale(scale, scale, 1);
-            int color = row.select() != null ? colors().accent() : colors().textPrimary();
-            for (int line = 0; line < lines.size(); line++) {
-                graphics.drawString(font(), lines.get(line), 0, line * font().lineHeight, color, false);
-            }
-            pose.popPose();
-            top += rowHeight();
+        if (group != null) {
+            SpaceSettingsLayout.render(graphics, font(), sponsorLayout(), x, y, colors());
+        } else {
+            renderPersonalRows(graphics, x, y, w, pad);
         }
         if (secret.focused() || limit.focused()) {
             var field = secret.focused() ? secret : limit;
@@ -309,12 +430,73 @@ final class GroupDialoguePaymentPage extends PhonePage {
         }
     }
 
+    private void renderPersonalRows(GuiGraphics graphics, int x, int y, int w, int pad) {
+        int top = scrollY(0);
+        for (Row row : rows()) {
+            float scale = PhoneText.scale(.8f);
+            boolean isSwitch = row.checked() != null;
+            int inset = row.select() != null && !isSwitch ? 2 * pad : pad;
+            int reserve = isSwitch ? toggle.preferredWidth(font()) + 2 * pad : 0;
+            if (row.select() != null && !isSwitch) {
+                PhoneShapes.fillRoundedRect(graphics, x + pad, y + top + 2, w - 2 * pad, rowHeight() - 4,
+                        pad, colors().accentSoft());
+            }
+            var lines = font().split(Component.literal(row.text()),
+                    Math.max(1, (int) ((w - 2 * inset - reserve) / scale)));
+            var pose = graphics.pose();
+            pose.pushPose();
+            pose.translate(x + inset, y + top + Math.max(0, (rowHeight() - lines.size() * font().lineHeight * scale) / 2), 0);
+            pose.scale(scale, scale, 1);
+            int color = isSwitch && row.select() == null ? colors().textMuted() : colors().textPrimary();
+            for (int line = 0; line < lines.size(); line++) {
+                graphics.drawString(font(), lines.get(line), 0, line * font().lineHeight, color, false);
+            }
+            pose.popPose();
+            if (isSwitch) {
+                placeSwitch(row, top);
+                toggle.render(graphics, x, y);
+            }
+            top += rowHeight();
+        }
+    }
+
+    private void placeSwitch(Row row, int top) {
+        int pad = PhoneText.px(6);
+        int w = toggle.preferredWidth(font());
+        int h = toggle.preferredHeight(font());
+        toggle.setEnabled(row.select() != null);
+        toggle.colors(toggle.enabled() ? colors().accent() : colors().textMuted(), colors().neutralBg());
+        toggle.setValue(row.checked()).onChange(ignored -> row.select().run());
+        toggle.bounds(width() - w - 2 * pad, top + (rowHeight() - h) / 2, w, h);
+    }
+
     @Override protected boolean onContentClick(double x, double y, int button, int action) {
-        if (button != GLFW.GLFW_MOUSE_BUTTON_LEFT || action != GLFW.GLFW_PRESS) return false;
+        if (button != GLFW.GLFW_MOUSE_BUTTON_LEFT || action != GLFW.GLFW_PRESS || y < 0 || y >= contentViewHeight()) {
+            return false;
+        }
+        if (group != null) {
+            for (var row : sponsorLayout().rows()) {
+                if (row.action() != null && row.hit(x, y)) {
+                    row.action().run();
+                    PhoneOverlay.requestRedraw();
+                    return true;
+                }
+            }
+            return false;
+        }
         int index = logicalY(y) / rowHeight();
         var rows = rows();
         if (index < 0 || index >= rows.size() || rows.get(index).select() == null) return false;
-        rows.get(index).select().run();
+        Row row = rows.get(index);
+        int top = scrollY(index * rowHeight());
+        if (row.checked() != null) {
+            placeSwitch(row, top);
+            if (toggle.mousePressed(x, y, button)) return true;
+        }
+        int pad = PhoneText.px(6);
+        if (!hit(pad, top + 2, width() - 2 * pad, rowHeight() - 4, x, y)) return false;
+        row.select().run();
+        PhoneOverlay.requestRedraw();
         return true;
     }
 }

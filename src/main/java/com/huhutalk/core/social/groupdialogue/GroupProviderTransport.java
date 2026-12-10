@@ -62,7 +62,7 @@ public final class GroupProviderTransport {
     private final QwenTtsClient tts;
 
     public GroupProviderTransport(GroupPaymentService payments, VoiceAuthority voices) {
-        this(payments, voices, URI.create(Provider.DASHSCOPE_LLM.endpoint()), VOICE);
+        this(payments, voices, null, VOICE);
     }
 
     GroupProviderTransport(GroupPaymentService payments, VoiceAuthority voices, URI llmEndpoint, QwenTtsClient tts) {
@@ -83,6 +83,11 @@ public final class GroupProviderTransport {
     private static final Semaphore RECOGNITION_SLOTS = new Semaphore(4);
     private final java.util.Set<UUID> recognizing = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private final URI recognitionEndpoint;
+
+    /** Production uses the credential's own provider endpoint; fixtures inject an explicit loopback endpoint. */
+    private URI llmEndpointFor(Provider provider) {
+        return llmEndpoint != null ? llmEndpoint : URI.create(provider.endpoint());
+    }
 
     public CompletionStage<Result<String>> recognize(Object connection, UUID group, UUID call, long sequence,
             long consentVersion, byte[] pcm) throws IOException {
@@ -252,11 +257,12 @@ public final class GroupProviderTransport {
             try {
                 var body = new java.util.LinkedHashMap<String, Object>();
                 body.put("model", provider.model());
+                if (provider == Provider.DEEPSEEK_LLM) body.put("thinking", Map.of("type", "disabled"));
                 if (json) body.put("response_format", Map.of("type", "json_object"));
                 body.put("messages", List.of(
                         Map.of("role", "system", "content", instruction),
                         Map.of("role", "user", "content", prompt)));
-                request = HttpRequest.newBuilder(llmEndpoint).timeout(TIMEOUT)
+                request = HttpRequest.newBuilder(llmEndpointFor(provider)).timeout(TIMEOUT)
                         .header("Authorization", "Bearer " + key)
                         .header("Content-Type", "application/json")
                         .POST(HttpRequest.BodyPublishers.ofString(GSON.toJson(body))).build();

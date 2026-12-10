@@ -3,6 +3,7 @@ package com.huhutalk.client.chat;
 import com.huhutalk.network.GroupDialoguePaymentPayloads.Action;
 import com.huhutalk.network.GroupDialoguePaymentPayloads.BudgetReceipt;
 import com.huhutalk.network.GroupDialoguePaymentPayloads.BudgetRequest;
+import com.huhutalk.network.GroupDialoguePaymentPayloads.DeepSeekRequest;
 import com.huhutalk.network.GroupDialoguePaymentPayloads.PersonalReceipt;
 import com.huhutalk.network.GroupDialoguePaymentPayloads.PersonalRequest;
 import com.huhutalk.network.GroupDialoguePaymentPayloads.Receipt;
@@ -43,6 +44,12 @@ public final class GroupDialoguePaymentClient {
                 && NetworkRegistry.hasChannel(listener, BudgetReceipt.TYPE.id());
     }
 
+    /** The server and this client negotiate the DeepSeek credential channel and its shared receipt. */
+    public static boolean deepSeekAvailable(ClientPacketListener listener) {
+        return listener != null && NetworkRegistry.hasChannel(listener, DeepSeekRequest.TYPE.id())
+                && NetworkRegistry.hasChannel(listener, PersonalReceipt.TYPE.id());
+    }
+
     public static boolean secure(ClientPacketListener listener) {
         if (listener == null) return false;
         var connection = listener.getConnection();
@@ -64,6 +71,16 @@ public final class GroupDialoguePaymentClient {
         } else {
             PacketDistributor.sendToServer(request);
         }
+        return true;
+    }
+
+    /** Stores only a personal DeepSeek SET_LLM credential; older servers never receive this secret. */
+    public static boolean sendDeepSeek(ClientPacketListener listener, Request request, Consumer<Receipt> handler) {
+        if (request == null || request.action() != Action.SET_LLM || request.group() != null) return false;
+        if (listener != Minecraft.getInstance().getConnection() || !deepSeekAvailable(listener)
+                || !secure(listener)) return false;
+        pending = new Pending(listener, request.exchange(), false, handler);
+        PacketDistributor.sendToServer(new DeepSeekRequest(request));
         return true;
     }
 

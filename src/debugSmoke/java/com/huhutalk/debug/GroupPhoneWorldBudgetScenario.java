@@ -1,6 +1,8 @@
 package com.huhutalk.debug;
 
+import com.huhutalk.api.phone.ui.PhoneDropdown;
 import com.huhutalk.api.phone.ui.PhonePage;
+import com.huhutalk.api.phone.ui.PhoneSwitch;
 import com.huhutalk.api.phone.ui.PhoneText;
 import com.huhutalk.api.phone.ui.PhoneTextInput;
 import com.huhutalk.core.social.SocialPolicyStore.WorldPolicy;
@@ -102,13 +104,13 @@ final class GroupPhoneWorldBudgetScenario {
                 record(mc, page, snapshot, 2);
                 step = Step.UNLIMITED;
             }
-            case UNLIMITED -> press(page, "budget_set_unlimited", Step.UNLIMITED_READ);
+            case UNLIMITED -> chooseUnlimited(page, Step.UNLIMITED_READ);
             case UNLIMITED_READ -> {
                 expect(budget, CUSTOM_LIMIT, true, original.budgetPaused());
                 record(mc, page, snapshot, 3);
                 step = budget.budgetPaused() ? Step.PAUSE_READ : Step.PAUSE;
             }
-            case PAUSE -> press(page, "budget_pause", Step.PAUSE_READ);
+            case PAUSE -> press(page, "budget_enabled", Step.PAUSE_READ);
             case PAUSE_READ -> {
                 expect(budget, CUSTOM_LIMIT, true, true);
                 record(mc, page, snapshot, 4);
@@ -128,13 +130,13 @@ final class GroupPhoneWorldBudgetScenario {
             case RESTORE_SAVE -> press(page, "budget_save_limited", Step.RESTORE_MODE);
             case RESTORE_MODE -> {
                 expect(budget, original.dailyLimit(), false, true);
-                if (original.unlimited()) press(page, "budget_set_unlimited", Step.RESTORE_PAUSE);
+                if (original.unlimited()) chooseUnlimited(page, Step.RESTORE_PAUSE);
                 else step = Step.RESTORE_PAUSE;
             }
             case RESTORE_PAUSE -> {
                 expect(budget, original.dailyLimit(), original.unlimited(), true);
                 if (original.budgetPaused()) step = Step.RESTORED;
-                else press(page, "budget_resume", Step.RESTORED);
+                else press(page, "budget_enabled", Step.RESTORED);
             }
             case RESTORED -> {
                 require(original.equals(budget), "World policy was not restored exactly");
@@ -174,6 +176,20 @@ final class GroupPhoneWorldBudgetScenario {
         editValue = null;
     }
 
+    private void chooseUnlimited(PhonePage page, Step next) throws ReflectiveOperationException {
+        var menu = field(page, "budgetMenu", PhoneDropdown.class);
+        for (Object row : rows(page)) {
+            if (field(row, "dropdown", PhoneDropdown.class) == menu) {
+                if (GroupPhoneSpaceTimingScenario.chooseDropdown(page, menu, width() / 2,
+                        field(row, "top", Integer.class), menu.preferredHeight(Minecraft.getInstance().font), 1)) {
+                    step = next;
+                }
+                return;
+            }
+        }
+        throw new IllegalStateException("World budget dropdown missing");
+    }
+
     private void press(PhonePage page, String label, Step next) throws ReflectiveOperationException {
         String expected = compact(PhoneText.tr("gui.huhutalk.social." + label));
         Object row = null;
@@ -195,7 +211,7 @@ final class GroupPhoneWorldBudgetScenario {
 
     private static boolean isLimit(Object row) {
         try {
-            return field(row, "lines", List.class).isEmpty() && field(row, "slider", Object.class) == null;
+            return field(row, "lines", List.class).isEmpty() && field(row, "dropdown", Object.class) == null;
         } catch (ReflectiveOperationException error) {
             throw new IllegalStateException(error);
         }
@@ -218,7 +234,12 @@ final class GroupPhoneWorldBudgetScenario {
 
     private static boolean click(PhonePage page, Object row) throws ReflectiveOperationException {
         int center = field(row, "top", Integer.class) + field(row, "height", Integer.class) / 2;
-        return GroupPhoneSpaceTimingScenario.clickVisible(page, width() / 2, center);
+        int x = width() / 2;
+        if (field(row, "checked", Boolean.class) != null) {
+            var toggle = field(page, "toggle", PhoneSwitch.class);
+            x = width() - 2 * layout(page, "pad") - toggle.preferredWidth(Minecraft.getInstance().font) / 2;
+        }
+        return GroupPhoneSpaceTimingScenario.clickVisible(page, x, center);
     }
 
     private static void expect(WorldPolicy budget, int limit, boolean unlimited, boolean paused) {

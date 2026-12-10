@@ -2,6 +2,7 @@ package com.huhutalk.core.social;
 
 import com.huhutalk.core.social.SocialPolicyStore.Activity;
 import com.huhutalk.core.social.SocialPolicyStore.Admission;
+import com.huhutalk.core.social.SocialPolicyStore.Preferences;
 import com.huhutalk.core.social.SocialPolicyStore.Restrictions;
 import com.huhutalk.core.social.SocialPolicyStore.Scope;
 import com.huhutalk.core.social.SocialPolicyStore.WorldPolicy;
@@ -158,6 +159,25 @@ public class SocialSettingsServiceTest {
         var reopened = new SocialPolicyStore(world);
         assertEquals(new SocialPolicyStore.Preferences(1, -1), reopened.preferences(maid));
         assertEquals(neutral, reopened.preferences(foreign));
+    }
+
+    @Test public void maidReadReturnsTheOwnerScopedSnapshotForThatTargetOnly() throws IOException {
+        var store = new SocialPolicyStore(temporary.newFolder().toPath());
+        assertEquals(Status.OK, apply(store, false, maid.maidId(), Field.SHARING, 1).status());
+        assertEquals(Status.OK, apply(store, false, maid.maidId(), Field.OUTLET, -1).status());
+        assertEquals(Status.OK, apply(store, true, maid.maidId(), Field.MAID_PAUSE_WORK, 1).status());
+
+        var read = apply(store, false, maid.maidId(), Field.READ, 0);
+        assertEquals(Status.OK, read.status());
+        assertEquals(new Preferences(1, -1), read.snapshot().preferences());
+        // 只开启女仆自身的暂停工作开关：女仆限制里为 true，但世界未开放自由活动/外出，
+        // 生效的活动权限仍为 false。
+        assertTrue(read.snapshot().restrictions().activities().pauseWork());
+        assertFalse(read.snapshot().activityPermissions().pauseWork());
+
+        var foreign = new Scope(UUID.randomUUID(), maid.maidId());
+        assertEquals(Status.UNAVAILABLE, SocialSettingsService.apply(store, actor, true, id -> Optional.of(foreign),
+                request(maid.maidId(), Field.READ, 0), NOW).status());
     }
 
     @Test public void freeWorldSettingsRequireWorldAdminAndTheLiveMaidOwner() throws IOException {

@@ -1,0 +1,294 @@
+{
+  "schemaVersion": 1,
+  "scope": {
+    "id": "settings.animation",
+    "status": "shipped_local_match",
+    "sectionKey": "gui.huhutalk.phone_settings.section.animation",
+    "sectionTitle": {
+      "zh_cn": "动画",
+      "en_us": "Animation"
+    },
+    "entryPath": {
+      "zh_cn": "打开手机，从联系人、消息或动态页进入自己的资料（SelfProfilePage），点「设置」按钮打开设置抽屉，再找到「动画」分组。",
+      "en_us": "Open the phone, go to your own profile (SelfProfilePage) from contacts, messages or feed, press the Settings button to open the settings drawer, then find the Animation group."
+    },
+    "boundary": {
+      "zh_cn": "本资源只声明 SettingsPage 动画分组中的四项：消息动画、每字耗时、单句上限和切屏动画。它作为随包静态知识参与问问 AI 的本地匹配：只有问题命中具体设置标签或已核对别名时，才把该设置完整的公开事实放进本次请求，不读取游戏内配置、账号状态或资源包覆盖文本。同一设置抽屉的其他分组、其他设置页面与功能入口仍处于待盘点状态。",
+      "en_us": "This resource only declares the four items in the Animation group of SettingsPage: message animation, per-character delay, max sentence delay and screen animation. It is shipped static knowledge used by Ask AI's local matching: only when a question hits a concrete setting label or a checked alias are that setting's complete public facts placed in the request; no in-game configuration, account state or resource-pack text is read. Other groups in the same settings drawer, other settings pages and entries are still pending inventory."
+    }
+  },
+  "records": [
+    {
+      "id": "settings.animation.message_animation",
+      "labelKey": "gui.huhutalk.phone_settings.row.message_anim",
+      "sectionKey": "gui.huhutalk.phone_settings.section.animation",
+      "control": "switch",
+      "path": {
+        "zh_cn": "手机 → 我的资料 → 设置按钮 → 设置抽屉 → 动画 → 消息动画",
+        "en_us": "Phone → My Profile → Settings button → Settings drawer → Animation → Message Animation"
+      },
+      "meaning": {
+        "zh_cn": "控制女仆聊天回复是否逐段显示；关闭后整段一次显示，正在播放的内容立刻补齐收尾。",
+        "en_us": "Controls whether maid chat replies are revealed segment by segment; when off the reply shows whole and a running reveal completes immediately."
+      },
+      "value": {
+        "type": "boolean",
+        "default": true,
+        "allowed": [
+          true,
+          false
+        ]
+      },
+      "requirements": {
+        "zh_cn": "客户端本地设置，无需服务器权限或前置授权；只影响本机接收回复的播放方式，不改文本、请求或权限；播放完成回执会间接影响服务端收起手机。",
+        "en_us": "Client-local with no server permission or prerequisite. It only affects local reply playback, not text, requests or permissions; the playback-done receipt indirectly affects when the server puts the phone away."
+      },
+      "save": {
+        "zh_cn": "拨动开关即调用 HuhuTalkClientSettings.setMessageAnimation 并立即写入 .minecraft/huhutalk/settings.json，不需要另点保存或重启游戏。",
+        "en_us": "Toggling the switch calls HuhuTalkClientSettings.setMessageAnimation and writes .minecraft/huhutalk/settings.json immediately; no extra save or restart."
+      },
+      "defaultBehavior": {
+        "zh_cn": "无设置文件时为进程初始值「开启」；旧配置缺少 messageAnimation 字段时 Gson 读成 false，实际表现为关闭，需在设置页重新打开。这条默认规则不代表读取了玩家当前设置。",
+        "en_us": "Without a settings file the process initial value is on; an old config lacking messageAnimation is read by Gson as false, so it actually behaves as off and must be re-enabled. This default rule does not read the player's current setting."
+      },
+      "effect": {
+        "zh_cn": "开启时私聊正常回复拆成多段，或只有一段但附有待显示表情时才会排程，错误和提示消息始终整段显示；群聊只在实时新消息尾部、其他成员新到并拆成多段时排程，读取历史不重新计时。关闭时不再新增排程，剩余文本和表情立即补齐收尾。私聊正常回复全部落屏（含尾随表情）或整段一次落屏后发送 C2SPhoneTypingDonePacket 回执，服务端据此可提前收起手机；缺失回执时只能等约 30 秒兜底。",
+        "en_us": "When on, a normal private reply is scheduled only if it splits into multiple segments or is one segment with a pending emote; errors and notices always show whole. Group chat schedules only a live new-message tail from other members that splits into multiple segments; reading history is not retimed. When off, no new schedule starts and remaining text and emotes complete immediately. After a private reply fully lands (including a trailing emote) or is shown whole, the client sends C2SPhoneTypingDonePacket so the server can close the phone early; without it the server waits about 30 seconds."
+      },
+      "sources": [
+        {
+          "file": "src/main/java/com/huhutalk/phone/pages/SettingsPage.java",
+          "symbol": "buildSections"
+        },
+        {
+          "file": "src/main/java/com/huhutalk/phone/pages/SettingsPage.java",
+          "symbol": "buildWidgets"
+        },
+        {
+          "file": "src/main/java/com/huhutalk/client/settings/HuhuTalkClientSettings.java",
+          "symbol": "setMessageAnimation"
+        },
+        {
+          "file": "src/main/java/com/huhutalk/client/settings/HuhuTalkClientSettings.java",
+          "symbol": "load"
+        },
+        {
+          "file": "src/main/java/com/huhutalk/phone/pages/ChatPage.java",
+          "symbol": "messageSegments"
+        },
+        {
+          "file": "src/main/java/com/huhutalk/phone/pages/ChatPage.java",
+          "symbol": "onReceiveMessage"
+        },
+        {
+          "file": "src/main/java/com/huhutalk/phone/pages/ChatPage.java",
+          "symbol": "advanceSplitting"
+        },
+        {
+          "file": "src/main/java/com/huhutalk/phone/pages/ChatPage.java",
+          "symbol": "notifySplitDone"
+        },
+        {
+          "file": "src/main/java/com/huhutalk/phone/pages/GroupChatPage.java",
+          "symbol": "mergeMessages"
+        },
+        {
+          "file": "src/main/java/com/huhutalk/network/C2SPhoneTypingDonePacket.java",
+          "symbol": "handle"
+        }
+      ]
+    },
+    {
+      "id": "settings.animation.char_typing",
+      "labelKey": "gui.huhutalk.phone_settings.row.char_typing",
+      "sectionKey": "gui.huhutalk.phone_settings.section.animation",
+      "control": "stepper",
+      "path": {
+        "zh_cn": "手机 → 我的资料 → 设置按钮 → 设置抽屉 → 动画 → 每次耗时(ms)",
+        "en_us": "Phone → My Profile → Settings button → Settings drawer → Animation → Per character (ms)"
+      },
+      "meaning": {
+        "zh_cn": "设置分段播放时每个字符的等待时间；数值越大，逐段出现越慢。",
+        "en_us": "Per-character wait charged when replies are staged; larger values make staged reveals slower."
+      },
+      "value": {
+        "type": "milliseconds",
+        "min": 50,
+        "max": 3000,
+        "step": 50,
+        "default": 500,
+        "setterFloor": 50
+      },
+      "requirements": {
+        "zh_cn": "需要「消息动画」开启且回复确实进入分段播放：私聊拆成多段，或只有一段但附有待显示表情；群聊还需处于实时新消息尾部并拆出多段。整段显示和历史回放不重新计时，也不需要服务器权限。",
+        "en_us": "Requires Message Animation on and the reply to actually enter staged playback: private chat splits into multiple segments or is one segment with a pending emote; group chat also needs the live new tail with multiple segments. Whole display and history replay are not retimed, and no server permission is needed."
+      },
+      "save": {
+        "zh_cn": "点步进器调整即调用 HuhuTalkClientSettings.setCharTypingMs 并立即写入 .minecraft/huhutalk/settings.json，不需要另点保存或重启游戏。",
+        "en_us": "Adjusting the stepper calls HuhuTalkClientSettings.setCharTypingMs and writes .minecraft/huhutalk/settings.json immediately; no extra save or restart."
+      },
+      "defaultBehavior": {
+        "zh_cn": "无设置文件时为进程初始值 500ms；已有 JSON 读取大于 0 的 charTypingMs，缺失或非正数时保留当前值，不会把旧配置静默清零。这条默认规则不代表读取了玩家当前设置。",
+        "en_us": "Without a settings file the process initial value is 500 ms. An existing JSON supplies charTypingMs when greater than zero; when missing or non-positive the current value is kept instead of silently zeroing an old config. This default rule does not read the player's current setting."
+      },
+      "effect": {
+        "zh_cn": "每段等待 = 该段字数 × 每字耗时，再由「单句上限」封顶；这是每段耗时，不是整轮回复总时长。UI 档位 50–3000ms、步长 50ms；设置方法只保证不低于 50ms，不把外部写入值吸附到档位。",
+        "en_us": "Each segment waits its character count times this delay, capped by the max-sentence delay; that is per segment, not the whole reply. The UI tier is 50–3000 ms in 50 ms steps; the setter only enforces a 50 ms floor and does not snap external values to the tier."
+      },
+      "sources": [
+        {
+          "file": "src/main/java/com/huhutalk/phone/pages/SettingsPage.java",
+          "symbol": "CHAR_TYPING_STEPS"
+        },
+        {
+          "file": "src/main/java/com/huhutalk/phone/pages/SettingsPage.java",
+          "symbol": "buildSections"
+        },
+        {
+          "file": "src/main/java/com/huhutalk/client/settings/HuhuTalkClientSettings.java",
+          "symbol": "setCharTypingMs"
+        },
+        {
+          "file": "src/main/java/com/huhutalk/client/settings/HuhuTalkClientSettings.java",
+          "symbol": "load"
+        },
+        {
+          "file": "src/main/java/com/huhutalk/phone/pages/ChatPage.java",
+          "symbol": "typingMillis"
+        },
+        {
+          "file": "src/main/java/com/huhutalk/phone/pages/ChatPage.java",
+          "symbol": "typingSchedule"
+        }
+      ]
+    },
+    {
+      "id": "settings.animation.max_typing",
+      "labelKey": "gui.huhutalk.phone_settings.row.max_typing",
+      "sectionKey": "gui.huhutalk.phone_settings.section.animation",
+      "control": "stepper",
+      "path": {
+        "zh_cn": "手机 → 我的资料 → 设置按钮 → 设置抽屉 → 动画 → 单句上限(ms)",
+        "en_us": "Phone → My Profile → Settings button → Settings drawer → Animation → Max sentence (ms)"
+      },
+      "meaning": {
+        "zh_cn": "设置每一段短句等待时间的上限，避免长句按字数累加出过长等待；封顶的是单段，不是整轮回复。",
+        "en_us": "Caps each segment's wait so a long sentence cannot accumulate an excessive delay; the cap applies per segment, not to the whole reply."
+      },
+      "value": {
+        "type": "milliseconds",
+        "min": 100,
+        "max": 10000,
+        "step": 100,
+        "default": 2400,
+        "setterFloor": 100
+      },
+      "requirements": {
+        "zh_cn": "需要「消息动画」开启，并且回复确实进入分段播放时才有意义：私聊拆成多段，或只有一段但附有待显示表情；群聊还需处于实时新消息尾部并拆出多段。整段显示和历史回放不重新计时，也不需要服务器权限。",
+        "en_us": "Only meaningful when Message Animation is on and the reply really enters staged playback: private chat splits into multiple segments or is one segment with a pending emote; group chat also needs the live new tail with multiple segments. Whole display and history replay are not retimed, and no server permission is needed."
+      },
+      "save": {
+        "zh_cn": "点步进器调整即调用 HuhuTalkClientSettings.setMaxTypingMs 并立即写入 .minecraft/huhutalk/settings.json，不需要另点保存或重启游戏。",
+        "en_us": "Adjusting the stepper calls HuhuTalkClientSettings.setMaxTypingMs and writes .minecraft/huhutalk/settings.json immediately; no extra save or restart."
+      },
+      "defaultBehavior": {
+        "zh_cn": "无设置文件时为进程初始值 2400ms；已有 JSON 读取大于 0 的 maxTypingMs，缺失或非正数时保留当前值。这条默认规则不代表读取了玩家当前设置。",
+        "en_us": "Without a settings file the process initial value is 2400 ms. An existing JSON supplies maxTypingMs when greater than zero; when missing or non-positive the current value is kept. This default rule does not read the player's current setting."
+      },
+      "effect": {
+        "zh_cn": "实际每段等待 = min(该段字数 × 每字耗时, 单句上限)。UI 档位 100–10000ms、步长 100ms；设置方法只保证不低于 100ms，不吸附档位。调低上限会截断长段等待，但不改动每字耗时本身。",
+        "en_us": "Actual per-segment wait = min(character count × per-character delay, max sentence delay). The UI tier is 100–10000 ms in 100 ms steps; the setter only enforces a 100 ms floor and does not snap values to the tier. Lowering the cap truncates long-segment waits without changing the per-character delay itself."
+      },
+      "sources": [
+        {
+          "file": "src/main/java/com/huhutalk/phone/pages/SettingsPage.java",
+          "symbol": "MAX_TYPING_STEPS"
+        },
+        {
+          "file": "src/main/java/com/huhutalk/phone/pages/SettingsPage.java",
+          "symbol": "buildSections"
+        },
+        {
+          "file": "src/main/java/com/huhutalk/client/settings/HuhuTalkClientSettings.java",
+          "symbol": "setMaxTypingMs"
+        },
+        {
+          "file": "src/main/java/com/huhutalk/client/settings/HuhuTalkClientSettings.java",
+          "symbol": "load"
+        },
+        {
+          "file": "src/main/java/com/huhutalk/phone/pages/ChatPage.java",
+          "symbol": "typingMillis"
+        },
+        {
+          "file": "src/main/java/com/huhutalk/phone/pages/GroupChatPage.java",
+          "symbol": "mergeMessages"
+        }
+      ]
+    },
+    {
+      "id": "settings.animation.ui_animation",
+      "labelKey": "gui.huhutalk.phone_settings.row.ui_anim",
+      "sectionKey": "gui.huhutalk.phone_settings.section.animation",
+      "control": "switch",
+      "path": {
+        "zh_cn": "手机 → 我的资料 → 设置按钮 → 设置抽屉 → 动画 → 切屏动画",
+        "en_us": "Phone → My Profile → Settings button → Settings drawer → Animation → Screen Animation"
+      },
+      "meaning": {
+        "zh_cn": "手机界面动画总开关，控制切屏、下拉、菜单和通知等过渡；关闭后这些动画直接跳到完成状态。",
+        "en_us": "Global switch for phone UI animations covering screen transitions, dropdowns, menus and notifications; when off they jump straight to the finished state."
+      },
+      "value": {
+        "type": "boolean",
+        "default": true,
+        "allowed": [
+          true,
+          false
+        ]
+      },
+      "requirements": {
+        "zh_cn": "客户端本地设置，不需要服务器管理员权限。它与「消息动画」是两个独立控件，互不联动；关闭它不会关闭女仆回复的逐段显示。",
+        "en_us": "Client-local with no server administrator permission. It is separate from Message Animation; turning it off does not disable staged maid replies."
+      },
+      "save": {
+        "zh_cn": "拨动开关即调用 HuhuTalkClientSettings.setUiAnimation 并立即写入 .minecraft/huhutalk/settings.json，不需要另点保存或重启游戏。",
+        "en_us": "Toggling the switch calls HuhuTalkClientSettings.setUiAnimation and writes .minecraft/huhutalk/settings.json immediately; no extra save or restart."
+      },
+      "defaultBehavior": {
+        "zh_cn": "无设置文件时为进程初始值「开启」；旧配置缺少 uiAnimation 字段时 Gson 读成 false，实际表现为关闭，需在设置页重新打开。这条默认规则不代表读取了玩家当前设置。",
+        "en_us": "Without a settings file the process initial value is on; an old config lacking uiAnimation is read by Gson as false, so it actually behaves as off and must be re-enabled. This default rule does not read the player's current setting."
+      },
+      "effect": {
+        "zh_cn": "PhoneOverlay 的界面动画判定、PhoneDropdownAnimation、ImageActionDrawer、AnchoredMenuMotion 以及消息通知 HUD 都读取该开关；关闭时跳过补间并直接呈现终态。它不控制聊天回复如何拆分或逐段出现，那由「消息动画」和两个延时决定。",
+        "en_us": "PhoneOverlay's UI animation check, PhoneDropdownAnimation, ImageActionDrawer, AnchoredMenuMotion and the message notification HUD all read this switch; when off they skip tweens and present the final state. It does not control how chat replies are split or revealed, which is governed by Message Animation and the two delays."
+      },
+      "sources": [
+        {
+          "file": "src/main/java/com/huhutalk/phone/pages/SettingsPage.java",
+          "symbol": "buildSections"
+        },
+        {
+          "file": "src/main/java/com/huhutalk/phone/pages/SettingsPage.java",
+          "symbol": "buildWidgets"
+        },
+        {
+          "file": "src/main/java/com/huhutalk/client/settings/HuhuTalkClientSettings.java",
+          "symbol": "setUiAnimation"
+        },
+        {
+          "file": "src/main/java/com/huhutalk/client/settings/HuhuTalkClientSettings.java",
+          "symbol": "load"
+        },
+        {
+          "file": "src/main/java/com/huhutalk/phone/PhoneOverlay.java",
+          "symbol": "uiAnimEnabled"
+        },
+        {
+          "file": "src/main/java/com/huhutalk/api/phone/ui/PhoneDropdownAnimation.java",
+          "symbol": "animationsEnabled"
+        }
+      ]
+    }
+  ]
+}

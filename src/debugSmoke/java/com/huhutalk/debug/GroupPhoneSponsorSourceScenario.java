@@ -41,7 +41,7 @@ final class GroupPhoneSponsorSourceScenario {
     private static final TextSource DISABLED = new TextSource(TextState.SPONSOR_DISABLED, null, null);
     private static final TextSource READY = new TextSource(TextState.READY, "dashscope-llm", "qwen-plus");
 
-    private enum Stage { MANAGEMENT, OPEN, DISABLED, LIMIT, CONFIRM, READY, BACK, RETURNED }
+    private enum Stage { MANAGEMENT, OPEN, DISABLED, LIMIT, BUDGET, CONFIRM, READY, BACK, RETURNED }
 
     private final Group group;
     private final Fixture fixture;
@@ -93,14 +93,18 @@ final class GroupPhoneSponsorSourceScenario {
                 stage = Stage.LIMIT;
             }
             case LIMIT -> {
+                if (clickPaymentRow(paymentPage(mc, current), PhoneText.tr(PAYMENT + "this_group_cap")))
+                    stage = Stage.BUDGET;
+            }
+            case BUDGET -> {
                 if (clickPaymentRow(paymentPage(mc, current), PhoneText.tr(PAYMENT + "enter_limit"))) {
                     require(mc.screen instanceof PhoneTextCaptureScreen, "Payment limit editor did not open");
                     stage = Stage.CONFIRM;
                 }
             }
             case CONFIRM -> {
-                if (clickPaymentRow(paymentPage(mc, current), PhoneText.tr(PAYMENT + "confirm", LIMIT)))
-                    stage = Stage.READY;
+                String confirm = PhoneText.tr(PAYMENT + "confirm_cap", PhoneText.tr(PAYMENT + "count", LIMIT));
+                if (clickPaymentRow(paymentPage(mc, current), confirm)) stage = Stage.READY;
             }
             case READY -> {
                 var page = paymentPage(mc, current);
@@ -253,22 +257,26 @@ final class GroupPhoneSponsorSourceScenario {
     }
 
     private static boolean clickPaymentRow(PhonePage page, String label) throws ReflectiveOperationException {
-        var rows = List.class.cast(method(page.getClass(), "rows").invoke(page));
-        int height = layout(page, "rowHeight");
-        int bottom = layout(page, "contentViewHeight");
-        for (int i = 0; i < rows.size(); i++) {
-            var row = rows.get(i);
-            if (!label.equals(field(row, "text", String.class))
-                    || field(row, "select", Runnable.class) == null) continue;
-            int y = i * height + height / 2 - layout(page, "scrollOffset");
-            if (y < 0 || y >= bottom) {
-                scroll(page, 0, bottom, y < 0 ? 1 : -1);
-                return false;
-            }
-            clickContent(page, width() / 2, y);
-            return true;
+        var formLayout = method(page.getClass(), "sponsorLayout").invoke(page);
+        var rows = (List<?>) method(formLayout.getClass(), "rows").invoke(formLayout);
+        Object target = null;
+        for (Object row : rows) {
+            if (!label.equals(field(row, "label", java.util.function.Supplier.class).get())) continue;
+            if (method(row.getClass(), "action").invoke(row) == null
+                    || !(boolean) method(row.getClass(), "enabled").invoke(row)) continue;
+            target = row;
         }
-        throw new IllegalStateException("Payment page is missing action " + label);
+        require(target != null, "Payment page is missing action " + label);
+        int y = layout(target, "y") + layout(target, "height") / 2;
+        int bottom = layout(page, "contentViewHeight");
+        if (y < 0 || y >= bottom) {
+            int before = layout(page, "scrollOffset");
+            scroll(page, 0, bottom, y < 0 ? 1 : -1);
+            require(layout(page, "scrollOffset") != before, "Unable to reveal payment action " + label);
+            return false;
+        }
+        clickContent(page, width() / 2, y);
+        return true;
     }
 
     static final class Fixture {

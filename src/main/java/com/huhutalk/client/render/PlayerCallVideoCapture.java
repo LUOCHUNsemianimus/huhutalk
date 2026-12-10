@@ -1,5 +1,6 @@
 package com.huhutalk.client.render;
 
+import com.huhutalk.client.settings.HuhuTalkClientSettings;
 import com.huhutalk.client.voice.GroupVideoClient;
 import com.huhutalk.client.voice.PlayerCallClient;
 import com.huhutalk.client.voice.PlayerCallMediaClient;
@@ -56,6 +57,7 @@ public final class PlayerCallVideoCapture {
     private static final PlayerCallVideoCadence CADENCE = new PlayerCallVideoCadence();
     private static UUID callId;
     private static boolean rear;
+    private static boolean portrait;
     private static ResourceLocation previewTexture;
     private static long textureSequence, previewRevision = -1;
     private static UUID previewCall;
@@ -73,13 +75,33 @@ public final class PlayerCallVideoCapture {
 
     private static void reconcileFacing() {
         UUID current = activeCall();
-        if (!java.util.Objects.equals(callId, current)) {
+        UUID groupCall = GroupVideoClient.callId();
+        boolean sourceChanged = !java.util.Objects.equals(callId, current);
+        boolean usePortrait = current != null
+                && VideoCallPortrait.replacesShadedCamera(current.equals(groupCall), false);
+        if (sourceChanged) {
             callId = current;
-            rear = false;
+            // 新通话（或回到无通话）按当前设置决定初始朝向：只有当前 call UUID 就是群通话
+            // 的 UUID 时才借用「群视频默认使用游戏视角」；私聊与无呼叫保持原来的前摄初始化。
+            rear = defaultRearForNewCall(current, groupCall,
+                    HuhuTalkClientSettings.isGroupVideoDefaultRear());
+        }
+        if (sourceChanged || portrait != usePortrait) {
+            portrait = usePortrait;
             facingRevision++;
             previewCall = null;
             CADENCE.reset();
         }
+    }
+
+    /**
+     * 新通话的初始朝向判定（纯函数，便于固定测试覆盖选源条件）。
+     * <p>
+     * {@code current == groupCallId} 才说明这是群视频；私聊、无呼叫或群 UUID 不匹配时
+     * 一律回到既有的前摄初始化。开关关闭时行为与改造前一致。
+     */
+    static boolean defaultRearForNewCall(UUID current, UUID groupCallId, boolean groupDefaultRear) {
+        return groupDefaultRear && current != null && current.equals(groupCallId);
     }
 
     public static boolean isRear() {
@@ -123,13 +145,31 @@ public final class PlayerCallVideoCapture {
         capture(true, null);
     }
 
+    /**
+     * Resolves the send-side capture cadence from the shared video FPS setting.
+     * <p>
+     * 15/30/60 pass through unchanged so the capture loop stops re-rendering and
+     * re-reading frames above the selected tier. The "unlimited" setting (0) keeps
+     * the original network send ceiling of 60 FPS: this limit protects the call
+     * transport (and the encoder queue) from being flooded, and it is unrelated to
+     * local display rate, so unlimited remote-receive/display behavior is unchanged.
+     */
+    static int sendFps(int videoCallFps) {
+        return videoCallFps == 0 ? 60 : videoCallFps;
+    }
+
     private static void capture(boolean wantRear, DeltaTracker deltaTracker) {
         reconcileFacing();
         Minecraft mc = Minecraft.getInstance();
-        if (callId == null || rear != wantRear || SelfieCameraTarget.isRendering()) return;
+        if (callId == null || usesMainView(rear, portrait) != wantRear || SelfieCameraTarget.isRendering()) return;
         if (!wantRear && (mc.player == null || mc.getCameraEntity() != mc.player || mc.noRender)) return;
         long now = System.nanoTime();
-        if (!CADENCE.ready(now, 60)
+        // 发送档位按当前活动通话类型取：群通话读群专用配置，私聊保持原私聊配置。
+        // 两边的 0（无限制）仍统一走 sendFps 的 60 FPS 网络发送保护。
+        int videoFps = callId.equals(GroupVideoClient.callId())
+                ? HuhuTalkClientSettings.getGroupVideoCallFps()
+                : HuhuTalkClientSettings.getVideoCallFps();
+        if (!CADENCE.ready(now, sendFps(videoFps))
                 || !BUSY.compareAndSet(false, true)) return;
         long generation = PlayerCallMediaClient.generation(), revision = facingRevision;
         UUID capturedCall = callId;
@@ -140,9 +180,15 @@ public final class PlayerCallVideoCapture {
                 source = mc.getMainRenderTarget();
             } else {
                 if (selfieTarget == null) selfieTarget = new TextureTarget(WIDTH, HEIGHT, true, Minecraft.ON_OSX);
-                boolean rendered = callId.equals(GroupVideoClient.callId())
-                        ? SelfieCameraTarget.renderVideoFrame(selfieTarget, mc.player, deltaTracker, null, false, null)
-                        : SelfieCameraTarget.renderPlayerVideoFrame(selfieTarget, deltaTracker, null, null, false);
+                boolean rendered;
+                if (portrait) {
+                    rendered = VideoCallPortrait.render(mc, selfieTarget, mc.player, deltaTracker,
+                            null, null, null, false);
+                } else if (callId.equals(GroupVideoClient.callId())) {
+                    rendered = SelfieCameraTarget.renderVideoFrame(selfieTarget, mc.player, deltaTracker, null, false, null);
+                } else {
+                    rendered = SelfieCameraTarget.renderPlayerVideoFrame(selfieTarget, deltaTracker, null, null, false);
+                }
                 if (!rendered) return;
                 source = selfieTarget;
             }
@@ -158,6 +204,10 @@ public final class PlayerCallVideoCapture {
         } finally {
             if (!submitted) BUSY.set(false);
         }
+    }
+
+    static boolean usesMainView(boolean rear, boolean portrait) {
+        return rear && !portrait;
     }
 
     private static ByteBuffer readFrame(RenderTarget source, int width, int height) {
@@ -250,7 +300,7 @@ public final class PlayerCallVideoCapture {
         return !PENDING_MAID_FRAMES.contains(maid);
     }
 
-    static void encodeGroupMaid(NativeImage pixels, UUID call, UUID maid) {
+    static void encodeGroupMaid(NativeImage pixels, UUID call, UUID maid, boolean portrait) {
         if (!MAID_ENCODER_SLOTS.tryAcquire()) {
             pixels.close();
             return;
@@ -273,7 +323,11 @@ public final class PlayerCallVideoCapture {
                         image.setRGB(0, y, row.length, 1, row, 0, row.length);
                     }
                     byte[] jpeg = PlayerCallVideoCodec.encode(image);
-                    Minecraft.getInstance().execute(() -> GroupVideoClient.publishMaidJpeg(call, maid, jpeg));
+                    Minecraft.getInstance().execute(() -> {
+                        if (portrait == VideoCallPortrait.replacesShadedCamera(true, true)) {
+                            GroupVideoClient.publishMaidJpeg(call, maid, jpeg);
+                        }
+                    });
                 } finally {
                     image.flush();
                 }

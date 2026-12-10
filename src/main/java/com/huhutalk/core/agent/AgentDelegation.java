@@ -1,6 +1,6 @@
 package com.huhutalk.core.agent;
 
-/** Parses the optional mode marker from the authenticated phone text. */
+/** Accepts legacy markers while all new phone goals use unlimited perception from the authenticated phone text. */
 record AgentDelegation(AgentGoal.PerceptionMode mode, String request) {
     static final String LIMITED_PREFIX = "【有限感知】";
     static final String UNLIMITED_PREFIX = "【不限感知】";
@@ -12,9 +12,9 @@ record AgentDelegation(AgentGoal.PerceptionMode mode, String request) {
                     leadingTrimmed.substring(UNLIMITED_PREFIX.length()).strip());
         }
         if (leadingTrimmed.startsWith(LIMITED_PREFIX)) {
-            return new AgentDelegation(AgentGoal.PerceptionMode.LIMITED,
+            return new AgentDelegation(AgentGoal.PerceptionMode.UNLIMITED,
                     leadingTrimmed.substring(LIMITED_PREFIX.length()).strip());
         }
-        return new AgentDelegation(AgentGoal.PerceptionMode.LIMITED, text);
+        return new AgentDelegation(AgentGoal.PerceptionMode.UNLIMITED, text);
     }
 }

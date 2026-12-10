@@ -2,8 +2,8 @@ package com.huhutalk.phone.pages;
 
 import com.huhutalk.HuhuTalk;
 import com.huhutalk.api.phone.ui.PhonePage;
-import com.huhutalk.api.phone.ui.PhoneShapes;
-import com.huhutalk.api.phone.ui.PhoneText;
+
+import com.huhutalk.api.phone.ui.PhoneSwitch;
 import com.huhutalk.api.phone.ui.PhoneTextInput;
 import com.huhutalk.network.GroupChatPayloads.Status;
 import com.huhutalk.network.GroupMediaOutletPayloads.*;
@@ -11,8 +11,6 @@ import com.huhutalk.phone.PhoneOverlay;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.multiplayer.ClientPacketListener;
-import net.minecraft.network.chat.Component;
-import net.minecraft.util.FormattedCharSequence;
 import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.EventBusSubscriber;
@@ -28,8 +26,6 @@ import java.util.concurrent.TimeUnit;
 @EventBusSubscriber(modid = HuhuTalk.MOD_ID, value = Dist.CLIENT)
 public final class GroupMediaOutletPage extends PhonePage {
     private static final Kind[] KINDS = Kind.values();
-    private static final int SAVE_ROW = 7;
-    private static final int RELOAD_ROW = 8;
     private final UUID group;
     private final ClientPacketListener session;
     private final boolean[] enabled = new boolean[KINDS.length];
@@ -151,68 +147,64 @@ public final class GroupMediaOutletPage extends PhonePage {
 
     @Override protected String title() { return tr("title"); }
 
-    private int margin() { return layoutPx(4); }
-    private int rowHeight() { return topBarLineHeight() + 2 * margin(); }
+    @Override protected int pageBackground() { return colors().pageBgList(); }
+    @Override protected int topBarBackground() { return BRAND_TOPBAR_BG; }
 
-    private List<FormattedCharSequence> help() {
-        return font().split(Component.literal(tr("help")),
-                Math.max(1, (int) ((width() - 4 * margin()) / topBarTextScale())));
-    }
-
-    @Override protected int contentHeight() {
-        return (RELOAD_ROW + 1) * rowHeight() + help().size() * topBarLineHeight() + 2 * margin();
-    }
-
-    @Override protected void renderContent(GuiGraphics g, int x, int y, int w, int h, float partialTick) {
-        Profile draft = draft();
-        String message = !supported(session) ? "unavailable" : editable() && !draft.valid() ? "invalid" : status;
-        row(g, x, y, 0, tr(message), false, false);
+    private SpaceSettingsLayout.Layout settingsLayout() {
+        var groups = new java.util.ArrayList<SpaceSettingsLayout.Group>();
+        boolean edit = editable();
         if (snapshot != null && supported(session)) {
             for (Kind kind : KINDS) {
                 int index = kind.ordinal();
-                int toggleRow = 1 + index * 2;
-                row(g, x, y, toggleRow, tr(kind.name(), tr(enabled[index] ? "on" : "off")), true, editable());
-                row(g, x, y, toggleRow + 1, tr("seconds", intervals[index].value()), true, editable());
+                var toggle = new PhoneSwitch().on(enabled[index]).onChange(value -> {
+                    enabled[index] = value;
+                    edited();
+                });
+                toggle.setEnabled(edit);
+                String controlLabel = tr(kind.name() + "_label");
+                var on = edit ? SpaceSettingsLayout.control(controlLabel, toggle, () -> {
+                    enabled[index] = !enabled[index];
+                    edited();
+                }) : SpaceSettingsLayout.control(controlLabel, tr(enabled[index] ? "on" : "off"), null);
+                java.util.function.Supplier<String> value = () -> tr("seconds_only", intervals[index].value());
+                var delay = edit ? SpaceSettingsLayout.nav(tr("interval"), value, intervals[index]::startEditing)
+                        : SpaceSettingsLayout.control(tr("interval"), value, null);
+                groups.add(SpaceSettingsLayout.group(tr(kind.name() + "_section"), List.of(on, delay), List.of()));
             }
         }
-        row(g, x, y, SAVE_ROW, tr("apply"), true, canSave(draft));
-        row(g, x, y, RELOAD_ROW, tr("reload"), true, current() && pending == null);
-        int lineY = y + scrollY((RELOAD_ROW + 1) * rowHeight()) + margin();
-        for (var line : help()) {
-            PhoneText.draw(g, font(), line, x + 2 * margin(), lineY, colors().textSecondary(), topBarTextScale());
-            lineY += topBarLineHeight();
+        Profile draft = draft();
+        String message = !supported(session) ? "unavailable" : edit && !draft.valid() ? "invalid" : status;
+        var operations = new java.util.ArrayList<SpaceSettingsLayout.Row>();
+        if (!"ready".equals(message)) operations.add(SpaceSettingsLayout.note(tr(message)));
+        if (snapshot != null && !authorized) operations.add(SpaceSettingsLayout.note(tr("read_only")));
+        if (snapshot != null && authorized) {
+            operations.add(SpaceSettingsLayout.action(tr("apply"), () -> send(draft())).enabled(canSave(draft)));
         }
+        operations.add(SpaceSettingsLayout.action(tr("reload"), () -> {
+            reset("loading");
+            send(null);
+        }).enabled(current() && pending == null));
+        groups.add(SpaceSettingsLayout.group("", operations, List.of(SpaceSettingsLayout.note(tr("help")))));
+        return SpaceSettingsLayout.layout(font(), width(), scrollOffset(), groups);
     }
 
-    private void row(GuiGraphics g, int x, int y, int row, String text, boolean button, boolean active) {
-        int left = x + margin();
-        int top = y + scrollY(row * rowHeight());
-        int w = width() - 2 * margin();
-        if (button) PhoneShapes.fillRoundedRect(g, left, top, w, rowHeight() - 1, margin(), colors().cardBg());
-        float scale = topBarTextScale();
-        String visible = font().plainSubstrByWidth(text, Math.max(1, (int) ((w - 2 * margin()) / scale)));
-        PhoneText.drawCenteredIn(g, font(), visible, left, top, w, rowHeight(),
-                active || !button ? colors().textPrimary() : colors().textMuted(), scale);
+    @Override protected int contentHeight() { return settingsLayout().totalHeight(); }
+
+    @Override protected void renderContent(GuiGraphics g, int x, int y, int w, int h, float partialTick) {
+        SpaceSettingsLayout.render(g, font(), settingsLayout(), x, y, colors());
     }
 
     @Override protected boolean onContentClick(double x, double y, int button, int action) {
-        if (button != GLFW.GLFW_MOUSE_BUTTON_LEFT || action != GLFW.GLFW_PRESS
-                || x < margin() || x >= width() - margin() || y < 0 || y >= contentViewHeight()) return false;
-        int row = logicalY(y) / rowHeight();
-        if (row == RELOAD_ROW && current() && pending == null) {
-            reset("loading");
-            send(null);
-        } else if (row == SAVE_ROW && canSave(draft())) {
-            send(draft());
-        } else if (row >= 1 && row < SAVE_ROW && editable()) {
-            int index = (row - 1) / 2;
-            if (row % 2 == 1) {
-                enabled[index] = !enabled[index];
-                edited();
-            } else {
-                intervals[index].startEditing();
+        if (button != GLFW.GLFW_MOUSE_BUTTON_LEFT || action != GLFW.GLFW_PRESS || !current()
+                || y < 0 || y >= contentViewHeight()) return false;
+        for (var row : settingsLayout().rows()) {
+            if (row.widget() != null && row.widget().mousePressed(x, y, button)) return true;
+            if (row.action() != null && row.hit(x, y)) {
+                row.action().run();
+                PhoneOverlay.requestRedraw();
+                return true;
             }
         }
-        return true;
+        return false;
     }
 }

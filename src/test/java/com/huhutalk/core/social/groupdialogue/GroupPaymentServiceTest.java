@@ -40,6 +40,9 @@ public class GroupPaymentServiceTest {
     private final Object bob = new Object();
     private UUID groupOwner = ALICE;
     private boolean held = true;
+    private String inheritedLlm;
+    private String inheritedTts;
+    private boolean requiresDeepSeek;
     private Instant time = Instant.parse("2026-12-02T23:59:59Z");
 
     @Rule public TemporaryFolder temporary = new TemporaryFolder();
@@ -72,6 +75,56 @@ public class GroupPaymentServiceTest {
             assertSponsorTextState(service, TextState.DAILY_LIMIT);
             groupOwner = BOB;
             assertSponsorTextState(service, TextState.SPONSOR_REVOKED);
+        }
+    }
+
+    @Test
+    public void inheritedDeepSeekRotationRejectsOldSponsorBindingAndKeepsTtsSeparate() throws Exception {
+        inheritedLlm = "fake-inherited-deepseek-platform-key";
+        inheritedTts = "fake-inherited-tts-platform-key";
+        requiresDeepSeek = true;
+        try (var service = open(path())) {
+            var llm = service.status(alice, Slot.LLM);
+            var tts = service.status(alice, Slot.TTS);
+            assertTrue(llm.inherited());
+            assertTrue(tts.inherited());
+            assertEquals(Provider.DEEPSEEK_LLM.id(), llm.provider());
+            assertEquals(Provider.DASHSCOPE_TTS.id(), tts.provider());
+
+            assertTrue(service.changeSponsor(alice, GROUP, true, 0, 3));
+            var enabled = service.sponsorStatus(alice, GROUP, true);
+            assertTrue(enabled.enabled());
+            assertEquals(3, enabled.dailyLimit());
+            assertEquals(TextState.READY, enabled.textSource().state());
+            assertEquals(Provider.DEEPSEEK_LLM.id(), enabled.textSource().provider());
+            assertEquals(Provider.DEEPSEEK_LLM.model(), enabled.textSource().model());
+
+            // Update and clear the source while the inherited binding is current.
+            assertTrue(service.changeSponsor(alice, GROUP, true, enabled.version(), 5));
+            var updated = service.sponsorStatus(alice, GROUP, true);
+            assertEquals(5, updated.dailyLimit());
+            assertTrue(service.changeSponsor(alice, GROUP, true, updated.version(), 0));
+            var cleared = service.sponsorStatus(alice, GROUP, true);
+            assertFalse(cleared.enabled());
+            assertEquals(TextState.SPONSOR_DISABLED, cleared.textSource().state());
+
+            assertTrue(service.changeSponsor(alice, GROUP, true, cleared.version(), 3));
+            assertTrue(service.sponsorStatus(alice, GROUP, true).enabled());
+            long boundLlmVersion = service.status(alice, Slot.LLM).version();
+            inheritedLlm = "fake-rotated-deepseek-platform-key";
+            assertNotEquals(boundLlmVersion, service.status(alice, Slot.LLM).version());
+            var revoked = service.sponsorStatus(alice, GROUP, true);
+            assertFalse(revoked.enabled());
+            assertEquals(TextState.SPONSOR_REVOKED, revoked.textSource().state());
+
+            // The unchanged inherited TTS key stays a separate, still valid credential.
+            assertTrue(service.status(alice, Slot.TTS).inherited());
+            var manual = service.set(alice, Slot.LLM, Provider.DEEPSEEK_LLM.id(), "fake-manual-deepseek");
+            assertFalse(manual.inherited());
+            assertEquals(Provider.DEEPSEEK_LLM.id(), manual.provider());
+            assertTrue(service.status(alice, Slot.TTS).inherited());
+            service.clear(alice, Slot.LLM);
+            assertTrue(service.status(alice, Slot.LLM).inherited());
         }
     }
 
@@ -993,6 +1046,14 @@ public class GroupPaymentServiceTest {
 
             @Override public boolean maySend(Request request, Stage stage, UUID maid) {
                 return held && request.scope().group().equals(GROUP);
+            }
+
+            @Override public boolean requiresDeepSeekText() {
+                return requiresDeepSeek;
+            }
+
+            @Override public String inheritedGroupKey(UUID identity, Slot slot) {
+                return ALICE.equals(identity) ? slot == Slot.LLM ? inheritedLlm : inheritedTts : null;
             }
         }, new Clock() {
             @Override public ZoneId getZone() { return ZoneOffset.UTC; }

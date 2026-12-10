@@ -1,0 +1,237 @@
+{
+  "schemaVersion": 1,
+  "scope": {
+    "id": "settings.video",
+    "status": "shipped_local_match",
+    "boundary": {
+      "zh_cn": "本资源只声明设置抽屉中的私聊视频帧率、群视频帧率和群视频默认游戏视角三项。它作为随包静态知识参与问问 AI 的本地匹配，不读取游戏内配置、权限或实际视频数据；画质档位、光影和私聊/群女仆镜头切换等相邻设置另行盘点。",
+      "en_us": "This resource only declares three settings in the settings drawer: private video frame rate, group video frame rate and the group video default game view. It is shipped static knowledge for Ask AI's local matching and reads no in-game configuration, permissions or actual video data; quality tiers, shaders and other private/group maid camera controls are inventoried separately."
+    }
+  },
+  "records": [
+    {
+      "id": "settings.video.private_fps",
+      "labelKey": "gui.huhutalk.call.video.fps",
+      "sectionKey": "gui.huhutalk.phone_settings.section.message",
+      "control": "dropdown",
+      "path": {
+        "zh_cn": "手机 → 我的资料 → 设置按钮 → 设置抽屉 → 消息 → 视频帧率",
+        "en_us": "Phone → My Profile → Settings button → Settings drawer → Messages → Video frame rate"
+      },
+      "meaning": {
+        "zh_cn": "控制本机私聊视频的发送抓取与本地接收刷新，并影响私聊女仆视频预览。",
+        "en_us": "Paces local private video: send capture, receive refresh, maid preview."
+      },
+      "value": {
+        "type": "fps",
+        "allowed": [
+          0,
+          60,
+          30,
+          15
+        ],
+        "default": 15
+      },
+      "requirements": {
+        "zh_cn": "客户端本地设置，不需要服务器权限；只在私聊视频通话期间影响本机发送抓取与接收刷新，不决定对端设备实际采集或发送的帧率。",
+        "en_us": "Client-local, no server permission; private calls only; does not set the other side's rate."
+      },
+      "save": {
+        "zh_cn": "在「消息」分组的下拉里选择即调用 HuhuTalkClientSettings.setVideoCallFps 并立即写入 .minecraft/huhutalk/settings.json，不需要另点保存或重启游戏。",
+        "en_us": "Choosing a Messages option calls setVideoCallFps and writes settings.json immediately; no separate save."
+      },
+      "defaultBehavior": {
+        "zh_cn": "无设置文件时为进程初始值 15 FPS；已有 JSON 读取 videoCallFps，字段缺失或不是 0/60/30/15 时回退 15。私聊与群帧率分别持久化，该默认规则不代表读到当前设置。",
+        "en_us": "No settings file: 15 FPS; an existing JSON's videoCallFps is used, missing/invalid falls back to 15; persisted separately from group."
+      },
+      "effect": {
+        "zh_cn": "不限档（0）时，本机发送需要的画面抓取仍由 sendFps(0) 限制在 60 FPS；15/30/60 按所选档位限速。本地接收刷新与私聊女仆预览没有该应用档位上限，但仍受可用帧和实际运行条件约束；它影响你本机的流畅度，不承诺对端实际帧率。",
+        "en_us": "0: send capture still capped at 60 FPS by sendFps(0); 15/30/60 use the tier. Receive refresh and maid preview: no app cap at 0, bounded by available frames and runtime; local smoothness only, not the sender's rate."
+      },
+      "sources": [
+        {
+          "file": "src/main/java/com/huhutalk/phone/pages/SettingsPage.java",
+          "symbol": "buildSections"
+        },
+        {
+          "file": "src/main/java/com/huhutalk/phone/pages/SettingsPage.java",
+          "symbol": "buildWidgets"
+        },
+        {
+          "file": "src/main/java/com/huhutalk/phone/pages/SettingsPage.java",
+          "symbol": "VIDEO_FPS_STEPS"
+        },
+        {
+          "file": "src/main/java/com/huhutalk/client/settings/HuhuTalkClientSettings.java",
+          "symbol": "setVideoCallFps"
+        },
+        {
+          "file": "src/main/java/com/huhutalk/client/settings/HuhuTalkClientSettings.java",
+          "symbol": "load"
+        },
+        {
+          "file": "src/main/java/com/huhutalk/client/render/PlayerCallVideoCapture.java",
+          "symbol": "capture"
+        },
+        {
+          "file": "src/main/java/com/huhutalk/client/render/PlayerCallVideoCapture.java",
+          "symbol": "sendFps"
+        },
+        {
+          "file": "src/main/java/com/huhutalk/client/render/PlayerCallRemoteVideoTexture.java",
+          "symbol": "updateFeed"
+        },
+        {
+          "file": "src/main/java/com/huhutalk/client/render/VideoCallView.java",
+          "symbol": "update"
+        }
+      ]
+    },
+    {
+      "id": "settings.video.group_fps",
+      "labelKey": "gui.huhutalk.call.video.fps.group",
+      "sectionKey": "gui.huhutalk.call.video.group_settings",
+      "control": "dropdown",
+      "path": {
+        "zh_cn": "手机 → 我的资料 → 设置按钮 → 设置抽屉 → 群视频 → 群视频帧率",
+        "en_us": "Phone → My Profile → Settings button → Settings drawer → Group video → Group video frame rate"
+      },
+      "meaning": {
+        "zh_cn": "控制本机群视频的发送抓取与本地接收刷新，并影响群女仆镜头抓取。",
+        "en_us": "Paces local group video: send capture, member refresh, maid camera capture."
+      },
+      "value": {
+        "type": "fps",
+        "allowed": [
+          0,
+          60,
+          30,
+          15
+        ],
+        "default": 15
+      },
+      "requirements": {
+        "zh_cn": "客户端本地设置，不需要服务器权限；只在群视频通话期间影响本机发送抓取与接收刷新，不决定其他玩家或女仆设备的实际帧率，也不会改变私聊视频的设置。",
+        "en_us": "Client-local, no server permission; group calls only; not other players'/maids' rates; private unchanged."
+      },
+      "save": {
+        "zh_cn": "在「群视频」分组的下拉里选择即调用 HuhuTalkClientSettings.setGroupVideoCallFps 并立即写入 .minecraft/huhutalk/settings.json，不需要另点保存或重启游戏。",
+        "en_us": "Group video option calls setGroupVideoCallFps and saves settings.json at once; no restart."
+      },
+      "defaultBehavior": {
+        "zh_cn": "无设置文件时为进程初始值 15 FPS；旧配置缺少 groupVideoCallFps 字段时继承已读出的私聊 videoCallFps，字段存在但值非法时回退 15，不会静默沿用私聊值。群帧率独立持久化，该默认规则不代表读到当前设置。",
+        "en_us": "No settings file: 15 FPS; old config lacking groupVideoCallFps inherits the private rate just read; invalid present value falls back to 15."
+      },
+      "effect": {
+        "zh_cn": "不限档（0）时，本机发送需要的画面抓取仍由 sendFps(0) 限制在 60 FPS；15/30/60 按所选档位限速。群成员视频的本地接收刷新与群女仆镜头抓取没有该应用档位上限，但仍受可用帧和实际运行条件约束；它影响你本机看到的流畅度，不保证其他端实际发送帧率。",
+        "en_us": "0: send capture still capped at 60 FPS by sendFps(0); 15/30/60 use the tier. Member receive refresh and group maid camera capture: no app cap at 0, bounded by available frames and runtime; local smoothness only, not other clients' rate."
+      },
+      "sources": [
+        {
+          "file": "src/main/java/com/huhutalk/phone/pages/SettingsPage.java",
+          "symbol": "buildSections"
+        },
+        {
+          "file": "src/main/java/com/huhutalk/phone/pages/SettingsPage.java",
+          "symbol": "buildWidgets"
+        },
+        {
+          "file": "src/main/java/com/huhutalk/phone/pages/SettingsPage.java",
+          "symbol": "VIDEO_FPS_STEPS"
+        },
+        {
+          "file": "src/main/java/com/huhutalk/client/settings/HuhuTalkClientSettings.java",
+          "symbol": "setGroupVideoCallFps"
+        },
+        {
+          "file": "src/main/java/com/huhutalk/client/settings/HuhuTalkClientSettings.java",
+          "symbol": "load"
+        },
+        {
+          "file": "src/main/java/com/huhutalk/client/render/PlayerCallVideoCapture.java",
+          "symbol": "capture"
+        },
+        {
+          "file": "src/main/java/com/huhutalk/client/render/PlayerCallVideoCapture.java",
+          "symbol": "sendFps"
+        },
+        {
+          "file": "src/main/java/com/huhutalk/client/render/PlayerCallRemoteVideoTexture.java",
+          "symbol": "updateFeed"
+        },
+        {
+          "file": "src/main/java/com/huhutalk/client/render/VideoCallView.java",
+          "symbol": "updateGroupMaidCameras"
+        }
+      ]
+    },
+    {
+      "id": "settings.video.group_default_rear",
+      "labelKey": "gui.huhutalk.phone_settings.row.group_default_rear",
+      "sectionKey": "gui.huhutalk.call.video.group_settings",
+      "control": "switch",
+      "path": {
+        "zh_cn": "手机 → 我的资料 → 设置按钮 → 设置抽屉 → 群视频 → 群视频默认使用我的游戏视角",
+        "en_us": "Phone → My Profile → Settings button → Settings drawer → Group video → Group video defaults to my game view"
+      },
+      "meaning": {
+        "zh_cn": "控制你自己新加入的群视频是否默认从游戏视角（后摄）发送；开启可省去前摄额外渲染。",
+        "en_us": "Controls whether your own newly joined group calls start by sending your game view (rear camera); on saves extra front-camera rendering."
+      },
+      "value": {
+        "type": "boolean",
+        "default": false,
+        "allowed": [
+          true,
+          false
+        ]
+      },
+      "requirements": {
+        "zh_cn": "客户端本地设置，不需要服务器权限；只影响本机新开始群视频的初始朝向。私聊与女仆镜头不受影响，通话中仍可手动翻转。",
+        "en_us": "Client-local with no server permission; it only affects the initial facing of your own new group video. Private calls and maid cameras are unaffected, and you can still flip manually during the call."
+      },
+      "save": {
+        "zh_cn": "拨动「群视频默认使用我的游戏视角」开关即调用 HuhuTalkClientSettings.setGroupVideoDefaultRear 并立即写入 .minecraft/huhutalk/settings.json，不需要另点保存或重启游戏。",
+        "en_us": "Toggling Group video defaults to my game view calls HuhuTalkClientSettings.setGroupVideoDefaultRear and writes .minecraft/huhutalk/settings.json immediately; no extra save or restart."
+      },
+      "defaultBehavior": {
+        "zh_cn": "无设置文件时为进程初始值「关闭」；旧配置缺少 groupVideoDefaultRear 字段时也按关闭处理。这条默认规则不代表读取了玩家当前设置。",
+        "en_us": "Without a settings file the process initial value is off; an old config lacking groupVideoDefaultRear is also treated as off. This default rule does not read the player's current setting."
+      },
+      "effect": {
+        "zh_cn": "只在新的活动群视频 UUID 初始化本机视角时作用：当前通话 UUID 与群通话 UUID 一致才可能默认后摄。通话中手动翻转只改本机，且同一通话 UUID 不会因刷新被强制重置；切到新的群视频 UUID 才重新按开关决定初始朝向。不改变私聊或女仆镜头。",
+        "en_us": "It only applies when a new active group-call UUID initializes your local facing: only when the current call UUID matches the group call UUID can it default to the rear camera. A manual flip during the call changes only your client and is not force-reset for the same call UUID; a new group-call UUID applies the switch again. Private calls and maid cameras are unchanged."
+      },
+      "sources": [
+        {
+          "file": "src/main/java/com/huhutalk/phone/pages/SettingsPage.java",
+          "symbol": "buildSections"
+        },
+        {
+          "file": "src/main/java/com/huhutalk/phone/pages/SettingsPage.java",
+          "symbol": "buildWidgets"
+        },
+        {
+          "file": "src/main/java/com/huhutalk/client/settings/HuhuTalkClientSettings.java",
+          "symbol": "setGroupVideoDefaultRear"
+        },
+        {
+          "file": "src/main/java/com/huhutalk/client/settings/HuhuTalkClientSettings.java",
+          "symbol": "load"
+        },
+        {
+          "file": "src/main/java/com/huhutalk/client/render/PlayerCallVideoCapture.java",
+          "symbol": "reconcileFacing"
+        },
+        {
+          "file": "src/main/java/com/huhutalk/client/render/PlayerCallVideoCapture.java",
+          "symbol": "defaultRearForNewCall"
+        },
+        {
+          "file": "src/main/java/com/huhutalk/client/render/PlayerCallVideoCapture.java",
+          "symbol": "toggleFacing"
+        }
+      ]
+    }
+  ]
+}

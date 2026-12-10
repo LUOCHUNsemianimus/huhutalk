@@ -45,6 +45,19 @@ public final class VoiceSettingsService {
         return stateFor(server).credentials();
     }
 
+    /**
+     * 仅供服务端授权的群聊语音槽位复用当前语音平台 key；不缓存、不记录、不下发客户端。
+     * 配置缺失或不可用时返回 {@code null}，由调用方按“无可用凭据”处理。
+     */
+    public static String inheritedPlatformKey(MinecraftServer server) {
+        try {
+            BailianVoiceCredentials snapshot = credentials(server);
+            return snapshot.configured() ? snapshot.secretKey() : null;
+        } catch (RuntimeException unavailable) {
+            return null;
+        }
+    }
+
     /** Reads the current world's selection for use by independently authorized synthesis. */
     public static String worldVoiceSelection(MinecraftServer server, UUID ownerUuid, String maidStableId) {
         Path path = server.getWorldPath(LevelResource.ROOT).resolve("data").resolve(SELECTIONS_FILE_NAME);

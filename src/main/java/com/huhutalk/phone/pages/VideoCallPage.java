@@ -164,16 +164,27 @@ public final class VideoCallPage extends PhonePage {
     }
 
     /**
-     * 真实布局：女仆主画面 + 玩家小窗；性能布局：只有女仆主画面。
+     * 真实布局：女仆主画面 + 玩家小窗；性能/极高性能布局：只有女仆主画面。
      * <p>绘制与离屏渲染都只读这一处判定，避免出现两套分歧配置。
      */
     public boolean usesRealisticVideoLayout() {
         return !isDemoCall() && HuhuTalkClientSettings.isRealisticVideoCall();
     }
 
-    /** Realistic mode keeps the self-view open. In performance mode a maid call shows it while the rear camera is selected. */
+    /** 极高性能档：女仆前摄只画人物与固定背景，不重渲染世界。 */
+    public boolean usesUltraPerformanceVideoLayout() {
+        return !isDemoCall() && HuhuTalkClientSettings.getVideoCallQuality()
+                == HuhuTalkClientSettings.VideoCallQuality.ULTRA_PERFORMANCE;
+    }
+
+    /**
+     * Realistic mode keeps the self-view open. Performance mode shows it while the rear
+     * camera is selected. Ultra performance always hides the local self-view so it never
+     * opens an extra world-rendering player path.
+     */
     public boolean showsPlayerVideo() {
-        return usesRealisticVideoLayout() || (!isPlayerCall() && playerRearCamera);
+        return usesRealisticVideoLayout()
+                || (!isPlayerCall() && !usesUltraPerformanceVideoLayout() && playerRearCamera);
     }
 
     /**

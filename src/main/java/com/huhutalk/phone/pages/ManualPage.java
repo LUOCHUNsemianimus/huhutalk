@@ -6,7 +6,6 @@ import com.huhutalk.api.phone.ui.PhoneShapes;
 import com.huhutalk.api.phone.ui.PhoneText;
 import com.huhutalk.client.PhotoLibrary;
 import com.huhutalk.client.theme.ColorScheme;
-import com.huhutalk.event.ClientModEvents;
 import com.huhutalk.phone.PhoneOverlay;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphics;
@@ -200,17 +199,6 @@ public class ManualPage extends PhonePage {
     public record ManualSection(String title, List<ManualEntry> entries) {}
 
     /**
-     * 手机功能键当前绑定的显示名（玩家改绑后手册要立刻跟着变）。
-     * <p>
-     * 手册正文原来把「鼠标按键4/5」写死，玩家把功能键改绑到 W 之后这段就变成假文档。
-     * 与 {@code PhoneCameraPage#keyHint}、{@code ChatPage} 同一套做法：走
-     * {@code getTranslatedKeyMessage()} 取当前绑定，而不是硬编码字符串。
-     */
-    private static String keyDisplayName(net.minecraft.client.KeyMapping mapping) {
-        return mapping.getTranslatedKeyMessage().getString();
-    }
-
-    /**
      * 内置栏目 / 条目的<b>对象身份</b>集合（{@link java.util.IdentityHashMap}）。
      * <p>
      * 为什么不能只看前缀：附属模组注册的原文恰好以 {@code gui.huhutalk.manual.} 开头时，
@@ -226,39 +214,20 @@ public class ManualPage extends PhonePage {
      * 解析一条手册文案：<b>内置对象</b>的键按当前语言翻译（含按键占位符的键在此填入实际绑定），
      * 外部注册的对象一律原样返回。
      * <p>每次渲染/排版都调用，所以切语言下一帧生效，重绑按键也立刻反映。
+     * <p>内置键的翻译与 {@link ManualTextSource#readAll()} 共用
+     * {@link ManualTextSource#resolve(String)}，手册显示与文本读取不会出现两套按键文案。
      */
     private String resolve(Object owner, String raw) {
         if (raw == null || !isBuiltin(owner)) {
             return raw;
         }
-        Object[] args = dynamicKeyArgs(raw);
-        return args == null ? PhoneText.tr(raw) : PhoneText.tr(raw, args);
+        return ManualTextSource.resolve(raw);
     }
 
     /** {@code owner} 是否为本类构造器建立的内置栏目 / 条目（按对象身份，不看字符串前缀）。 */
     private boolean isBuiltin(Object owner) {
         return (owner instanceof ManualSection s && builtinSections.contains(s))
                 || (owner instanceof ManualEntry e && builtinEntries.contains(e));
-    }
-
-    /** 带按键占位符的内置键 → 当前实际绑定名（其余返回 null，表示无占位符）。 */
-    private static Object[] dynamicKeyArgs(String key) {
-        return switch (key) {
-            case "gui.huhutalk.manual.phone.keys.title",
-                 "gui.huhutalk.manual.phone.keys.body" -> new Object[]{
-                    keyDisplayName(ClientModEvents.PHONE_CLICK),
-                    keyDisplayName(ClientModEvents.PHONE_BACK)};
-            case "gui.huhutalk.manual.chat.camera.body" -> new Object[]{
-                    keyDisplayName(ClientModEvents.PHONE_CLICK),
-                    keyDisplayName(ClientModEvents.PHONE_BACK)};
-            // 独立屏幕的唤出键 = 「打开/关闭手机」，语音输入键 = 「按住说话」：
-            // 玩家改绑后手册立刻跟着变，不再硬编码 O / H。
-            case "gui.huhutalk.manual.settings.alt_screen.body" -> new Object[]{
-                    keyDisplayName(ClientModEvents.TOGGLE_PHONE)};
-            case "gui.huhutalk.manual.chat.voice.body" -> new Object[]{
-                    keyDisplayName(ClientModEvents.QUICK_VOICE)};
-            default -> null;
-        };
     }
 
     private final List<ManualSection> sections;
@@ -289,69 +258,15 @@ public class ManualPage extends PhonePage {
      */
     public ManualPage() {
         sections = new ArrayList<>();
-        sections.add(sec("gui.huhutalk.manual.sec.huhutalk",
-                entry("gui.huhutalk.manual.huhutalk.what.title", "gui.huhutalk.manual.huhutalk.what.body"),
-                entry("gui.huhutalk.manual.server.setup.title", "gui.huhutalk.manual.server.setup.body"),
-                entry("gui.huhutalk.manual.huhutalk.loading.title", "gui.huhutalk.manual.huhutalk.loading.body"),
-                entry("gui.huhutalk.manual.huhutalk.extra_cmd.title", "gui.huhutalk.manual.huhutalk.extra_cmd.body")));
-        sections.add(sec("gui.huhutalk.manual.sec.phone",
-                entry("gui.huhutalk.manual.phone.draw_font.title", "gui.huhutalk.manual.phone.draw_font.body"),
-                entry("gui.huhutalk.manual.phone.keys.title", "gui.huhutalk.manual.phone.keys.body"),
-                entry("gui.huhutalk.manual.phone.emg_close.title", "gui.huhutalk.manual.phone.emg_close.body",
-                        fig(1))));
-        sections.add(sec("gui.huhutalk.manual.sec.settings",
-                entry("gui.huhutalk.manual.settings.entry.title", "gui.huhutalk.manual.settings.entry.body"),
-                entry("gui.huhutalk.manual.settings.alt_screen.title", "gui.huhutalk.manual.settings.alt_screen.body",
-                        fig(11)),
-                entry("gui.huhutalk.manual.settings.chat.title", "gui.huhutalk.manual.settings.chat.body", fig(2)),
-                entry("gui.huhutalk.manual.settings.potion.title", "gui.huhutalk.manual.settings.potion.body", fig(3)),
-                entry("gui.huhutalk.manual.settings.supply.title", "gui.huhutalk.manual.settings.supply.body", fig(3)),
-                entry("gui.huhutalk.manual.settings.sos.title", "gui.huhutalk.manual.settings.sos.body"),
-                entry("gui.huhutalk.manual.settings.anim.title", "gui.huhutalk.manual.settings.anim.body", fig(4))));
-        sections.add(sec("gui.huhutalk.manual.sec.chat",
-                entry("gui.huhutalk.manual.chat.input.title", "gui.huhutalk.manual.chat.input.body"),
-                entry("gui.huhutalk.manual.chat.toolbar.title", "gui.huhutalk.manual.chat.toolbar.body", fig(5)),
-                entry("gui.huhutalk.manual.chat.voice.title", "gui.huhutalk.manual.chat.voice.body", fig(6)),
-                entry("gui.huhutalk.manual.chat.sticker.title", "gui.huhutalk.manual.chat.sticker.body", fig(7)),
-                entry("gui.huhutalk.manual.chat.gallery.title", "gui.huhutalk.manual.chat.gallery.body", fig(8)),
-                entry("gui.huhutalk.manual.chat.camera.title", "gui.huhutalk.manual.chat.camera.body", fig(9)),
-                entry("gui.huhutalk.manual.chat.file.title", "gui.huhutalk.manual.chat.file.body", fig(10))));
-        sections.add(sec("gui.huhutalk.manual.sec.contacts",
-                entry("gui.huhutalk.manual.contacts.online.title", "gui.huhutalk.manual.contacts.online.body"),
-                entry("gui.huhutalk.manual.contacts.offline.title", "gui.huhutalk.manual.contacts.offline.body"),
-                entry("gui.huhutalk.manual.contacts.shutdown.title", "gui.huhutalk.manual.contacts.shutdown.body",
-                        fig(13)),
-                entry("gui.huhutalk.manual.contacts.settings.title", "gui.huhutalk.manual.contacts.settings.body",
-                        fig(12))));
-        sections.add(sec("gui.huhutalk.manual.sec.social",
-                entry("gui.huhutalk.manual.social.players.title", "gui.huhutalk.manual.social.players.body"),
-                entry("gui.huhutalk.manual.social.groups.title", "gui.huhutalk.manual.social.groups.body"),
-                entry("gui.huhutalk.manual.social.profile.title", "gui.huhutalk.manual.social.profile.body")));
-        sections.add(sec("gui.huhutalk.manual.sec.calls",
-                entry("gui.huhutalk.manual.calls.controls.title", "gui.huhutalk.manual.calls.controls.body"),
-                entry("gui.huhutalk.manual.calls.maid.title", "gui.huhutalk.manual.calls.maid.body"),
-                entry("gui.huhutalk.manual.calls.history.title", "gui.huhutalk.manual.calls.history.body")));
-        sections.add(sec("gui.huhutalk.manual.sec.maid_social",
-                entry("gui.huhutalk.manual.maid_social.budget.title", "gui.huhutalk.manual.maid_social.budget.body"),
-                entry("gui.huhutalk.manual.maid_social.groups.title", "gui.huhutalk.manual.maid_social.groups.body"),
-                entry("gui.huhutalk.manual.maid_social.tasks.title", "gui.huhutalk.manual.maid_social.tasks.body")));
-        sections.add(sec("gui.huhutalk.manual.sec.navbar",
-                entry("gui.huhutalk.manual.navbar.signal.title", "gui.huhutalk.manual.navbar.signal.body"),
-                entry("gui.huhutalk.manual.navbar.battery.title", "gui.huhutalk.manual.navbar.battery.body", fig(14))));
-        sections.add(sec("gui.huhutalk.manual.sec.commands",
-                entry("gui.huhutalk.manual.commands.move.title", "gui.huhutalk.manual.commands.move.body"),
-                entry("gui.huhutalk.manual.commands.come.title", "gui.huhutalk.manual.commands.come.body"),
-                entry("gui.huhutalk.manual.commands.stay.title", "gui.huhutalk.manual.commands.stay.body")));
-        sections.add(sec("gui.huhutalk.manual.sec.compat",
-                entry("gui.huhutalk.manual.compat.journeymap.title", "gui.huhutalk.manual.compat.journeymap.body")));
-        sections.add(sec("gui.huhutalk.manual.sec.items",
-                entry("gui.huhutalk.manual.items.watch.title", "gui.huhutalk.manual.items.watch.body", fig(15)),
-                entry("gui.huhutalk.manual.items.wifi_block.title", "gui.huhutalk.manual.items.wifi_block.body",
-                        fig(16)),
-                entry("gui.huhutalk.manual.items.pro_phone.title", "gui.huhutalk.manual.items.pro_phone.body",
-                        fig(17))));
-        sections.add(sec("gui.huhutalk.manual.sec.outro",
-                entry("gui.huhutalk.manual.outro.final.title", "gui.huhutalk.manual.outro.final.body")));
+        // 内置章节的唯一来源是 ManualTextSource（联想搜索也读它）；这里只把静态定义
+        // 包装成 UI 需要的 ManualSection / ManualEntry 对象，标题与正文仍只存语言键。
+        for (ManualTextSource.Section def : ManualTextSource.sections()) {
+            List<ManualEntry> entries = new ArrayList<>(def.entries().size());
+            for (ManualTextSource.Entry e : def.entries()) {
+                entries.add(new ManualEntry(e.titleKey(), e.bodyKey(), e.imageKey()));
+            }
+            sections.add(new ManualSection(def.titleKey(), List.copyOf(entries)));
+        }
 
         // 附属模组追加的栏目：**一定放在最后**，内置栏目的顺序与内容是玩家已经看惯的，
         // 不该因为装了什么附属模组而变化。（注册通路见 registerSection）
@@ -363,36 +278,6 @@ public class ManualPage extends PhonePage {
         synchronized (ManualPage.class) {
             sections.addAll(EXTERNAL_SECTIONS);
         }
-    }
-
-    private static ManualSection sec(String title, ManualEntry... entries) {
-        return new ManualSection(title, List.of(entries));
-    }
-
-    private static ManualEntry entry(String title, String body) {
-        return new ManualEntry(title, body, null);
-    }
-
-    /**
-     * 带配图的条目。
-     *
-     * @param imageKey 配图资源键，见 {@link #fig(int)}。渲染时固定在正文下方
-     *                 （见 {@link #layout()}），高度超过内容区 {@link #IMG_MAX_HEIGHT_RATIO} 会按比例缩小。
-     */
-    private static ManualEntry entry(String title, String body, String imageKey) {
-        return new ManualEntry(title, body, imageKey);
-    }
-
-    /**
-     * 手册配图的资源键：{@code assets/huhutalk/manual/manual_fig_N.png}。
-     * <p>
-     * 图片随模组打包（由 {@code tools/import_manual_assets.py} 从需求方的「模组配图」目录导入），
-     * 由 {@code PhotoLibrary.readBytes} 的"jar 内兜底"那条路读出来 ——
-     * 玩家不需要往 {@code .minecraft/huhutalk/manual/} 里手工拷图；
-     * 想用自己的图覆盖时，把同名文件放进那个目录即可（磁盘优先）。
-     */
-    private static String fig(int n) {
-        return "manual_fig_" + n;
     }
 
     // ==================== 骨架钩子 ====================

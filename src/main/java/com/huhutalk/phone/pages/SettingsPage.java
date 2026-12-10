@@ -9,6 +9,7 @@ import com.huhutalk.api.phone.ui.PhoneSwitch;
 import com.huhutalk.api.phone.ui.PhoneText;
 import com.huhutalk.api.phone.ui.PhoneWidget;
 import com.huhutalk.client.settings.HuhuTalkClientSettings;
+import com.huhutalk.client.settings.HuhuTalkClientSettings.VideoCallQuality;
 import com.huhutalk.client.theme.ColorScheme;
 import com.huhutalk.client.theme.ThemeManager;
 import com.huhutalk.event.ClientModEvents;
@@ -135,6 +136,12 @@ public class SettingsPage extends PhonePage {
     private final PhoneSwitch supplyReplySwitch = new PhoneSwitch();
     private final PhoneSwitch messageAnimSwitch = new PhoneSwitch();
     private final PhoneSwitch uiAnimSwitch = new PhoneSwitch();
+    /** 「群视频默认使用游戏视角」：只决定自己新群视频的初始朝向，通话中仍可翻转。 */
+    private final PhoneSwitch groupDefaultRearSwitch = new PhoneSwitch();
+    private final PhoneSwitch privatePlayerShaders = videoShaderSwitch(false, false);
+    private final PhoneSwitch privateMaidShaders = videoShaderSwitch(false, true);
+    private final PhoneSwitch groupPlayerShaders = videoShaderSwitch(true, false);
+    private final PhoneSwitch groupMaidShaders = videoShaderSwitch(true, true);
 
     private final PhoneStepper charTypingStepper = new PhoneStepper();
     private final PhoneStepper maxTypingStepper = new PhoneStepper();
@@ -144,6 +151,12 @@ public class SettingsPage extends PhonePage {
      * 控件只建一次以保住开合动画状态，选项文案每帧按当前语言刷新。
      */
     private final PhoneDropdown videoFpsDropdown = new PhoneDropdown();
+
+    /**
+     * 群视频帧率下拉：与私聊下拉复用同一组件和档位表，但绑定
+     * {@link HuhuTalkClientSettings#getGroupVideoCallFps()} 独立持久化。
+     */
+    private final PhoneDropdown groupVideoFpsDropdown = new PhoneDropdown();
 
     /** 分组（标题 + 行）。构造时建好，之后每帧只重新 layout。 */
     private final List<Section> sections;
@@ -247,6 +260,8 @@ public class SettingsPage extends PhonePage {
                 .onChange(HuhuTalkClientSettings::setMessageAnimation);
         uiAnimSwitch.on(HuhuTalkClientSettings.isUiAnimationEnabled())
                 .onChange(HuhuTalkClientSettings::setUiAnimation);
+        groupDefaultRearSwitch.on(HuhuTalkClientSettings.isGroupVideoDefaultRear())
+                .onChange(HuhuTalkClientSettings::setGroupVideoDefaultRear);
 
         charTypingStepper.steps(CHAR_TYPING_STEPS)
                 .setValue(HuhuTalkClientSettings.getCharTypingMs())
@@ -259,6 +274,10 @@ public class SettingsPage extends PhonePage {
         videoFpsDropdown.options(videoFpsOptions())
                 .selected(videoFpsIndex(HuhuTalkClientSettings.getVideoCallFps()))
                 .onChange(i -> HuhuTalkClientSettings.setVideoCallFps(VIDEO_FPS_STEPS[i]));
+        // 群视频帧率：独立配置；首读沿用旧 videoCallFps 的迁移规则由设置层负责
+        groupVideoFpsDropdown.options(videoFpsOptions())
+                .selected(videoFpsIndex(HuhuTalkClientSettings.getGroupVideoCallFps()))
+                .onChange(i -> HuhuTalkClientSettings.setGroupVideoCallFps(VIDEO_FPS_STEPS[i]));
     }
 
     private List<Section> buildSections() {
@@ -276,16 +295,31 @@ public class SettingsPage extends PhonePage {
                 row("gui.huhutalk.phone_settings.row.dnd", dndSwitch),
                 row("gui.huhutalk.phone_settings.row.whisper", whisperSwitch),
                 row("gui.huhutalk.phone_settings.row.immersive", immersiveSwitch),
-                row(() -> PhoneText.tr("gui.huhutalk.call.video.setting", PhoneText.tr(
-                                HuhuTalkClientSettings.isRealisticVideoCall()
-                                        ? "gui.huhutalk.call.video.realistic"
-                                        : "gui.huhutalk.call.video.performance")),
+                row(() -> PhoneText.tr("gui.huhutalk.call.video.setting",
+                                PhoneText.tr(videoQualityLabelKey())),
                         new CapsuleButton("gui.huhutalk.phone_settings.button.switch",
-                                () -> HuhuTalkClientSettings.setRealisticVideoCall(
-                                        !HuhuTalkClientSettings.isRealisticVideoCall()))),
+                                SettingsPage::cycleVideoQuality)),
+                // 极高性能只用于女仆前摄；后摄仍走真实世界视角，说明清楚不误导。
+                PhoneRow.of(() -> PhoneText.tr("gui.huhutalk.call.video.rear_note"))
+                        .pad(ROW_PAD).labelScale(0.8f),
                 // 帧率下拉是 STACKED 行，固定 ROW_H 时控件贴底会压住标签下半部；
                 // 这行恢复自动行高，复用 PhoneRow 原生的「标签 + GAP + 控件」间距。
                 row("gui.huhutalk.call.video.fps", videoFpsDropdown).rowHeight(0))));
+
+        out.add(new Section("gui.huhutalk.call.video.shaders", List.of(
+                row("gui.huhutalk.call.video.shaders.private_player", privatePlayerShaders),
+                row("gui.huhutalk.call.video.shaders.private_maid", privateMaidShaders),
+                row("gui.huhutalk.call.video.shaders.group_player", groupPlayerShaders),
+                row("gui.huhutalk.call.video.shaders.group_maid", groupMaidShaders),
+                PhoneRow.of(() -> PhoneText.tr("gui.huhutalk.call.video.shaders.help"))
+                        .pad(ROW_PAD).labelScale(0.8f))));
+
+        out.add(new Section("gui.huhutalk.call.video.group_settings", List.of(
+                row("gui.huhutalk.call.video.fps.group", groupVideoFpsDropdown).rowHeight(0),
+                // 只描述自己的群视频初始来源与生效范围，避免被理解成改变他人画面或私聊。
+                row("gui.huhutalk.phone_settings.row.group_default_rear", groupDefaultRearSwitch),
+                PhoneRow.of(() -> PhoneText.tr("gui.huhutalk.call.video.group_default_rear_note"))
+                        .pad(ROW_PAD).labelScale(0.8f))));
 
         out.add(new Section("gui.huhutalk.phone_settings.section.rescue", List.of(
                 row("gui.huhutalk.phone_settings.row.potion_rescue", potionRescueSwitch),
@@ -318,6 +352,11 @@ public class SettingsPage extends PhonePage {
                         new CapsuleButton("gui.huhutalk.phone_settings.button.switch", this::cycleIconStyle)))));
 
         return List.copyOf(out);
+    }
+
+    private static PhoneSwitch videoShaderSwitch(boolean group, boolean maid) {
+        return new PhoneSwitch().on(HuhuTalkClientSettings.isVideoShadersEnabled(group, maid))
+                .onChange(enabled -> HuhuTalkClientSettings.setVideoShadersEnabled(group, maid, enabled));
     }
 
     /** 静态标签行：{@code labelKey} 是语言键，渲染时解析，控件实例只建一次。 */
@@ -480,6 +519,11 @@ public class SettingsPage extends PhonePage {
         supplyReplySwitch.setValue(HuhuTalkClientSettings.isRemoteSupplyReplyEnabled());
         messageAnimSwitch.setValue(HuhuTalkClientSettings.isMessageAnimationEnabled());
         uiAnimSwitch.setValue(HuhuTalkClientSettings.isUiAnimationEnabled());
+        groupDefaultRearSwitch.setValue(HuhuTalkClientSettings.isGroupVideoDefaultRear());
+        privatePlayerShaders.setValue(HuhuTalkClientSettings.isVideoShadersEnabled(false, false));
+        privateMaidShaders.setValue(HuhuTalkClientSettings.isVideoShadersEnabled(false, true));
+        groupPlayerShaders.setValue(HuhuTalkClientSettings.isVideoShadersEnabled(true, false));
+        groupMaidShaders.setValue(HuhuTalkClientSettings.isVideoShadersEnabled(true, true));
 
         charTypingStepper.setValue(HuhuTalkClientSettings.getCharTypingMs());
         maxTypingStepper.setValue(HuhuTalkClientSettings.getMaxTypingMs());
@@ -488,6 +532,8 @@ public class SettingsPage extends PhonePage {
         // 因此外部改了配置也能正确回显，不会反过来再写一次配置。
         videoFpsDropdown.options(videoFpsOptions())
                 .selected(videoFpsIndex(HuhuTalkClientSettings.getVideoCallFps()));
+        groupVideoFpsDropdown.options(videoFpsOptions())
+                .selected(videoFpsIndex(HuhuTalkClientSettings.getGroupVideoCallFps()));
     }
 
     // ==================== 交互 ====================
@@ -561,6 +607,25 @@ public class SettingsPage extends PhonePage {
             default -> "classic_hd";
         };
         HuhuTalkClientSettings.setHuhutalkIconStyle(next);
+    }
+
+    /** 当前私聊画质档位对应的语言键。 */
+    private static String videoQualityLabelKey() {
+        return switch (HuhuTalkClientSettings.getVideoCallQuality()) {
+            case REALISTIC -> "gui.huhutalk.call.video.realistic";
+            case ULTRA_PERFORMANCE -> "gui.huhutalk.call.video.ultra";
+            default -> "gui.huhutalk.call.video.performance";
+        };
+    }
+
+    /** 三档循环：性能 → 真实 → 极高性能 → 性能，每次切换立即落盘。 */
+    private static void cycleVideoQuality() {
+        VideoCallQuality next = switch (HuhuTalkClientSettings.getVideoCallQuality()) {
+            case PERFORMANCE -> VideoCallQuality.REALISTIC;
+            case REALISTIC -> VideoCallQuality.ULTRA_PERFORMANCE;
+            case ULTRA_PERFORMANCE -> VideoCallQuality.PERFORMANCE;
+        };
+        HuhuTalkClientSettings.setVideoCallQuality(next);
     }
 
     /** 下拉选项文案：顺序与 {@link #VIDEO_FPS_STEPS} 一致（无限制 / 60 / 30 / 15）。 */

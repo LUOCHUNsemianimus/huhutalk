@@ -1,8 +1,13 @@
 package com.huhutalk.client.render;
 
+import com.huhutalk.api.phone.ui.PhoneImages;
+import com.mojang.blaze3d.platform.GlStateManager.DestFactor;
+import com.mojang.blaze3d.platform.GlStateManager.SourceFactor;
 import com.mojang.blaze3d.platform.NativeImage;
+import com.mojang.blaze3d.systems.RenderSystem;
 import java.io.IOException;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.renderer.texture.SimpleTexture;
 import net.minecraft.client.resources.metadata.texture.TextureMetadataSection;
 import net.minecraft.resources.ResourceLocation;
@@ -13,6 +18,7 @@ import org.lwjgl.system.MemoryUtil;
 /** Prefilters large transparent illustrations for the handset's small desktop slots. */
 public final class DesktopIconTexture extends SimpleTexture {
     public static final int SIZE = 128;
+    private static final String FILTERED_PREFIX = "desktop_filtered/";
     private final ResourceLocation source;
 
     private DesktopIconTexture(ResourceLocation source) {
@@ -21,12 +27,32 @@ public final class DesktopIconTexture extends SimpleTexture {
     }
 
     public static ResourceLocation get(ResourceLocation source) {
-        ResourceLocation filtered = source.withPrefix("desktop_filtered/");
+        ResourceLocation filtered = source.withPrefix(FILTERED_PREFIX);
         var textures = Minecraft.getInstance().getTextureManager();
         if (textures.getTexture(filtered, null) == null) {
             textures.register(filtered, new DesktopIconTexture(source));
         }
         return filtered;
+    }
+
+    public static void draw(GuiGraphics graphics, ResourceLocation texture, int x, int y, int width, int height,
+                            int textureWidth, int textureHeight) {
+        if (!texture.getPath().startsWith(FILTERED_PREFIX)) {
+            PhoneImages.draw(graphics, texture, x, y, width, height, textureWidth, textureHeight);
+            return;
+        }
+
+        // Flush the tile background before changing blend state for GuiGraphics' immediate blit.
+        graphics.flush();
+        RenderSystem.enableBlend();
+        RenderSystem.blendFuncSeparate(SourceFactor.SRC_ALPHA, DestFactor.ONE_MINUS_SRC_ALPHA,
+                SourceFactor.ONE, DestFactor.ONE_MINUS_SRC_ALPHA);
+        try {
+            PhoneImages.draw(graphics, texture, x, y, width, height, textureWidth, textureHeight);
+        } finally {
+            RenderSystem.disableBlend();
+            RenderSystem.defaultBlendFunc();
+        }
     }
 
     @Override

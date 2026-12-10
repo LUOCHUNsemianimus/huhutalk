@@ -2,7 +2,9 @@ package com.huhutalk.debug;
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.huhutalk.api.phone.ui.PhoneDropdown;
 import com.huhutalk.api.phone.ui.PhonePage;
+import com.huhutalk.phone.pages.GroupOutingPage;
 import com.huhutalk.common.chat.GroupChat.Group;
 import com.huhutalk.common.chat.GroupChat.Kind;
 import com.huhutalk.common.chat.GroupChat.Member;
@@ -230,7 +232,7 @@ final class GroupPhoneParticipationSettingsScenario {
         String prefix = idle ? "idleRoster" : "ordinary";
         var draft = field(page, prefix + "Mode", OrdinaryMode.class);
         if (draft != mode) {
-            clickAction(page, idle, label("ordinary_choose", label("ordinary_" + mode.name().toLowerCase(Locale.ROOT))));
+            chooseMode(page, idle, mode);
             return;
         }
         var selected = field(page, idle ? "idleRosterSelected" : "ordinarySelected", java.util.Set.class);
@@ -257,6 +259,25 @@ final class GroupPhoneParticipationSettingsScenario {
         stage = next;
     }
 
+    private static void chooseMode(GroupChatPage page, boolean idle, OrdinaryMode mode)
+            throws ReflectiveOperationException {
+        var menu = field(page, idle ? "idleMenu" : "ordinaryMenu", PhoneDropdown.class);
+        var rows = rows(page);
+        for (int index = 0; index < rows.size(); index++) {
+            if (field(rows.get(index), "menu", PhoneDropdown.class) != menu) continue;
+            int height = layout(page, "rowHeight");
+            int top = layout(page, "rowsTop") + (firstRow(page) + index) * height;
+            if (top - layout(page, "scrollOffset") < layout(page, "rowsTop")) {
+                positionScheduling(page, firstRow(page) + index);
+                return;
+            }
+            int option = idle ? mode == OrdinaryMode.ALL ? 0 : 1 : mode.ordinal();
+            GroupPhoneSpaceTimingScenario.chooseDropdown(page, menu, width() / 2, top, height, option);
+            return;
+        }
+        throw new IllegalStateException("Expected a participation dropdown");
+    }
+
     private boolean clickAction(GroupChatPage page, boolean idle, String text) throws ReflectiveOperationException {
         var rows = rows(page);
         int start = idle ? ordinaryRows(page) : 0;
@@ -264,7 +285,8 @@ final class GroupPhoneParticipationSettingsScenario {
         for (int index = start; index < end; index++) {
             var row = rows.get(index);
             if (text.equals(field(row, "text", String.class)) && field(row, "click", Runnable.class) != null) {
-                return clickSchedulingRow(page, firstRow(page) + index, width() / 2);
+                int x = field(row, "checked", Boolean.class) == null ? width() / 2 : groupScheduleSwitchCenter(page);
+                return clickSchedulingRow(page, firstRow(page) + index, x);
             }
         }
         throw new IllegalStateException("Missing participation action at " + stage + " for " + text);
@@ -295,7 +317,8 @@ final class GroupPhoneParticipationSettingsScenario {
     }
 
     private static int firstRow(GroupChatPage page) throws ReflectiveOperationException {
-        return layout(page, "autonomyRows") + layout(page, "textProfileRows");
+        int outing = Boolean.TRUE.equals(method(GroupOutingPage.class, "available").invoke(null)) ? 1 : 0;
+        return outing + layout(page, "historyRows") + layout(page, "autonomyRows") + layout(page, "textProfileRows");
     }
 
     private void verifyReadback(Snapshot ordinary, Snapshot idle) {

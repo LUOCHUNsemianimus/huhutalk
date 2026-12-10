@@ -240,6 +240,8 @@ public class HuhuTalk {
         com.huhutalk.network.GroupDialoguePaymentPayloads.register(registrar);
         com.huhutalk.network.PlayerTextPayloadRegistration.register(registrar);
         com.huhutalk.network.GroupChatPayloads.register(registrar);
+        // 问问 AI 桌面：女仆名/稳定 ID 只读目录（可选只读频道，无 TLM 类型依赖）
+        com.huhutalk.network.AskAiMaidDirectoryPayloads.register(registrar);
         com.huhutalk.network.GroupOrdinaryParticipationPayloads.register(registrar);
         com.huhutalk.network.ConversationArchivePayloads.register(registrar);
         com.huhutalk.network.PlayerContactPayloadRegistration.register(registrar);

@@ -13,6 +13,7 @@ import net.minecraft.client.gui.Font;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 import static com.huhutalk.debug.GroupPhoneUiAcceptanceDriver.*;
@@ -25,12 +26,16 @@ final class GroupPhoneSpaceParticipationScenario {
             "participation-reopened", "participation-restored");
 
     private enum Step {
-        DESKTOP, SETTINGS, AUTONOMOUS, READ, SAVE_OFF, OFF, SAVE_ALL, ALL, OPEN_SELECTOR, SELECTOR,
-        SAVE_SELECTED, SELECTED, BACK, REOPEN, READBACK, RESTORE, RESTORED, DONE
+        DESKTOP, SETTINGS, AUTONOMOUS, READ, SAVE_OFF, OFF, SAVE_ALL, ALL,
+        OPEN_CANCEL, CANCEL_SELECT, CANCEL_READY, CANCEL_DONE,
+        OPEN_SELECTOR, SELECT_SELECT, SELECT_READY, SUBMIT_SELECTED, SAVE_SELECTED, SELECTED,
+        BACK, REOPEN, READBACK, RESTORE, RESTORED, DONE
     }
 
     private Step step = Step.DESKTOP;
     private UUID exchange;
+    /** 本轮名单要切换的联系人；固定世界没有合资格联系人时为 null，用真实空名单验证。 */
+    private String chosen;
 
     boolean tick(Minecraft mc) throws ReflectiveOperationException {
         var current = PhoneOverlay.getCurrentPage();
@@ -56,55 +61,101 @@ final class GroupPhoneSpaceParticipationScenario {
                 settingsRow((PhonePage) current, mc.font, 0, 1);
                 step = step == Step.REOPEN ? Step.READBACK : Step.READ;
             }
-            case DONE -> { return true; }
+            case DONE -> {
+                return true;
+            }
+            case OPEN_CANCEL, OPEN_SELECTOR -> {
+                var page = settingsPage(current, step);
+                if (!ready(page)) return false;
+                accept(mc, page, ParticipationMode.ALL, List.of());
+                if (GroupPhoneSpaceSettingsControls.chooseMode(page, ParticipationMode.SELECTED)) {
+                    step = step == Step.OPEN_CANCEL ? Step.CANCEL_SELECT : Step.SELECT_SELECT;
+                }
+            }
+            case CANCEL_SELECT, SELECT_SELECT -> {
+                var page = rosterPage(current, step);
+                if (!GroupPhoneSpaceSettingsControls.rosterReady(page)) return false;
+                chosen = GroupPhoneSpaceSettingsControls.rosterContactIds(page).stream()
+                        .sorted().findFirst().orElse(null);
+                require(GroupPhoneSpaceSettingsControls.rosterSelection(page).isEmpty(),
+                        "Expected the roster to open with the saved ALL selection");
+                if (chosen != null && !GroupPhoneSpaceSettingsControls.toggleRosterContact(page, chosen)) return false;
+                step = step == Step.CANCEL_SELECT ? Step.CANCEL_READY : Step.SELECT_READY;
+            }
+            case CANCEL_READY, SELECT_READY -> {
+                var page = rosterPage(current, step);
+                if (!GroupPhoneSpaceSettingsControls.rosterReady(page)) return false;
+                var expected = expectedSelection();
+                assertRosterDraft(page, expected);
+                if (step == Step.CANCEL_READY) {
+                    // 从已保存 ALL 进入名单、改草稿后取消；随后用新回执确认保存模式未变。
+                    GroupPhoneSpaceSettingsControls.clickRosterAction(page, false);
+                    step = Step.CANCEL_DONE;
+                } else {
+                    capture(page, SHOTS.get(3), rosterDetails(mc, page, expected));
+                    step = Step.SUBMIT_SELECTED;
+                }
+            }
+            case SUBMIT_SELECTED -> {
+                var page = rosterPage(current, step);
+                GroupPhoneSpaceSettingsControls.clickRosterAction(page, true);
+                step = Step.SAVE_SELECTED;
+            }
+            case CANCEL_DONE -> {
+                var page = settingsPage(current, step);
+                if (!ready(page)) return false;
+                var result = accept(mc, page, ParticipationMode.ALL, List.of());
+                require(!result.exchange().equals(exchange), "Cancel returned a stale participation receipt");
+                exchange = result.exchange();
+                step = Step.OPEN_SELECTOR;
+            }
+            case SAVE_SELECTED -> {
+                // 名单页保存只提交网络请求，成功后生产页才返回父页并重新读回；先等真实回执。
+                var rosterSave = rosterSaveState(current);
+                if (rosterSave != null) {
+                    if (rosterSave) return false;
+                    reportRosterSaveStuck((PhonePage) current, step.name());
+                }
+                var page = settingsPage(current, step);
+                if (!ready(page)) return false;
+                var result = accept(mc, page, ParticipationMode.SELECTED, expectedSelection());
+                record(mc, page, result, ParticipationMode.SELECTED, expectedSelection(), 4, Step.BACK);
+            }
+            case BACK -> {
+                back();
+                step = Step.REOPEN;
+            }
+            case READBACK -> {
+                var page = settingsPage(current, step);
+                if (!ready(page)) return false;
+                var result = accept(mc, page, ParticipationMode.SELECTED, expectedSelection());
+                record(mc, page, result, ParticipationMode.SELECTED, expectedSelection(), 5, Step.RESTORE);
+            }
+            case RESTORE -> {
+                var page = settingsPage(current, step);
+                if (!ready(page)) return false;
+                if (GroupPhoneSpaceSettingsControls.clickRestore(page)) step = Step.RESTORED;
+            }
+            case RESTORED -> {
+                var page = settingsPage(current, step);
+                if (!ready(page)) return false;
+                var result = accept(mc, page, ParticipationMode.SMART, List.of());
+                record(mc, page, result, ParticipationMode.SMART, List.of(), 6, Step.DONE);
+            }
             default -> {
-                require(current instanceof PhonePage
-                                && current.getClass().getSimpleName().equals("SpaceParticipationSettingsPage"),
-                        "Space participation settings did not open at " + step);
-                var page = (PhonePage) current;
+                var page = settingsPage(current, step);
+                if (!ready(page)) return false;
                 var result = field(page, "snapshot", Result.class);
-                if (!SpaceClient.participationAvailable() || field(page, "pending", Object.class) != null
-                        || result == null) return false;
-                require(result.status() == Status.OK && result.settings() != null
-                                && result.owner().equals(mc.player.getUUID()) && result.settings().selected().isEmpty(),
-                        "Unexpected participation response at " + step + ": " + result);
                 switch (step) {
-                    case READ -> record(mc, page, result, ParticipationMode.SMART, 0, Step.SAVE_OFF);
+                    case READ -> record(mc, page, result, ParticipationMode.SMART, List.of(), 0, Step.SAVE_OFF);
                     case SAVE_OFF -> {
-                        clickMode(page, ParticipationMode.OFF);
-                        step = Step.OFF;
+                        if (clickMode(page, ParticipationMode.OFF)) step = Step.OFF;
                     }
-                    case OFF -> record(mc, page, result, ParticipationMode.OFF, 1, Step.SAVE_ALL);
+                    case OFF -> record(mc, page, result, ParticipationMode.OFF, List.of(), 1, Step.SAVE_ALL);
                     case SAVE_ALL -> {
-                        clickMode(page, ParticipationMode.ALL);
-                        step = Step.ALL;
+                        if (clickMode(page, ParticipationMode.ALL)) step = Step.ALL;
                     }
-                    case ALL -> record(mc, page, result, ParticipationMode.ALL, 2, Step.OPEN_SELECTOR);
-                    case OPEN_SELECTOR -> {
-                        clickMode(page, ParticipationMode.SELECTED);
-                        step = Step.SELECTOR;
-                    }
-                    case SELECTOR -> {
-                        var selection = field(page, "selection", java.util.Set.class);
-                        require(selection != null && selection.isEmpty(), "Expected an open selector with an empty list");
-                        capture(page, SHOTS.get(3), details(mc, result));
-                        step = Step.SAVE_SELECTED;
-                    }
-                    case SAVE_SELECTED -> {
-                        clickLayoutRow(page, 3);
-                        step = Step.SELECTED;
-                    }
-                    case SELECTED -> record(mc, page, result, ParticipationMode.SELECTED, 4, Step.BACK);
-                    case BACK -> {
-                        back();
-                        step = Step.REOPEN;
-                    }
-                    case READBACK -> record(mc, page, result, ParticipationMode.SELECTED, 5, Step.RESTORE);
-                    case RESTORE -> {
-                        clickLayoutRow(page, 3 + ParticipationMode.values().length);
-                        step = Step.RESTORED;
-                    }
-                    case RESTORED -> record(mc, page, result, ParticipationMode.SMART, 6, Step.DONE);
+                    case ALL -> record(mc, page, result, ParticipationMode.ALL, List.of(), 2, Step.OPEN_CANCEL);
                     default -> throw new IllegalStateException(step.name());
                 }
             }
@@ -112,9 +163,106 @@ final class GroupPhoneSpaceParticipationScenario {
         return false;
     }
 
-    private void record(Minecraft mc, PhonePage page, Result result, ParticipationMode mode, int shot, Step next) {
-        require(result.settings().mode() == mode && !result.exchange().equals(exchange),
-                "Expected a fresh " + mode + " response at " + step);
+    private static PhonePage settingsPage(Object current, Step step) {
+        require(current instanceof PhonePage page
+                        && page.getClass().getSimpleName().equals("SpaceParticipationSettingsPage"),
+                "Space participation settings did not open at " + step);
+        return (PhonePage) current;
+    }
+
+    private static PhonePage rosterPage(Object current, Step step) {
+        require(current instanceof PhonePage page
+                        && page.getClass().getSimpleName().equals("SpaceParticipationRosterPage"),
+                "Space participation roster did not open at " + step);
+        return (PhonePage) current;
+    }
+
+    /**
+     * 名单保存的异步边界：{@code null} 表示已不在名单页；{@code true} 表示保存请求仍在等；
+     * {@code false} 表示还停在名单页但请求已结束（失败或没开始），由调用方报告真实状态。
+     */
+    private static Boolean rosterSaveState(Object current) throws ReflectiveOperationException {
+        if (current == null || !current.getClass().getSimpleName().equals("SpaceParticipationRosterPage")) {
+            return null;
+        }
+        return field((PhonePage) current, "pending", Object.class) != null;
+    }
+
+    private static void reportRosterSaveStuck(PhonePage page, String step) throws ReflectiveOperationException {
+        throw new IllegalStateException("Roster save is still on the roster page at " + step
+                + ": pending=null, saving=" + field(page, "saving", Boolean.class)
+                + ", failure=" + field(page, "failure", String.class)
+                + ", overflow=" + field(page, "overflow", Boolean.class)
+                + ", loaded=" + field(page, "loaded", Boolean.class)
+                + ", selection=" + GroupPhoneSpaceSettingsControls.rosterSelection(page));
+    }
+
+    private static boolean ready(PhonePage page) throws ReflectiveOperationException {
+        return SpaceClient.participationAvailable()
+                && field(page, "pending", Object.class) == null
+                && field(page, "snapshot", Result.class) != null;
+    }
+
+    private static Result accept(Minecraft mc, PhonePage page, ParticipationMode mode, List<String> selected)
+            throws ReflectiveOperationException {
+        var result = field(page, "snapshot", Result.class);
+        require(result.status() == Status.OK && result.settings() != null
+                        && result.owner().equals(mc.player.getUUID())
+                        && result.settings().mode() == mode
+                        && sameSelection(selected, result.settings().selected()),
+                "Unexpected participation response at " + mode + ": " + result);
+        return result;
+    }
+
+    private List<String> expectedSelection() {
+        return chosen == null ? List.of() : List.of(chosen);
+    }
+
+    private static boolean sameSelection(List<String> expected, List<String> actual) {
+        return expected.size() == actual.size() && Set.copyOf(expected).equals(Set.copyOf(actual));
+    }
+
+    private static void assertRosterDraft(PhonePage page, List<String> expected)
+            throws ReflectiveOperationException {
+        var selection = GroupPhoneSpaceSettingsControls.rosterSelection(page);
+        require(sameSelection(expected, List.copyOf(selection)),
+                "Roster draft differs from the intended selection: " + selection);
+        require(selection.size() == expected.size(), "Roster selected count differs: " + selection.size());
+        var states = GroupPhoneSpaceSettingsControls.rosterSwitchStates(page);
+        // 长名单只为渲染或操作过的行创建开关：只断言实际已实例化的开关，不要求屏外行。
+        for (var id : expected) {
+            require(states.containsKey(id), "Clicked roster switch is missing: " + id + " in " + states.keySet());
+        }
+        var rowIds = new java.util.LinkedHashSet<String>();
+        for (var row : GroupPhoneSpaceSettingsControls.rosterRows(page)) {
+            rowIds.add(GroupPhoneSpaceSettingsControls.rosterEntryId(row));
+        }
+        require(rowIds.containsAll(states.keySet()),
+                "Roster switches contain unknown rows: " + states.keySet());
+        for (var state : states.entrySet()) {
+            require(state.getValue() == selection.contains(state.getKey()),
+                    "Roster switch state differs from the draft for " + state.getKey());
+        }
+    }
+
+    private static Map<String, ?> rosterDetails(Minecraft mc, PhonePage page, List<String> expected)
+            throws ReflectiveOperationException {
+        var contacts = GroupPhoneSpaceSettingsControls.rosterContactIds(page);
+        var selection = GroupPhoneSpaceSettingsControls.rosterSelection(page);
+        return Map.of("player", mc.player.getUUID(), "world", world(mc.getSingleplayerServer()).toString(),
+                "parentMode", ParticipationMode.ALL, "selection", List.copyOf(selection),
+                "expected", expected, "contacts", contacts,
+                "switches", GroupPhoneSpaceSettingsControls.rosterSwitchStates(page));
+    }
+
+    private void record(Minecraft mc, PhonePage page, Result result, ParticipationMode mode,
+                        List<String> selected, int shot, Step next) {
+        require(result.status() == Status.OK && result.settings() != null
+                        && result.owner().equals(mc.player.getUUID())
+                        && result.settings().mode() == mode
+                        && sameSelection(selected, result.settings().selected())
+                        && !result.exchange().equals(exchange),
+                "Expected a fresh " + mode + " response at " + step + ": " + result);
         exchange = result.exchange();
         capture(page, SHOTS.get(shot), details(mc, result));
         step = next;
@@ -139,31 +287,23 @@ final class GroupPhoneSpaceParticipationScenario {
     static boolean openTiming(PhonePage page) throws ReflectiveOperationException {
         require(page.getClass().getSimpleName().equals("SpaceParticipationSettingsPage"),
                 "Timing must open from the participation settings");
-        var layout = page.getClass().getDeclaredMethod("layout");
-        layout.setAccessible(true);
-        var row = ((List<?>) layout.invoke(page)).getLast();
-        int center = field(row, "top", Integer.class) + field(row, "height", Integer.class) / 2;
-        return GroupPhoneSpaceTimingScenario.clickVisible(page, width() / 2, center);
+        return GroupPhoneSpaceSettingsControls.clickTimingEntry(page);
     }
 
-    private static void clickMode(PhonePage page, ParticipationMode mode) throws ReflectiveOperationException {
-        clickLayoutRow(page, 2 + mode.ordinal());
-    }
-
-    private static void clickLayoutRow(PhonePage page, int index) throws ReflectiveOperationException {
-        var layout = page.getClass().getDeclaredMethod("layout");
-        layout.setAccessible(true);
-        var rows = (List<?>) layout.invoke(page);
-        var row = rows.get(index);
-        clickRowCenter(page, field(row, "top", Integer.class) + field(row, "height", Integer.class) / 2);
+    private static boolean clickMode(PhonePage page, ParticipationMode mode) throws ReflectiveOperationException {
+        return GroupPhoneSpaceSettingsControls.chooseMode(page, mode);
     }
 
     private static void clickRowCenter(PhonePage page, int logicalY) throws ReflectiveOperationException {
+        clickRowCenter(page, width() / 2, logicalY);
+    }
+
+    private static void clickRowCenter(PhonePage page, int x, int logicalY) throws ReflectiveOperationException {
         var scroll = PhonePage.class.getDeclaredMethod("setScrollOffset", int.class);
         scroll.setAccessible(true);
         scroll.invoke(page, Math.max(0, logicalY - 40));
         int offset = field(PhonePage.class, page, "scrollOffset", Integer.class);
-        clickContent(page, width() / 2, logicalY - offset);
+        clickContent(page, x, logicalY - offset);
     }
     static final class Results {
         static final String CHECK = "d02-participation-results";
@@ -205,6 +345,14 @@ final class GroupPhoneSpaceParticipationScenario {
         boolean tick(Minecraft mc) throws ReflectiveOperationException {
             var current = PhoneOverlay.getCurrentPage();
             var page = current instanceof PhonePage phone ? phone : null;
+            if (phase == Phase.SAVED) {
+                // 名单保存后可能仍停在名单页：pending 活跃就等真实回执，已结束仍停留则报告实际状态。
+                var rosterSave = rosterSaveState(current);
+                if (rosterSave != null) {
+                    if (rosterSave) return false;
+                    reportRosterSaveStuck((PhonePage) current, phase.name());
+                }
+            }
             switch (phase) {
                 case DESKTOP -> {
                     if (!(current instanceof MainPage)) {
@@ -227,7 +375,7 @@ final class GroupPhoneSpaceParticipationScenario {
                     settingsRow(page, mc.font, 0, 1);
                     phase = phase == Phase.OPEN_AGAIN ? Phase.REOPENED : settingsTarget;
                 }
-                case SELECT, PICK, SAVE, SAVED, REOPENED, ALL, ALL_SAVED -> {
+                case SELECT, SAVED, REOPENED, ALL, ALL_SAVED -> {
                     expect(page, "SpaceParticipationSettingsPage");
                     var result = field(page, "snapshot", Result.class);
                     if (field(page, "pending", Object.class) != null || result == null) return false;
@@ -238,27 +386,7 @@ final class GroupPhoneSpaceParticipationScenario {
                     require(candidates.equals(server.ids()), "D02 eligible contacts differ: " + candidates);
                     switch (phase) {
                         case SELECT -> {
-                            clickMode(page, ParticipationMode.SELECTED);
-                            phase = Phase.PICK;
-                        }
-                        case PICK -> {
-                            var rows = (List<?>) method(page.getClass(), "layout").invoke(page);
-                            for (int i = 0; i < rows.size(); i++) {
-                                var contact = field(rows.get(i), "contact",
-                                        com.huhutalk.common.space.SpaceModels.ParticipationContact.class);
-                                if (contact != null && selected.equals(contact.id())) {
-                                    clickLayoutRow(page, i);
-                                    phase = Phase.SAVE;
-                                    return false;
-                                }
-                            }
-                            throw new IllegalStateException("D02 stable ID absent from selector: " + selected);
-                        }
-                        case SAVE -> {
-                            require(java.util.Set.of(selected).equals(field(page, "selection", java.util.Set.class)),
-                                    "D02 selector did not choose the stable ID");
-                            clickLayoutRow(page, 3);
-                            phase = Phase.SAVED;
+                            if (clickMode(page, ParticipationMode.SELECTED)) phase = Phase.PICK;
                         }
                         case SAVED, REOPENED -> {
                             require(result.settings().mode() == ParticipationMode.SELECTED
@@ -274,8 +402,7 @@ final class GroupPhoneSpaceParticipationScenario {
                             }
                         }
                         case ALL -> {
-                            clickMode(page, ParticipationMode.ALL);
-                            phase = Phase.ALL_SAVED;
+                            if (clickMode(page, ParticipationMode.ALL)) phase = Phase.ALL_SAVED;
                         }
                         case ALL_SAVED -> {
                             require(result.settings().mode() == ParticipationMode.ALL
@@ -287,6 +414,23 @@ final class GroupPhoneSpaceParticipationScenario {
                         }
                         default -> throw new IllegalStateException(phase.name());
                     }
+                }
+                case PICK -> {
+                    expect(page, "SpaceParticipationRosterPage");
+                    if (!GroupPhoneSpaceSettingsControls.rosterReady(page)) return false;
+                    require(GroupPhoneSpaceSettingsControls.rosterSelection(page).isEmpty(),
+                            "D02 roster did not open with the saved ALL selection");
+                    if (!GroupPhoneSpaceSettingsControls.toggleRosterContact(page, selected)) return false;
+                    phase = Phase.SAVE;
+                }
+                case SAVE -> {
+                    expect(page, "SpaceParticipationRosterPage");
+                    if (!GroupPhoneSpaceSettingsControls.rosterReady(page)) return false;
+                    require(java.util.Set.of(selected)
+                                    .equals(GroupPhoneSpaceSettingsControls.rosterSelection(page)),
+                            "D02 selector did not choose the stable ID");
+                    GroupPhoneSpaceSettingsControls.clickRosterAction(page, true);
+                    phase = Phase.SAVED;
                 }
                 case EXIT_SAVED -> {
                     back();

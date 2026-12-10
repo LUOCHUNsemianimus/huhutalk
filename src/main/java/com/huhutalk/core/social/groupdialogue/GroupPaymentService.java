@@ -7,6 +7,7 @@ import com.huhutalk.core.social.GroupDialogueScheduler.Request;
 import com.huhutalk.core.social.GroupDialogueScheduler.Trigger;
 
 import javax.crypto.Cipher;
+import javax.crypto.Mac;
 import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 import java.io.IOException;
@@ -47,6 +48,14 @@ public final class GroupPaymentService implements AutoCloseable {
         boolean maySponsor(UUID group, UUID player);
         /** Rechecks live scope, membership, target, source, permissions and the stage's execution hold. */
         boolean maySend(Request request, Stage stage, UUID maid);
+        /** Whether production group text requires the official DeepSeek provider over any stored legacy credential. */
+        default boolean requiresDeepSeekText() {
+            return false;
+        }
+        /** Server-side platform key an authorized identity may reuse for this slot, or null when unavailable. */
+        default String inheritedGroupKey(UUID identity, Slot slot) {
+            return null;
+        }
     }
 
     public static boolean trustedManagementTransport(boolean integrated, boolean dedicated, boolean owner,
@@ -59,6 +68,7 @@ public final class GroupPaymentService implements AutoCloseable {
     public enum Provider {
         DASHSCOPE_LLM(Slot.LLM, "dashscope-llm", "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
                 "qwen-plus"),
+        DEEPSEEK_LLM(Slot.LLM, "deepseek-llm", "https://api.deepseek.com/chat/completions", "deepseek-flash"),
         DASHSCOPE_TTS(Slot.TTS, "dashscope-tts", com.huhutalk.core.voice.QwenTtsClient.DEFAULT_ENDPOINT_TEXT,
                 com.huhutalk.common.voice.VoiceIds.COSYVOICE_MODEL);
 
@@ -116,7 +126,12 @@ public final class GroupPaymentService implements AutoCloseable {
         return textSource(group, null, bindingForSponsor(group), utcDay()).state();
     }
 
-    public record CredentialStatus(boolean present, String provider, long version) {}
+    public record CredentialStatus(boolean present, String provider, long version) {
+        /** Whether this status advertises a reused server-side platform key instead of a stored one. */
+        public boolean inherited() {
+            return present && (version & INHERITED_VERSION_TAG) != 0;
+        }
+    }
     public record Usage(Long inputTokens, Long outputTokens, Long totalTokens,
                         Long billedVoiceCharacters, Long requestedCharacters, Long audioBytes, Long audioMillis) {
         public Usage(Long inputTokens, Long outputTokens, Long totalTokens, Long billedVoiceCharacters,
@@ -196,6 +211,8 @@ public final class GroupPaymentService implements AutoCloseable {
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final String KEY_FILE = "key.bin";
     private static final String STATE_FILE = "state.json";
+    /** Marks a computed inherited-key version. Stored records never carry this bit. */
+    private static final long INHERITED_VERSION_TAG = 1L << 62;
 
     private final Authority authority;
     private final Clock clock;
@@ -266,7 +283,7 @@ public final class GroupPaymentService implements AutoCloseable {
 
     private RecognitionStatus recognitionStatus(UUID owner) {
         var consent = state.recognition().get(owner);
-        var llm = credential(owner, Slot.LLM);
+        var llm = legacyCredential(owner);
         boolean mayEnable = recognitionWorkspace != null && llm != null && llm.provider() == Provider.DASHSCOPE_LLM;
         boolean enabled = mayEnable && consent != null && recognitionWorkspace.equals(consent.workspace())
                 && llm.version() == consent.llmVersion();
@@ -283,7 +300,7 @@ public final class GroupPaymentService implements AutoCloseable {
         if (enabled && !status.mayEnable()) throw new SecurityException("Recognition configuration unavailable");
         var next = copy();
         next.recognition().put(owner, new RecognitionConsent(enabled ? recognitionWorkspace : null,
-                enabled ? version(owner, Slot.LLM) : 0, Math.incrementExact(status.version())));
+                enabled ? legacyVersion(owner, Slot.LLM) : 0, Math.incrementExact(status.version())));
         persist(next);
         return true;
     }
@@ -309,7 +326,7 @@ public final class GroupPaymentService implements AutoCloseable {
             if (now - entry.reservedAt() < 1_000 || (call.equals(entry.call())
                     && sequence <= entry.event().sequence())) return false;
         }
-        var credential = credential(owner, Slot.LLM);
+        var credential = legacyCredential(owner);
         String secret = unseal(slotKey(owner, Slot.LLM), credential);
         var next = copy();
         var instant = clock.instant();
@@ -330,7 +347,7 @@ public final class GroupPaymentService implements AutoCloseable {
 
     public synchronized CredentialStatus status(Object connection, Slot slot) throws IOException {
         checkAvailable();
-        return statusOf(state.credentials().get(slotKey(authenticate(connection), slot)));
+        return effectiveStatus(authenticate(connection), slot);
     }
 
     public synchronized CredentialStatus set(Object connection, Slot slot, String providerId, String secret)
@@ -721,7 +738,7 @@ public final class GroupPaymentService implements AutoCloseable {
             return false;
         }
         Credential credential = credential(current.owner(), slot(entry.stage()));
-        String secret = unseal(slotKey(current.owner(), slot(entry.stage())), credential);
+        String secret = unseal(current.owner(), slot(entry.stage()), credential);
         var instant = clock.instant();
         String day = instant.atOffset(ZoneOffset.UTC).toLocalDate().toString();
         long ownUnits = day.equals(entry.utcDay()) ? entry.units() : 0;
@@ -828,6 +845,7 @@ public final class GroupPaymentService implements AutoCloseable {
     private Binding bindingForSponsor(UUID group) {
         Sponsor sponsor = state.sponsors().get(group);
         if (sponsor == null || !sponsor.active() || !authority.maySponsor(group, sponsor.owner())
+                || credential(sponsor.owner(), Slot.LLM) == null
                 || sponsor.llmVersion() != version(sponsor.owner(), Slot.LLM)
                 || sponsor.ttsVersion() != version(sponsor.owner(), Slot.TTS)) return null;
         return new Binding(PayerType.SPONSOR, sponsor.owner(), sponsor.version(), sponsor.llmVersion(),
@@ -880,13 +898,75 @@ public final class GroupPaymentService implements AutoCloseable {
         return user + "/" + Objects.requireNonNull(slot).name();
     }
 
+    /** Effective credential: a valid manual override first, then a currently authorized inherited platform key. */
     private Credential credential(UUID user, Slot slot) {
-        Credential credential = state.credentials().get(slotKey(user, slot));
-        return credential != null && credential.provider() != null ? credential : null;
+        Credential manual = manual(user, slot);
+        if (manual != null && !(slot == Slot.LLM && authority.requiresDeepSeekText()
+                && manual.provider() == Provider.DASHSCOPE_LLM)) return manual;
+        return inheritedCredential(user, slot);
     }
 
+    /** Effective version for sponsors and status, falling back to the stored tombstone when no key is usable. */
     private long version(UUID user, Slot slot) {
-        return statusOf(state.credentials().get(slotKey(user, slot))).version();
+        Credential credential = credential(user, slot);
+        return credential != null ? credential.version() : legacyVersion(user, slot);
+    }
+
+    private long legacyVersion(UUID user, Slot slot) {
+        return statusOf(stored(user, slot)).version();
+    }
+
+    private CredentialStatus effectiveStatus(UUID user, Slot slot) {
+        Credential credential = credential(user, slot);
+        return credential != null ? statusOf(credential)
+                : new CredentialStatus(false, null, legacyVersion(user, slot));
+    }
+
+    private Credential stored(UUID user, Slot slot) {
+        return state.credentials().get(slotKey(user, slot));
+    }
+
+    private Credential manual(UUID user, Slot slot) {
+        Credential credential = stored(user, slot);
+        return credential != null && credential.provider() != null && credential.encrypted() != null
+                ? credential : null;
+    }
+
+    /** Recognition keeps using an explicitly stored DashScope key and its raw stored version. */
+    private Credential legacyCredential(UUID user) {
+        Credential credential = manual(user, Slot.LLM);
+        return credential != null && credential.provider() == Provider.DASHSCOPE_LLM ? credential : null;
+    }
+
+    private Credential inheritedCredential(UUID user, Slot slot) {
+        String secret = inheritedSecret(user, slot);
+        if (secret == null) return null;
+        Provider provider = slot == Slot.LLM ? Provider.DEEPSEEK_LLM : Provider.DASHSCOPE_TTS;
+        long version = inheritedVersion(user, slot, provider, secret);
+        return version == 0 ? null : new Credential(provider, version, null);
+    }
+
+    private String inheritedSecret(UUID user, Slot slot) {
+        try {
+            String secret = authority.inheritedGroupKey(user, slot);
+            return secret == null || secret.isBlank() ? null : secret;
+        } catch (RuntimeException unavailable) {
+            return null;
+        }
+    }
+
+    /** Keyed tag over the current platform key so removal or rotation invalidates prior bindings. */
+    private long inheritedVersion(UUID user, Slot slot, Provider provider, String secret) {
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(key, "HmacSHA256"));
+            String domain = "huhutalk-group-inherited/" + user + "/" + slot.name() + "/" + provider.id();
+            byte[] digest = mac.doFinal((domain + "/" + secret).getBytes(StandardCharsets.UTF_8));
+            long tag = ByteBuffer.wrap(digest).getLong() & (INHERITED_VERSION_TAG - 1);
+            return tag | INHERITED_VERSION_TAG;
+        } catch (GeneralSecurityException | RuntimeException failure) {
+            return 0;
+        }
     }
 
     private static CredentialStatus statusOf(Credential credential) {
@@ -924,6 +1004,17 @@ public final class GroupPaymentService implements AutoCloseable {
         } finally {
             Arrays.fill(plaintext, (byte) 0);
         }
+    }
+
+    private String unseal(UUID user, Slot slot, Credential credential) throws IOException {
+        if ((credential.version() & INHERITED_VERSION_TAG) != 0) {
+            String secret = inheritedSecret(user, slot);
+            if (secret == null || inheritedVersion(user, slot, credential.provider(), secret) != credential.version()) {
+                throw new IOException("Group payment credential unavailable");
+            }
+            return secret;
+        }
+        return unseal(slotKey(user, slot), credential);
     }
 
     private String unseal(String id, Credential credential) throws IOException {

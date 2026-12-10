@@ -52,7 +52,7 @@ public final class VideoCallView {
     private static final GroupMaidFrameSchedule GROUP_MAID_FRAMES = new GroupMaidFrameSchedule();
     private static UUID groupMaidCall;
     /** 上一帧采用的画面档位/帧率，用于切换时立刻释放禁用画路并复位调度。 */
-    private static boolean lastRealistic;
+    private static HuhuTalkClientSettings.VideoCallQuality lastQuality;
     private static int lastFps;
     private static boolean frameProfileInitialized;
     /**
@@ -239,15 +239,20 @@ public final class VideoCallView {
         }
 
         MaidCallExpression.sampleFrame(true);
-        boolean realistic = page.usesRealisticVideoLayout();
-        boolean playerPreview = page.showsPlayerVideo();
+        HuhuTalkClientSettings.VideoCallQuality quality = HuhuTalkClientSettings.getVideoCallQuality();
+        boolean realistic = quality == HuhuTalkClientSettings.VideoCallQuality.REALISTIC;
+        boolean ultraPerformance = quality == HuhuTalkClientSettings.VideoCallQuality.ULTRA_PERFORMANCE;
+        boolean playerPreview = !ultraPerformance && page.showsPlayerVideo();
         int fps = HuhuTalkClientSettings.getVideoCallFps();
         // 模式/档位切换必须发生在限速早退之前：立即释放已禁用画路并清掉旧调度。
-        // 真实档常驻玩家小窗。性能档只在选用后摄时显示小窗，关闭小窗就释放玩家靶。
-        if (!frameProfileInitialized || realistic != lastRealistic || fps != lastFps) {
-            if (frameProfileInitialized && realistic != lastRealistic) MaidVideoCamera.reset();
+        // 真实档常驻玩家小窗。性能档只在选用后摄时显示小窗，极高性能档完全隐藏本机自拍预览。
+        if (!frameProfileInitialized || quality != lastQuality || fps != lastFps) {
+            if (frameProfileInitialized && quality != lastQuality) {
+                MaidVideoCamera.reset();
+                VideoCallPortrait.reset();
+            }
             frameProfileInitialized = true;
-            lastRealistic = realistic;
+            lastQuality = quality;
             lastFps = fps;
             nextFrame = 0L;
         }
@@ -257,12 +262,19 @@ public final class VideoCallView {
 
         boolean maidRear = VoiceCallClient.maidRearCamera();
         boolean playerRear = page.playerRearCamera();
+        boolean maidPortrait = (ultraPerformance && !maidRear)
+                || VideoCallPortrait.replacesShadedCamera(false, true);
+        boolean playerPortrait = playerPreview && VideoCallPortrait.replacesShadedCamera(false, false);
         boolean maidFacingChanged = MAID.setFacing(maidRear);
         if (maidFacingChanged) {
             MaidVideoCamera.reset();
             MaidVideoCamera.resetRear();
+            VideoCallPortrait.reset();
         }
-        if (maidFacingChanged | PLAYER.setFacing(playerRear)) {
+        boolean playerFacingChanged = PLAYER.setFacing(playerRear);
+        boolean maidPathChanged = MAID.setPortrait(maidPortrait);
+        boolean playerPathChanged = PLAYER.setPortrait(playerPortrait);
+        if (maidFacingChanged || playerFacingChanged || maidPathChanged || playerPathChanged) {
             nextFrame = 0L;
             PhoneOverlay.requestRedraw();
         }
@@ -281,7 +293,7 @@ public final class VideoCallView {
         String uiSegment = null;
         if (VideoCallMetrics.isEnabled()) {
             uiSegment = page.getClass().getSimpleName() + '/' + page.callMaidId()
-                    + "/mode=" + (realistic ? "realistic" : "performance")
+                    + "/mode=" + quality.id()
                     + ",fps=" + (fps > 0 ? Integer.toString(fps) : "unlimited");
         }
         // 按帧起始预算调度：慢帧不补跑，避免耗时被再次加在固定周期后形成帧率上限。
@@ -309,13 +321,17 @@ public final class VideoCallView {
                 missingMaid = true;
             } else {
                 // 前置挂点探针在计时之外；maidRenderMs 只包住本 Feed 的实际离屏出图。
+                // 极高性能档的前摄也复用同一探针镜头，女仆后摄仍保留真实世界视角。
                 if (!maidRear) MaidVideoCamera.probe(mc, subject, deltaTracker);
                 else MaidVideoCamera.reset();
                 renderingMaid = true;
                 long maidStart = VideoCallMetrics.beginMaidFrame();
                 boolean maidRendered = false;
                 try {
-                    maidRendered = MAID.render(mc, subject, deltaTracker, uiSegment, playerPreview);
+                    maidRendered = maidPortrait
+                            ? MAID.renderPortrait(mc, subject, deltaTracker,
+                                    maidPortraitCamera(subject), uiSegment, playerPreview)
+                            : MAID.render(mc, subject, deltaTracker, uiSegment, playerPreview);
                 } finally {
                     renderingMaid = false;
                     VideoCallMetrics.endMaidFrame(maidStart, maidRendered);
@@ -328,7 +344,9 @@ public final class VideoCallView {
                 long playerStart = VideoCallMetrics.beginPlayerFrame();
                 boolean playerRendered = false;
                 try {
-                    playerRendered = PLAYER.render(mc, mc.player, deltaTracker, playerSegment, true);
+                    playerRendered = playerPortrait
+                            ? PLAYER.renderPortrait(mc, mc.player, deltaTracker, null, playerSegment, true)
+                            : PLAYER.render(mc, mc.player, deltaTracker, playerSegment, true);
                 } finally {
                     VideoCallMetrics.endPlayerFrame(playerStart, playerRendered);
                 }
@@ -383,15 +401,19 @@ public final class VideoCallView {
             return;
         }
         if (mc.isPaused() || mc.noRender || SelfieCameraTarget.isRendering()) return;
-        GROUP_MAID_FRAMES.beginFrame(cameras, System.nanoTime(), HuhuTalkClientSettings.getVideoCallFps());
+        boolean portrait = VideoCallPortrait.replacesShadedCamera(true, true);
+        GROUP_MAID_FRAMES.beginFrame(cameras, System.nanoTime(), HuhuTalkClientSettings.getGroupVideoCallFps());
         while (PlayerCallVideoCapture.hasGroupMaidEncoderCapacity()) {
             var camera = GROUP_MAID_FRAMES.next();
             if (camera == null) break;
-            if (PlayerCallVideoCapture.canEncodeGroupMaid(camera.maid())) captureGroupMaid(mc, deltaTracker, call, camera);
+            if (PlayerCallVideoCapture.canEncodeGroupMaid(camera.maid())) {
+                captureGroupMaid(mc, deltaTracker, call, camera, portrait);
+            }
         }
     }
 
-    private static void captureGroupMaid(Minecraft mc, DeltaTracker deltaTracker, UUID call, MaidCamera camera) {
+    private static void captureGroupMaid(Minecraft mc, DeltaTracker deltaTracker, UUID call,
+                                         MaidCamera camera, boolean portrait) {
         if (!(mc.level.getEntity(camera.entity()) instanceof EntityMaid maid) || !maid.getUUID().equals(camera.entityId())
                 || !matches(maid, camera.maid().toString(), mc)) {
             GROUP_MAID_FRAMES.backOff(camera, FAILURE_BACKOFF);
@@ -401,9 +423,13 @@ public final class VideoCallView {
             if (groupMaidTarget == null) groupMaidTarget = new TextureTarget(320, 480, true, Minecraft.ON_OSX);
             MaidVideoCamera.probe(mc, maid, deltaTracker);
             renderingMaid = true;
-            if (SelfieCameraTarget.renderVideoFrame(groupMaidTarget, maid, deltaTracker, null, false, null)) {
+            boolean rendered = portrait
+                    ? VideoCallPortrait.render(mc, groupMaidTarget, maid, deltaTracker,
+                            maidPortraitCamera(maid), null, null, false)
+                    : SelfieCameraTarget.renderVideoFrame(groupMaidTarget, maid, deltaTracker, null, false, null);
+            if (rendered) {
                 PlayerCallVideoCapture.encodeGroupMaid(Screenshot.takeScreenshot(groupMaidTarget),
-                        call, camera.maid());
+                        call, camera.maid(), portrait);
                 GROUP_MAID_FRAMES.captured(camera);
             } else {
                 GROUP_MAID_FRAMES.backOff(camera, FAILURE_BACKOFF);
@@ -415,6 +441,12 @@ public final class VideoCallView {
             renderingMaid = false;
             mc.getMainRenderTarget().bindWrite(true);
         }
+    }
+
+    private static VideoCallPortrait.CameraFrame maidPortraitCamera(EntityMaid maid) {
+        MaidVideoCamera.Pose pose = MaidVideoCamera.cameraPose(maid);
+        return pose == null ? null : VideoCallPortrait.lookAlong(
+                pose.x(), pose.y(), pose.z(), pose.yaw(), pose.pitch(), pose.roll(), pose.nearPlane());
     }
 
     private static boolean matches(EntityMaid maid, String stableId, Minecraft mc) {
@@ -437,7 +469,9 @@ public final class VideoCallView {
         // 两者都只在“本帧真正作为女仆相机主体”时成立，旁边的女仆不受影响。
         return MaidVideoCamera.isProbeSubject(entity)
                 || (renderingMaid && entity == SelfieCameraTarget.selfiePassSubject())
-                || (maidSnapshot && entity == snapshotSubject);
+                || (maidSnapshot && entity == snapshotSubject)
+                // 极高性能人物画路只在本帧真正绘制这只女仆时打开通话主体作用域。
+                || VideoCallPortrait.isRenderingSubject(entity);
     }
 
     public static boolean isMaidRearCamera(Entity entity) {
@@ -465,6 +499,7 @@ public final class VideoCallView {
         VideoCallMetrics.reset("window-reset");
         MaidVideoCamera.reset();
         MaidVideoCamera.resetRear();
+        VideoCallPortrait.reset();
         MAID.close(mc);
         PLAYER.close(mc);
         currentPage = null;
@@ -473,6 +508,7 @@ public final class VideoCallView {
         nextFrame = 0;
         failureDeadline = 0;
         frameProfileInitialized = false;
+        lastQuality = null;
     }
 
     private static final class Feed {
@@ -485,10 +521,18 @@ public final class VideoCallView {
         private long targetSerial;
         private boolean ready;
         private boolean rear;
+        private boolean portrait;
 
         boolean setFacing(boolean value) {
             if (rear == value) return false;
             rear = value;
+            ready = false;
+            return true;
+        }
+
+        boolean setPortrait(boolean value) {
+            if (portrait == value) return false;
+            portrait = value;
             ready = false;
             return true;
         }
@@ -502,15 +546,7 @@ public final class VideoCallView {
 
         boolean render(Minecraft mc, Entity entity, DeltaTracker deltaTracker,
                        String metricsSegment, boolean playerPreview) {
-            if (target == null) {
-                target = new TextureTarget(width, height, true, Minecraft.ON_OSX);
-                targetSerial = VideoCallMetrics.recordTargetCreated(name, width, height, true);
-                mc.getTextureManager().register(texture, new AbstractTexture() {
-                    @Override public int getId() { return target.getColorTextureId(); }
-                    @Override public void load(ResourceManager manager) {}
-                    @Override public void close() {}
-                });
-            }
+            ensureTarget(mc);
             boolean rendered = this == PLAYER
                     ? SelfieCameraTarget.renderPlayerVideoFrame(target, deltaTracker, metricsSegment, name, rear)
                     : SelfieCameraTarget.renderVideoFrame(
@@ -519,6 +555,36 @@ public final class VideoCallView {
                 ready = true;
             }
             return rendered;
+        }
+
+        /**
+         * 极高性能前摄：复用同一个持久靶，只画活体女仆与固定背景。
+         * 不走 {@code SelfieCameraTarget} 的整世界 pass，也没有任何 CPU 读回/保存。
+         */
+        boolean renderPortrait(Minecraft mc, net.minecraft.world.entity.LivingEntity entity,
+                               DeltaTracker deltaTracker, VideoCallPortrait.CameraFrame camera,
+                               String metricsSegment, boolean playerPreview) {
+            ensureTarget(mc);
+            boolean rendered = VideoCallPortrait.render(mc, target, entity, deltaTracker, camera,
+                    metricsSegment, name, playerPreview);
+            if (rendered) {
+                ready = true;
+            }
+            return rendered;
+        }
+
+        /** 惰性创建本 Feed 唯一的持久靶并注册纹理；两档画路共用，切换档位不重建。 */
+        private void ensureTarget(Minecraft mc) {
+            if (target != null) {
+                return;
+            }
+            target = new TextureTarget(width, height, true, Minecraft.ON_OSX);
+            targetSerial = VideoCallMetrics.recordTargetCreated(name, width, height, true);
+            mc.getTextureManager().register(texture, new AbstractTexture() {
+                @Override public int getId() { return target.getColorTextureId(); }
+                @Override public void load(ResourceManager manager) {}
+                @Override public void close() {}
+            });
         }
 
         boolean draw(GuiGraphics graphics, int x, int y, int w, int h, boolean mirror, boolean cover) {
