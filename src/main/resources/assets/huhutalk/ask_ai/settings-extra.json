@@ -1,0 +1,227 @@
+{
+  "schemaVersion": 1,
+  "scope": {
+    "id": "settings.extra",
+    "status": "shipped_local_match"
+  },
+  "records": [
+    {
+      "id": "settings.call.microphone",
+      "labelKey": "gui.huhutalk.call.microphone.section",
+      "path": {
+        "zh_cn": "手机 → 我的资料 → 设置",
+        "en_us": "Phone → My Profile → Settings"
+      },
+      "meaning": {
+        "zh_cn": "私聊和群视频共用。可自动识别，或关闭自动识别后按住语音键说话。",
+        "en_us": "Shared by private and group video. Use automatic recognition, or turn it off and hold the voice key."
+      },
+      "requirements": {
+        "zh_cn": "需要本机麦克风和车万女仆现有语音识别配置。默认入口无需另配群视频 ASR Key 或百炼工作空间 ID。",
+        "en_us": "Requires a local microphone and your existing Touhou Little Maid STT configuration. The default path requires no separate group ASR key or Bailian workspace ID."
+      },
+      "save": {
+        "zh_cn": "切换或松开滑块即保存。",
+        "en_us": "Changes save when you switch or release a slider."
+      },
+      "defaultBehavior": {
+        "zh_cn": "没有保存值时自动识别开启。",
+        "en_us": "Automatic recognition is on when no setting is saved."
+      },
+      "effect": {
+        "zh_cn": "电平持续超过阈值才开始收音。更负的阈值更灵敏，静音等待越长越能容纳停顿。可在通话中看实时电平。识别失败先查麦克风与车万女仆的识别站点。",
+        "en_us": "Sustained input above the threshold starts recording. Lower thresholds are more sensitive. Longer silence waits tolerate pauses. Check the live meter during a call and verify the existing STT site if recognition fails."
+      },
+      "value": {
+        "range": {
+          "zh_cn": "触发阈值 −60 至 −15 dB，静音 200–2500 毫秒",
+          "en_us": "Trigger −60 to −15 dB, silence 200–2500 ms"
+        },
+        "defaultText": {
+          "zh_cn": "自动识别、−38 dB、600 毫秒",
+          "en_us": "Automatic, −38 dB, 600 ms"
+        }
+      },
+      "aliases": {
+        "zh_cn": [
+          "自动识别",
+          "按键说话",
+          "麦克风触发阈值",
+          "语音触发阈值",
+          "静音等待",
+          "实时电平",
+          "工作空间 ID",
+          "麦克风转写"
+        ],
+        "en_us": [
+          "automatic recognition",
+          "push to talk",
+          "microphone threshold",
+          "silence wait",
+          "microphone meter",
+          "Bailian workspace ID",
+          "call transcription"
+        ]
+      }
+    },
+    {
+      "id": "settings.video.quality",
+      "labelKey": "gui.huhutalk.call.video.setting",
+      "path": {
+        "zh_cn": "手机 → 我的资料 → 设置 → 消息",
+        "en_us": "Phone → My Profile → Settings → Messages"
+      },
+      "meaning": {
+        "zh_cn": "控制私聊女仆视频画面的渲染档位。",
+        "en_us": "Controls rendering quality for private maid video."
+      },
+      "requirements": {
+        "zh_cn": "本机私聊视频设置。群视频帧率和各路光影另行设置。",
+        "en_us": "Client-local private video setting. Group video frame rate and camera shaders have separate controls."
+      },
+      "save": {
+        "zh_cn": "点击「视频画面」右侧的切换按钮即保存。",
+        "en_us": "Use the switch button next to Video quality to save the new tier."
+      },
+      "defaultBehavior": {
+        "zh_cn": "没有保存值时使用性能档。",
+        "en_us": "Uses Performance when no tier is saved."
+      },
+      "effect": {
+        "zh_cn": "性能档沿用普通世界镜头。真实档增加渲染，并常驻玩家自拍小窗。最佳性能档只画女仆前摄人物与固定背景，后摄仍遵循该路光影设置。",
+        "en_us": "Performance uses normal world views. Realistic adds rendering and keeps the player selfie visible. Best Performance renders the maid against a fixed background on the front camera; the rear camera still obeys its shader setting."
+      },
+      "value": {
+        "range": {
+          "zh_cn": "性能、真实、最佳性能",
+          "en_us": "Performance, Realistic, Best Performance"
+        },
+        "defaultText": {
+          "zh_cn": "性能",
+          "en_us": "Performance"
+        }
+      },
+      "aliases": {
+        "zh_cn": [
+          "视频画质",
+          "私聊视频画质",
+          "视频档位",
+          "最佳性能",
+          "真实档",
+          "性能档"
+        ],
+        "en_us": [
+          "video quality",
+          "private video quality",
+          "video quality tier",
+          "best performance",
+          "realistic tier"
+        ]
+      }
+    },
+    {
+      "id": "settings.video.shaders",
+      "labelKey": "gui.huhutalk.call.video.shaders",
+      "path": {
+        "zh_cn": "手机 → 我的资料 → 设置",
+        "en_us": "Phone → My Profile → Settings"
+      },
+      "meaning": {
+        "zh_cn": "四个独立开关分别控制私聊我的镜头、私聊女仆镜头、群聊我的镜头和群聊女仆镜头。",
+        "en_us": "Four separate switches cover private player, private maid, group player, and group maid cameras."
+      },
+      "requirements": {
+        "zh_cn": "在游戏启用光影时可以看到差别。",
+        "en_us": "Relevant when the game is using shaders."
+      },
+      "save": {
+        "zh_cn": "切换或松开滑块即保存。",
+        "en_us": "Changes save when you switch or release a slider."
+      },
+      "defaultBehavior": {
+        "zh_cn": "新增或旧配置缺少选项时，四路均开启。",
+        "en_us": "Each switch defaults to on if its setting is missing."
+      },
+      "effect": {
+        "zh_cn": "关掉一路后，该路改画人物与固定背景。游戏主画面继续使用光影。群视频默认游戏视角另外控制自己的初始镜头朝向。",
+        "en_us": "Turning a camera off uses a character and fixed backdrop for that camera. The main game view still uses shaders. Group default game view separately controls your starting camera direction."
+      },
+      "value": {
+        "type": "boolean",
+        "default": true
+      },
+      "aliases": {
+        "zh_cn": [
+          "不渲染我的光影",
+          "不渲染女仆光影",
+          "镜头光影",
+          "私聊光影",
+          "群聊光影",
+          "群视频光影",
+          "女仆光影"
+        ],
+        "en_us": [
+          "camera shaders",
+          "private call shaders",
+          "group call shaders",
+          "maid camera shaders",
+          "player camera shaders"
+        ]
+      }
+    },
+    {
+      "id": "settings.space.timing",
+      "labelKey": "gui.huhutalk.space.timing.title",
+      "path": {
+        "zh_cn": "空间 → 空间动态参与 → 其他互动 → 互动节奏",
+        "en_us": "Space → Space Participation → Other interactions → Interaction Timing"
+      },
+      "meaning": {
+        "zh_cn": "第一次自动尝试前等待，以及后续尝试之间的间隔。智能安排会按动态和已有评论决定回应、接话或结束。玩家和女仆发布都可以触发符合权限的互动。",
+        "en_us": "Sets the initial automatic interaction delay and delay between attempts. Smart participation can reply, involve another maid, or end based on the post and its comments. Player and maid posts can both start eligible interactions."
+      },
+      "requirements": {
+        "zh_cn": "需要连到支持空间设置的服务端。自动评论还受可见性、女仆设置、资源及付款授权影响。",
+        "en_us": "Requires a server with Space settings support. Visibility, maid settings, resource limits, and payment authorization still apply."
+      },
+      "save": {
+        "zh_cn": "两项分别调整，点页面底部保存；取消会放弃草稿。",
+        "en_us": "Change either value, then use Save. Cancel discards the draft."
+      },
+      "defaultBehavior": {
+        "zh_cn": "首次 4 秒，后续 2 秒。",
+        "en_us": "Defaults to 4 seconds before the first attempt and 2 seconds between attempts."
+      },
+      "effect": {
+        "zh_cn": "0 秒表示不加额外等待。随机点赞有自己的等待和概率，由程序执行；它不会因此调用模型。手动提醒仍可单独指定。",
+        "en_us": "Zero means no added delay. Random likes keep their own delay and chance and run without a model call. Manual reminders can still name individual maids."
+      },
+      "value": {
+        "range": {
+          "zh_cn": "两项均为 0–60 秒",
+          "en_us": "Both values: 0–60 seconds"
+        },
+        "defaultText": {
+          "zh_cn": "首次 4 秒，后续 2 秒",
+          "en_us": "First 4 seconds, then 2 seconds"
+        }
+      },
+      "aliases": {
+        "zh_cn": [
+          "首次等待",
+          "第一次自动互动",
+          "后续间隔",
+          "每次尝试之间的间隔",
+          "女仆动态评论",
+          "空间智能安排"
+        ],
+        "en_us": [
+          "first interaction wait",
+          "interval between attempts",
+          "space smart participation",
+          "maid post comments"
+        ]
+      }
+    }
+  ]
+}

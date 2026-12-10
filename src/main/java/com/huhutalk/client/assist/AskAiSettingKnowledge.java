@@ -54,7 +54,8 @@ public final class AskAiSettingKnowledge {
 
     private static final List<String> RESOURCES = List.of(
             "/assets/huhutalk/ask_ai/settings-animation.json",
-            "/assets/huhutalk/ask_ai/settings-video.json");
+            "/assets/huhutalk/ask_ai/settings-video.json",
+            "/assets/huhutalk/ask_ai/settings-extra.json");
     private static final String WORKFLOW_RESOURCE =
             "/assets/huhutalk/ask_ai/voice-workflows.json";
     private static final String ZH_CN = "zh_cn";
@@ -112,6 +113,11 @@ public final class AskAiSettingKnowledge {
      * @param language 客户端所选语言；未随包语言按既有规则回退英文
      */
     public static List<AskAiClient.Source> sourcesFor(String question, String language) {
+        return sourcesFor(question, language, id -> null);
+    }
+
+    public static List<AskAiClient.Source> sourcesFor(String question, String language,
+                                                      java.util.function.Function<String, String> currentValue) {
         if (question == null || question.isBlank()) {
             return List.of();
         }
@@ -122,7 +128,7 @@ public final class AskAiSettingKnowledge {
         List<KnowledgeRecord> records = new ArrayList<>(entries.size() + workflows.size());
         records.addAll(workflows);
         records.addAll(entries);
-        return match(question, ManualTextSource.shippedLocale(language), records);
+        return match(question, ManualTextSource.shippedLocale(language), records, currentValue);
     }
 
     /** 无游戏 JUnit 使用的重载：可注入解析后的设置记录，验证匹配与预算。 */
@@ -130,7 +136,7 @@ public final class AskAiSettingKnowledge {
         if (entries == null || entries.isEmpty()) {
             return List.of();
         }
-        return match(question, ManualTextSource.shippedLocale(language), entries);
+        return match(question, ManualTextSource.shippedLocale(language), entries, id -> null);
     }
 
     /**
@@ -138,7 +144,8 @@ public final class AskAiSettingKnowledge {
      * 每条记录取最具体命中，再按具体度排序，最后在同一记录数与正文字符预算内整条选取。
      */
     private static List<AskAiClient.Source> match(String question, String locale,
-                                                  List<? extends KnowledgeRecord> records) {
+                                                  List<? extends KnowledgeRecord> records,
+                                                  java.util.function.Function<String, String> currentValue) {
         if (question == null || question.isBlank() || records == null || records.isEmpty()) {
             return List.of();
         }
@@ -206,6 +213,13 @@ public final class AskAiSettingKnowledge {
             AskAiClient.Source source = candidate.record().render(locale);
             if (source == null) {
                 continue;
+            }
+            if (candidate.record() instanceof Entry entry) {
+                String value = currentValue.apply(entry.id());
+                if (value != null && !value.isBlank()) {
+                    String label = ZH_CN.equals(locale) ? "当前设置：" : "Current setting: ";
+                    source = new AskAiClient.Source(source.title(), label + value + "\n" + source.body());
+                }
             }
             if (chars + source.body().length() > MAX_TOTAL_CHARS) {
                 // 整条记录放不下就跳过，绝不截断，避免模型读到半截生效说明或操作步骤。
@@ -423,12 +437,22 @@ public final class AskAiSettingKnowledge {
             if (localized.isEmpty()) {
                 continue;
             }
-            entries.add(new Entry(id, localized, ALIASES.getOrDefault(id, List.of())));
+            var aliases = new LinkedHashSet<>(ALIASES.getOrDefault(id, List.of()));
+            JsonObject explicitAliases = object(record, "aliases");
+            if (explicitAliases != null) {
+                for (String locale : LOCALES) {
+                    var terms = localizedList(explicitAliases, locale);
+                    if (terms != null) aliases.addAll(terms);
+                }
+            }
+            entries.add(new Entry(id, localized, List.copyOf(aliases)));
         }
         return List.copyOf(entries);
     }
 
     private static String formatRange(JsonObject value, String locale) {
+        JsonObject custom = object(value, "range");
+        if (custom != null && localized(custom, locale) != null) return localized(custom, locale);
         String type = text(value, "type");
         boolean zh = ZH_CN.equals(locale);
         if ("boolean".equals(type)) {
@@ -452,6 +476,8 @@ public final class AskAiSettingKnowledge {
     }
 
     private static String formatDefault(JsonObject value, String locale) {
+        JsonObject custom = object(value, "defaultText");
+        if (custom != null && localized(custom, locale) != null) return localized(custom, locale);
         boolean zh = ZH_CN.equals(locale);
         String type = text(value, "type");
         JsonElement fallback = value.get("default");

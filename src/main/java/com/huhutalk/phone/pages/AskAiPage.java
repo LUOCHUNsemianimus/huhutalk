@@ -20,6 +20,7 @@ import com.huhutalk.client.social.SocialSettingsClient;
 import com.huhutalk.client.social.SocialSettingsClient.Session;
 import com.huhutalk.client.voice.VoiceSettingsClient;
 import com.huhutalk.client.space.SpaceClient;
+import com.huhutalk.client.settings.HuhuTalkClientSettings;
 import com.huhutalk.core.social.SocialPolicyStore.Activity;
 import com.huhutalk.core.social.SocialPolicyStore.Interaction;
 import com.huhutalk.network.GroupChatPayloads;
@@ -28,6 +29,7 @@ import com.huhutalk.network.SocialSettingsPayloads;
 import com.huhutalk.network.SocialSettingsPayloads.Receipt;
 import com.huhutalk.network.SocialSettingsPayloads.Snapshot;
 import com.huhutalk.network.SpaceLikeSettingsPayloads;
+import com.huhutalk.network.SpaceInteractionTimingPayloads;
 import com.huhutalk.network.SpaceParticipationPayloads;
 import com.huhutalk.common.space.SpaceModels.ParticipationMode;
 import com.huhutalk.common.assist.AskAiNamedTarget;
@@ -981,7 +983,7 @@ public final class AskAiPage extends PhonePage {
     private void readSpaceChance(Session session, String question) {
         if (topics.stream().noneMatch(topic -> topic.destination() == HelpCatalog.Destination.SPACE)
                 || !SpaceClient.likeSettingsAvailable()) {
-            sendQuestion(question, session);
+            readSpaceTiming(session, question);
             return;
         }
         var request = SpaceClient.randomLikeSettings(false, false, 0, 0, SpaceLikeSettingsPayloads.ALL);
@@ -994,6 +996,26 @@ public final class AskAiPage extends PhonePage {
                 appendSettings(tr("like_status", onOff(result.enabled()), result.probability(),
                         result.delaySeconds(), PhoneText.tr("gui.huhutalk.space.random_like."
                                 + (result.scope() == SpaceLikeSettingsPayloads.ALL ? "all_short" : "selected_short"))));
+            }
+            readSpaceTiming(session, question);
+        });
+    }
+
+    private void readSpaceTiming(Session session, String question) {
+        if (topics.stream().noneMatch(topic -> topic.destination() == HelpCatalog.Destination.SPACE)
+                || !SpaceClient.timingAvailable()) {
+            sendQuestion(question, session);
+            return;
+        }
+        var request = SpaceClient.interactionTiming(false, 0, 0);
+        reading = request;
+        request.whenComplete((result, failure) -> {
+            if (reading != request) return;
+            reading = null;
+            if (!session.equals(Session.current())) return;
+            if (failure == null && result.status() == SpaceInteractionTimingPayloads.Status.OK) {
+                appendSettings(AskAiGroupSettingsRead.fillShipped(shippedFactLine(
+                        "gui.huhutalk.ask_ai.space_timing_status"), result.firstSeconds(), result.intervalSeconds()));
             }
             sendQuestion(question, session);
         });
@@ -1104,7 +1126,7 @@ public final class AskAiPage extends PhonePage {
         var sources = new ArrayList<>(AskAiManualSources.sourcesFor(question, uiManualTexts, shippedManualTexts,
                 topics, key -> ManualTextSource.shippedText(language, key)));
         // 命中的随包设置事实排在帮助之后、当前设置快照之前：静态事实优先于旧回答，实时快照仍最后覆盖。
-        sources.addAll(AskAiSettingKnowledge.sourcesFor(question, language));
+        sources.addAll(AskAiSettingKnowledge.sourcesFor(question, language, AskAiPage::currentLocalSetting));
         String settingsForQuestion = contactSettings.isBlank() ? liveSettings : contactSettings;
         if (!settingsForQuestion.isBlank()) {
             String settingsLabel = !groupId.isEmpty()
@@ -1151,6 +1173,33 @@ public final class AskAiPage extends PhonePage {
             }
             PhoneOverlay.requestRedraw();
         }));
+    }
+
+    private static String currentLocalSetting(String id) {
+        return switch (id) {
+            case "settings.call.microphone" -> {
+                var mic = HuhuTalkClientSettings.callMicrophone();
+                String mode = shippedFactLine("gui.huhutalk.ask_ai.mic_" + (mic.automatic() ? "automatic" : "manual"));
+                yield AskAiGroupSettingsRead.fillShipped(shippedFactLine("gui.huhutalk.ask_ai.mic_status"),
+                        mode, mic.thresholdDbfs(), mic.silenceMillis());
+            }
+            case "settings.video.quality" -> shippedFactLine("gui.huhutalk.call.video."
+                    + switch (HuhuTalkClientSettings.getVideoCallQuality()) {
+                        case PERFORMANCE -> "performance";
+                        case REALISTIC -> "realistic";
+                        case ULTRA_PERFORMANCE -> "ultra";
+                    });
+            case "settings.video.shaders" -> AskAiGroupSettingsRead.fillShipped(
+                    shippedFactLine("gui.huhutalk.ask_ai.video_shader_status"),
+                    shaderSetting(false, false), shaderSetting(false, true),
+                    shaderSetting(true, false), shaderSetting(true, true));
+            default -> null;
+        };
+    }
+
+    private static String shaderSetting(boolean group, boolean maid) {
+        return shippedFactLine("gui.huhutalk.ask_ai."
+                + (HuhuTalkClientSettings.isVideoShadersEnabled(group, maid) ? "setting_on" : "setting_off"));
     }
 
     private void record(AskAiClient.Turn turn) {

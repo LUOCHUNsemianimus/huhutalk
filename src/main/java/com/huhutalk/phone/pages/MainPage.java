@@ -6,6 +6,7 @@ import com.huhutalk.api.phone.PhoneAppRegistry;
 import com.huhutalk.client.NotificationManager;
 import com.huhutalk.client.render.DesktopIconTexture;
 import com.huhutalk.client.settings.HuhuTalkClientSettings;
+import com.huhutalk.integration.maid.MaidModPresence;
 import com.huhutalk.phone.IPhonePage;
 import com.huhutalk.phone.PhoneOverlay;
 import com.huhutalk.api.phone.ui.PhoneShapes;
@@ -358,6 +359,11 @@ public class MainPage implements IPhonePage {
     private ResourceLocation stickerTex = null;
     private int stickerW = 24, stickerH = 24;
     private boolean stickerChosen = false;
+    private static final List<ResourceLocation> BUILTIN_STICKERS = List.of("sing", "diamond", "heart", "question")
+            .stream().map(name -> ResourceLocation.fromNamespaceAndPath(
+                    HuhuTalk.MOD_ID, "textures/desktop_stickers/" + name + ".png")).toList();
+    private static final int BUILTIN_STICKER_SIZE = 1254;
+    private static int nextBuiltinSticker;
 
     public MainPage() {
         // apps 由 buildApps() 静态构建一次，构造函数不再往里 add，避免反复 new 造成重复图标
@@ -408,6 +414,13 @@ public class MainPage implements IPhonePage {
     /** 选择桌面中央表情：优先按玩家状态，否则随机。仅进入桌面时调用一次。 */
     private void chooseSticker() {
         stickerChosen = true;
+        if (!MaidModPresence.isLoaded()) {
+            stickerTex = BUILTIN_STICKERS.get(nextBuiltinSticker);
+            nextBuiltinSticker = (nextBuiltinSticker + 1) % BUILTIN_STICKERS.size();
+            stickerW = BUILTIN_STICKER_SIZE;
+            stickerH = BUILTIN_STICKER_SIZE;
+            return;
+        }
         Minecraft mc = Minecraft.getInstance();
         boolean lowHp = false, lowFood = false;
         if (mc.player != null) {

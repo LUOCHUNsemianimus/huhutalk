@@ -4,8 +4,8 @@
     "id": "settings.video",
     "status": "shipped_local_match",
     "boundary": {
-      "zh_cn": "本资源只声明设置抽屉中的私聊视频帧率、群视频帧率和群视频默认游戏视角三项。它作为随包静态知识参与问问 AI 的本地匹配，不读取游戏内配置、权限或实际视频数据；画质档位、光影和私聊/群女仆镜头切换等相邻设置另行盘点。",
-      "en_us": "This resource only declares three settings in the settings drawer: private video frame rate, group video frame rate and the group video default game view. It is shipped static knowledge for Ask AI's local matching and reads no in-game configuration, permissions or actual video data; quality tiers, shaders and other private/group maid camera controls are inventoried separately."
+      "zh_cn": "随包静态知识，描述私聊和群视频帧率、群视频默认游戏视角。画质档位和光影另有随包设置条目。",
+      "en_us": "Shipped knowledge for private and group frame rates and the group default game view. Separate entries cover video quality and shaders."
     }
   },
   "records": [

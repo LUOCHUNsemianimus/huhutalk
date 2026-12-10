@@ -25,6 +25,23 @@ import static org.junit.Assert.assertTrue;
  * {@link AskAiClient#requestBodyWithHistory} 按实际组装路径生成后核对内容边界。</p>
  */
 public class AskAiSettingKnowledgeTest {
+    @Test
+    public void asksAboutNewCallAndSpaceSettingsInPlayerLanguage() {
+        var microphone = AskAiSettingKnowledge.sourcesFor("我的麦克风触发阈值是多少", "zh_cn",
+                id -> "settings.call.microphone".equals(id) ? "按键说话，−45 dB" : null);
+        assertEquals(1, microphone.size());
+        assertTrue(microphone.getFirst().body().contains("当前设置：按键说话，−45 dB"));
+        assertTrue(microphone.getFirst().body().contains("无需另配群视频 ASR Key 或百炼工作空间 ID"));
+        assertTrue(AskAiSettingKnowledge.sourcesFor("群聊能不渲染女仆光影吗", "zh_cn").getFirst().body()
+                .contains("群聊女仆镜头"));
+        assertTrue(AskAiSettingKnowledge.sourcesFor("What is the best performance tier?", "en_us")
+                .getFirst().body().contains("fixed background"));
+        assertTrue(AskAiSettingKnowledge.sourcesFor("互动节奏的后续间隔怎么改", "zh_cn").getFirst().body()
+                .contains("0–60 秒"));
+        assertTrue(com.huhutalk.common.assist.HelpCatalog.search("后续间隔是多少").stream()
+                .anyMatch(topic -> topic.destination() == com.huhutalk.common.assist.HelpCatalog.Destination.SPACE));
+    }
+
 
     private static final String KNOWLEDGE = "/assets/huhutalk/ask_ai/settings-animation.json";
     private static final String VIDEO_KNOWLEDGE = "/assets/huhutalk/ask_ai/settings-video.json";
