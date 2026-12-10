@@ -9,10 +9,9 @@ import static org.junit.Assert.*;
 
 public class GroupChatDirectorTest {
     @Test
-    public void playerEndRequiresReplyAndReviewOfCommittedContent() {
-        assertEquals(GroupChatDirector.EndCheck.NEEDS_REPLY, GroupChatDirector.checkPlayerEnd(0, 7, 7));
-        assertEquals(GroupChatDirector.EndCheck.NEEDS_REVIEW, GroupChatDirector.checkPlayerEnd(2, 7, 9));
-        assertEquals(GroupChatDirector.EndCheck.END, GroupChatDirector.checkPlayerEnd(2, 9, 9));
+    public void plannedEndRequiresOneCommittedPlayerReply() {
+        assertFalse(GroupChatDirector.mayEndPlayerTurn(0));
+        assertTrue(GroupChatDirector.mayEndPlayerTurn(1));
     }
 
     @Test

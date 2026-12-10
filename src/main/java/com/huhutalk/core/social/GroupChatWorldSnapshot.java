@@ -20,8 +20,23 @@ record GroupChatWorldSnapshot(GroupState group, ActorState actor) {
     enum Availability { AVAILABLE, DISABLED, UNAVAILABLE, BUSY, UNKNOWN }
     enum Readiness { READY, WORKING, BUSY, UNKNOWN }
 
-    record ActorState(GroupChat.Actor actor, Readiness readiness, WorkState teamWork,
-                      WorkState autonomousOuting, WorkState pauseWork, long observedAtMillis) {
+    enum Behavior {
+        WORKING, FOLLOWING_OWNER, SITTING, RESTING, AGENT_TASK, OCCUPIED, IDLE, UNKNOWN;
+
+        static Behavior observe(GroupActivity.Original current, boolean activeGoal, boolean busy) {
+            if (current.schedule().equals("rest")) return Behavior.RESTING;
+            if (current.sitting()) return Behavior.SITTING;
+            if (current.followingOwner()) return Behavior.FOLLOWING_OWNER;
+            if (activeGoal) return Behavior.AGENT_TASK;
+            if (current.priority() == GroupActivity.Priority.WORK
+                    && current.schedule().equals("work")) return Behavior.WORKING;
+            return busy ? Behavior.OCCUPIED : Behavior.IDLE;
+        }
+    }
+
+    record ActorState(GroupChat.Actor actor, Readiness readiness, String taskId, Behavior behavior,
+                      Boolean followingOwner, WorkState teamWork, WorkState autonomousOuting, WorkState pauseWork,
+                      long observedAtMillis) {
         static boolean permits(GroupChat.Group group, GroupChat.Actor requester, Member speaker) {
             return speaker.owner() != null && GroupChat.Actor.player(speaker.owner()).equals(requester)
                     && speaker.equals(group.member(speaker.actor()))
@@ -31,7 +46,8 @@ record GroupChatWorldSnapshot(GroupState group, ActorState actor) {
 
         static ActorState unknown(GroupChat.Actor actor, String source, long observedAtMillis) {
             var unknown = new WorkState(Availability.UNKNOWN, source);
-            return new ActorState(actor, Readiness.UNKNOWN, unknown, unknown, unknown, observedAtMillis);
+            return new ActorState(actor, Readiness.UNKNOWN, null, Behavior.UNKNOWN, null,
+                    unknown, unknown, unknown, observedAtMillis);
         }
     }
 
@@ -91,16 +107,24 @@ record GroupChatWorldSnapshot(GroupState group, ActorState actor) {
             return ActorState.unknown(speaker.actor(), "maid_contact_book", observedAt);
         }
         var permissions = policy.activityPermissions(scope);
-        var priority = MaidSpacePublishing.observeGroupActivity(maid).priority();
+        var current = MaidSpacePublishing.observeGroupActivity(maid);
+        var priority = current.priority();
         boolean activeGoal = AgentGoalService.hasActiveGoal(maid);
         boolean busy = activeGoal || MaidGroupChatMembers.busy(server, speaker, maid) || priority == GroupActivity.Priority.PLAYER;
         var readiness = activeGoal || priority == GroupActivity.Priority.WORK
                 ? Readiness.WORKING : busy ? Readiness.BUSY : Readiness.READY;
         var outing = WorkState.outing(permissions, priority, busy, MaidPicnicMovement.canLeave(maid));
-        var pause = new WorkState(permissions.pauseWork() ? Availability.AVAILABLE : Availability.DISABLED,
-                "effective_activity_policy");
-        return new ActorState(speaker.actor(), readiness, teamWork(server, speaker, maid, policy, busy),
-                outing, pause, observedAt);
+        var pause = pauseWork(permissions, activeGoal || priority == GroupActivity.Priority.PLAYER);
+        String taskId = current.taskId().isBlank() ? null : current.taskId();
+        return new ActorState(speaker.actor(), readiness, taskId, Behavior.observe(current, activeGoal, busy),
+                current.followingOwner(), teamWork(server, speaker, maid, policy, busy), outing, pause,
+                observedAt);
+    }
+
+    private static WorkState pauseWork(SocialPolicyStore.ActivityPermissions permissions, boolean occupied) {
+        if (!permissions.pauseWork()) return new WorkState(Availability.DISABLED, "effective_activity_policy");
+        if (occupied) return new WorkState(Availability.BUSY, "live_maid_occupancy");
+        return new WorkState(Availability.AVAILABLE, "effective_activity_policy");
     }
 
     private static WorkState teamWork(MinecraftServer server, Member speaker, EntityMaid maid,

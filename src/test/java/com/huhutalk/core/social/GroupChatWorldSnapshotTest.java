@@ -14,6 +14,7 @@ import static com.huhutalk.core.social.GroupChatWorldSnapshot.Availability.DISAB
 import static com.huhutalk.core.social.GroupChatWorldSnapshot.Availability.UNAVAILABLE;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 public class GroupChatWorldSnapshotTest {
@@ -43,5 +44,28 @@ public class GroupChatWorldSnapshotTest {
         assertEquals(BUSY, GroupChatWorldSnapshot.WorkState.outing(enabled, WORK, false, true).availability());
         assertEquals(UNAVAILABLE, GroupChatWorldSnapshot.WorkState.outing(enabled, FREE, false, false).availability());
         assertEquals(AVAILABLE, GroupChatWorldSnapshot.WorkState.outing(enabled, FREE, false, true).availability());
+    }
+
+    @Test
+    public void behaviorKeepsConfiguredTaskSeparateFromCurrentActivity() {
+        var working = observation("work", false, WORK);
+        var following = observation("work", true, GroupActivity.Priority.PLAYER);
+        var resting = observation("rest", false, WORK);
+
+        assertEquals(GroupChatWorldSnapshot.Behavior.WORKING, GroupChatWorldSnapshot.Behavior.observe(working, false, false));
+        assertEquals(GroupChatWorldSnapshot.Behavior.FOLLOWING_OWNER, GroupChatWorldSnapshot.Behavior.observe(following, false, true));
+        assertEquals(GroupChatWorldSnapshot.Behavior.RESTING, GroupChatWorldSnapshot.Behavior.observe(resting, false, false));
+
+        var hidden = GroupChatWorldSnapshot.ActorState.unknown(GroupChat.Actor.maid(UUID.randomUUID()), "group_visibility", 1);
+        assertNull(hidden.taskId());
+        assertNull(hidden.followingOwner());
+        assertEquals(GroupChatWorldSnapshot.Behavior.UNKNOWN, hidden.behavior());
+    }
+
+    private static GroupActivity.Original observation(String schedule,
+                                                       boolean following, GroupActivity.Priority priority) {
+        var position = new GroupActivity.Place("minecraft:overworld", new GroupActivity.Block(0, 64, 0));
+        return new GroupActivity.Original(UUID.randomUUID(), position, "touhou_little_maid:farm",
+                schedule, false, false, following, null, 0, null, null, null, priority);
     }
 }
