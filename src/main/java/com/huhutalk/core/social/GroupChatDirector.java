@@ -77,6 +77,16 @@ final class GroupChatDirector {
     }
 
     static List<Action> decode(String value, Set<UUID> actors, Set<Long> sequences, boolean autonomous) {
+        return decode(value, actors, sequences, autonomous, -1);
+    }
+
+    static List<Action> decodeVideo(String value, Set<UUID> actors, Set<Long> sequences, boolean autonomous) {
+        long lastPlayedOrTranscribed = sequences.stream().mapToLong(Long::longValue).max().orElse(0);
+        return decode(value, actors, sequences, autonomous, lastPlayedOrTranscribed);
+    }
+
+    private static List<Action> decode(String value, Set<UUID> actors, Set<Long> sequences,
+                                       boolean autonomous, long videoThrough) {
         if (value == null) return null;
         try (var reader = new JsonReader(new StringReader(value))) {
             reader.setLenient(false);
@@ -115,10 +125,10 @@ final class GroupChatDirector {
                     }
                 }
                 reader.endObject();
-                var action = decodeAction(object, actors, sequences, autonomous);
+                var action = decodeAction(object, actors, sequences, autonomous, videoThrough);
                 if (action == null && !actions.isEmpty() && !reader.hasNext()) {
                     var previous = actions.getLast();
-                    action = completeInvitation(object, previous, actors, sequences, autonomous);
+                    action = completeInvitation(object, previous, actors, sequences, autonomous, videoThrough);
                     if (action != null && action.actorId().equals(previous.actorId())) actions.removeLast();
                 }
                 if (action == null || (action.ends() || action.waits()) && reader.hasNext()) return null;
@@ -159,7 +169,7 @@ final class GroupChatDirector {
         }
     }
 
-    private static Action decodeAction(JsonObject object, Set<UUID> actors, Set<Long> sequences, boolean autonomous) {
+    private static Action decodeAction(JsonObject object, Set<UUID> actors, Set<Long> sequences, boolean autonomous, long videoThrough) {
         String action = string(object.get("action"));
         if ("end".equals(action)) {
             if (object.keySet().stream().allMatch(Set.of("action", "actorId", "replyTo", "purpose",
@@ -177,14 +187,16 @@ final class GroupChatDirector {
         long sequence = replyTo.getAsLong();
         String purpose = string(object.get("purpose"));
         String type = string(object.get("messageType"));
-        boolean validSequence = sequence == 0 ? autonomous : sequences.contains(sequence);
+        // In a voice plan a near-future caption has no ID yet. Resolve it only to actual played context.
+        if (videoThrough >= 0 && sequence > videoThrough && sequence - videoThrough <= 8) sequence = 0;
+        boolean validSequence = sequence == 0 ? autonomous || videoThrough >= 0 : sequences.contains(sequence);
         if (!actors.contains(actor) || !validSequence || purpose == null || purpose.isBlank()
                 || purpose.length() > 240 || !("text".equals(type) || "sticker_hint".equals(type))) return null;
         return new Action(action, actor, sequence, purpose, type);
     }
 
     private static Action completeInvitation(JsonObject object, Action previous, Set<UUID> actors,
-                                             Set<Long> sequences, boolean autonomous) {
+                                             Set<Long> sequences, boolean autonomous, long videoThrough) {
         if (!"invite_wait".equals(string(object.get("action"))) || !object.keySet().stream().allMatch(
                 Set.of("action", "actorId", "replyTo", "purpose", "messageType")::contains)) return null;
         var completed = object.deepCopy();
@@ -192,7 +204,7 @@ final class GroupChatDirector {
         if (absent(completed, "replyTo")) completed.addProperty("replyTo", previous.replyTo());
         if (absent(completed, "purpose")) completed.addProperty("purpose", previous.purpose());
         if (absent(completed, "messageType")) completed.addProperty("messageType", "text");
-        return decodeAction(completed, actors, sequences, autonomous);
+        return decodeAction(completed, actors, sequences, autonomous, videoThrough);
     }
 
     private static boolean absent(JsonObject object, String field) {
