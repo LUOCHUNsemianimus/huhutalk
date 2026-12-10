@@ -13,6 +13,8 @@ import com.huhutalk.core.space.SpaceService;
 import com.huhutalk.network.SocialSettingsPayloads.BudgetReceipt;
 import com.huhutalk.network.SocialSettingsPayloads.BudgetRequest;
 import com.huhutalk.network.SocialSettingsPayloads.Field;
+import com.huhutalk.network.SocialSettingsPayloads.EventBudgetRequest;
+import com.huhutalk.network.SocialSettingsPayloads.EventBudgetReceipt;
 import com.huhutalk.network.SocialSettingsPayloads.Receipt;
 import com.huhutalk.network.SocialSettingsPayloads.Request;
 import com.huhutalk.network.SocialSettingsPayloads.Snapshot;
@@ -37,6 +39,36 @@ public final class SocialSettingsService {
 
     public static void handleBudget(ServerPlayer player, BudgetRequest packet) {
         handle(player, packet.request(), true);
+    }
+
+    public static void handleEventBudget(ServerPlayer player, EventBudgetRequest request) {
+        if (!authenticated(player, EventBudgetRequest.TYPE.id(), EventBudgetReceipt.TYPE.id())) return;
+        EventBudgetReceipt receipt;
+        try {
+            if (!player.level().dimension().location().equals(request.dimension())) {
+                receipt = eventBudgetError(request, Status.UNAVAILABLE);
+            } else if (request.write() && !player.hasPermissions(2)) {
+                receipt = eventBudgetError(request, Status.FORBIDDEN);
+            } else if (request.limit() < 0) {
+                receipt = eventBudgetError(request, Status.INVALID);
+            } else {
+                var server = player.getServer();
+                var budget = SpaceService.socialPolicy(server).groupEvents();
+                budget.recover(GroupChatService.store(server));
+                if (request.write()) budget.setLimit(request.limit());
+                var balance = budget.balance(System.currentTimeMillis());
+                receipt = new EventBudgetReceipt(request.exchange(), Status.OK,
+                        balance.limit(), balance.used(), balance.remaining());
+            }
+        } catch (IOException error) {
+            HuhuTalk.LOGGER.warn("Could not access group event budget", error);
+            receipt = eventBudgetError(request, Status.STORAGE_ERROR);
+        }
+        PacketDistributor.sendToPlayer(player, receipt);
+    }
+
+    private static EventBudgetReceipt eventBudgetError(EventBudgetRequest request, Status status) {
+        return new EventBudgetReceipt(request.exchange(), status, 0, 0, 0);
     }
 
     public static void handleSource(ServerPlayer player, SourceRequest request) {

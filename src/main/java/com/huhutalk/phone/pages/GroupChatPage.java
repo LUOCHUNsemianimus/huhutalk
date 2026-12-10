@@ -47,7 +47,6 @@ import com.huhutalk.network.GroupTextSchedulingPayloads;
 import com.huhutalk.client.chat.GroupDialoguePaymentClient;
 import com.huhutalk.client.social.SocialSettingsClient;
 import com.huhutalk.core.social.groupdialogue.GroupPaymentService.TextSource;
-import com.huhutalk.core.social.SocialPolicyStore.Activity;
 import com.huhutalk.network.GroupDialoguePaymentPayloads;
 import com.huhutalk.network.SocialSettingsPayloads;
 import com.huhutalk.network.GroupOrdinaryParticipationPayloads;
@@ -1670,8 +1669,8 @@ public final class GroupChatPage extends PhonePage {
     }
 
     private BudgetScope budgetScope;
-    private CompletableFuture<SocialSettingsPayloads.Receipt> worldBudgetPending;
-    private BudgetDisplay worldBudget;
+    private CompletableFuture<SocialSettingsPayloads.EventBudgetReceipt> worldBudgetPending;
+    private SocialSettingsPayloads.EventBudgetReceipt worldBudget;
     private BudgetDisplay sponsorBudget;
 
     private BudgetScope currentBudgetScope() {
@@ -1703,21 +1702,14 @@ public final class GroupChatPage extends PhonePage {
 
     private void readWorldBudget() {
         var scope = budgetScope;
-        if (scope == null || !scope.session().supportsBudget()) return;
-        var pending = SocialSettingsClient.request(scope.session(), "", SocialSettingsPayloads.Field.READ, 0);
+        if (scope == null || !scope.session().supportsEventBudget()) return;
+        var pending = SocialSettingsClient.requestEventBudget(scope.session(), false, 0);
         worldBudgetPending = pending;
         pending.whenComplete((receipt, error) -> {
             if (worldBudgetPending != pending) return;
             worldBudgetPending = null;
-            if (!scope.equals(currentBudgetScope()) || !scope.session().supportsBudget()) return;
-            if (error == null && receipt.status() == SocialSettingsPayloads.Status.OK && receipt.snapshot() != null) {
-                var snapshot = receipt.snapshot();
-                var world = snapshot.world();
-                worldBudget = new BudgetDisplay(world.budgetPaused() ? "budget_paused"
-                        : world.activity() == Activity.OFF ? "budget_activity_off"
-                        : world.unlimited() ? "budget_unlimited" : "budget_usage",
-                        snapshot.usedToday(), world.dailyLimit());
-            }
+            if (!scope.equals(currentBudgetScope()) || !scope.session().supportsEventBudget()) return;
+            worldBudget = error == null && receipt.status() == SocialSettingsPayloads.Status.OK ? receipt : null;
             dirty();
         });
     }
@@ -1725,8 +1717,8 @@ public final class GroupChatPage extends PhonePage {
     private String highDetailText(String detail) {
         boolean fresh = budgetScope != null && budgetScope.equals(currentBudgetScope());
         return switch (detail) {
-            case "world_budget" -> fresh && budgetScope.session().supportsBudget() && worldBudget != null
-                    ? worldBudget.text() : tr("budget_unknown");
+            case "world_budget" -> fresh && budgetScope.session().supportsEventBudget() && worldBudget != null
+                    ? tr("event_budget_remaining", worldBudget.remaining(), worldBudget.limit()) : tr("budget_unknown");
             case "sponsor_budget" -> fresh && GroupDialoguePaymentClient.secure(session)
                     && GroupDialoguePaymentClient.budgetAvailable(session) && sponsorBudget != null
                     ? sponsorBudget.text() : tr("budget_unknown");
@@ -2326,16 +2318,13 @@ public final class GroupChatPage extends PhonePage {
         boolean editable = pendingHigh == null && highCanEdit && canEditScheduling();
         rows.add(settingsToggle(tr("continuation_page.allow"), highSnapshot.enabled(), editable,
                 () -> sendHighBudget(true)));
-        boolean constrainedWorld = worldBudget != null && (worldBudget.state().equals("budget_paused")
-                || worldBudget.state().equals("budget_activity_off") || budgetReached(worldBudget));
         boolean constrainedSponsor = sponsorBudget != null && (budgetReached(sponsorBudget)
                 || sponsorBudget.state().equals("budget_paused") || sponsorBudget.state().equals("budget_sponsor_off"));
         boolean cannotOpen = savedScheduling != null && (!savedScheduling.opening() || savedScheduling.autonomousRounds() == 0);
         if (highSnapshot.enabled()) {
-            boolean limited = !highSnapshot.effective() || constrainedWorld || constrainedSponsor || cannotOpen;
+            boolean limited = !highSnapshot.effective() || constrainedSponsor || cannotOpen;
             rows.add(SpaceSettingsLayout.note(tr(limited ? "continuation_page.limited" : "high_effective")));
             if (highSnapshot.disabled()) rows.add(SpaceSettingsLayout.note(tr("continuation_page.world_disabled")));
-            if (constrainedWorld) rows.add(SpaceSettingsLayout.note(tr("continuation_page.world_budget")));
             if (constrainedSponsor) rows.add(SpaceSettingsLayout.note(tr("continuation_page.sponsor_budget")));
             if (cannotOpen) rows.add(SpaceSettingsLayout.note(tr("continuation_page.no_opening")));
         }

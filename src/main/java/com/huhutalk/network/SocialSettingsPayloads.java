@@ -181,6 +181,34 @@ public final class SocialSettingsPayloads {
         @Override public Type<BudgetReceipt> type() { return TYPE; }
     }
 
+    public record EventBudgetRequest(UUID exchange, ResourceLocation dimension, boolean write, int limit)
+            implements CustomPacketPayload {
+        public static final Type<EventBudgetRequest> TYPE = typeId("group_event_budget_request");
+        public static final StreamCodec<FriendlyByteBuf, EventBudgetRequest> STREAM_CODEC = StreamCodec.of((buf, packet) -> {
+            buf.writeUUID(packet.exchange());
+            buf.writeResourceLocation(packet.dimension());
+            buf.writeBoolean(packet.write());
+            buf.writeVarInt(packet.limit());
+        }, buf -> new EventBudgetRequest(buf.readUUID(), buf.readResourceLocation(), buf.readBoolean(), buf.readVarInt()));
+
+        @Override public Type<EventBudgetRequest> type() { return TYPE; }
+    }
+
+    public record EventBudgetReceipt(UUID exchange, Status status, int limit, long used, long remaining)
+            implements CustomPacketPayload {
+        public static final Type<EventBudgetReceipt> TYPE = typeId("group_event_budget_receipt");
+        public static final StreamCodec<FriendlyByteBuf, EventBudgetReceipt> STREAM_CODEC = StreamCodec.of((buf, packet) -> {
+            buf.writeUUID(packet.exchange());
+            buf.writeEnum(packet.status());
+            buf.writeVarInt(packet.limit());
+            buf.writeVarLong(packet.used());
+            buf.writeVarLong(packet.remaining());
+        }, buf -> new EventBudgetReceipt(buf.readUUID(), buf.readEnum(Status.class), buf.readVarInt(),
+                buf.readVarLong(), buf.readVarLong()));
+
+        @Override public Type<EventBudgetReceipt> type() { return TYPE; }
+    }
+
     public record SourceRequest(UUID exchange, ResourceLocation dimension, String maidId) implements CustomPacketPayload {
         public static final Type<SourceRequest> TYPE = typeId("social_settings_source_request");
         public static final StreamCodec<FriendlyByteBuf, SourceRequest> STREAM_CODEC = StreamCodec.of((buf, packet) -> {
@@ -231,6 +259,17 @@ public final class SocialSettingsPayloads {
     public static void register(PayloadRegistrar registrar) {
         var optional = registrar.versioned("huhutalk-social-settings-v8").optional();
         var budget = registrar.versioned("huhutalk-social-settings-budget-v1").optional();
+        var events = registrar.versioned("huhutalk-group-event-budget-v1").optional();
+        events.playToServer(EventBudgetRequest.TYPE, EventBudgetRequest.STREAM_CODEC,
+                (packet, context) -> context.enqueueWork(() -> {
+                    if (context.player() instanceof ServerPlayer player) SocialSettingsService.handleEventBudget(player, packet);
+                }));
+        events.playToClient(EventBudgetReceipt.TYPE, EventBudgetReceipt.STREAM_CODEC, (packet, context) -> {
+            if (FMLEnvironment.dist == Dist.CLIENT) {
+                var player = context.player();
+                context.enqueueWork(() -> SocialSettingsClient.receiveEventBudget(packet, player));
+            }
+        });
         var source = registrar.versioned("huhutalk-social-settings-source-v1").optional();
         source.playToServer(SourceRequest.TYPE, SourceRequest.STREAM_CODEC,
                 (packet, context) -> context.enqueueWork(() -> {

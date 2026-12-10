@@ -37,6 +37,60 @@ public class GroupChatStoreTest {
     private final Member first = maid("First", alice);
     private final Member second = maid("Second", bob);
 
+    @Test public void eventBudgetRecoversOnlyCommittedPublicMaidTextOnOriginalUtcDay() throws Exception {
+        var world = temporary.newFolder().toPath();
+        var store = new GroupChatStore(world);
+        var budget = new SocialPolicyStore(world).groupEvents();
+        budget.setLimit(1);
+        var group = store.create(alice, UUID.randomUUID(), "Budget", List.of(first.actor()), ignored -> first).group().id();
+        var other = store.create(alice, UUID.randomUUID(), "Other", List.of(first.actor()), ignored -> first).group().id();
+        long midnight = java.time.Instant.parse("2026-12-11T00:00:00Z").toEpochMilli();
+        assertEquals("2026-12-10", GroupEventBudget.utcDay(midnight - 1));
+        assertEquals("2026-12-11", GroupEventBudget.utcDay(midnight));
+
+        var ticket = budget.reserve(UUID.randomUUID(), group, midnight - 1);
+        assertNull(budget.reserve(UUID.randomUUID(), other, midnight - 1));
+        var request = UUID.randomUUID();
+        assertTrue(budget.bind(ticket, request));
+        store.send(other, first.actor(), first.owner(), request, "Different group");
+        store.send(group, alice.actor(), null, request, "Player message");
+        var reopened = new SocialPolicyStore(world).groupEvents();
+        reopened.recover(new GroupChatStore(world));
+        assertEquals(new GroupEventBudget.Balance(1, 0, 0), reopened.balance(midnight - 1));
+        assertEquals(new GroupEventBudget.Balance(1, 0, 1), reopened.balance(midnight));
+
+        store.send(group, first.actor(), first.owner(), request, "Autonomous public message");
+        reopened.recover(new GroupChatStore(world));
+        reopened.reconcile(ticket, store, true);
+        reopened.recover(store);
+        assertEquals(new GroupEventBudget.Balance(1, 1, 0), reopened.balance(midnight - 1));
+        assertEquals(new GroupEventBudget.Balance(1, 0, 1), reopened.balance(midnight));
+        assertNull(reopened.reserve(ticket.event(), group, midnight));
+        assertEquals(0, new SocialPolicyStore(world).usedToday(midnight));
+    }
+
+    @Test public void onlyOneGroupHoldsLastEventAndEmptyAttemptEndsAcrossReload() throws Exception {
+        var world = temporary.newFolder().toPath();
+        var budget = new SocialPolicyStore(world).groupEvents();
+        budget.setLimit(1);
+        long now = 1000;
+        try (var workers = java.util.concurrent.Executors.newFixedThreadPool(2)) {
+            var first = workers.submit(() -> budget.reserve(UUID.randomUUID(), UUID.randomUUID(), now));
+            var second = workers.submit(() -> budget.reserve(UUID.randomUUID(), UUID.randomUUID(), now));
+            var firstTicket = first.get();
+            var secondTicket = second.get();
+            assertTrue((firstTicket == null) != (secondTicket == null));
+            var held = firstTicket != null ? firstTicket : secondTicket;
+            var store = new GroupChatStore(world);
+            budget.reconcile(held, store, true);
+            var reopened = new SocialPolicyStore(world).groupEvents();
+            assertEquals(new GroupEventBudget.Balance(1, 0, 1), reopened.balance(now));
+            assertNull(reopened.reserve(held.event(), held.group(), now));
+        }
+        var separate = new SocialPolicyStore(temporary.newFolder().toPath()).groupEvents();
+        assertEquals(SocialPolicyStore.WorldPolicy.DEFAULT.dailyLimit(), separate.balance(now).remaining());
+    }
+
     @Test public void outletPacingSurvivesReopeningAndHistoryWritesWithoutCrossTypeBlocking() throws Exception {
         var world = temporary.newFolder().toPath();
         var store = new GroupChatStore(world);

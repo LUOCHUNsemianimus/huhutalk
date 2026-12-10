@@ -1420,7 +1420,7 @@ public final class GroupChatScheduler {
                                                                        boolean retrieved, ModelPayment payment)
                 throws IOException {
             var worldStage = textWorldStage(stage, turn.request.trigger(), turn.followup != null,
-                    turn.opening != null, retrieved);
+                    turn.opening != null, retrieved, turn.input != null && turn.input.smartInput != null);
             if (worldStage == null) {
                 var result = payment.reserve(null);
                 turn.modelPayment = result.orElse(null);
@@ -2318,7 +2318,8 @@ public final class GroupChatScheduler {
             }
             boolean offer = turn.directorAction == null && !smartExplicit && turn.submittedPublicHistory != null && !routing.privateOutput() && !turn.privateOutlet
                     && turn.source == null && order == null && turn.input.message.type() == MessageType.TEXT
-                    && SpaceService.socialPolicy(server).hasBudgetForNewRequest(System.currentTimeMillis())
+                    && (turn.input.smartInput != null
+                            || SpaceService.socialPolicy(server).hasBudgetForNewRequest(System.currentTimeMillis()))
                     && settings(false).historyRetrieval(room.scope.group())
                     && GroupProviderTransport.fitsLlmInput(instruction + GroupHistoryRetrievalReply.OFFER, payload)
                     && payments.canReserveRetrievalReply(operation, server.getPlayerList().getPlayer(turn.request.player()));
@@ -3363,6 +3364,14 @@ public final class GroupChatScheduler {
 
     static SocialPolicyStore.Stage textWorldStage(Stage stage, Trigger trigger, boolean followup,
                                                  boolean opening, boolean retrieved) {
+        return textWorldStage(stage, trigger, followup, opening, retrieved, false);
+    }
+
+    static SocialPolicyStore.Stage textWorldStage(Stage stage, Trigger trigger, boolean followup,
+                                                 boolean opening, boolean retrieved, boolean smartPlayer) {
+        if (smartPlayer && trigger != Trigger.IDLE && (stage == Stage.JUDGMENT || stage == Stage.REPLY)) {
+            return null;
+        }
         return switch (stage) {
             case JUDGMENT -> SocialPolicyStore.Stage.GROUP_JUDGMENT;
             case SUMMARY -> SocialPolicyStore.Stage.GROUP_SUMMARY;

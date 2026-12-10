@@ -1324,6 +1324,13 @@ final class GroupChatStore {
         return document;
     }
 
+    boolean hasCommittedPublicText(UUID group, UUID request) throws IOException {
+        var document = load(group);
+        return document != null && document.entries.stream().anyMatch(entry -> entry.request.equals(request)
+                && entry.message.sender().kind() == Kind.MAID && entry.message.type() == MessageType.TEXT
+                && entry.privatePermission == null);
+    }
+
     private Document load(UUID id) throws IOException {
         try {
             String data = Files.readString(file(id));

@@ -13,6 +13,7 @@ import com.huhutalk.core.space.SpaceService.AutomaticSource;
 import com.huhutalk.core.social.SocialPolicyStore.Activity;
 import com.huhutalk.core.social.SocialPolicyStore.Interaction;
 import com.huhutalk.network.SocialSettingsPayloads.Field;
+import com.huhutalk.network.SocialSettingsPayloads.EventBudgetReceipt;
 import com.huhutalk.network.SocialSettingsPayloads.Receipt;
 import com.huhutalk.network.SocialSettingsPayloads.Snapshot;
 import com.huhutalk.network.SocialSettingsPayloads.Status;
@@ -32,9 +33,9 @@ final class SocialSettingsPage extends PhonePage {
     static final String TITLE_KEY = "gui.huhutalk.social.title";
 
     private record Row(List<FormattedCharSequence> lines, int top, int height, Boolean checked, Runnable action,
-                       PhoneDropdown dropdown) {
+                       PhoneDropdown dropdown, PhoneTextInput input) {
         Row(List<FormattedCharSequence> lines, int top, int height, Boolean checked, Runnable action) {
-            this(lines, top, height, checked, action, null);
+            this(lines, top, height, checked, action, null, null);
         }
     }
 
@@ -46,6 +47,11 @@ final class SocialSettingsPage extends PhonePage {
     private final PhoneSwitch toggle = new PhoneSwitch();
     private final PhoneTextInput limit = new PhoneTextInput().maxLength(32)
             .onCommit(value -> PhoneScreenTarget.markDirty());
+    private final PhoneTextInput eventLimit = new PhoneTextInput().maxLength(10)
+            .onCommit(value -> PhoneScreenTarget.markDirty());
+    private CompletableFuture<EventBudgetReceipt> pendingEvents;
+    private EventBudgetReceipt events;
+    private String eventStatus = "";
     private final PhoneDropdown activityMenu = menu(Field.ACTIVITY, 0);
     private final PhoneDropdown interactionMenu = menu(Field.WORLD_SPACE_INTERACTION, 0);
     private final PhoneDropdown budgetMenu = new PhoneDropdown().onChange(choice -> {
@@ -105,6 +111,11 @@ final class SocialSettingsPage extends PhonePage {
         pending = null;
         if (closing != null) closing.cancel(false);
         clearSource();
+        var closingEvents = pendingEvents;
+        pendingEvents = null;
+        if (closingEvents != null) closingEvents.cancel(false);
+        events = null;
+        eventStatus = "";
         snapshot = null;
         confirmingFriendlyResources = false;
         menus.forEach(menu -> menu.setExpanded(false).finishExpansion());
@@ -129,6 +140,9 @@ final class SocialSettingsPage extends PhonePage {
             if (!current()) return;
             if (error == null && receipt.status() == Status.OK) {
                 snapshot = receipt.snapshot();
+                if (scope == Scope.WORLD && field == Field.READ && session.supportsEventBudget()) {
+                    requestEvents(false, 0);
+                }
                 if (field == Field.READ && !maidId.isEmpty() && session.supportsSource()) readSource();
                 if (field == Field.READ || field == Field.DAILY_LIMIT || field.requiresBudgetChannel()) {
                     limit.value(Integer.toString(snapshot.world().dailyLimit()));
@@ -140,6 +154,41 @@ final class SocialSettingsPage extends PhonePage {
             PhoneScreenTarget.markDirty();
         });
         PhoneScreenTarget.markDirty();
+    }
+
+    private void requestEvents(boolean write, int value) {
+        if (!current() || pendingEvents != null) return;
+        eventStatus = "";
+        var response = SocialSettingsClient.requestEventBudget(session, write, value);
+        pendingEvents = response;
+        response.whenComplete((receipt, error) -> {
+            if (pendingEvents != response) return;
+            pendingEvents = null;
+            if (!current()) return;
+            if (error == null && receipt.status() == Status.OK) {
+                events = receipt;
+                eventLimit.value(Integer.toString(receipt.limit()));
+            } else {
+                events = null;
+                eventStatus = error == null ? receipt.status().name().toLowerCase(Locale.ROOT) : "no_receipt";
+            }
+            PhoneScreenTarget.markDirty();
+        });
+        PhoneScreenTarget.markDirty();
+    }
+
+    private void saveEventLimit() {
+        try {
+            int value = Integer.parseInt(eventLimit.value().strip());
+            if (value >= 0) {
+                requestEvents(true, value);
+                return;
+            }
+        } catch (NumberFormatException invalid) {
+            eventStatus = "invalid_limit";
+            return;
+        }
+        eventStatus = "invalid_limit";
     }
 
     private void clearSource() {
@@ -188,7 +237,7 @@ final class SocialSettingsPage extends PhonePage {
         dropdown.setEnabled(editable);
         if (!editable && dropdown.expanded()) dropdown.setExpanded(false).finishExpansion();
         int height = dropdown.preferredHeight(font()) + dropdown.expandedHeight();
-        rows.add(new Row(List.of(), nextTop(rows), height, null, null, dropdown));
+        rows.add(new Row(List.of(), nextTop(rows), height, null, null, dropdown, null));
     }
 
     private void saveLimit() {
@@ -242,6 +291,18 @@ final class SocialSettingsPage extends PhonePage {
                 addMenu(rows, tr("activity_label"), activityMenu, activity.ordinal(), editable,
                         Arrays.stream(Activity.values()).map(SocialSettingsPage::activityLabel).toArray(String[]::new));
                 add(rows, tr("activity_hint_" + activity.name().toLowerCase(Locale.ROOT)), null, null);
+                if (session.supportsEventBudget()) {
+                    if (events != null) {
+                        add(rows, tr("event_budget", events.remaining(), events.limit()), null, null);
+                        if (snapshot.canEditWorld()) {
+                            boolean canSave = editable && pendingEvents == null;
+                            rows.add(new Row(List.of(), nextTop(rows), eventLimit.preferredHeight(font()), null,
+                                    canSave ? eventLimit::startEditing : null, null, eventLimit));
+                            add(rows, tr("event_budget_save"), null, canSave ? this::saveEventLimit : null);
+                        }
+                    }
+                    if (!eventStatus.isEmpty()) add(rows, tr(eventStatus), null, null);
+                }
                 var world = snapshot.world();
                 boolean budget = session.supportsBudget();
                 add(rows, tr("quota", snapshot.usedToday(), world.dailyLimit()), null, null);
@@ -273,7 +334,7 @@ final class SocialSettingsPage extends PhonePage {
                 if (snapshot.canEditWorld()) {
                     add(rows, tr("daily_limit"), null, null);
                     rows.add(new Row(List.of(), nextTop(rows), limit.preferredHeight(font()), null,
-                            editable ? limit::startEditing : null));
+                            editable ? limit::startEditing : null, null, limit));
                     add(rows, tr(budget ? "budget_save_limited" : "save_limit"), null,
                             editable ? this::saveLimit : null);
                 } else {
@@ -386,10 +447,10 @@ final class SocialSettingsPage extends PhonePage {
                 row.dropdown().render(g, x, y);
                 continue;
             }
-            if (row.lines().isEmpty()) {
-                limit.setEnabled(row.action() != null);
-                limit.bounds(pad(), top, w - 2 * pad(), row.height());
-                limit.render(g, x, y);
+            if (row.input() != null) {
+                row.input().setEnabled(row.action() != null);
+                row.input().bounds(pad(), top, w - 2 * pad(), row.height());
+                row.input().render(g, x, y);
                 continue;
             }
             if (row.action() != null || row.checked() != null) {

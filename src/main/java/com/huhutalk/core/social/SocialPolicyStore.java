@@ -361,6 +361,11 @@ public final class SocialPolicyStore {
     }
 
     private final Path file;
+    private final GroupEventBudget groupEvents;
+
+    GroupEventBudget groupEvents() {
+        return groupEvents;
+    }
     private Snapshot state;
     private final Map<Channel, Long> worldRevisions = new EnumMap<>(Channel.class);
     private final Map<String, Map<Channel, Long>> restrictionRevisions = new HashMap<>();
@@ -392,6 +397,7 @@ public final class SocialPolicyStore {
     }
 
     public SocialPolicyStore(Path worldRoot) throws IOException {
+        groupEvents = new GroupEventBudget(worldRoot);
         file = worldRoot.resolve("huhutalk_social/policy.json");
         try {
             state = Objects.requireNonNull(GSON.fromJson(Files.readString(file), Snapshot.class));

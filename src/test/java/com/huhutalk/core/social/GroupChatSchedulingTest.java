@@ -50,6 +50,20 @@ import static org.junit.Assert.assertTrue;
 
 public final class GroupChatSchedulingTest {
 
+    @Test public void smartPlayerModelStagesUsePaymentWithoutWorldAutonomousReservation() {
+        var context = GroupDialogueScheduler.Trigger.CONTEXT;
+        var explicit = GroupDialogueScheduler.Trigger.EXPLICIT;
+        assertNull(GroupChatScheduler.textWorldStage(GroupPaymentService.Stage.JUDGMENT, context,
+                false, false, false, true));
+        assertNull(GroupChatScheduler.textWorldStage(GroupPaymentService.Stage.REPLY, context,
+                false, false, false, true));
+        assertNull(GroupChatScheduler.textWorldStage(GroupPaymentService.Stage.REPLY, explicit,
+                false, false, true, true));
+        assertEquals(SocialPolicyStore.Stage.GROUP_AUTONOMOUS_REPLY,
+                GroupChatScheduler.textWorldStage(GroupPaymentService.Stage.REPLY, GroupDialogueScheduler.Trigger.IDLE,
+                        false, false, false, true));
+    }
+
     @Test
     public void metersModelStagesIndependentlyOfTheExplicitPersonalPayer() {
         var reply = GroupPaymentService.Stage.REPLY;

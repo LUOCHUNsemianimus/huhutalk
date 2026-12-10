@@ -4,6 +4,8 @@ import com.huhutalk.HuhuTalk;
 import com.huhutalk.network.SocialSettingsPayloads.BudgetReceipt;
 import com.huhutalk.network.SocialSettingsPayloads.BudgetRequest;
 import com.huhutalk.network.SocialSettingsPayloads.Field;
+import com.huhutalk.network.SocialSettingsPayloads.EventBudgetRequest;
+import com.huhutalk.network.SocialSettingsPayloads.EventBudgetReceipt;
 import com.huhutalk.network.SocialSettingsPayloads.Receipt;
 import com.huhutalk.network.SocialSettingsPayloads.Request;
 import com.huhutalk.core.space.SpaceService.AutomaticSource;
@@ -30,6 +32,7 @@ public final class SocialSettingsClient {
     private static final long TIMEOUT = TimeUnit.SECONDS.toNanos(10);
     private static Pending pending;
     private static PendingSource pendingSource;
+    private static PendingEventBudget pendingEventBudget;
 
     private SocialSettingsClient() {}
 
@@ -63,6 +66,12 @@ public final class SocialSettingsClient {
                     && NetworkRegistry.hasChannel(connection, SourceReceipt.TYPE.id());
         }
 
+        public boolean supportsEventBudget() {
+            return connected()
+                    && NetworkRegistry.hasChannel(connection, EventBudgetRequest.TYPE.id())
+                    && NetworkRegistry.hasChannel(connection, EventBudgetReceipt.TYPE.id());
+        }
+
         public boolean supportsBudget() {
             return connected()
                     && NetworkRegistry.hasChannel(connection, BudgetRequest.TYPE.id())
@@ -90,6 +99,37 @@ public final class SocialSettingsClient {
             response.completeExceptionally(error);
         }
         return response;
+    }
+
+    private record PendingEventBudget(Session session, UUID exchange, long started,
+                                      CompletableFuture<EventBudgetReceipt> response) {}
+
+    public static CompletableFuture<EventBudgetReceipt> requestEventBudget(Session session, boolean write, int limit) {
+        if (!session.equals(Session.current()) || !session.supportsEventBudget()) {
+            return CompletableFuture.failedFuture(new IllegalStateException("Group event budget channel unavailable"));
+        }
+        if (pendingEventBudget != null && !pendingEventBudget.response().isDone()) {
+            return CompletableFuture.failedFuture(new IllegalStateException("Group event budget request already pending"));
+        }
+        var response = new CompletableFuture<EventBudgetReceipt>();
+        var request = new EventBudgetRequest(UUID.randomUUID(), session.level().dimension().location(), write, limit);
+        pendingEventBudget = new PendingEventBudget(session, request.exchange(), System.nanoTime(), response);
+        try {
+            PacketDistributor.sendToServer(request);
+        } catch (RuntimeException error) {
+            pendingEventBudget = null;
+            response.completeExceptionally(error);
+        }
+        return response;
+    }
+
+    public static void receiveEventBudget(EventBudgetReceipt receipt, Player receiver) {
+        var current = pendingEventBudget;
+        if (current != null && current.session().supportsEventBudget() && current.exchange().equals(receipt.exchange())
+                && current.session().player() == receiver && current.session().equals(Session.current())) {
+            pendingEventBudget = null;
+            current.response().complete(receipt);
+        }
     }
 
     private record PendingSource(Session session, SourceRequest request, long started,
@@ -144,6 +184,16 @@ public final class SocialSettingsClient {
 
     @SubscribeEvent
     public static void tick(ClientTickEvent.Post event) {
+        var budget = pendingEventBudget;
+        if (budget != null) {
+            if (budget.response().isDone() || !budget.session().equals(Session.current())) {
+                pendingEventBudget = null;
+                budget.response().cancel(false);
+            } else if (System.nanoTime() - budget.started() >= TIMEOUT) {
+                pendingEventBudget = null;
+                budget.response().completeExceptionally(new IllegalStateException("Group event budget receipt timed out"));
+            }
+        }
         var source = pendingSource;
         if (source != null) {
             if (source.response().isDone() || !source.session().equals(Session.current())) {
