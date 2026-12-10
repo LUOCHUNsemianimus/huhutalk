@@ -54,6 +54,14 @@ public final class GroupVideoClient {
     private static final Map<Actor, Stream> STREAMS = new HashMap<>();
     private static final Map<UUID, CallAudioPlayer> MAID_AUDIO = new HashMap<>();
     private static final VoiceActivityDetector SPEECH = new VoiceActivityDetector();
+    private static final CallSpeechInput RECOGNIZER = new CallSpeechInput();
+    private static PendingSpeech pendingSpeech;
+    private static boolean manualMode;
+    private static boolean speechKeyDown;
+    private static boolean localSpeechFailed;
+    private static long levelAt;
+    private static float microphoneLevel = -100;
+    private record PendingSpeech(UUID call, UUID join, long generation, byte[] pcm) {}
     private static long maidVideoSequence;
     private static Snapshot active;
     private static final CallModes MODES = new CallModes();
@@ -318,6 +326,7 @@ public final class GroupVideoClient {
                     VoiceAudioFocus.setGroupVideoActive(true);
                     DEVICE.start();
                 }
+                if (sameActive && !active.members().equals(state.members())) resetMicrophoneActivity();
                 MODES.joined(key, voice);
                 active = state;
                 OFFERS.remove(state.group());
@@ -448,7 +457,8 @@ public final class GroupVideoClient {
             MAID_AUDIO.values().forEach(CallAudioPlayer::reset);
             MAID_AUDIO.clear();
         }
-        if (floor == null || state.generation() != floor.generation()) {
+        if (floor == null || !state.join().equals(floor.join()) || state.generation() != floor.generation()) {
+            resetMicrophoneActivity();
             nextActivitySignal = 0;
             reportedBusy = false;
         }
@@ -581,22 +591,48 @@ public final class GroupVideoClient {
             return;
         }
         refreshSubscription();
+        var connection = Minecraft.getInstance().getConnection();
+        boolean localStt = connection != null && floor != null
+                && hasMaid()
+                && NetworkRegistry.hasChannel(connection, com.huhutalk.network.GroupVideoPayloads.LocalTranscript.TYPE.id());
+        var settings = HuhuTalkClientSettings.callMicrophone();
+        boolean manual = localStt && !settings.automatic();
+        if (manual != manualMode) {
+            resetMicrophoneActivity();
+            manualMode = manual;
+        }
+        boolean held = manual && !muted && Minecraft.getInstance().screen == null
+                && com.huhutalk.event.ClientModEvents.QUICK_VOICE.isDown();
+        if (held && !speechKeyDown) {
+            SPEECH.startManual();
+            reportActivity();
+        } else if (!held && speechKeyDown) {
+            completeSpeech(SPEECH.stopManual(), localStt);
+        }
+        speechKeyDown = held;
+        // Extra headroom at onset reduces pickup from maid playback; PTT and louder speech may interrupt.
+        int playbackHeadroom = !manual && !SPEECH.isTriggered() && trackedAudio != null
+                && trackedAudio.hasActivePiece() && !playbackMuted ? 8 : 0;
+        SPEECH.configure(settings.thresholdDbfs() + playbackHeadroom, settings.silenceMillis());
         byte[] frame;
         while ((frame = DEVICE.pollCapturedFrame()) != null) {
             if (!muted) {
                 send(PlayerCallMediaFrame.Kind.AUDIO, audioSequence++, 0, 1, frame);
-                observeMicrophoneActivity(frame);
+                microphoneLevel = VoiceActivityDetector.frameDbfs(frame);
+                levelAt = System.nanoTime();
+                if (!manual || held && SPEECH.isTriggered()) observeMicrophoneActivity(frame, localStt);
             }
         }
         long now = System.nanoTime();
         if (floor != null && now - nextActivitySignal >= 0) {
-            boolean busy = !muted && (voiceActivity || SPEECH.isTriggered());
+            boolean busy = !muted && (voiceActivity || SPEECH.isTriggered() || RECOGNIZER.isBusy());
             floorInput(busy ? com.huhutalk.network.GroupVideoPayloads.FloorAction.ACTIVITY
                     : com.huhutalk.network.GroupVideoPayloads.FloorAction.QUIET, 0);
             reportedBusy = busy;
             nextActivitySignal = now + 500_000_000L;
             voiceActivity = false;
         }
+        if (localStt && pendingSpeech != null && !RECOGNIZER.isBusy()) recognizePending();
         if (trackedAudio != null) trackedAudio.tick(now);
         MAID_AUDIO.values().forEach(audio -> audio.tick(now));
         if (nextAudio == 0 || now - nextAudio > AUDIO_PERIOD * AUDIO_QUEUE) nextAudio = now;
@@ -606,21 +642,67 @@ public final class GroupVideoClient {
         }
     }
 
-    private static void observeMicrophoneActivity(byte[] frame) {
+    private static void observeMicrophoneActivity(byte[] frame, boolean localStt) {
         var event = SPEECH.accept(frame, 0, frame.length);
-        if (event != VoiceActivityDetector.Event.NONE || SPEECH.isTriggered()) {
-            voiceActivity = true;
-            if (floor != null && !reportedBusy) {
-                floorInput(com.huhutalk.network.GroupVideoPayloads.FloorAction.ACTIVITY, 0);
-                reportedBusy = true;
-                nextActivitySignal = System.nanoTime() + 500_000_000L;
-            }
+        if (SPEECH.isTriggered() || event == VoiceActivityDetector.Event.COMPLETED) reportActivity();
+        completeSpeech(event, localStt);
+    }
+
+    private static void reportActivity() {
+        voiceActivity = true;
+        if (floor != null && !reportedBusy) {
+            floorInput(com.huhutalk.network.GroupVideoPayloads.FloorAction.ACTIVITY, 0);
+            reportedBusy = true;
+            nextActivitySignal = System.nanoTime() + 500_000_000L;
         }
-        if (event == VoiceActivityDetector.Event.COMPLETED) SPEECH.cancel();
+    }
+
+    private static void completeSpeech(VoiceActivityDetector.Event event, boolean localStt) {
+        if (event != VoiceActivityDetector.Event.COMPLETED) return;
+        if (localStt && floor != null && pendingSpeech == null) {
+            pendingSpeech = new PendingSpeech(floor.call(), floor.join(), floor.generation(), SPEECH.audio());
+        }
+        SPEECH.cancel();
+    }
+
+    private static void recognizePending() {
+        PendingSpeech speech = pendingSpeech;
+        pendingSpeech = null;
+        RECOGNIZER.recognizePcm(speech.pcm(), new CallSpeechInput.Listener() {
+            @Override public void onTranscript(String text, int turn, long epoch) {
+                if (!currentSpeech(speech)) return;
+                localSpeechFailed = false;
+                var input = new JoinedTranscriptV2(speech.call(), speech.join(), speech.generation(),
+                        ++transcriptSequence, text, 0);
+                PacketDistributor.sendToServer(new com.huhutalk.network.GroupVideoPayloads.LocalTranscript(input));
+            }
+
+            @Override public void onFailure(String reason, int turn, long epoch) {
+                var player = Minecraft.getInstance().player;
+                if (currentSpeech(speech) && !localSpeechFailed && player != null) {
+                    player.displayClientMessage(Component.translatable(reason), true);
+                    localSpeechFailed = true;
+                }
+            }
+        });
+    }
+
+    private static boolean currentSpeech(PendingSpeech speech) {
+        return active != null && !muted && floor != null && floor.call().equals(speech.call())
+                && floor.join().equals(speech.join()) && floor.generation() == speech.generation();
+    }
+
+    public static int microphoneLevel() {
+        return !muted && System.nanoTime() - levelAt < 500_000_000L ? Math.round(microphoneLevel) : -100;
     }
 
     private static void resetMicrophoneActivity() {
         SPEECH.cancel();
+        RECOGNIZER.cancel();
+        pendingSpeech = null;
+        speechKeyDown = false;
+        localSpeechFailed = false;
+        levelAt = 0;
     }
 
     private static void playMixedFrame() {

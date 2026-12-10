@@ -1,4 +1,11 @@
 {
+  "gui.huhutalk.call.microphone.section": "通话麦克风",
+  "gui.huhutalk.call.microphone.auto": "自动识别",
+  "gui.huhutalk.call.microphone.help": "关闭后，按住 %s 说话，松开识别。",
+  "gui.huhutalk.call.microphone.threshold": "触发阈值 %s dB",
+  "gui.huhutalk.call.microphone.silence": "静音 %s 毫秒后结束",
+  "gui.huhutalk.call.microphone.level": "实时电平 %s dB",
+  "gui.huhutalk.call.microphone.level_idle": "接通通话后可查看实时电平。",
   "gui.huhutalk.group_chat.media_outlets.PRIVATE_section": "私聊",
   "gui.huhutalk.group_chat.media_outlets.VIDEO_section": "视频",
   "gui.huhutalk.group_chat.media_outlets.SPACE_section": "空间动态",

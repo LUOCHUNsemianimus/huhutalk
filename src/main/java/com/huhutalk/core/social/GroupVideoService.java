@@ -763,11 +763,15 @@ public final class GroupVideoService {
         }
 
         boolean accept(Object currentConnection, long generation, JoinedTranscriptV2 packet, long now) {
+            return accept(currentConnection, generation, packet, now, false);
+        }
+
+        boolean accept(Object currentConnection, long generation, JoinedTranscriptV2 packet, long now, boolean local) {
             if (connection != currentConnection || !call.equals(packet.call()) || !join.equals(packet.join())
                     || packet.generation() != generation || packet.sequence() <= sequence) return false;
             // A valid but rate-limited packet cannot be replayed after the cooldown.
             sequence = packet.sequence();
-            if (accepted && now - acceptedAt < 2_000_000_000L) return false;
+            if (accepted && now - acceptedAt < (local ? 250_000_000L : 2_000_000_000L)) return false;
             accepted = true;
             acceptedAt = now;
             return true;
@@ -776,7 +780,8 @@ public final class GroupVideoService {
 
     private static Session recognitionRoom(ServerPlayer player, PlayerCallMediaFrame frame) {
         if (frame.kind() != PlayerCallMediaFrame.Kind.AUDIO || !frame.callId().equals(frame.peer())
-                || !GroupChatScheduler.paymentConnection(player) || !MaidModPresence.isLoaded()) return null;
+                || !GroupChatScheduler.paymentConnection(player) || !MaidModPresence.isLoaded()
+                || NetworkRegistry.hasChannel(player.connection, GroupVideoPayloads.LocalTranscript.TYPE.id())) return null;
         var session = byId(player.server, frame.callId());
         if (session == null || session.maids.isEmpty() || !tracked(player)
                 || session.group.member(Actor.player(player.getUUID())) == null) return null;
@@ -844,6 +849,14 @@ public final class GroupVideoService {
     }
 
     public static void transcript(ServerPlayer player, JoinedTranscriptV2 packet) {
+        transcript(player, packet, false);
+    }
+
+    public static void localTranscript(ServerPlayer player, JoinedTranscriptV2 packet) {
+        transcript(player, packet, true);
+    }
+
+    private static void transcript(ServerPlayer player, JoinedTranscriptV2 packet, boolean local) {
         var server = player.getServer();
         UUID id = player.getUUID();
         if (server == null || !server.isSameThread() || server.getPlayerList().getPlayer(id) != player
@@ -854,7 +867,7 @@ public final class GroupVideoService {
                 || session.group.member(Actor.player(id)) == null) return;
         TranscriptIngress ingress = session.transcriptIngress.get(id);
         if (ingress == null || !ingress.accept(player.connection, session.speech.generation(), packet,
-                System.nanoTime())) return;
+                System.nanoTime(), local)) return;
         Long quote = packet.quote() == 0 ? null : packet.quote();
         dispatchTranscript(player, server, session, packet.text().strip(), quote);
     }

@@ -82,6 +82,32 @@ public class VoiceActivityDetectorTest {
         assertTrue(detector.isTriggered());
     }
 
+    @Test
+    public void configurableThresholdFiltersNoiseAndKeepsShortPauses() {
+        var detector = new VoiceActivityDetector();
+        detector.configure(-20, 800);
+        assertEquals(VoiceActivityDetector.Event.NONE, feed(detector, 20, 1000));
+        assertEquals(VoiceActivityDetector.Event.STARTED, feed(detector, 5, 8000));
+        assertEquals(VoiceActivityDetector.Event.NONE, feed(detector, 20, 8000));
+        assertEquals(VoiceActivityDetector.Event.NONE, feed(detector, 35, 0));
+        assertEquals(VoiceActivityDetector.Event.NONE, feed(detector, 3, 8000));
+        assertEquals(VoiceActivityDetector.Event.COMPLETED, feed(detector, 40, 0));
+    }
+
+    @Test
+    public void pushToTalkKeepsSilenceUntilReleaseAndRejectsBriefNoise() {
+        var detector = new VoiceActivityDetector();
+        detector.startManual();
+        feed(detector, 20, 10000);
+        assertEquals(VoiceActivityDetector.Event.NONE, feed(detector, 50, 0));
+        assertEquals(VoiceActivityDetector.Event.COMPLETED, detector.stopManual());
+        assertEquals(70 * VoiceActivityDetector.FRAME_BYTES, detector.audio().length);
+        detector.startManual();
+        feed(detector, 3, 10000);
+        assertEquals(VoiceActivityDetector.Event.DISCARDED, detector.stopManual());
+        assertNull(detector.audio());
+    }
+
     private static VoiceActivityDetector.Event feed(VoiceActivityDetector detector, int count,
                                                     int amplitude) {
         VoiceActivityDetector.Event result = VoiceActivityDetector.Event.NONE;

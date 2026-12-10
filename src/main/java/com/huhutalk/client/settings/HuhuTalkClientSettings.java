@@ -136,6 +136,22 @@ public final class HuhuTalkClientSettings {
      * 读盘按关闭处理。
      */
     private static boolean groupVideoDefaultRear = false;
+
+    public record CallMicrophone(boolean automatic, int thresholdDbfs, int silenceMillis) {
+        public CallMicrophone {
+            thresholdDbfs = Math.clamp(thresholdDbfs, -60, -15);
+            silenceMillis = Math.clamp(silenceMillis, 200, 2500);
+        }
+    }
+
+    private static volatile CallMicrophone callMicrophone = new CallMicrophone(true, -38, 600);
+
+    public static CallMicrophone callMicrophone() { return callMicrophone; }
+
+    public static void setCallMicrophone(CallMicrophone settings) {
+        callMicrophone = settings;
+        save();
+    }
     private static boolean privatePlayerVideoShaders = true;
     private static boolean privateMaidVideoShaders = true;
     private static boolean groupPlayerVideoShaders = true;
@@ -882,6 +898,9 @@ public final class HuhuTalkClientSettings {
                     : normalizeVideoCallFps(readInt(data.groupVideoCallFps, DEFAULT_VIDEO_CALL_FPS));
             // 可空 Boolean + 缺失时按 false：老配置没有该字段时保持默认关闭。
             groupVideoDefaultRear = data.groupVideoDefaultRear != null && data.groupVideoDefaultRear;
+            callMicrophone = new CallMicrophone(data.callMicAutomatic == null || data.callMicAutomatic,
+                    data.callMicThreshold == null ? -38 : data.callMicThreshold,
+                    data.callMicSilence == null ? 600 : data.callMicSilence);
             privatePlayerVideoShaders = readBoolean(data.privatePlayerVideoShaders, true);
             privateMaidVideoShaders = readBoolean(data.privateMaidVideoShaders, true);
             groupPlayerVideoShaders = readBoolean(data.groupPlayerVideoShaders, true);
@@ -1078,6 +1097,10 @@ public final class HuhuTalkClientSettings {
             data.videoCallFps = new JsonPrimitive(videoCallFps);
             data.groupVideoCallFps = new JsonPrimitive(groupVideoCallFps);
             data.groupVideoDefaultRear = groupVideoDefaultRear;
+            var mic = callMicrophone;
+            data.callMicAutomatic = mic.automatic();
+            data.callMicThreshold = mic.thresholdDbfs();
+            data.callMicSilence = mic.silenceMillis();
             data.privatePlayerVideoShaders = new JsonPrimitive(privatePlayerVideoShaders);
             data.privateMaidVideoShaders = new JsonPrimitive(privateMaidVideoShaders);
             data.groupPlayerVideoShaders = new JsonPrimitive(groupPlayerVideoShaders);
@@ -1144,6 +1167,9 @@ public final class HuhuTalkClientSettings {
         JsonElement groupVideoCallFps;
         /** 可空：缺失/非 true 时默认关闭（老配置文件没有该字段）。 */
         Boolean groupVideoDefaultRear;
+        Boolean callMicAutomatic;
+        Integer callMicThreshold;
+        Integer callMicSilence;
         JsonElement privatePlayerVideoShaders;
         JsonElement privateMaidVideoShaders;
         JsonElement groupPlayerVideoShaders;

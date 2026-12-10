@@ -1,6 +1,10 @@
 package com.huhutalk.phone.pages;
 
 import com.huhutalk.api.phone.ui.PhoneDropdown;
+import com.huhutalk.api.phone.ui.PhoneSlider;
+import com.huhutalk.client.voice.GroupVideoClient;
+import com.huhutalk.client.voice.VoiceCallClient;
+import com.huhutalk.client.settings.HuhuTalkClientSettings.CallMicrophone;
 import com.huhutalk.api.phone.ui.PhonePage;
 import com.huhutalk.api.phone.ui.PhoneRow;
 import com.huhutalk.api.phone.ui.PhoneShapes;
@@ -157,6 +161,9 @@ public class SettingsPage extends PhonePage {
      * {@link HuhuTalkClientSettings#getGroupVideoCallFps()} 独立持久化。
      */
     private final PhoneDropdown groupVideoFpsDropdown = new PhoneDropdown();
+    private final PhoneSwitch microphoneAuto = new PhoneSwitch();
+    private final PhoneSlider microphoneThreshold = new PhoneSlider();
+    private final PhoneSlider microphoneSilence = new PhoneSlider();
 
     /** 分组（标题 + 行）。构造时建好，之后每帧只重新 layout。 */
     private final List<Section> sections;
@@ -236,6 +243,18 @@ public class SettingsPage extends PhonePage {
     // ==================== 控件与分组构建 ====================
 
     private void buildWidgets() {
+        microphoneAuto.on(HuhuTalkClientSettings.callMicrophone().automatic()).onChange(auto -> {
+            var mic = HuhuTalkClientSettings.callMicrophone();
+            HuhuTalkClientSettings.setCallMicrophone(new CallMicrophone(auto, mic.thresholdDbfs(), mic.silenceMillis()));
+        });
+        microphoneThreshold.onCommit(value -> {
+            var mic = HuhuTalkClientSettings.callMicrophone();
+            HuhuTalkClientSettings.setCallMicrophone(new CallMicrophone(mic.automatic(), microphoneThreshold(), mic.silenceMillis()));
+        });
+        microphoneSilence.onCommit(value -> {
+            var mic = HuhuTalkClientSettings.callMicrophone();
+            HuhuTalkClientSettings.setCallMicrophone(new CallMicrophone(mic.automatic(), mic.thresholdDbfs(), microphoneSilence()));
+        });
         dndSwitch.on(HuhuTalkClientSettings.isDndEnabled())
                 .onChange(HuhuTalkClientSettings::setDndEnabled);
         whisperSwitch.on(HuhuTalkClientSettings.isMaidWhisperEnabled())
@@ -320,6 +339,15 @@ public class SettingsPage extends PhonePage {
                 row("gui.huhutalk.phone_settings.row.group_default_rear", groupDefaultRearSwitch),
                 PhoneRow.of(() -> PhoneText.tr("gui.huhutalk.call.video.group_default_rear_note"))
                         .pad(ROW_PAD).labelScale(0.8f))));
+
+        out.add(new Section("gui.huhutalk.call.microphone.section", List.of(
+                row("gui.huhutalk.call.microphone.auto", microphoneAuto),
+                PhoneRow.of(() -> PhoneText.tr("gui.huhutalk.call.microphone.help",
+                                com.huhutalk.event.ClientModEvents.QUICK_VOICE.getTranslatedKeyMessage().getString()))
+                        .pad(ROW_PAD).labelScale(0.8f),
+                row(() -> PhoneText.tr("gui.huhutalk.call.microphone.threshold", microphoneThreshold()), microphoneThreshold),
+                row(() -> PhoneText.tr("gui.huhutalk.call.microphone.silence", microphoneSilence()), microphoneSilence),
+                PhoneRow.of(this::microphoneLevelLabel).pad(ROW_PAD).labelScale(0.8f))));
 
         out.add(new Section("gui.huhutalk.phone_settings.section.rescue", List.of(
                 row("gui.huhutalk.phone_settings.row.potion_rescue", potionRescueSwitch),
@@ -511,7 +539,27 @@ public class SettingsPage extends PhonePage {
      * ⚠ 拖动中的滑块<b>不同步</b>：拖动值先写进配置再读回来会有取整往返，
      * 会造成把手抖动。松手（{@code onCommit}）之后下一帧自然对上。
      */
+    private int microphoneThreshold() {
+        return (int) Math.round(-60 + 45 * microphoneThreshold.value());
+    }
+
+    private int microphoneSilence() {
+        return (int) Math.round((200 + 2300 * microphoneSilence.value()) / 20) * 20;
+    }
+
+    private String microphoneLevelLabel() {
+        if (GroupVideoClient.callId() == null && !VoiceCallClient.isActive()) {
+            return PhoneText.tr("gui.huhutalk.call.microphone.level_idle");
+        }
+        int level = GroupVideoClient.callId() == null ? VoiceCallClient.microphoneLevel() : GroupVideoClient.microphoneLevel();
+        return PhoneText.tr("gui.huhutalk.call.microphone.level", level);
+    }
+
     private void syncFromSettings() {
+        var mic = HuhuTalkClientSettings.callMicrophone();
+        microphoneAuto.setValue(mic.automatic());
+        if (!microphoneThreshold.dragging()) microphoneThreshold.setValue((mic.thresholdDbfs() + 60) / 45d);
+        if (!microphoneSilence.dragging()) microphoneSilence.setValue((mic.silenceMillis() - 200) / 2300d);
         dndSwitch.setValue(HuhuTalkClientSettings.isDndEnabled());
         whisperSwitch.setValue(HuhuTalkClientSettings.isMaidWhisperEnabled());
         immersiveSwitch.setValue(HuhuTalkClientSettings.isImmersiveChatEnabled());

@@ -27,6 +27,23 @@ public class GroupVideoRecognitionCaptureTest {
     }
 
     @Test
+    public void clientVideoSpeechSharesIdentityAndVersionChecksWithManualText() {
+        var connection = new Object();
+        var call = java.util.UUID.randomUUID();
+        var join = java.util.UUID.randomUUID();
+        var ingress = new GroupVideoService.TranscriptIngress(connection, call, join);
+        var first = new com.huhutalk.network.GroupVideoPayloads.JoinedTranscriptV2(call, join, 4, 1, "one", 0);
+        var second = new com.huhutalk.network.GroupVideoPayloads.JoinedTranscriptV2(call, join, 4, 2, "two", 0);
+        assertFalse(ingress.accept(new Object(), 4, first, 1, true));
+        assertFalse(ingress.accept(connection, 5, first, 1, true));
+        assertTrue(ingress.accept(connection, 4, first, 1, true));
+        assertFalse(ingress.accept(connection, 4, first, 500_000_001L, true));
+        assertTrue(ingress.accept(connection, 4, second, 500_000_001L, true));
+        var replacement = new GroupVideoService.TranscriptIngress(connection, call, java.util.UUID.randomUUID());
+        assertFalse(replacement.accept(connection, 4, second, 1_000_000_001L, true));
+    }
+
+    @Test
     public void completedUtteranceUsesRealPcmAndNewSpeechInvalidatesPreviousTurn() {
         assertNull(feed(13, 1, 1, true, VOICE));
         byte[] pcm = feed(30, 1, 1, true, QUIET);

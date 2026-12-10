@@ -32,6 +32,26 @@ public final class VoiceActivityDetector {
     }
 
     private final int maxFrames;
+    private float threshold = THRESHOLD_DBFS;
+    private int silenceEndFrames = SILENCE_END_FRAMES;
+    private boolean manual;
+
+    public void configure(float thresholdDbfs, int silenceMillis) {
+        threshold = Float.isFinite(thresholdDbfs) ? Math.clamp(thresholdDbfs, -65, -10) : THRESHOLD_DBFS;
+        silenceEndFrames = Math.clamp(silenceMillis / FRAME_MILLIS, 10, 125);
+    }
+
+    public void startManual() {
+        cancel();
+        trigger();
+        speechFrames = 0;
+        manual = true;
+    }
+
+    public Event stopManual() {
+        if (!manual) return Event.NONE;
+        return finish();
+    }
 
     public VoiceActivityDetector() {
         this(MAX_FRAMES);
@@ -102,7 +122,7 @@ public final class VoiceActivityDetector {
     }
 
     private Event processFrame(byte[] frame) {
-        boolean speech = frameDbfs(frame) > THRESHOLD_DBFS;
+        boolean speech = frameDbfs(frame) > threshold;
         if (!triggered) {
             preRoll.addLast(frame);
             while (preRoll.size() > PRE_ROLL_FRAMES) {
@@ -127,7 +147,7 @@ public final class VoiceActivityDetector {
         } else {
             silenceFrames++;
         }
-        if (utteranceFrames >= maxFrames || silenceFrames >= SILENCE_END_FRAMES) {
+        if (utteranceFrames >= maxFrames || !manual && silenceFrames >= silenceEndFrames) {
             return finish();
         }
         return Event.NONE;
@@ -173,6 +193,7 @@ public final class VoiceActivityDetector {
         silenceFrames = 0;
         consecutiveSpeech = 0;
         triggered = false;
+        manual = false;
     }
 
     /** 一帧 16-bit little-endian PCM 的 RMS 响度（dBFS，相对满幅）。 */

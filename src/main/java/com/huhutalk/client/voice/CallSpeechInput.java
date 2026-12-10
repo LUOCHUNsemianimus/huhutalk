@@ -73,6 +73,8 @@ public final class CallSpeechInput {
     private static final ScheduledThreadPoolExecutor TIMER = createTimer();
 
     public interface Listener {
+        default void onDiscarded() {}
+
         default void onSpeechStarted() {
         }
 
@@ -85,6 +87,16 @@ public final class CallSpeechInput {
 
     private final VoiceCallCaptureState capture = new VoiceCallCaptureState();
     private volatile Job job;
+
+    public int microphoneLevel() {
+        var current = job;
+        return current != null && isRecording() ? Math.round(current.level) : -100;
+    }
+
+    public void releasePushToTalk() {
+        var current = job;
+        if (current != null && current.manual) current.release = true;
+    }
 
     public boolean isBusy() {
         return capture.isBusy();
@@ -108,6 +120,10 @@ public final class CallSpeechInput {
 
     /** 开始监听一句；调用方必须在客户端主线程调用。 */
     public boolean start(long epoch, int turn, Listener listener) {
+        return start(epoch, turn, listener, false);
+    }
+
+    public boolean start(long epoch, int turn, Listener listener, boolean manual) {
         if (listener == null) {
             return false;
         }
@@ -116,6 +132,8 @@ public final class CallSpeechInput {
             return false;
         }
         Job next = new Job(token, epoch, turn, listener);
+        next.manual = manual;
+        if (manual) next.detector.startManual();
         job = next;
         try {
             RECORDER.execute(() -> recordLoop(next));
@@ -256,7 +274,20 @@ public final class CallSpeechInput {
                         || capture.phase() != VoiceCallCaptureState.Phase.CAPTURING) {
                     return;
                 }
-                VoiceActivityDetector.Event event = current.detector.accept(frame, 0, frame.length);
+                current.level = VoiceActivityDetector.frameDbfs(frame);
+                var settings = com.huhutalk.client.settings.HuhuTalkClientSettings.callMicrophone();
+                current.detector.configure(settings.thresholdDbfs(), settings.silenceMillis());
+                var event = current.release ? current.detector.stopManual()
+                        : current.detector.accept(frame, 0, frame.length);
+                if (event == VoiceActivityDetector.Event.DISCARDED && current.manual) {
+                    post(() -> {
+                        if (isCurrent(current)) {
+                            cancel();
+                            current.listener.onDiscarded();
+                        }
+                    });
+                    return;
+                }
                 if (event == VoiceActivityDetector.Event.STARTED) {
                     post(() -> {
                         if (isCurrent(current) && current.listener != null
@@ -552,6 +583,9 @@ public final class CallSpeechInput {
         private final Listener listener;
         private final VoiceActivityDetector detector = new VoiceActivityDetector();
         private final AtomicReference<DeviceHandle> handle = new AtomicReference<>();
+        private boolean manual;
+        private volatile boolean release;
+        private volatile float level = -100;
         private volatile ScheduledFuture<?> timeoutFuture;
         private volatile long recognitionDeadlineNanos;
 

@@ -73,6 +73,14 @@ public final class VoiceCallClient {
     /** 拨号取消/超时的 nonce 短时缓存；只用于清理服务端晚到的 accepted。 */
     private static final VoiceCallCanceledDials CANCELED_DIALS = new VoiceCallCanceledDials();
     private static final CallSpeechInput SPEECH = new CallSpeechInput();
+    private static boolean manualPressUsed;
+    private static boolean microphoneManual;
+
+    public static int microphoneLevel() { return SPEECH.microphoneLevel(); }
+
+    private static boolean speechKeyHeld() {
+        return Minecraft.getInstance().screen == null && com.huhutalk.event.ClientModEvents.QUICK_VOICE.isDown();
+    }
     private static final List<String> TRANSCRIPTS = new ArrayList<>();
     private static final CallAudioPlayer AUDIO = new CallAudioPlayer(new CallAudioPlayer.Listener() {
         @Override
@@ -549,6 +557,18 @@ public final class VoiceCallClient {
             SPEECH.failRecognitionTimeout();
         }
         AUDIO.tick(now);
+        boolean manual = !com.huhutalk.client.settings.HuhuTalkClientSettings.callMicrophone().automatic();
+        if (manual != microphoneManual) {
+            SPEECH.cancel();
+            microphoneManual = manual;
+            manualPressUsed = false;
+        }
+        if (!speechKeyHeld()) {
+            SPEECH.releasePushToTalk();
+            manualPressUsed = false;
+        } else if (manual && !manualPressUsed && !muted && !waitingForState && phase() == VoiceCallState.Phase.SPEAKING) {
+            interrupt();
+        }
         if (!waitingForState && phase() == VoiceCallState.Phase.LISTENING
                 && !muted && !SPEECH.isBusy() && now >= retryAtNanos) {
             startListening();
@@ -807,7 +827,11 @@ public final class VoiceCallClient {
                 || paused || waitingForState || SPEECH.isBusy()) {
             return;
         }
-        if (SPEECH.start(STATE.epoch(), STATE.turn(), SPEECH_LISTENER)) {
+        boolean manual = !com.huhutalk.client.settings.HuhuTalkClientSettings.callMicrophone().automatic();
+        if (manual && (!speechKeyHeld() || manualPressUsed)) return;
+        microphoneManual = manual;
+        if (SPEECH.start(STATE.epoch(), STATE.turn(), SPEECH_LISTENER, manual)) {
+            manualPressUsed = manual;
             substatus = Substatus.LISTENING;
         } else {
             onSpeechFailure("message.huhutalk.voice_call.recognition_failed",

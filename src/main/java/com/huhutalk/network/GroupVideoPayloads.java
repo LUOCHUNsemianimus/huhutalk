@@ -184,6 +184,15 @@ public final class GroupVideoPayloads {
         @Override public Type<JoinedTranscriptV2> type() { return TYPE; }
     }
 
+    /** Presence of this optional channel selects client STT instead of legacy server recognition. */
+    public record LocalTranscript(JoinedTranscriptV2 transcript) implements CustomPacketPayload {
+        public static final Type<LocalTranscript> TYPE = typeId("group_video_local_transcript");
+        public static final StreamCodec<RegistryFriendlyByteBuf, LocalTranscript> CODEC = StreamCodec.of(
+                (buf, packet) -> JoinedTranscriptV2.CODEC.encode(buf, packet.transcript()),
+                buf -> new LocalTranscript(JoinedTranscriptV2.CODEC.decode(buf)));
+        @Override public Type<LocalTranscript> type() { return TYPE; }
+    }
+
     public record VisibleLine(UUID call, UUID join, long sequence, String text) implements CustomPacketPayload {
         public static final Type<VisibleLine> TYPE = typeId("group_video_visible_line");
         public static final StreamCodec<RegistryFriendlyByteBuf, VisibleLine> CODEC = StreamCodec.of(
@@ -306,6 +315,12 @@ public final class GroupVideoPayloads {
         optional.playToServer(JoinedTranscriptV2.TYPE, JoinedTranscriptV2.CODEC,
                 (packet, context) -> context.enqueueWork(() -> {
                     if (context.player() instanceof ServerPlayer player) GroupVideoService.transcript(player, packet);
+                }));
+        optional.playToServer(LocalTranscript.TYPE, LocalTranscript.CODEC,
+                (packet, context) -> context.enqueueWork(() -> {
+                    if (context.player() instanceof ServerPlayer player) {
+                        GroupVideoService.localTranscript(player, packet.transcript());
+                    }
                 }));
         optional.playBidirectional(MaidFrame.TYPE, MaidFrame.CODEC, (packet, context) -> {
             var player = context.player();

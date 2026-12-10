@@ -221,7 +221,9 @@ public class ClientModEvents {
      * 按住 → 开始录音；松开 → 停止并发送。是否打开扩展面板均可用。
      */
     private static void handleQuickVoice(Minecraft mc) {
-        boolean down = QUICK_VOICE.isDown();
+        boolean inCall = com.huhutalk.client.voice.GroupVideoClient.callId() != null
+                || com.huhutalk.client.voice.VoiceCallClient.isActive();
+        boolean down = QUICK_VOICE.isDown() && !inCall;
         if (down && quickVoicePage == null) {
             if (PhoneOverlay.isVisible()) {
                 IPhonePage cur = PhoneOverlay.getCurrentPage();

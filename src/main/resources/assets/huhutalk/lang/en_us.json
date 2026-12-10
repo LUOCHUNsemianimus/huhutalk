@@ -1,4 +1,11 @@
 {
+  "gui.huhutalk.call.microphone.section": "Call microphone",
+  "gui.huhutalk.call.microphone.auto": "Automatic speech recognition",
+  "gui.huhutalk.call.microphone.help": "When off, hold %s to talk and release to transcribe.",
+  "gui.huhutalk.call.microphone.threshold": "Threshold %s dB",
+  "gui.huhutalk.call.microphone.silence": "Stop after %s ms of silence",
+  "gui.huhutalk.call.microphone.level": "Live level %s dB",
+  "gui.huhutalk.call.microphone.level_idle": "Join a call to see the live microphone level.",
   "gui.huhutalk.group_chat.media_outlets.PRIVATE_section": "Private chat",
   "gui.huhutalk.group_chat.media_outlets.VIDEO_section": "Video",
   "gui.huhutalk.group_chat.media_outlets.SPACE_section": "Space posts",
