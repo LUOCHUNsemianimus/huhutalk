@@ -1,5 +1,6 @@
 package com.huhutalk.core.chat;
 
+import com.huhutalk.common.chat.ChatReplyUnits;
 import com.github.tartaricacid.touhoulittlemaid.ai.manager.entity.MaidAIChatManager;
 import com.github.tartaricacid.touhoulittlemaid.ai.manager.setting.papi.PapiReplacer;
 import com.github.tartaricacid.touhoulittlemaid.ai.service.llm.LLMMessage;
@@ -327,6 +328,16 @@ public class MaidChatHandler {
                         registry ID explicitly supplied for the requested material verbatim. Use earlier turns
                         to resolve an item or quantity only when the current request refers to it.
                         """, maid.level().getGameTime());
+            }
+            if (privateOwnerText) {
+                ChatRequestContext.appendSystemBeforeLastUser(messages,
+                        "Write as the maid in a private phone conversation. Usually send 1–3 bubbles. "
+                                + "Answer in as much detail as the player needs, with natural emotion and phrasing. "
+                                + "Put the visible reply in one JSON object. Use the selected language only, without a TTS "
+                                + "translation or an action written as dialogue. Use role and world facts only as background. "
+                                + "If a detail has not been verified, say what you are unsure about in your own words. "
+                                + ChatReplyUnits.FORMAT + "Available sticker IDs: " + SendEmoteTool.emotionOptions(),
+                        maid.level().getGameTime());
             }
             ChatRequestContext.appendSystemBeforeLastUser(messages, verifiedQuoteContext, maid.level().getGameTime());
             // 正常聊天允许消费待注入系统消息（如果有积压，一并带上）
@@ -840,6 +851,17 @@ public class MaidChatHandler {
         var messages = new ArrayList<LLMMessage>();
         var language = ReplyLanguage.effective(message, manager.getChatLanguage());
         addCharacterSetting(messages, manager, language.code());
+        if (!messages.isEmpty()) {
+            var setting = messages.getFirst();
+            String text = setting.message();
+            int format = text.lastIndexOf("\n## Conversation Text Requirements");
+            if (format >= 0 && text.indexOf("\n## Output Format Requirements", format) >= 0
+                    && text.indexOf("\n---\n", format) >= 0) {
+                // The TLM 1.5.x character setting appends a text/TTS translation contract. The phone
+                // text protocol owns this part of the prompt; retain the character, tools and world context.
+                messages.set(0, LLMMessage.systemChat(maid, text.substring(0, format)));
+            }
+        }
         if (turn != null) {
             try {
                 var archive = ArchiveService.snapshot(owner.getServer(), owner.getUUID(), stableId);
@@ -868,8 +890,7 @@ public class MaidChatHandler {
             LOGGER.warn("Could not read private agreement for maid {}", stableId, failure);
             messages.add(LLMMessage.systemChat(maid, "Agreement data is unavailable. Never infer or invent progress."));
         }
-        messages.add(LLMMessage.systemChat(maid, language.instruction()
-                + "Keep the required output format and speech translation rules."));
+        messages.add(LLMMessage.systemChat(maid, language.instruction()));
         messages.add(LLMMessage.userChat(maid, message));
         return messages;
     }

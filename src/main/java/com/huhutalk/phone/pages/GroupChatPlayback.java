@@ -9,6 +9,15 @@ final class GroupChatPlayback {
     private final long clockOrigin = System.nanoTime();
     private final long millisOrigin = System.currentTimeMillis();
     private long active;
+    private final TreeMap<Long, Long> pendingUnits = new TreeMap<>();
+
+    void queueUnit(long sequence, long revealAt) {
+        pendingUnits.put(sequence, revealAt);
+    }
+
+    boolean visible(long sequence) {
+        return !pendingUnits.containsKey(sequence);
+    }
 
     long now() {
         return millisOrigin + java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - clockOrigin);
@@ -43,27 +52,34 @@ final class GroupChatPlayback {
     }
 
     boolean active() {
-        return active != 0;
+        return active != 0 || !pendingUnits.isEmpty();
     }
 
     boolean advance(long now) {
+        boolean changed = pendingUnits.values().removeIf(revealAt -> now >= revealAt);
         int before = visible;
         while (visible < schedule.size() && now >= schedule.get(visible)) visible++;
-        if (before == visible) return false;
-        if (visible == schedule.size()) flush();
+        if (before == visible) return changed;
+        if (visible == schedule.size()) clearLegacy();
         return true;
     }
 
     boolean flush() {
-        if (active == 0) return false;
+        boolean changed = active();
+        pendingUnits.clear();
+        clearLegacy();
+        return changed;
+    }
+
+    private void clearLegacy() {
         active = 0;
         schedule = List.of();
         visible = 0;
-        return true;
     }
 
     void clearThrough(long sequence) {
-        if (active <= sequence) flush();
+        if (active <= sequence) clearLegacy();
+        pendingUnits.headMap(sequence, true).clear();
         segments.headMap(sequence, true).clear();
     }
 }

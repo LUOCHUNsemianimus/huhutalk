@@ -490,29 +490,35 @@ public final class GroupChatPayloads {
     }
 
     static void writeTimelineMessage(RegistryFriendlyByteBuf b, Message message) {
-        b.writeVarLong(message.sequence());
+        b.writeVarLong(message.replyTurn() == null ? message.sequence() : -message.sequence());
         writeActor(b, message.sender());
         b.writeUtf(message.text(), GroupChat.MAX_TEXT);
         b.writeLong(message.timestampMillis());
         b.writeEnum(message.type());
         writeId(b, message.attachment());
         b.writeNullable(message.quote(), (buf, quote) -> ConversationArchivePayloads.writeQuote(b, quote));
+        if (message.replyTurn() != null) b.writeUUID(message.replyTurn());
     }
 
     static Message readTimelineMessage(RegistryFriendlyByteBuf b) {
-        return new Message(b.readVarLong(), readActor(b), b.readUtf(GroupChat.MAX_TEXT), b.readLong(),
-                b.readEnum(MessageType.class), readId(b), b.readNullable(buf -> ConversationArchivePayloads.readQuote(b)));
+        long position = b.readVarLong();
+        return new Message(Math.abs(position), readActor(b), b.readUtf(GroupChat.MAX_TEXT), b.readLong(),
+                b.readEnum(MessageType.class), readId(b), b.readNullable(buf -> ConversationArchivePayloads.readQuote(b)),
+                position < 0 ? b.readUUID() : null);
     }
 
     private static void writeMessage(RegistryFriendlyByteBuf b, Message message) {
-        b.writeVarLong(message.sequence());
+        b.writeVarLong(message.replyTurn() == null ? message.sequence() : -message.sequence());
         writeActor(b, message.sender());
         b.writeUtf(message.text().isBlank() ? legacyMessage(message).text() : message.text(), GroupChat.MAX_TEXT);
         b.writeLong(message.timestampMillis());
+        if (message.replyTurn() != null) b.writeUUID(message.replyTurn());
     }
 
     private static Message readMessage(RegistryFriendlyByteBuf b) {
-        return new Message(b.readVarLong(), readActor(b), b.readUtf(GroupChat.MAX_TEXT), b.readLong());
+        long position = b.readVarLong();
+        return new Message(Math.abs(position), readActor(b), b.readUtf(GroupChat.MAX_TEXT), b.readLong(),
+                MessageType.TEXT, null, null, position < 0 ? b.readUUID() : null);
     }
 
     public static Message legacyMessage(Message message) {
@@ -559,7 +565,7 @@ public final class GroupChatPayloads {
             var type = b.readEnum(MessageType.class);
             var id = b.readUUID();
             String caption = b.readBoolean() ? b.readUtf(GroupChat.MAX_TEXT) : base.text();
-            restored.set(index, new Message(base.sequence(), base.sender(), caption, base.timestampMillis(), type, id));
+            restored.set(index, new Message(base.sequence(), base.sender(), caption, base.timestampMillis(), type, id, null, base.replyTurn()));
         }
         return restored;
     }
@@ -587,7 +593,7 @@ public final class GroupChatPayloads {
             }
             var message = restored.get(index);
             restored.set(index, new Message(message.sequence(), message.sender(), message.text(), message.timestampMillis(),
-                    message.type(), message.attachment(), ConversationArchivePayloads.readQuote(b)));
+                    message.type(), message.attachment(), ConversationArchivePayloads.readQuote(b), message.replyTurn()));
         }
         if (b.isReadable()) throw new IllegalArgumentException("Unexpected group quote data");
         return restored;

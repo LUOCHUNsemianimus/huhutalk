@@ -117,7 +117,12 @@ public final class GroupInboxClient {
         if (!response.messages().isEmpty()) {
             var added = response.messages().getLast();
             if (latest == null || added.sequence() > latest.sequence()) {
-                if (response.request() == null && !added.sender().equals(Actor.player(player.getUUID()))) unread++;
+                if (response.request() == null) {
+                    long previousSequence = latest == null ? 0 : latest.sequence();
+                    var self = Actor.player(player.getUUID());
+                    unread += (int) response.messages().stream()
+                            .filter(row -> row.sequence() > previousSequence && !row.sender().equals(self)).count();
+                }
                 latest = added;
                 activity = added.timestampMillis();
             }

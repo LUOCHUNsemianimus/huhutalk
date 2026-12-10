@@ -133,7 +133,9 @@ record GroupDialoguePrivateIntent(String text) {
             throws IOException {
         if (bound == null || !bound.cycle().highProfile() || !maid.actor().equals(bound.cycle().pendingActor())
                 || !posted.sender().equals(maid.actor())
-                || posted.sequence() != bound.ledgerThrough() + 1) return false;
+                || (posted.replyTurn() == null ? posted.sequence() != bound.ledgerThrough() + 1
+                    : !posted.replyTurn().equals(bound.cycle().activeRequest())
+                        || posted.sequence() <= bound.ledgerThrough())) return false;
         UUID group = bound.group();
         var current = store.dialogueSnapshot(group);
         var cycle = current.cycle();

@@ -1,5 +1,6 @@
 package com.huhutalk.core.social;
 
+import com.huhutalk.common.chat.ChatReplyUnits;
 import com.huhutalk.HuhuTalk;
 import com.huhutalk.common.chat.GroupChat;
 import com.huhutalk.common.chat.GroupChat.Actor;
@@ -211,6 +212,21 @@ public final class GroupChatService {
             broadcastMessage(server, sent, null);
         }
         return sent.message();
+    }
+
+    static Message sendMaidReplyUnits(MinecraftServer server, Entity maid, UUID group, UUID requestId, String transcript,
+                              Message trigger, GroupDialogueCycle.Snapshot cycle, boolean waitForPlayer,
+                              Message directorQuote, List<ChatReplyUnits.Unit> units) throws IOException {
+        var member = authenticatedMaid(server, maid);
+        var store = store(server);
+        var quote = store.maidReplyQuote(group, member.actor(), member.owner(), trigger);
+        var batch = store.sendReply(group, member.actor(), member.owner(), requestId, transcript,
+                List.of(), quote, null, cycle, waitForPlayer, directorQuote, null, units);
+        if (batch.last().appended()) {
+            if (batch.last().reminderAdded()) GroupReminderService.track(server, group);
+            broadcastMessages(server, batch.last(), batch.messages(), null);
+        }
+        return batch.last().message();
     }
 
     static Message sendMaidMedia(MinecraftServer server, Entity maid, UUID group, UUID requestId,
@@ -1082,6 +1098,10 @@ public final class GroupChatService {
     }
 
     private static void broadcastMessage(MinecraftServer server, GroupChatStore.Sent sent, UUID except) {
+        broadcastMessages(server, sent, List.of(sent.message()), except);
+    }
+
+    private static void broadcastMessages(MinecraftServer server, GroupChatStore.Sent sent, List<Message> messages, UUID except) {
         var group = sent.group();
         for (Member member : group.members()) {
             Actor actor = member.actor();
@@ -1089,8 +1109,9 @@ public final class GroupChatService {
             var player = server.getPlayerList().getPlayer(actor.id());
             if (player == null) continue;
             Notice notice = GroupChatStore.notice(sent.muted().contains(actor.id()), actor, sent.targets());
-            var visible = sent.message().visibleAfter(sent.cleared().getOrDefault(actor.id(), 0L));
-            send(player, snapshot(null, group, List.of(visible), false));
+            long cleared = sent.cleared().getOrDefault(actor.id(), 0L);
+            var visible = messages.stream().map(message -> message.visibleAfter(cleared)).toList();
+            send(player, snapshot(null, group, visible, false));
             if (notice != Notice.NONE) {
                 sendUpdate(player, new OptionsUpdate(group.id(), 0, 0, false, false, notice, List.of()));
             }

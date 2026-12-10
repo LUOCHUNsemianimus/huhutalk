@@ -8,6 +8,7 @@ import com.github.tartaricacid.touhoulittlemaid.ai.service.llm.openai.response.C
 import com.github.tartaricacid.touhoulittlemaid.ai.service.llm.openai.response.Message;
 import com.huhutalk.integration.maid.MaidSocialModel;
 import com.huhutalk.core.chat.CommentMaidSpaceTool;
+import com.huhutalk.core.chat.HuhuTalkChatCallback;
 import com.huhutalk.core.chat.AutonomousChatAccounting;
 import com.huhutalk.core.agent.AgentBackgroundPlanner;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
@@ -96,8 +97,12 @@ abstract class SocialModelUsageMixin {
 
     @Inject(method = "onTextCall", at = @At("HEAD"), cancellable = true)
     private void huhutalk$keepDecisionJson(ResponseCallback<ResponseChat> callback, Message message, CallbackInfo ci) {
-        if (callback instanceof LLMCallback llm && MaidSocialModel.isAgreementDecision(llm)) {
-            callback.onSuccess(new ResponseChat(message.getContent(), ""));
+        String content = message.getContent();
+        if (callback instanceof LLMCallback llm && MaidSocialModel.isAgreementDecision(llm)
+                || callback instanceof HuhuTalkChatCallback phone && phone.isPrivateOwnerText() && content != null
+                    && (content.stripLeading().startsWith("{") || content.stripLeading().startsWith("```"))) {
+            // TLM's ResponseChat(String) interprets --- as an in-world display/TTS delimiter.
+            callback.onSuccess(new ResponseChat(content, ""));
             ci.cancel();
         }
     }

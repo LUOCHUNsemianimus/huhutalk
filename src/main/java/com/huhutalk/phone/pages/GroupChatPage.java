@@ -1413,16 +1413,29 @@ public final class GroupChatPage extends PhonePage {
         int oldRows = older ? chatRowsHeight() : 0;
         int oldGap = older ? firstBubbleY(contentViewHeight()) + scrollOffset() - historyTop() : 0;
         long previous = messages.isEmpty() ? 0 : messages.lastKey();
+        UUID playingReply = null;
+        long playAt = playback.now();
         for (Message message : additions) {
             long sequence = message.sequence();
             if (sequence <= clearedThrough || messages.putIfAbsent(sequence, message.visibleAfter(clearedThrough)) != null) continue;
             boolean newTail = !older && sequence > previous;
-            if (newTail) playback.flush();
-            if (message.type() == MessageType.TEXT && !message.sender().equals(self())) {
+            UUID reply = message.replyTurn();
+            boolean animate = live && (historyLoaded || coveredPlayback != null) && newTail
+                    && HuhuTalkClientSettings.isMessageAnimationEnabled();
+            if (newTail && (reply == null || !reply.equals(playingReply))) {
+                playback.flush();
+                playingReply = reply;
+                playAt = playback.now();
+            }
+            if (reply != null) {
+                if (animate && !message.sender().equals(self())) {
+                    playAt = ChatPage.typingSchedule(List.of(message.text()), playAt).getFirst();
+                    playback.queueUnit(sequence, playAt);
+                }
+            } else if (message.type() == MessageType.TEXT && !message.sender().equals(self())) {
                 String text = displayMessage(message);
                 var parts = live && !HuhuTalkClientSettings.isMessageAnimationEnabled()
                         ? List.of(text) : ChatPage.messageSegments(text);
-                boolean animate = live && (historyLoaded || coveredPlayback != null) && newTail && parts.size() > 1;
                 playback.show(sequence, parts, animate ? ChatPage.typingSchedule(parts, playback.now()) : List.of());
             }
             previous = Math.max(previous, sequence);
@@ -3485,6 +3498,7 @@ public final class GroupChatPage extends PhonePage {
                 return wraps;
             }
             for (Message message : messages.values()) {
+                if (!playback.visible(message.sequence())) continue;
                 if (message.type() == MessageType.ITEM && message.attachment() != null) {
                     var caption = message.text().isBlank()
                             ? new ChatPage.TextBubbleMetrics(List.of(), 0, 0, 0)
@@ -3516,7 +3530,8 @@ public final class GroupChatPage extends PhonePage {
             String label = tr("media." + message.type().name().toLowerCase(Locale.ROOT));
             return message.text().isBlank() ? label : label + "\n" + message.text();
         }
-        return message.sender().kind() == GroupChat.Kind.MAID ? PhoneText.system(message.text()) : message.text();
+        return message.sender().kind() == GroupChat.Kind.MAID && message.replyTurn() == null
+                ? PhoneText.system(message.text()) : message.text();
     }
 
     private int authorHeight() { return PhoneText.height(font(), PhoneText.scale(0.78f)) + PhoneText.px(2); }

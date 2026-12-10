@@ -1,5 +1,6 @@
 package com.huhutalk.phone.pages;
 
+import com.huhutalk.common.chat.ChatReplyUnits;
 import com.huhutalk.api.phone.camera.PhoneCameraHost;
 import com.huhutalk.api.phone.ui.PhoneImages;
 import com.huhutalk.client.PlayerStickerCatalog;
@@ -263,7 +264,7 @@ public class ChatPage implements PhoneCameraHost {
     // ==================== 断句逐条显示（任务2） ====================
     // 打字耗时由设置里的「每字耗时 / 单句上限」控制（见 typingMillis），不再用硬编码常量。
     /** 待逐条显示的短句队列（整段回复按断句符拆分后填充） */
-    private final List<String> splitQueue = new ArrayList<>();
+    private final List<ChatReplyUnits.Unit> splitQueue = new ArrayList<>();
     /** 每条短句应落屏的绝对时间戳（毫秒，System.currentTimeMillis）；与 splitQueue 一一对应 */
     private final List<Long> splitSchedule = new ArrayList<>();
     /** 下一条要显示的短句在 splitQueue 中的下标 */
@@ -273,7 +274,6 @@ public class ChatPage implements PhoneCameraHost {
     /** 是否正在断句逐条显示（期间"对方正在输入…"保持） */
     private boolean splitting = false;
     /** 本次回复待显示的表情附件（ResourceLocation 字符串，null=无）。文本短句显示完后，作为同组附件尾部出现 */
-    private String pendingReplyEmote = null;
     /**
      * 本次断句回复的引用；只在第一条短句（splitIndex == 0）使用，尾表情和后续短句都不带。
      */
@@ -398,7 +398,7 @@ public class ChatPage implements PhoneCameraHost {
                     // 历史中的女仆正常回复：按断句规则拆成多条气泡显示（与实时收到时一致），
                     // 避免重新进入世界后整段回复被合成一个大块。错误/玩家消息保持原样。
                     // 引用只属于归档的整段回复，因此恢复时也只挂在第一条断句上。
-                    List<String> segments = messageSegments(e.text());
+                    List<String> segments = e.literal() ? List.of(e.text()) : messageSegments(e.text());
                     for (int i = 0; i < segments.size(); i++) {
                         messages.add(new ChatMessage(segments.get(i), false, false, false, e.gameTime(),
                                 null, null, null, i == 0 ? e.quote() : null));
@@ -839,7 +839,6 @@ public class ChatPage implements PhoneCameraHost {
         this.splitting = false;
         this.splitQueue.clear();
         this.splitIndex = 0;
-        this.pendingReplyEmote = null;
         this.pendingReplyQuote = null;
         PENDING_SPLIT.remove(this);
         markLastSentPending();
@@ -905,7 +904,6 @@ public class ChatPage implements PhoneCameraHost {
         splitSchedule.clear();
         splitIndex = 0;
         splitting = false;
-        pendingReplyEmote = null;
         pendingReplyQuote = null;
         pendingEmoteReplies.clear();
         waitingResponse = false;
@@ -1119,68 +1117,44 @@ public class ChatPage implements PhoneCameraHost {
     }
 
     public void onReceiveMessage(String text, boolean isError, String emote, PhoneMessageQuote quote, Quote original) {
-        // 新回复到来前，先把上一条仍在逐条播放的段落落定，避免重置队列时丢掉旧引用/尾段。
-        flushPendingSplitting();
-        // 收到女仆回复/提示 → 视为送达，清除未送达标记
-        clearPending();
-        // 回到最新消息（让新回复可见）
-        scrollOffset = 0;
-        String pendingEmoteLocal = (emote == null || emote.isEmpty()) ? null : emote;
-        // 错误/提示消息：整段显示，不拆句
-        if (isError) {
-            // 发送失败音（受 DND 影响）：任何错误消息（发送失败、AI 错误、识图失败等）落屏时播放
-            HuhuTalkSounds.playSendFail();
-            messages.add(new ChatMessage(text, false, true, false, currentGameTime(), null, null));
-            this.pendingReplyEmote = null;
-            this.pendingReplyQuote = null;
-            this.waitingResponse = false;
-            this.splitting = false;
-            this.splitQueue.clear();
-            this.splitIndex = 0;
+        if (!isError) {
+            onReceiveUnits(ChatReplyUnits.legacy(text, emote), quote, original);
             return;
         }
-        long groupTime = currentGameTime();
-        // 正常女仆回复：按逗号断句，逐条显示；表情作为附件在同一时刻分组尾部出现
-        List<String> segments = messageSegments(text);
-        if (!HuhuTalkClientSettings.isMessageAnimationEnabled() || (segments.size() <= 1 && pendingEmoteLocal == null)) {
-            // 无逗号可拆且无附件 → 整段显示
-            // 界面内接收音：未断句整段显示时响 1 次（受 DND 影响）
+        flushPendingSplitting();
+        clearPending();
+        scrollOffset = 0;
+        HuhuTalkSounds.playSendFail();
+        messages.add(new ChatMessage(text, false, true, false, currentGameTime(), null, null));
+        waitingResponse = false;
+    }
+
+    public void onReceiveUnits(List<ChatReplyUnits.Unit> units, PhoneMessageQuote quote, Quote original) {
+        if (units.isEmpty()) return;
+        flushPendingSplitting();
+        clearPending();
+        scrollOffset = 0;
+        splitIndex = 0;
+        splitDoneNotified = false;
+        splitGameTime = currentGameTime();
+        pendingReplyQuote = quote;
+        pendingReplyOriginal = original;
+        splitQueue.clear();
+        splitQueue.addAll(units);
+        if (!HuhuTalkClientSettings.isMessageAnimationEnabled() || units.size() == 1) {
             playMaidMessageSound();
-            if (!text.isBlank() || pendingEmoteLocal == null) {
-                addOriginal(new ChatMessage(text, false, false, false, groupTime, null, null, null, quote), original);
-            }
-            if (pendingEmoteLocal != null) {
-                addOriginal(new ChatMessage("", false, false, false, groupTime, pendingEmoteLocal, null), original);
-            }
-            this.pendingReplyEmote = null;
-            this.pendingReplyQuote = null;
-            this.waitingResponse = false;
-            this.splitting = false;
-            this.splitQueue.clear();
-            this.splitIndex = 0;
-            this.splitGameTime = groupTime;
-            // ⚠ 这条路径也必须回执：整段一次落屏 = 已经播完，没有理由让服务端空等 30 秒兜底
-            this.splitDoneNotified = false;
+            while (splitIndex < splitQueue.size()) appendSplitSegment();
+            splitQueue.clear();
+            waitingResponse = false;
+            pendingReplyQuote = null;
             notifySplitDone();
             return;
         }
-        // 进入断句模式：重置队列，每条短句按"自己字数 × 0.5s（封顶 2.4s）"逐条显示。
-        // 长句打字慢、短句快；第一条也要等它自己的耗时，因此不提前立即显示。
-        // 用「绝对落屏时间戳」排程而非"上次显示时间 + 耗时"：这样即使玩家收起了手机
-        // （渲染循环不再驱动），时序依然按真实时间推进，重开手机时不会把积压的短句一次性倾倒出来。
         splitSchedule.clear();
-        splitQueue.clear();
-        splitQueue.addAll(segments);
-        splitSchedule.addAll(typingSchedule(segments, System.currentTimeMillis()));
-        splitIndex = 0;
-        splitDoneNotified = false;
-        splitGameTime = groupTime; // 该回复的所有短句 + 附件表情共享同一发送时间
-        pendingReplyEmote = pendingEmoteLocal;
-        pendingReplyQuote = quote;
-        pendingReplyOriginal = original;
+        splitSchedule.addAll(typingSchedule(units.stream().map(unit -> unit.isText() ? unit.value() : "").toList(),
+                System.currentTimeMillis()));
         splitting = true;
-        waitingResponse = true; // 断句期间保持"对方正在输入…"
-        // 登记本页：此后由客户端 tick 按真实时间推进，与"当前页是谁"解耦
+        waitingResponse = true;
         PENDING_SPLIT.add(this);
     }
 
@@ -1243,19 +1217,11 @@ public class ChatPage implements PhoneCameraHost {
             return;
         }
         long now = System.currentTimeMillis();
-        // 逐条追加：到点即落屏
         while (splitIndex < splitQueue.size() && now >= splitSchedule.get(splitIndex)) {
+            if (splitIndex == 0) playMaidMessageSound();
             appendSplitSegment();
-            // 界面内接收音：随断句逐条出现响一次（受 DND 影响）
-            playMaidMessageSound();
         }
-        // 文本全部显示完 → 附带的表情作为同一分组尾部出现
-        if (splitIndex >= splitQueue.size() && pendingReplyEmote != null) {
-            addOriginal(new ChatMessage("", false, false, false, splitGameTime, pendingReplyEmote, null), pendingReplyOriginal);
-            pendingReplyEmote = null;
-        }
-        // 全部显示完（含附件表情）→ 结束"正在输入…"并回执服务端
-        if (splitIndex >= splitQueue.size() && pendingReplyEmote == null) {
+        if (splitIndex >= splitQueue.size()) {
             splitting = false;
             waitingResponse = false;
             pendingReplyQuote = null;
@@ -1271,8 +1237,9 @@ public class ChatPage implements PhoneCameraHost {
     private void appendSplitSegment() {
         int index = splitIndex;
         PhoneMessageQuote quote = index == 0 ? pendingReplyQuote : null;
-        addOriginal(new ChatMessage(splitQueue.get(index), false, false, false, splitGameTime,
-                null, null, null, quote), pendingReplyOriginal);
+        var unit = splitQueue.get(index);
+        addOriginal(new ChatMessage(unit.isText() ? unit.value() : "", false, false, false, splitGameTime,
+                unit.isText() ? null : unit.value(), null, null, quote), pendingReplyOriginal);
         splitIndex++;
         if (index == 0) {
             pendingReplyQuote = null;
@@ -1326,17 +1293,12 @@ public class ChatPage implements PhoneCameraHost {
      * 用于玩家在回复仍逐条播放时抢先发送下一条：先落定本条，再进入下一条的推理。
      */
     private void flushPendingSplitting() {
-        if (!splitting && pendingReplyEmote == null) {
+        if (!splitting) {
             return;
         }
         // 剩余未显示短句全部追加（共享同一分组时间）
         while (splitIndex < splitQueue.size()) {
             appendSplitSegment();
-        }
-        // 待显示表情作为该组尾部一次性列出
-        if (pendingReplyEmote != null) {
-            addOriginal(new ChatMessage("", false, false, false, splitGameTime, pendingReplyEmote, null), pendingReplyOriginal);
-            pendingReplyEmote = null;
         }
         // 复位断句状态，解除"对方正在输入…"
         splitting = false;
@@ -2245,7 +2207,8 @@ public class ChatPage implements PhoneCameraHost {
 
     static void drawTextBubbleBackground(GuiGraphics g, int x, int y, TextBubbleMetrics metrics, int color) {
         int h = metrics.bubbleHeight();
-        PhoneShapes.fillRoundedRect(g, x, y, metrics.bubbleWidth(), h, Math.max(2, h / 4), color);
+        int radius = Math.min(PhoneText.px(4), Math.max(2, h / 4));
+        PhoneShapes.fillRoundedRect(g, x, y, metrics.bubbleWidth(), h, radius, color);
     }
 
     static void drawTextBubbleLines(GuiGraphics g, Font font, int x, int y, TextBubbleMetrics metrics, int color) {

@@ -100,7 +100,11 @@ public final class GroupChat {
     public static final String SPACE_POST_UNAVAILABLE = "动态已删除或不可见";
 
     public record Message(long sequence, Actor sender, String text, long timestampMillis,
-                          MessageType type, UUID attachment, ConversationArchive.Quote quote) {
+                          MessageType type, UUID attachment, ConversationArchive.Quote quote, UUID replyTurn) {
+        public Message(long sequence, Actor sender, String text, long timestampMillis,
+                       MessageType type, UUID attachment, ConversationArchive.Quote quote) {
+            this(sequence, sender, text, timestampMillis, type, attachment, quote, null);
+        }
         public Message(long sequence, Actor sender, String text, long timestampMillis, MessageType type, UUID attachment) {
             this(sequence, sender, text, timestampMillis, type, attachment, null);
         }
@@ -126,7 +130,7 @@ public final class GroupChat {
 
         public Message visibleAfter(long cleared) {
             return quote != null && quote.sequence() <= cleared
-                    ? new Message(sequence, sender, text, timestampMillis, type, attachment) : this;
+                    ? new Message(sequence, sender, text, timestampMillis, type, attachment, null, replyTurn) : this;
         }
     }
 

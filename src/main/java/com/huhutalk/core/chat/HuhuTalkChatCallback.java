@@ -1,5 +1,6 @@
 package com.huhutalk.core.chat;
 
+import com.huhutalk.common.chat.ChatReplyUnits;
 import com.github.tartaricacid.touhoulittlemaid.ai.manager.entity.LLMCallback;
 import com.github.tartaricacid.touhoulittlemaid.ai.manager.entity.MaidAIChatManager;
 import com.github.tartaricacid.touhoulittlemaid.ai.manager.response.ResponseChat;
@@ -668,6 +669,19 @@ public class HuhuTalkChatCallback extends LLMCallback {
         completeSuccess(responseChat);
     }
 
+    private static java.util.List<ChatReplyUnits.Unit> privateUnits(String raw) {
+        var object = ChatReplyUnits.object(raw);
+        return object == null ? java.util.List.of() : ChatReplyUnits.decode(object.get("messages"),
+                ChatReplyUnits.PRIVATE_TEXT_LIMIT, SendEmoteTool::resourceForEmotion);
+    }
+
+    private static String legacyPrivateText(String raw) {
+        var object = ChatReplyUnits.object(raw);
+        if (object == null) return raw;
+        String legacy = ChatReplyUnits.string(object, "text");
+        return legacy == null || legacy.isBlank() ? raw : legacy;
+    }
+
     private void completeSuccess(ResponseChat responseChat) {
         clearPhoneChatActivity();
         revokeAgentSession();
@@ -686,9 +700,13 @@ public class HuhuTalkChatCallback extends LLMCallback {
         // 短句落屏后回执 C2SPhoneTypingDonePacket，服务端再关闭窗口 → 动画放下手机。
         // 服务端 tick 仍有超时兜底，防止客户端异常导致窗口悬挂。
 
-        String replyText = responseChat.getChatText();
+        String rawReply = responseChat.getChatText();
+        var units = privateOwnerText ? privateUnits(rawReply) : java.util.List.<ChatReplyUnits.Unit>of();
+        String transcript = ChatReplyUnits.transcript(units);
+        String replyText = units.isEmpty() ? (privateOwnerText ? legacyPrivateText(rawReply) : rawReply)
+                : transcript.isBlank() ? "[Sticker]" : transcript;
         // 一次性捕获本次回复选中的表情与引用，归档与后续发送使用同一份事实。
-        String emote = pendingEmote;
+        String emote = units.isEmpty() ? pendingEmote : "";
         PhoneMessageQuote quote = pendingQuote;
 
         // 归档最终回复不依赖 sender 是否在线/存活；归属变化在 service 内校验并只记归档日志。
@@ -723,7 +741,7 @@ public class HuhuTalkChatCallback extends LLMCallback {
                     }
                     SignalDelayManager.sendDelayedReply(sender, stableId, replyText, emote, quote, original,
                             () -> (autonomous == null || autonomous.liveAfterSuccess(this))
-                                    && (!privateOwnerText || canDeliverPrivateText(server)));
+                                    && (!privateOwnerText || canDeliverPrivateText(server)), units);
                 });
             }
         }

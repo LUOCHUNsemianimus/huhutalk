@@ -106,7 +106,7 @@ final class GroupEventBudget {
         var entry = find(ticket);
         if (entry == null || entry.status() != Status.HELD) return;
         UUID request = entry.request();
-        if (request != null && chat.hasCommittedPublicText(ticket.group(), request)) {
+        if (request != null && chat.hasCommittedPublicReply(ticket.group(), request)) {
             update(new Entry(ticket, request, Status.USED));
         } else if (attemptClosed) {
             update(new Entry(ticket, request, Status.ENDED));

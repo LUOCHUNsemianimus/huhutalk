@@ -1,5 +1,6 @@
 package com.huhutalk.client;
 
+import com.huhutalk.common.chat.ChatReplyUnits;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonParseException;
@@ -88,6 +89,20 @@ public class ChatHistoryStorage {
                 .add(new ChatMessageEntry(text, isPlayer, isError, false, currentGameTime(), emote, image,
                         null, quote, null, null, null, original, requestId));
         saveToDisk(currentWorldKey); // 写入即落盘
+    }
+
+    public static void appendReply(String stableId, List<ChatReplyUnits.Unit> units, PhoneMessageQuote quote,
+            com.huhutalk.common.chat.ConversationArchive.Quote original) {
+        var history = currentHistory().computeIfAbsent(stableId, key -> new ArrayList<>());
+        long time = currentGameTime();
+        boolean first = true;
+        for (var unit : units) {
+            history.add(new ChatMessageEntry(unit.isText() ? unit.value() : "", false, false, false, time,
+                    unit.isText() ? null : unit.value(), null, null, first ? quote : null,
+                    null, null, null, original, null, true));
+            first = false;
+        }
+        saveToDisk(currentWorldKey);
     }
 
     public static void acknowledgeMessage(String stableId, UUID requestId,
@@ -508,7 +523,14 @@ public class ChatHistoryStorage {
                                    com.huhutalk.phone.ItemTransfer.Payload item,
                                    PhoneMessageQuote quote,
                                    VoiceMessageRef voice, java.util.UUID postId, UUID outingId,
-                                   com.huhutalk.common.chat.ConversationArchive.Quote original, UUID requestId) {
+                                   com.huhutalk.common.chat.ConversationArchive.Quote original, UUID requestId, boolean literal) {
+        public ChatMessageEntry(String text, boolean isPlayer, boolean isError, boolean pending, long gameTime,
+                                String emote, String image, com.huhutalk.phone.ItemTransfer.Payload item,
+                                PhoneMessageQuote quote, VoiceMessageRef voice, UUID postId, UUID outingId,
+                                com.huhutalk.common.chat.ConversationArchive.Quote original, UUID requestId) {
+            this(text, isPlayer, isError, pending, gameTime, emote, image, item, quote, voice, postId, outingId,
+                    original, requestId, false);
+        }
         public ChatMessageEntry(String text, boolean isPlayer, boolean isError, boolean pending, long gameTime,
                                 String emote, String image, com.huhutalk.phone.ItemTransfer.Payload item,
                                 PhoneMessageQuote quote, VoiceMessageRef voice, UUID postId, UUID outingId) {

@@ -32,6 +32,11 @@ import com.huhutalk.core.space.SpaceService;
 import com.huhutalk.init.HuhuTalkItems;
 import com.huhutalk.integration.maid.MaidSocialModel;
 import com.huhutalk.network.C2SVisionSelectionPacket;
+import com.huhutalk.network.S2CMaidChatResponsePacket;
+import com.huhutalk.phone.PhoneOverlay;
+import com.huhutalk.phone.pages.ChatPage;
+import com.huhutalk.phone.pages.GroupChatPage;
+import net.minecraft.client.Screenshot;
 import com.huhutalk.network.GroupChatPayloads.Action;
 import com.huhutalk.network.GroupChatPayloads.Request;
 import com.huhutalk.network.GroupChatPayloads.Response;
@@ -116,6 +121,9 @@ public final class SocialGroupAcceptanceDriver {
     private static final List<String> CHECKS = List.of("group-transport", "group-transcript", "group-selection", "group-budget",
             "group-open-discussion", "group-maid-memory", "group-vision");
     private static final ConcurrentLinkedQueue<Response> CLIENT_RECEIPTS = new ConcurrentLinkedQueue<>();
+    private static final ConcurrentLinkedQueue<S2CMaidChatResponsePacket> PHONE_REPLIES = new ConcurrentLinkedQueue<>();
+    private static volatile OrderedPreview orderedPreview;
+    private static volatile Throwable previewFailure;
     private static volatile Request outbound;
     private static volatile ImageUpload outboundImage;
     private static volatile boolean stopClient;
@@ -154,11 +162,21 @@ public final class SocialGroupAcceptanceDriver {
             channel.pipeline().addBefore("packet_handler", OBSERVER, new ChannelInboundHandlerAdapter() {
                 @Override
                 public void channelRead(ChannelHandlerContext ctx, Object data) throws Exception {
-                    if (data instanceof ClientboundCustomPayloadPacket wrapper
-                            && wrapper.payload() instanceof Response response) CLIENT_RECEIPTS.add(response);
+                    if (data instanceof ClientboundCustomPayloadPacket wrapper) {
+                        if (wrapper.payload() instanceof Response response) CLIENT_RECEIPTS.add(response);
+                        if (ordered() && wrapper.payload() instanceof S2CMaidChatResponsePacket reply) PHONE_REPLIES.add(reply);
+                    }
                     super.channelRead(ctx, data);
                 }
             });
+        }
+        if (orderedPreview != null) {
+            try {
+                orderedPreview.advance(mc);
+            } catch (IOException | ReflectiveOperationException | RuntimeException failure) {
+                previewFailure = failure;
+                orderedPreview = null;
+            }
         }
         Request request = outbound;
         if (request != null) {
@@ -206,12 +224,162 @@ public final class SocialGroupAcceptanceDriver {
         }
     }
 
-    private enum Phase { SETUP, CREATE_PLAYER_GROUP, DIRECTOR_TURN, DIRECTOR_HISTORY, DIRECTOR_AUTONOMY,
+    private enum Phase { SETUP, CREATE_PLAYER_GROUP, DIRECTOR_TURN, DIRECTOR_HISTORY, ORDERED_PREVIEW, DIRECTOR_AUTONOMY,
         PUBLIC_SEED, PLAYER_SETTINGS, PLAYER_TURNS, PLAYER_HISTORY,
         FOLLOW_UP_TURN, UNREACHABLE_FOLLOW_UP, UNREACHABLE_TURN, ORDINARY_TURN,
         DISCUSSION_COOLDOWN, DISCUSSION_TURNS,
         CREATE_OPENING_GROUP, OPENING_COOLDOWN, OPENING_SETTINGS, OPENING_TURN, OPENING_HISTORY,
         IMAGE_COOLDOWN, IMAGE_TURN }
+
+    private static boolean ordered() {
+        return Boolean.getBoolean("huhutalk.acceptanceOrderedChat");
+    }
+
+    private static String directorQuestion() {
+        return ordered() ? "你们觉得麦田旁的旧风车还能用吗？谁也没去看过，不知道实况。聊聊各自的新点子，聊完就收尾。" : DIRECTOR_QUESTION;
+    }
+
+    private static final class OrderedPreview {
+        private static final String PRIVATE_QUESTION =
+                "酒狐，我想给温室做水渠。请用两个文字气泡，先简单打个招呼，再详细说三步怎么做和原因，保留完整标点。";
+        private final Group group;
+        private final String stableId;
+        private final List<Message> groupHistory;
+        private Object page;
+        private GroupChatPage groupChat;
+        private CompletableFuture<Void> groupUpload;
+        private Message groupSticker;
+        private long groupSource;
+        private int groupMediaFrames;
+        private int frames;
+        private S2CMaidChatResponsePacket privateReply;
+        private boolean capturedExplanation;
+        private int beforeSticker;
+        private int stickerFrames;
+        private S2CMaidChatResponsePacket reaction;
+
+        OrderedPreview(Group group, String stableId, List<Message> groupHistory) {
+            this.group = group;
+            this.stableId = stableId;
+            this.groupHistory = groupHistory;
+        }
+
+        void advance(Minecraft mc) throws ReflectiveOperationException, IOException {
+            if (!PhoneOverlay.isVisible()) PhoneOverlay.toggle();
+            if (PhoneOverlay.hasActiveAnimation()) return;
+            if (groupUpload != null) {
+                advanceGroupMedia(mc);
+                return;
+            }
+            if (page == null) {
+                var factory = GroupChatPage.class.getDeclaredMethod("chat", Group.class);
+                factory.setAccessible(true);
+                var chat = (GroupChatPage) factory.invoke(null, group);
+                PhoneOverlay.pushPage(chat);
+                groupChat = chat;
+                page = chat;
+                return;
+            }
+            if (page instanceof GroupChatPage chat) {
+                var loaded = GroupChatPage.class.getDeclaredField("historyLoaded");
+                loaded.setAccessible(true);
+                if (!loaded.getBoolean(chat) || ++frames < 18) return;
+                var bubbles = GroupChatPage.class.getDeclaredMethod("bubbles");
+                bubbles.setAccessible(true);
+                int rendered = ((List<?>) bubbles.invoke(chat)).size();
+                require(rendered == groupHistory.size(), "group_resegmented_model_units");
+                require(groupHistory.stream().filter(row -> row.sender().kind()
+                        == com.huhutalk.common.chat.GroupChat.Kind.MAID).allMatch(row -> row.replyTurn() != null),
+                        "group_rows_missing_turn_id");
+                capture(mc, "ordered-group.png");
+                var privateChat = new ChatPage(stableId, "酒狐");
+                PhoneOverlay.pushPage(privateChat);
+                page = privateChat;
+                frames = 0;
+                return;
+            }
+            var privateChat = (ChatPage) page;
+            if (++frames == 5) {
+                privateChat.onInputFinished(PRIVATE_QUESTION, true);
+                return;
+            }
+            var typing = ChatPage.class.getDeclaredField("waitingResponse");
+            typing.setAccessible(true);
+            if (typing.getBoolean(privateChat)) return;
+            var field = ChatPage.class.getDeclaredField("messages");
+            field.setAccessible(true);
+            int shown = ((List<?>) field.get(privateChat)).size();
+            if (!capturedExplanation) {
+                if (privateReply == null) privateReply = PHONE_REPLIES.poll();
+                if (privateReply == null || !stableId.equals(privateReply.stableId())) return;
+                int rendered = shown - 1;
+                capture(mc, "ordered-private.png");
+                write("ordered-group-private.json", Map.of("groupMessages", groupHistory,
+                        "groupBubbles", groupHistory.size(), "privatePrompt", PRIVATE_QUESTION,
+                        "privateReply", privateReply, "privateReplyBubbles", rendered));
+                require(privateReply.units().stream().filter(com.huhutalk.common.chat.ChatReplyUnits.Unit::isText)
+                        .count() >= 2, "provider_did_not_choose_multiple_private_text_units");
+                require(rendered == privateReply.units().size(), "private_resegmented_model_units");
+                capturedExplanation = true;
+                beforeSticker = shown;
+                privateChat.onInputFinished("今天好开心！给我发一张捧腹大笑的表情包就好。可以直接在消息数组里选 laugh，不用文字。", true);
+                return;
+            }
+            if (reaction == null) reaction = PHONE_REPLIES.poll();
+            if (reaction == null || !stableId.equals(reaction.stableId()) || ++stickerFrames < 12) return;
+            var visible = reaction.units().isEmpty()
+                    ? com.huhutalk.common.chat.ChatReplyUnits.legacy(reaction.responseText(), reaction.emote())
+                    : reaction.units();
+            require(shown - beforeSticker - 1 == visible.size(), "reaction_bubble_count_mismatch");
+            capture(mc, "ordered-private-reaction.png");
+            write("ordered-private-reaction.json", Map.of("reply", reaction, "visible", visible));
+            require(visible.stream().anyMatch(unit -> !unit.isText()), "provider_did_not_choose_a_real_sticker");
+            if (!Boolean.getBoolean("huhutalk.acceptanceOrderedGroupMedia")) {
+                orderedPreview = null;
+                return;
+            }
+            PhoneOverlay.popPage();
+            var sticker = net.minecraft.resources.ResourceLocation.parse(
+                    "touhou_little_maid:textures/chat_bubble/maid_emoji/emoji_07.png");
+            try (var input = mc.getResourceManager().open(sticker)) {
+                groupUpload = GroupMediaClient.send(group.id(), MessageType.STICKER, "捧腹大笑", input.readAllBytes());
+            }
+        }
+
+        private void advanceGroupMedia(Minecraft mc) throws ReflectiveOperationException, IOException {
+            if (!groupUpload.isDone() || PhoneOverlay.getCurrentPage() != groupChat) return;
+            groupUpload.join();
+            var field = GroupChatPage.class.getDeclaredField("messages");
+            field.setAccessible(true);
+            var rows = ((Map<?, ?>) field.get(groupChat)).values().stream().map(Message.class::cast).toList();
+            if (groupSource == 0) {
+                var source = rows.stream().filter(row -> row.type() == MessageType.STICKER
+                        && row.sender().kind() == com.huhutalk.common.chat.GroupChat.Kind.PLAYER).findFirst().orElse(null);
+                if (source == null) return;
+                groupSource = source.sequence();
+                PacketDistributor.sendToServer(request(Action.SEND, group.id(),
+                        "有谁愿意发一张捧腹大笑的表情包？选一位发刚才那张就好，不用发文字。", List.of()).payload());
+                return;
+            }
+            if (groupSticker == null) {
+                groupSticker = rows.stream().filter(row -> row.sequence() > groupSource
+                        && row.type() == MessageType.STICKER
+                        && row.sender().kind() == com.huhutalk.common.chat.GroupChat.Kind.MAID).findFirst().orElse(null);
+                if (groupSticker == null) return;
+            }
+            if (++groupMediaFrames < 40) return;
+            require(groupSticker.replyTurn() != null, "live_group_sticker_missing_turn_id");
+            capture(mc, "ordered-group-reaction.png");
+            write("ordered-group-reaction.json", Map.of("playerStickerSequence", groupSource, "reply", groupSticker));
+            orderedPreview = null;
+        }
+
+        private static void capture(Minecraft mc, String file) throws IOException {
+            try (var screenshot = Screenshot.takeScreenshot(mc.getMainRenderTarget())) {
+                screenshot.writeToFile(output().resolve(file));
+            }
+        }
+    }
 
     private record ImageUpload(UUID group, byte[] png, CompletableFuture<Void> result) {}
 
@@ -263,6 +431,8 @@ public final class SocialGroupAcceptanceDriver {
         }
 
         void tick() throws IOException, ReflectiveOperationException {
+            if (previewFailure instanceof FixtureFailure failure) throw failure;
+            if (previewFailure != null) throw new IllegalStateException("Ordered chat preview failed", previewFailure);
             require(System.nanoTime() < deadline, "timeout_" + phase.name().toLowerCase(java.util.Locale.ROOT));
             drainClient();
             if (peer != null) peer.drain();
@@ -281,7 +451,7 @@ public final class SocialGroupAcceptanceDriver {
                                 settings.version(), OrdinaryMode.SMART, List.of());
                         require(settings.mode() == OrdinaryMode.SMART && settings.effectiveCapacity() == 2,
                                 "director_smart_sponsor_unavailable");
-                        sendClient(request(Action.SEND, playerGroup.id(), DIRECTOR_QUESTION, List.of()));
+                        sendClient(request(Action.SEND, playerGroup.id(), directorQuestion(), List.of()));
                         moveTo(Phase.DIRECTOR_TURN, 180);
                         return;
                     }
@@ -328,7 +498,10 @@ public final class SocialGroupAcceptanceDriver {
                     var answer = takeClient();
                     if (answer == null) return;
                     verifyDirector(answer);
-                    if (Boolean.getBoolean("huhutalk.acceptanceDirectorAutonomous")) {
+                    if (ordered()) {
+                        orderedPreview = new OrderedPreview(playerGroup, wineFoxActor.id().toString(), answer.messages());
+                        moveTo(Phase.ORDERED_PREVIEW, 110);
+                    } else if (Boolean.getBoolean("huhutalk.acceptanceDirectorAutonomous")) {
                         policy.setWorld(worldPolicy(12).withFreeWorld(true));
                         autonomyStartedAt = System.currentTimeMillis();
                         sendClient(updateScheduling(playerGroup, PLAYER_SCHEDULING, OPENING_SCHEDULING));
@@ -336,6 +509,11 @@ public final class SocialGroupAcceptanceDriver {
                     } else {
                         finish(null);
                     }
+                }
+                case ORDERED_PREVIEW -> {
+                    if (orderedPreview != null) return;
+                    checks.put("ordered-group-private", true);
+                    finish(null);
                 }
                 case DIRECTOR_AUTONOMY -> {
                     var answer = takeClient();
@@ -590,7 +768,7 @@ public final class SocialGroupAcceptanceDriver {
             owner.teleportTo(center.getX() + 0.5, center.getY(), center.getZ() - 1.5);
             wineFox = maid(level, owner, "酒狐", "酒狐熟悉东边试验田的小麦和水渠，讲话简短，尊重已公布的记录。");
             seedling = maid(level, peer.player, "禾苗", "禾苗熟悉小麦灌溉、水渠、东边试验田与记录，喜欢补充对照细节。");
-            wineFox.getAiChatManager().chatLanguage = "en_us";
+            if (!ordered()) wineFox.getAiChatManager().chatLanguage = "en_us";
             wineFox.setPos(center.getX() - 0.5, center.getY(), center.getZ() + 0.5);
             seedling.setPos(center.getX() + 1.5, center.getY(), center.getZ() + 0.5);
             require(level.addFreshEntity(wineFox) && level.addFreshEntity(seedling), "fixture_maids_not_spawned");
@@ -664,7 +842,7 @@ public final class SocialGroupAcceptanceDriver {
                     "observedQuietMillis", Duration.ofNanos(System.nanoTime() - directorQuietSince).toMillis(),
                     "scope", "SMART open question over actual client payload; no sticker selection assertion"));
             require(!messages.isEmpty() && messages.getFirst().sender().equals(Actor.player(owner.getUUID()))
-                    && messages.getFirst().text().equals(DIRECTOR_QUESTION), "director_question_missing");
+                    && messages.getFirst().text().equals(directorQuestion()), "director_question_missing");
             var settled = ledger.stream().filter(entry -> entry.status() == GroupPaymentService.Status.SUCCEEDED
                     && entry.payerType() == GroupPaymentService.PayerType.SPONSOR
                     && owner.getUUID().equals(entry.payer())
@@ -1008,7 +1186,8 @@ public final class SocialGroupAcceptanceDriver {
 
     private static void report(Map<String, Boolean> results, String failure) throws IOException {
         var checks = new LinkedHashMap<String, Object>();
-        var expected = Boolean.getBoolean("huhutalk.acceptanceDirectorAutonomous")
+        var expected = ordered() ? List.of("group-director-live", "ordered-group-private")
+                : Boolean.getBoolean("huhutalk.acceptanceDirectorAutonomous")
                 ? List.of("group-director-live", "group-director-autonomous")
                 : Boolean.getBoolean("huhutalk.acceptanceDirectorOnly") ? List.of("group-director-live") : CHECKS;
         for (String id : expected) {
@@ -1017,6 +1196,15 @@ public final class SocialGroupAcceptanceDriver {
                     Map.of("status", "not_run", "reason", failure == null ? "missing" : failure));
             var evidence = id.equals("group-vision") && Files.isRegularFile(output().resolve("group-vision-input.png"))
                     ? List.of(file, "group-vision-input.png") : List.of(file);
+            if (id.equals("ordered-group-private") && Boolean.TRUE.equals(results.get(id))) {
+                evidence = List.of(file, "ordered-group.png", "ordered-private.png", "ordered-private-reaction.png",
+                        "ordered-private-reaction.json");
+                if (Boolean.getBoolean("huhutalk.acceptanceOrderedGroupMedia")) {
+                    evidence = new ArrayList<>(evidence);
+                    evidence.add("ordered-group-reaction.png");
+                    evidence.add("ordered-group-reaction.json");
+                }
+            }
             checks.put(id, Map.of("status", Boolean.TRUE.equals(results.get(id)) ? "passed" : "failed", "evidence", evidence));
         }
         var report = new LinkedHashMap<String, Object>();

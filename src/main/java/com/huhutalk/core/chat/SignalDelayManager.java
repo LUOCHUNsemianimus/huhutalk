@@ -1,5 +1,6 @@
 package com.huhutalk.core.chat;
 
+import com.huhutalk.common.chat.ChatReplyUnits;
 import com.huhutalk.network.S2CMaidChatResponsePacket;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
@@ -83,9 +84,15 @@ public final class SignalDelayManager {
     static void sendDelayedReply(ServerPlayer player, String stableId, String text, String emote,
                                  PhoneMessageQuote quote, com.huhutalk.common.chat.ConversationArchive.Quote original,
                                  BooleanSupplier allowed) {
+        sendDelayedReply(player, stableId, text, emote, quote, original, allowed, java.util.List.of());
+    }
+
+    static void sendDelayedReply(ServerPlayer player, String stableId, String text, String emote,
+                                 PhoneMessageQuote quote, com.huhutalk.common.chat.ConversationArchive.Quote original,
+                                 BooleanSupplier allowed, java.util.List<ChatReplyUnits.Unit> units) {
         if (!allowed.getAsBoolean()) return;
         int delayTicks = delayTicksFor(player);
-        S2CMaidChatResponsePacket packet = new S2CMaidChatResponsePacket(stableId, text, emote, quote, original);
+        S2CMaidChatResponsePacket packet = new S2CMaidChatResponsePacket(stableId, text, emote, quote, original, units);
         if (delayTicks <= 0) {
             PacketDistributor.sendToPlayer(player, packet);
             return;
