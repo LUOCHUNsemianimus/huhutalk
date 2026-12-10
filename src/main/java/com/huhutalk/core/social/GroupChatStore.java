@@ -1118,6 +1118,12 @@ final class GroupChatStore {
     Sent send(UUID id, Actor actor, UUID owner, UUID request, String text, List<Mention> mentions, String quoteId,
               GroupPrivateSharing.Permission privatePermission, Snapshot replyCycle, boolean waitForPlayer)
             throws IOException {
+        return send(id, actor, owner, request, text, mentions, quoteId, privatePermission, replyCycle, waitForPlayer, null);
+    }
+
+    Sent send(UUID id, Actor actor, UUID owner, UUID request, String text, List<Mention> mentions, String quoteId,
+              GroupPrivateSharing.Permission privatePermission, Snapshot replyCycle, boolean waitForPlayer,
+              Message directorQuote) throws IOException {
         Document document = require(id, actor, owner);
         if (privatePermission != null && (server == null || !actor.equals(Actor.maid(privatePermission.maid()))
                 || !privatePermission.owner().equals(owner) || quoteId != null
@@ -1133,12 +1139,13 @@ final class GroupChatStore {
                     || !request.equals(replyCycle.cycle().activeRequest()))) {
             throw new SecurityException("Group dialogue reply binding mismatch");
         }
+        String committedQuote = directorQuote == null ? quoteId : archiveId(id, directorQuote.sequence());
         for (Entry entry : document.entries) {
             if (entry.request.equals(request) && entry.message.sender().equals(actor)) {
                 if (entry.message.type() != MessageType.TEXT || !entry.message.text().equals(text)
                         || !entry.mentions.equals(mentions)
                         || !Objects.equals(privatePermission, entry.privatePermission)
-                        || !Objects.equals(quoteId, entry.message.quote() == null ? null : entry.message.quote().id())) {
+                        || !Objects.equals(committedQuote, entry.message.quote() == null ? null : entry.message.quote().id())) {
                     throw new IllegalStateException("Conflicting group message request");
                 }
                 boolean cleared = actor.kind() == Kind.PLAYER
@@ -1164,6 +1171,14 @@ final class GroupChatStore {
                     || privatePermission != null) {
                 throw new SecurityException("Group dialogue reply no longer authorized");
             }
+        }
+        if (directorQuote != null) {
+            if (replyCycle == null || replyCycle.cycle().quota() == null || !replyCycle.cycle().quota().unbounded()
+                    || !directorQuote.equals(publicQuoteSource(document, visibilityFloor(document, actor, owner),
+                            committedQuote, directorQuote.sequence()))) {
+                throw new SecurityException("Director reply relationship no longer visible");
+            }
+            source = quoteSource(document, visibilityFloor(document, actor, owner), committedQuote);
         }
         Set<Actor> targets = validateMentions(document.group, actor, text, mentions);
         var quote = source == null ? null : ConversationArchive.Quote.from(archiveRow(document, source));

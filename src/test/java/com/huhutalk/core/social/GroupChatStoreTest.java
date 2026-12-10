@@ -649,6 +649,18 @@ public class GroupChatStoreTest {
         var cycle = store.startOrdinaryContext(checkpoint, incoming, List.of(first.actor()), 0, 0, 0);
         assertEquals(waiting.id(), cycle.id());
         assertTrue(cycle.quota().unbounded());
+        var firstStep = UUID.randomUUID();
+        var firstBound = store.bindDialogueReply(store.dialogueSnapshot(id), first.actor(),
+                UUID.randomUUID(), firstStep, incoming);
+        var firstReply = store.send(id, first.actor(), first.owner(), firstStep, "First reply", List.of(),
+                GroupChatStore.archiveId(id, incoming.sequence()), null, firstBound, false).message();
+        var continued = store.dialogueSnapshot(id);
+        assertEquals(firstReply.sequence(), continued.ledgerThrough());
+        assertEquals(1, continued.cycle().successfulTurns());
+        assertTrue(continued.cycle().mayBind(first.actor()));
+        assertThrows(IllegalStateException.class, () -> store.bindDialogueReply(firstBound, first.actor(),
+                UUID.randomUUID(), UUID.randomUUID(), incoming));
+
         var late = store.bindDialogueReply(store.dialogueSnapshot(id), first.actor(),
                 UUID.randomUUID(), UUID.randomUUID(), incoming);
 
@@ -660,7 +672,7 @@ public class GroupChatStoreTest {
         assertThrows(IllegalStateException.class, () -> reopened.send(id, first.actor(), first.owner(),
                 late.cycle().activeRequest(), "Late", List.of(), GroupChatStore.archiveId(id, incoming.sequence()),
                 null, late, false));
-        assertEquals(4, reopened.history(id, alice.actor(), null, 0).messages().size());
+        assertEquals(5, reopened.history(id, alice.actor(), null, 0).messages().size());
     }
 
     @Test public void highWaitBindsCommittedQuotedAnswerAcrossReopen() throws Exception {

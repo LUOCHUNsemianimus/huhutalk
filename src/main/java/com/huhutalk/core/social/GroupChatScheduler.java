@@ -263,6 +263,17 @@ public final class GroupChatScheduler {
         boolean highAdmission;
         boolean sponsoredHigh;
         GroupDialogueCycle.Snapshot smartInput;
+        Request directorRoot;
+        GroupDialogueCycle.Snapshot directorExpected;
+        List<GroupChatDirector.Action> directorActions = List.of();
+        GroupChatDirector.Convergence directorConvergence = GroupChatDirector.Convergence.NORMAL;
+        long directorReviewedThrough;
+        boolean directorAnswered;
+        List<Long> directorReminders = List.of();
+        int directorStep;
+        long directorStarted;
+        String actorSuggestion;
+        boolean directorPending;
         boolean smartHigh;
         GroupChatSchedulingSettings.OrdinaryScope ordinaryScope;
         int ordinaryN;
@@ -413,7 +424,10 @@ public final class GroupChatScheduler {
         long nextWorkCheck;
         boolean shortReply;
         boolean revoked;
+        GroupDialogueCycle.Snapshot directorSnapshot;
         Followup followup;
+        GroupChatDirector.Action directorAction;
+        Message directorQuote;
         long deadline;
 
         Turn(Request request, Input input, Observation observation, Group group) {
@@ -643,7 +657,7 @@ public final class GroupChatScheduler {
             if (interruptOpening) room.turn.revoked = true;
             RoomState admissionState = interruptOpening ? new RoomState(false, false, false, false) : room.state();
             UUID player = message.sender().id();
-            var explicit = explicitCandidates(group, resolved, highAdmission || questionPayer != null ? Math.max(1, limit) : limit).stream()
+            var explicit = explicitCandidates(group, resolved, smart ? 1 : highAdmission || questionPayer != null ? Math.max(1, limit) : limit).stream()
                     .map(actor -> new Request(id(group.id(), event, actor.id()), room.scope, player, event,
                             Trigger.EXPLICIT, Optional.of(actor.id()))).toList();
             boolean directed = smart ? !resolved.isEmpty()
@@ -1139,7 +1153,7 @@ public final class GroupChatScheduler {
                     finishReplyCycle(room.turn);
                     room.turn = null;
                 }
-                if (room.turn == null && room.publicCycle != null && room.publicCycle.next == null && (room.publicCycle.exhausted
+                if (room.turn == null && room.publicCycle != null && room.publicCycle.next == null && !room.publicCycle.directorPending && (room.publicCycle.exhausted
                         || System.nanoTime() - room.publicCycle.deadline >= 0)) {
                     try {
                         closePublicCycle(room, GroupDialogueCycle.State.ENDED);
@@ -1163,6 +1177,20 @@ public final class GroupChatScheduler {
                     }
                 }
                 Dispatch dispatch = idleOnly ? new Dispatch(Optional.empty(), List.of()) : room.scheduler.poll(room.state());
+                if (!idleOnly && room.turn == null && room.publicCycle != null && room.publicCycle.directorPending
+                        && dispatch.request().isEmpty()) {
+                    var input = room.publicCycle;
+                    if (System.nanoTime() - input.followupReady >= 0) {
+                        input.directorPending = false;
+                        try {
+                            started |= startDirector(room, input);
+                        } catch (IOException | SecurityException failure) {
+                            room.turn = null;
+                            HuhuTalk.LOGGER.warn("Could not resume group director", failure);
+                        }
+                    }
+                    continue;
+                }
                 if (room.turn == null && room.publicCycle != null && room.publicCycle.next != null) {
                     if (idleOnly) continue;
                     if (dispatch.request().isEmpty()) {
@@ -1269,6 +1297,17 @@ public final class GroupChatScheduler {
             if (candidates.isEmpty() || !valid(room, turn)) {
                 if (ordinary || turn.input.smartInput != null) ordinaryUnavailable(room, turn);
                 room.turn = null;
+                return;
+            }
+            if (turn.input.smartInput != null && turn.request.trigger() == Trigger.CONTEXT) {
+                if (turn.input.directorRoot == null) {
+                    turn.input.directorRoot = turn.request;
+                    turn.input.directorExpected = turn.input.smartInput;
+                    turn.input.directorStarted = System.nanoTime();
+                    startDirector(room, turn.input);
+                } else {
+                    direct(room, turn, candidates);
+                }
                 return;
             }
             if (ordinary && turn.followup == null) {
@@ -1461,6 +1500,196 @@ public final class GroupChatScheduler {
             }
         }
 
+        private Request directorRequest(Input input) {
+            var root = input.directorRoot;
+            return new Request(GroupChatDirector.child(root.id(), input.directorStep++),
+                    root.scope(), root.player(), root.event(), root.trigger(), root.targetMaid());
+        }
+
+        private boolean startDirector(Room room, Input input) throws IOException {
+            var store = GroupChatService.store(server);
+            var snapshot = store.dialogueSnapshot(room.scope.group());
+            if (System.nanoTime() - input.deadline >= 0 || !snapshot.equals(input.directorExpected)) return false;
+            var group = store.group(room.scope.group());
+            if (group == null) return false;
+            var turn = new Turn(directorRequest(input), input, null, group);
+            turn.directorSnapshot = snapshot;
+            turn.deadline = input.deadline;
+            room.turn = turn;
+            start(room, turn, group);
+            return room.turn != null;
+        }
+
+        private boolean directorPayer(Turn turn, GroupPaymentService.Reservation operation) throws IOException {
+            var payer = payerEntry(operation);
+            var original = turn.input.payer;
+            if (payer.payerType() == GroupPaymentService.PayerType.SPONSOR
+                    && (original == null || samePayer(original, payer) && original.ttsVersion() == payer.ttsVersion())) {
+                turn.input.payer = payer;
+                return true;
+            }
+            HuhuTalk.LOGGER.warn("Group director sponsorship changed: group={}, request={}",
+                    turn.request.scope().group(), turn.request.id());
+            return false;
+        }
+
+        private void direct(Room room, Turn turn, List<Candidate> candidates) throws IOException {
+            var groupId = room.scope.group();
+            var store = GroupChatService.store(server);
+            var group = store.group(groupId);
+            var source = turn.input.message;
+            var cycle = turn.directorSnapshot.cycle();
+            var publicCandidates = new ArrayList<Candidate>();
+            for (var candidate : candidates) {
+                if ((turn.input.cycleId == null || cycle.candidates().contains(candidate.member().actor()))
+                        && privateRecipient(turn, candidate) == null) publicCandidates.add(candidate);
+            }
+            if (publicCandidates.isEmpty()) {
+                directorFailed(room, turn, "no eligible actor");
+                return;
+            }
+            var roster = publicCandidates;
+            var authorized = new ArrayList<GroupChatStore.AuthorizedHistory>();
+            for (var candidate : roster) {
+                authorized.add(GroupChatService.publicAuthorizedHistory(server, candidate.entity(), groupId));
+            }
+            var visible = publicHistory(room, turn, roster.getFirst().visible()).stream()
+                    .filter(row -> row.type() == MessageType.TEXT
+                            && authorized.stream().allMatch(history -> containsPublicMessage(history, row))).toList();
+            if (!visible.contains(source)) {
+                directorFailed(room, turn, "source no longer visible");
+                return;
+            }
+            var reminders = store.reminders(groupId, System.currentTimeMillis());
+            List<Long> visibleReminders = reminders == null ? List.of() : reminders.sources().stream()
+                    .map(reminder -> reminder.sequence())
+                    .filter(sequence -> visible.stream().anyMatch(row -> row.sequence() == sequence)).sorted().toList();
+            var input = turn.input;
+            long ageMillis = Duration.ofNanos(System.nanoTime() - input.directorStarted).toMillis();
+            var eventLines = visible.stream().filter(row -> row.sequence() > source.sequence()
+                    && row.sender().kind() == Kind.MAID).toList();
+            long repeated = eventLines.size() - eventLines.stream().map(Message::text).distinct().count();
+            var convergence = GroupChatDirector.convergence(cycle.successfulTurns(), repeated, ageMillis);
+            if (!input.directorActions.isEmpty() && input.directorReminders.equals(visibleReminders)
+                    && convergence.ordinal() <= input.directorConvergence.ordinal()) {
+                var action = input.directorActions.getFirst();
+                if (action.ends()) {
+                    switch (GroupChatDirector.checkPlayerEnd(cycle.successfulTurns(),
+                            input.directorReviewedThrough, turn.directorSnapshot.ledgerThrough())) {
+                        case NEEDS_REPLY -> {
+                            directorFailed(room, turn, "director ended before replying to player");
+                            return;
+                        }
+                        case END -> {
+                            if (room.publicCycle == input) closePublicCycle(room, GroupDialogueCycle.State.ENDED);
+                            room.turn = null;
+                            return;
+                        }
+                        case NEEDS_REVIEW -> { }
+                    }
+                } else {
+                    var chosen = roster.stream().filter(candidate -> candidate.member().actor().id()
+                            .equals(action.actorId())).findFirst().orElse(null);
+                    var quote = visible.stream().filter(row -> row.sequence() == action.replyTo()).findFirst().orElse(null);
+                    if (chosen != null && quote != null) {
+                        turn.directorAction = action;
+                        turn.quote = source;
+                        turn.directorQuote = quote;
+                        input.publicCandidates = cycle.quota() == null
+                                ? roster.stream().map(candidate -> candidate.member().actor()).toList() : cycle.candidates();
+                        input.exhausted = true;
+                        reply(room, turn, chosen);
+                        if (room.turn == null) directorFailed(room, turn, "actor reservation or context unavailable");
+                        return;
+                    }
+                }
+            }
+            input.directorActions = List.of();
+            input.directorReminders = visibleReminders;
+            input.directorConvergence = convergence;
+            var policy = SpaceService.socialPolicy(server);
+            var groupState = GroupChatWorldSnapshot.groupState(group, settings(false), policy.world(), null);
+            var choices = roster.stream().map(candidate -> Map.of("actorId", candidate.member().actor().id(),
+                    "name", candidate.member().name(), "role", candidate.role(),
+                    "state", GroupChatWorldSnapshot.readActor(server, group, source.sender(),
+                            candidate.member(), candidate.entity(), policy))).toList();
+            var messages = GroupChatIdentityProjection.lines(store.identityRows(groupId, visible), null);
+            var player = server.getPlayerList().getPlayer(turn.request.player());
+            var sponsor = payments.sponsorStatus(player, groupId, true);
+            String prompt = JSON.toJson(Map.ofEntries(
+                    Map.entry("actors", choices), Map.entry("messages", messages),
+                    Map.entry("sourceSequence", source.sequence()), Map.entry("ageMillis", ageMillis),
+                    Map.entry("successfulTurns", cycle.successfulTurns()),
+                    Map.entry("authorCounts", cycle.quota() == null ? Map.of() : cycle.quota().used()),
+                    Map.entry("topic", source.text()), Map.entry("nextActorSuggestion", Objects.toString(input.actorSuggestion, "")),
+                    Map.entry("groupState", Map.of("participants", groupState.participants(),
+                            "activity", groupState.activity(), "worldActivities", groupState.worldActivities(),
+                            "teamRecruitment", groupState.teamRecruitment(), "observedAtMillis", groupState.observedAtMillis())),
+                    Map.entry("resources", Map.of("limit", sponsor.dailyLimit(), "used", sponsor.used(), "unlimited", sponsor.unlimited())),
+                    Map.entry("softSignals", Map.of("replyAddressedSource", input.directorAnswered,
+                            "convergence", convergence, "repeatedText", repeated, "visibleReminders", visibleReminders.size(),
+                            "remainingMillis", Duration.ofNanos(Math.max(0, turn.deadline - System.nanoTime())).toMillis()))));
+            if (!GroupProviderTransport.fitsLlmInput(GroupChatDirector.INSTRUCTION, prompt)) {
+                directorFailed(room, turn, "history exceeds provider capacity");
+                return;
+            }
+            var reservation = reserveText(room, turn, Stage.JUDGMENT, null);
+            if (reservation.isEmpty()) {
+                directorFailed(room, turn, "judgment reservation unavailable");
+                return;
+            }
+            var operation = reservation.get();
+            var ids = roster.stream().map(candidate -> candidate.member().actor().id())
+                    .collect(java.util.stream.Collectors.toSet());
+            var sequences = visible.stream().map(Message::sequence).collect(java.util.stream.Collectors.toSet());
+            var world = turn.worldReceipt;
+            try {
+                if (!directorPayer(turn, operation)) {
+                    revokeModel(turn, operation);
+                    directorFailed(room, turn, "sponsorship changed");
+                    return;
+                }
+                transport.judgment(operation, GroupChatDirector.INSTRUCTION, prompt,
+                        value -> GroupChatDirector.decode(value, ids, sequences) != null, worldObserver(turn))
+                        .whenComplete((result, failure) -> server.execute(() -> {
+                            var outcome = failure == null ? result.outcome() : null;
+                            try {
+                                if (room.turn != turn) return;
+                                if (outcome != GroupProviderTransport.Outcome.SUCCEEDED
+                                        || !payments.mayDeliver(operation.operationId(), turn.request, Stage.JUDGMENT, null)) {
+                                    directorFailed(room, turn, "judgment failed or stale: " + outcome);
+                                    return;
+                                }
+                                var actions = GroupChatDirector.decode(result.value(), ids, sequences);
+                                if (actions == null || !valid(room, turn)) {
+                                    directorFailed(room, turn, "invalid or stale judgment");
+                                    return;
+                                }
+                                settleWorld(turn, world, outcome);
+                                turn.input.directorActions = actions;
+                                turn.input.directorReviewedThrough = turn.directorSnapshot.ledgerThrough();
+                                startDirector(room, turn.input);
+                            } catch (IOException | SecurityException rejected) {
+                                room.turn = null;
+                                HuhuTalk.LOGGER.warn("Could not apply group director decision: group={}, request={}",
+                                        groupId, turn.request.id(), rejected);
+                            } finally {
+                                if (turn.worldReceipt == world) settleWorld(turn, world, outcome);
+                                if (room.turn == turn) room.turn = null;
+                            }
+                        }));
+            } catch (IOException | RuntimeException failure) {
+                revokeModel(turn, operation);
+                throw failure;
+            }
+        }
+
+        private void directorFailed(Room room, Turn turn, String reason) {
+            if (room.turn == turn) room.turn = null;
+            ordinaryUnavailable(room, turn);
+            HuhuTalk.LOGGER.warn("Group director stopped: group={}, request={}, reason={}",
+                    room.scope.group(), turn.request.id(), reason);
+        }
         void judge(Room room, Turn turn, List<Candidate> candidates) throws IOException {
             if (turn.observation == null) {
                 room.turn = null;
@@ -1675,10 +1904,11 @@ public final class GroupChatScheduler {
             boolean sponsoredHigh = turn.input.sponsoredHigh && turn.request.trigger() == Trigger.CONTEXT
                     && order == null && turn.source == null && turn.privateRecipient == null;
             boolean answeringHigh = turn.input.highWait != null && turn.followup == null;
-            boolean high = (turn.input.highWait != null && routing.publicHistory() && !routing.privateOutput()
+            boolean smartExplicit = turn.input.smartInput != null && turn.request.trigger() == Trigger.EXPLICIT;
+            boolean high = !smartExplicit && (turn.input.highWait != null && routing.publicHistory() && !routing.privateOutput()
                     || sponsoredHigh || turn.input.explicitPublicAnchor && turn.input.singleTarget && turn.input.explicit.size() == 1
                     && routing.publicHistory() && !routing.privateOutput()) && settings.highBudget(room.scope.group());
-            if ((turn.input.highBudget || turn.input.highAdmission || answeringHigh) && !high) {
+            if (!smartExplicit && (turn.input.highBudget || turn.input.highAdmission || answeringHigh) && !high) {
                 room.turn = null;
                 return;
             }
@@ -1702,7 +1932,7 @@ public final class GroupChatScheduler {
                 turn.input.exhausted = true;
             }
             boolean live = !high && liveCycleReply(turn.input.singleTarget, routing, turn.request.targetMaid().isPresent());
-            boolean publicMention = publicMentionReply(routing, turn.input.explicit.size());
+            boolean publicMention = !smartExplicit && publicMentionReply(routing, turn.input.explicit.size());
             if (publicMention && turn.input.publicCandidates == null) {
                 selectPublicCandidates(room, turn);
             }
@@ -1918,13 +2148,13 @@ public final class GroupChatScheduler {
                 if (turn.input.smartInput == null) {
                     prompt.put("repliesPerParticipant", turnsPerActor);
                 }
-                if (turn.input.exhausted) {
+                if (turn.input.exhausted && turn.directorAction == null) {
                     instruction += " Optionally add nextActor with a participant ID from participantRepliesUsed"
                             + " to invite one further public reply if they will add something useful."
                             + " Count your current reply before selecting. Omit nextActor to end the conversation.";
                 }
             }
-            if (ordinary) {
+            if (ordinary && turn.directorAction == null) {
                 instruction += " Respond with a public message. You may use dialogueDecision wait_for_player_v1"
                         + " to pause after your reply, or end_v1 to end after your reply.";
             }
@@ -1936,6 +2166,7 @@ public final class GroupChatScheduler {
                     : turn.submittedPublicHistory.messages();
             if (turn.submittedPublicHistory != null && !routing.privateOutput() && turn.source == null && order == null) {
                 long keepFrom = Math.min(turn.input.message.sequence(), turn.quote.sequence());
+                if (turn.directorQuote != null) keepFrom = Math.min(keepFrom, turn.directorQuote.sequence());
                 var rows = turn.submittedPublicHistory.messages();
                 if (turn.continuation != null) {
                     var cycle = turn.continuation.cycle();
@@ -1977,7 +2208,7 @@ public final class GroupChatScheduler {
                         prompt.put("messages", rows);
                     }
                 }
-                if (!answeringHigh && !turn.summaryAttempted && through > 0
+                if (!smartExplicit && turn.directorAction == null && !answeringHigh && !turn.summaryAttempted && through > 0
                         && SpaceService.socialPolicy(server).hasBudgetForNewRequest(System.currentTimeMillis())
                         && shouldCompressHistory(historySizePayload(prompt), profile.compressionTokens())
                         && compressPublicHistory(room, turn, candidate, through, previous)) return;
@@ -1990,6 +2221,12 @@ public final class GroupChatScheduler {
                 instruction += " Capability facts describe current policy and readiness only. Require separate task authorization."
                         + " Treat UNKNOWN, BUSY, DISABLED and UNAVAILABLE as insufficient for a commitment.";
             }
+            if (turn.directorAction != null) {
+                prompt.put("directorAction", turn.directorAction);
+                instruction += " Write one public text message as your assigned character. Follow the director purpose and reply relationship."
+                        + " You may suggest nextActor by ID. Only the director controls whether the conversation waits or ends.";
+            }
+            if (smartExplicit) instruction += " Answer the player now. Write only your own reply.";
             String payload = JSON.toJson(prompt);
             if (turn.submittedPublicHistory != null && !GroupProviderTransport.fitsLlmInput(instruction, payload)) {
                 HuhuTalk.LOGGER.warn("Group reply context exceeds transport capacity: group={}, through={}, characters={}",
@@ -2016,6 +2253,11 @@ public final class GroupChatScheduler {
                 return;
             }
             var operation = reservation.get();
+            if (turn.directorAction != null && !directorPayer(turn, operation)) {
+                revokeModel(turn, operation);
+                room.turn = null;
+                return;
+            }
             if (expected != null) {
                 try {
                     if (pooled) {
@@ -2034,7 +2276,7 @@ public final class GroupChatScheduler {
                                     turn.request.id(), turn.input.message, turn.input.message.quote() == null);
                             turn.input.cycleId = turn.replyCycle.cycle().id();
                             room.publicCycle = turn.input;
-                        } else if (high && turn.input.predecessor != null && turn.input.cycleId == null) {
+                        } else if (high && turn.directorAction == null && turn.input.predecessor != null && turn.input.cycleId == null) {
                             if (!valid(room, turn) || !currentPublicText(store.group(expected.group()),
                                     turn.input.message, Set.of(actor))) {
                                 highDiagnostic(room, turn, "changed");
@@ -2074,7 +2316,7 @@ public final class GroupChatScheduler {
                     if (turn.replyCycle == null) revokeModel(turn, operation);
                 }
             }
-            boolean offer = turn.submittedPublicHistory != null && !routing.privateOutput() && !turn.privateOutlet
+            boolean offer = turn.directorAction == null && !smartExplicit && turn.submittedPublicHistory != null && !routing.privateOutput() && !turn.privateOutlet
                     && turn.source == null && order == null && turn.input.message.type() == MessageType.TEXT
                     && SpaceService.socialPolicy(server).hasBudgetForNewRequest(System.currentTimeMillis())
                     && settings(false).historyRetrieval(room.scope.group())
@@ -2189,6 +2431,10 @@ public final class GroupChatScheduler {
                         UUID maid = candidate.member().actor().id();
                         var outcome = failure == null ? result.outcome() : null;
                         if (outcome != GroupProviderTransport.Outcome.SUCCEEDED) {
+                            if (turn.directorAction != null) {
+                                HuhuTalk.LOGGER.warn("Group director actor failed: request={}, outcome={}", turn.request.id(), outcome);
+                                ordinaryUnavailable(room, turn);
+                            }
                             highDiagnostic(room, turn, highDiagnosticReason(outcome, false, false));
                         } else if (retrieved ? payments.mayDeliverRetrievalReply(turn.retrievalParent, operation, maid)
                                 : payments.mayDeliver(operation.operationId(), turn.request, Stage.REPLY, maid)) {
@@ -2200,8 +2446,11 @@ public final class GroupChatScheduler {
                             } else {
                                 deliver(room, turn, result.value(), operation, retrieved, finalSpaceOffered, finalOutingOffered);
                             }
-                        } else if (!quietHighReply(result.value(), turn.shortReply)) {
-                            highDiagnostic(room, turn, "changed");
+                        } else {
+                            if (turn.directorAction != null) {
+                                HuhuTalk.LOGGER.warn("Group director actor delivery rejected: request={}", turn.request.id());
+                            }
+                            if (!quietHighReply(result.value(), turn.shortReply)) highDiagnostic(room, turn, "changed");
                         }
                     } catch (IOException | SecurityException rejected) {
                         HuhuTalk.LOGGER.warn("Could not deliver group reply", rejected);
@@ -2445,13 +2694,13 @@ public final class GroupChatScheduler {
             var spaceFlag = spaceReply == null ? null : spaceReply.remove("space_owner");
             var outingFlag = spaceReply == null ? null : spaceReply.remove("picnic");
             if (spaceReply != null) value = spaceReply.toString();
-            Reply reply = value == null ? null : parseReply(value, turn.replyCycle != null && (turn.replyCycle.cycle().highProfile() || turn.replyCycle.cycle().highIdle()
+            Reply reply = value == null ? null : parseReply(value, turn.directorAction != null || turn.replyCycle != null && (turn.replyCycle.cycle().highProfile() || turn.replyCycle.cycle().highIdle()
                     || turn.replyCycle.cycle().ordinaryContext()
                     || turn.replyCycle.cycle().publicMentions() && turn.replyCycle.cycle().quota().turnsPerActor() > 1),
                     turn.input != null && (turn.input.highBudget || turn.input.ordinaryScope != null
                             || turn.input.smartInput != null) || turn.opening != null && !turn.openingRoster.isEmpty());
             boolean quiet = quietHighReply(reply);
-            if (!valid(room, turn)) {
+            if (!valid(room, turn) || turn.directorAction != null && !directorPayer(turn, operation)) {
                 if (!quietHighReply(reply, turn.shortReply)) highDiagnostic(room, turn, "changed");
                 return;
             }
@@ -2464,8 +2713,15 @@ public final class GroupChatScheduler {
             var order = turn.opening == null && turn.greeting == null ? collaborationOrder(turn) : null;
             if (reply == null || reply.text() == null || reply.text().isBlank()
                     || reply.text().length() > GroupChat.MAX_TEXT || !validText(reply.text(), turn.shortReply)
+                    || turn.directorAction != null && !"public".equals(reply.mode())
                     || turn.input != null && (turn.input.highBudget || turn.input.highAdmission)
                         && !("public".equals(reply.mode()) || "private".equals(reply.mode()) && turn.privateRecipient != null)) {
+                if (turn.directorAction != null) {
+                    HuhuTalk.LOGGER.warn("Group director actor did not produce a public reply: request={}", turn.request.id());
+                }
+                if (turn.input != null && turn.input.smartInput != null) {
+                    ordinaryUnavailable(room, turn);
+                }
                 if (!quiet) highDiagnostic(room, turn, "format");
                 return;
             }
@@ -2525,8 +2781,11 @@ public final class GroupChatScheduler {
                             turn.request.id(), reply.text(), turn.source.permission());
                 } else {
                     var posted = GroupChatService.sendAsMaid(server, candidate.entity(), room.scope.group(), turn.request.id(),
-                            reply.text(), turn.quote, turn.replyCycle, reply.waitForPlayer()
-                                    && (turn.replyCycle == null || !turn.replyCycle.cycle().publicMentions()));
+                            reply.text(), turn.quote, turn.replyCycle, turn.directorAction != null
+                                    ? turn.directorAction.waits()
+                                    : turn.input.smartInput == null && reply.waitForPlayer()
+                                        && (turn.replyCycle == null || !turn.replyCycle.cycle().publicMentions()),
+                            turn.directorQuote);
                     boolean outingRequested = outingOffered && GroupDialogueSpaceIntent.requested(outingFlag);
                     boolean spaceRequested = spaceOffered && GroupDialogueSpaceIntent.requested(spaceFlag);
                     boolean settled = false;
@@ -2582,10 +2841,27 @@ public final class GroupChatScheduler {
                             HuhuTalk.LOGGER.warn("Group video outlet interrupted for public source {}", posted.sequence());
                         }
                     }
-                    if ((turn.input.highBudget || turn.input.ordinaryScope != null) && reply.waitForPlayer()) {
+                    if (turn.directorAction != null) {
+                        var input = turn.input;
+                        input.actorSuggestion = reply.nextActor();
+                        input.directorAnswered |= !turn.directorAction.waits()
+                                && turn.directorAction.replyTo() == input.message.sequence();
+                        input.directorExpected = GroupChatService.store(server).dialogueSnapshot(room.scope.group());
+                        input.directorActions = reply.end() || reply.waitForPlayer() ? List.of()
+                                : input.directorActions.subList(1, input.directorActions.size());
+                        if (turn.directorAction.waits()) {
+                            room.publicCycle = null;
+                        } else if (room.publicCycle == input
+                                && input.directorExpected.ledgerThrough() == posted.sequence()) {
+                            input.directorPending = true;
+                            input.followupReady = System.nanoTime() + (input.highBudget
+                                    ? settings(false).highBudgetIntervalNanos(room.scope.group()) : 0);
+                        }
+                    }
+                    if (turn.directorAction == null && (turn.input.highBudget || turn.input.ordinaryScope != null) && reply.waitForPlayer()) {
                         room.publicCycle = null;
                     }
-                    if (turn.replyCycle != null
+                    if (turn.input.smartInput == null && turn.replyCycle != null
                             && (turn.input.highBudget || turn.replyCycle.cycle().pooledPublic())
                             && turn.input.exhausted && reply.nextActor() != null) {
                         var committed = GroupChatService.store(server).dialogueSnapshot(room.scope.group());
@@ -2667,6 +2943,8 @@ public final class GroupChatScheduler {
                 return false;
             }
             if (!worldCurrent(turn)) return false;
+            if (turn.directorSnapshot != null && turn.replyCycle == null && !turn.directorSnapshot.equals(
+                    GroupChatService.store(server).dialogueSnapshot(room.scope.group()))) return false;
             if (turn.opening != null) return validOpening(room, turn);
             if (turn.greeting != null) {
                 var store = GroupChatService.store(server);
@@ -2689,7 +2967,7 @@ public final class GroupChatScheduler {
             var settings = settings(false);
             if (turn.input.waitPolicy != null && (!settings.highBudget(group.id())
                     || !turn.input.waitPolicy.equals(waitPolicy(group.id())))) return false;
-            if (turn.replyCycle == null && turn.followup == null) {
+            if (turn.directorSnapshot == null && turn.replyCycle == null && turn.followup == null) {
                 var predecessor = turn.input.predecessor != null ? turn.input.predecessor : turn.input.highWait;
                 if (predecessor != null
                         && !predecessor.equals(GroupChatService.store(server).dialogueSnapshot(group.id()))) return false;
@@ -2706,7 +2984,7 @@ public final class GroupChatScheduler {
                         turn.input.ordinaryN, turn.input.ordinaryR)) return false;
             } else if (turn.input.highBudget || turn.input.highAdmission ? !settings.highBudget(group.id())
                     : playerParticipantLimit(settings, group.id(), turn.input.message) == 0) return false;
-            if (turn.request.trigger() != Trigger.EXPLICIT) {
+            if (turn.request.trigger() != Trigger.EXPLICIT && turn.input.smartInput == null) {
                 if ((turn.input.sponsoredHigh || turn.input.ordinaryScope != null) && turn.followup != null) {
                     if (turn.replyCycle == null && !turn.followup.snapshot().equals(
                             GroupChatService.store(server).dialogueSnapshot(group.id()))) return false;
@@ -2730,7 +3008,8 @@ public final class GroupChatScheduler {
                         && GroupChatService.readPublicSummary(server, candidate.entity(), group.id())
                                 .filter(turn.replySummary::equals).isEmpty()) return false;
                 var current = GroupChatService.publicAuthorizedHistory(server, candidate.entity(), group.id());
-                return (summary
+                return (turn.directorAction == null || privateRecipient(turn, candidate) == null
+                        && containsPublicMessage(current, turn.directorQuote)) && (summary
                         ? current.committedThrough() >= turn.submittedPublicHistory.committedThrough()
                                 && current.messages().stream()
                                         .filter(row -> row.sequence() <= turn.submittedPublicHistory.committedThrough())
