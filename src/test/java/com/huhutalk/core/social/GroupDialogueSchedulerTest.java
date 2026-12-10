@@ -25,6 +25,23 @@ public class GroupDialogueSchedulerTest {
 
     private long now;
 
+    @Test public void newerPlayerPlanDisplacesOrdinaryWorkAndExplicitRunsFirst() {
+        var scheduler = new GroupDialogueScheduler(TEXT, () -> now, 0);
+        var old = new Event(Source.GROUP_MESSAGE, 1);
+        var context = new Event(Source.GROUP_MESSAGE, 2);
+        var explicit = new Event(Source.GROUP_MESSAGE, 3);
+        assertEquals(Admission.ACCEPTED, scheduler.submit(
+                new Request(UUID.randomUUID(), TEXT, ALICE, old, Trigger.CONTEXT, Optional.empty()), FREE).admission());
+        scheduler.supersedePlayerPlan(context);
+        var latest = new Request(UUID.randomUUID(), TEXT, BOB, context, Trigger.CONTEXT, Optional.empty());
+        assertEquals(Admission.ACCEPTED, scheduler.submit(latest, FREE).admission());
+        var named = new Request(UUID.randomUUID(), TEXT, ALICE, explicit, Trigger.EXPLICIT, Optional.of(MAID));
+        assertEquals(Admission.ACCEPTED, scheduler.submit(named, FREE).admission());
+        assertEquals(named, scheduler.poll(FREE).request().orElseThrow());
+        assertEquals(latest, scheduler.poll(FREE).request().orElseThrow());
+        assertTrue(scheduler.poll(FREE).request().isEmpty());
+    }
+
     @Test public void workMilestonesUseCallOnlyContextWithoutTranscriptAdmission() {
         var event = new Event(Source.VIDEO_WORK_MILESTONE, 1);
         var request = new Request(UUID.randomUUID(), VIDEO, ALICE, event, Trigger.CONTEXT, Optional.empty());

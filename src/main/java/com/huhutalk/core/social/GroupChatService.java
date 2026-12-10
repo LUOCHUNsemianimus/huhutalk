@@ -875,7 +875,7 @@ public final class GroupChatService {
                     } else if (GroupPicnic.isCommand(sent.group(), p.text())) {
                         GroupPicnic.handle(player, sent.group(), sent.message().sequence(), p.text());
                     } else if (!GroupTeamDelegation.handleBindings(player, sent.group(), sent.message(), p.mentions(), sent.targets())) {
-                        GroupChatScheduler.onPlayerMessage(server, player, sent.group(), sent.message(), sent.replyTargets());
+                        GroupChatScheduler.onPlayerMessage(server, player, sent.group(), sent.message(), sent.replyTargets(), sent.targets());
                     }
                 }
                 return snapshot(p.id(), sent.group(), sent.message() == null ? List.of() : List.of(sent.message()), false);

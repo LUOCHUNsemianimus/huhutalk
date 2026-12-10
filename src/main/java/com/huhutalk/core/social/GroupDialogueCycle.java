@@ -14,6 +14,12 @@ record GroupDialogueCycle(UUID id, Event trigger, String profile, long version, 
                           String topic, List<Actor> candidates, int successfulTurns, State state,
                           UUID paymentOperation, long triggerSequence, UUID replyRequest,
                           Quota quota, Actor pendingActor) {
+    static final String SMART_INPUT = "smart-input";
+
+    boolean smartInput(long sequence) {
+        return SMART_INPUT.equals(profile) && triggerSequence == sequence;
+    }
+
     static final String PUBLIC_MENTIONS = "public-mentions";
 
     static final String ORDINARY_CONTEXT = "ordinary-context";
@@ -87,7 +93,9 @@ record GroupDialogueCycle(UUID id, Event trigger, String profile, long version, 
                     || !id.equals(trigger.id()) || triggerSequence != 0
                     || state == State.WAITING_FOR_PLAYER)
                 || (IDLE_TEXT.equals(profile) || HIGH_IDLE.equals(profile)) && (quota == null || !id.equals(trigger.id()) || triggerSequence != 0)
-                || (HIGH_PROFILE.equals(profile) || HIGH_IDLE.equals(profile)) != (quota != null && quota.unbounded())
+                || (HIGH_PROFILE.equals(profile) || HIGH_IDLE.equals(profile)) && (quota == null || !quota.unbounded())
+                || quota != null && quota.unbounded() && !(HIGH_PROFILE.equals(profile)
+                        || HIGH_IDLE.equals(profile) || ORDINARY_CONTEXT.equals(profile))
                 || HIGH_PROFILE.equals(profile) && (triggerSequence <= 0 || triggerSequence > committedThrough)
                 || quota != null && (candidates.isEmpty() || !quota.unbounded() && candidates.size() > quota.candidateLimit()
                     || new HashSet<>(candidates).size() != candidates.size()

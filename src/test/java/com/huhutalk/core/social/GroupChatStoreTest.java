@@ -626,6 +626,43 @@ public class GroupChatStoreTest {
         assertEquals(GroupDialogueCycle.State.ENDED, store.dialogueSnapshot(id).cycle().state());
     }
 
+    @Test public void smartInputSupersedesWaitingAndRejectsLateOrDuplicateWorkAcrossReopen() throws Exception {
+        var world = temporary.newFolder().toPath();
+        var store = new GroupChatStore(world);
+        var id = store.create(alice, UUID.randomUUID(), "Dialogue", List.of(first.actor()),
+                ignored -> first).group().id();
+        var prompt = store.send(id, alice.actor(), null, UUID.randomUUID(), "Topic").message();
+        store.startHighProfile(store.dialogueSnapshot(id), prompt, List.of(first.actor()));
+        var request = UUID.randomUUID();
+        var bound = store.bindDialogueReply(store.dialogueSnapshot(id), first.actor(),
+                UUID.randomUUID(), request, prompt);
+        store.send(id, first.actor(), first.owner(), request, "Which option?", List.of(),
+                GroupChatStore.archiveId(id, prompt.sequence()), null, bound, true);
+        var waiting = store.dialogueSnapshot(id).cycle();
+        assertEquals(GroupDialogueCycle.State.WAITING_FOR_PLAYER, waiting.state());
+
+        var incoming = store.send(id, alice.actor(), null, UUID.randomUUID(), "New topic").message();
+        var checkpoint = store.admitSmartInput(store.dialogueSnapshot(id), incoming);
+        assertEquals(waiting.id(), checkpoint.cycle().id());
+        assertEquals(waiting.version() + 1, checkpoint.cycle().version());
+        assertNull(checkpoint.cycle().paymentOperation());
+        var cycle = store.startOrdinaryContext(checkpoint, incoming, List.of(first.actor()), 0, 0, 0);
+        assertEquals(waiting.id(), cycle.id());
+        assertTrue(cycle.quota().unbounded());
+        var late = store.bindDialogueReply(store.dialogueSnapshot(id), first.actor(),
+                UUID.randomUUID(), UUID.randomUUID(), incoming);
+
+        var newest = store.send(id, alice.actor(), null, UUID.randomUUID(), "Latest topic").message();
+        var latest = store.admitSmartInput(store.dialogueSnapshot(id), newest);
+        var reopened = new GroupChatStore(world);
+        assertEquals(latest, reopened.dialogueSnapshot(id));
+        assertNull(reopened.admitSmartInput(latest, newest));
+        assertThrows(IllegalStateException.class, () -> reopened.send(id, first.actor(), first.owner(),
+                late.cycle().activeRequest(), "Late", List.of(), GroupChatStore.archiveId(id, incoming.sequence()),
+                null, late, false));
+        assertEquals(4, reopened.history(id, alice.actor(), null, 0).messages().size());
+    }
+
     @Test public void highWaitBindsCommittedQuotedAnswerAcrossReopen() throws Exception {
         var world = temporary.newFolder().toPath();
         var store = new GroupChatStore(world);

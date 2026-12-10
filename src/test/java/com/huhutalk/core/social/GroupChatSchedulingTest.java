@@ -153,6 +153,26 @@ public final class GroupChatSchedulingTest {
     }
 
     @Test
+    public void onlySavedSmartUsesPlayerLifecycleWithEitherBudgetMode() throws Exception {
+        var world = temporary.newFolder().toPath();
+        var group = UUID.randomUUID();
+        var settings = GroupChatSchedulingSettings.load(world, false);
+        for (boolean high : List.of(false, true)) {
+            if (high) {
+                GroupChatSchedulingSettings.updateHighBudget(world, group, settings.highBudgetSnapshot(group), true);
+                settings = GroupChatSchedulingSettings.load(world, false);
+            }
+            for (var mode : GroupChatService.OrdinaryMode.values()) {
+                var scope = new GroupChatSchedulingSettings.OrdinaryScope(1, mode, List.of());
+                assertEquals(mode == GroupChatService.OrdinaryMode.SMART,
+                        GroupChatScheduler.usesSmartLifecycle(settings, group, scope));
+            }
+            var legacy = new GroupChatSchedulingSettings.OrdinaryScope(0, null, List.of());
+            assertFalse(GroupChatScheduler.usesSmartLifecycle(settings, group, legacy));
+        }
+    }
+
+    @Test
     public void savedAllUsesEligibleRosterWhenOrdinaryCountIsZero() throws Exception {
         var world = temporary.newFolder().toPath();
         var group = UUID.randomUUID();

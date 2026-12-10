@@ -1523,6 +1523,25 @@ final class GroupChatStore {
         return dialogueSnapshot(dialogueDocument(group));
     }
 
+    Snapshot admitSmartInput(Snapshot expected, Message source) throws IOException {
+        var document = compareDialogue(expected.group(), expected);
+        var event = GroupDialogueCycle.publicMentionEvent(expected.group(), source.sequence());
+        if (source.sequence() <= 0 || source.sequence() != expected.ledgerThrough()
+                || document.cycleEvents.contains(event.id())
+                || source.sender().kind() != Kind.PLAYER || source.type() != MessageType.TEXT
+                || !allowed(document.group, source.sender(), null)
+                || !document.entries.getLast().message.equals(source)) return null;
+
+        var previous = document.cycle;
+        var cycle = new GroupDialogueCycle(previous != null && previous.state().active() ? previous.id() : event.id(),
+                event, GroupDialogueCycle.SMART_INPUT, previous == null ? 1 : previous.version() + 1,
+                source.sequence(), source.text(), List.of(), 0, State.ENDED, null, source.sequence(), null);
+        var events = new HashSet<>(document.cycleEvents);
+        events.add(event.id());
+        write(document.dialogue(cycle, Set.copyOf(events)));
+        return new Snapshot(expected.group(), cycle, expected.ledgerThrough());
+    }
+
     boolean mayStartLiveDialogue(Snapshot expected, UUID request, Message trigger, Actor candidate)
             throws IOException {
         var document = compareDialogue(expected.group(), expected);
@@ -1601,8 +1620,10 @@ final class GroupChatStore {
         }
         var document = compareDialogue(expected.group(), expected);
         requireDialogueCandidates(document, List.of(candidate));
-        var cycle = new GroupDialogueCycle(UUID.randomUUID(), new Event(expected.group(), request),
-                "explicit-text", 1, expected.ledgerThrough(), trigger.text(), List.of(candidate), 0,
+        var input = document.cycle;
+        boolean smart = input != null && input.smartInput(trigger.sequence());
+        var cycle = new GroupDialogueCycle(smart ? input.id() : UUID.randomUUID(), new Event(expected.group(), request),
+                "explicit-text", smart ? input.version() + 1 : 1, expected.ledgerThrough(), trigger.text(), List.of(candidate), 0,
                 State.CONTINUING, Objects.requireNonNull(operation), trigger.sequence(), null);
         var events = new HashSet<>(document.cycleEvents);
         events.add(request);
@@ -1831,8 +1852,10 @@ final class GroupChatStore {
 
     GroupDialogueCycle startOrdinaryContext(Snapshot expected, Message source, List<Actor> candidates,
             int limit, int ordinaryN, int turnsPerActor) throws IOException {
-        return startPublicDialogue(expected, source, candidates, GroupDialogueCycle.ORDINARY_CONTEXT,
-                new GroupDialogueCycle.Quota(limit, turnsPerActor, Map.of(), false, ordinaryN), 0);
+        var quota = expected.cycle() != null && expected.cycle().smartInput(source.sequence())
+                ? GroupDialogueCycle.Quota.withoutLimits()
+                : new GroupDialogueCycle.Quota(limit, turnsPerActor, Map.of(), false, ordinaryN);
+        return startPublicDialogue(expected, source, candidates, GroupDialogueCycle.ORDINARY_CONTEXT, quota, 0);
     }
 
     GroupDialogueCycle startHighProfile(Snapshot expected, Message source, List<Actor> candidates) throws IOException {
@@ -1846,6 +1869,20 @@ final class GroupChatStore {
         var group = expected.group();
         var event = GroupDialogueCycle.publicMentionEvent(group, source.sequence());
         var document = compareDialogue(group, expected);
+        var input = document.cycle;
+        if (input != null && input.smartInput(source.sequence()) && input.trigger().equals(event)) {
+            if (!source.equals(publicQuoteSource(document, publicPlayerFloor(document),
+                    archiveId(group, source.sequence()), source.sequence()))
+                    || candidates.isEmpty() || new HashSet<>(candidates).size() != candidates.size()) {
+                throw new SecurityException("Smart public dialogue trigger unavailable");
+            }
+            requireDialogueCandidates(document, candidates);
+            var cycle = new GroupDialogueCycle(input.id(), event, profile, input.version() + 1,
+                    expected.ledgerThrough(), source.text(), candidates, 0, State.CONTINUING, null,
+                    sourceSequence, null, quota, null);
+            write(document.dialogue(cycle, document.cycleEvents));
+            return cycle;
+        }
         requirePublicDialogueSource(document, group, event, source);
         return startDialogue(group, expected, event, profile, source.text(), candidates, quota, sourceSequence);
     }

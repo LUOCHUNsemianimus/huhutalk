@@ -177,6 +177,11 @@ public final class GroupDialogueScheduler {
         return new Result(Admission.ACCEPTED, expired);
     }
 
+    void supersedePlayerPlan(Event latest) {
+        remove(pending -> pending.request().event().sequence() < latest.sequence(), Removal.REVOKED);
+        segment = null;
+    }
+
     /** Poll after the adapter confirms room execution is available. Explicit heads take precedence. */
     public Dispatch poll(RoomState room) {
         List<Invalidated> expired = expire();
