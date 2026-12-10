@@ -49,6 +49,26 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 public final class GroupChatSchedulingTest {
+    @Test public void directorOpeningUsesToggleAndCadenceRatherThanLegacyRounds() throws Exception {
+        Path world = temporary.newFolder().toPath();
+        UUID group = UUID.randomUUID();
+        Path file = world.resolve("huhutalk_group_scheduling.json");
+        String config = """
+                {"autonomousEnabled":true,"playerRounds":0,"autonomousRounds":0,
+                 "autonomousGroups":["%s"],"disabledGroups":[],"disabledMaids":[]}
+                """.formatted(group);
+        Files.writeString(file, config);
+        var zeroRounds = GroupChatSchedulingSettings.load(world, false);
+        assertTrue(zeroRounds.openingCandidates().contains(group));
+        assertFalse(zeroRounds.allows(group, true));
+        Files.writeString(file, config.replace("\"autonomousRounds\":0", "\"autonomousRounds\":2"));
+        var twoRounds = GroupChatSchedulingSettings.load(world, false);
+        assertTrue(GroupChatScheduler.sameDirectorOpening(group, zeroRounds, twoRounds));
+        Files.writeString(file, config.replace("\"autonomousEnabled\":true", "\"autonomousEnabled\":false"));
+        assertFalse(GroupChatScheduler.sameDirectorOpening(group, zeroRounds,
+                GroupChatSchedulingSettings.load(world, false)));
+    }
+
 
     @Test public void smartPlayerModelStagesUsePaymentWithoutWorldAutonomousReservation() {
         var context = GroupDialogueScheduler.Trigger.CONTEXT;

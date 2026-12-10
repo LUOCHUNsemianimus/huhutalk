@@ -343,8 +343,12 @@ record GroupChatSchedulingSettings(boolean autonomousEnabled, int playerRounds, 
     Set<UUID> openingCandidates() {
         var candidates = new HashSet<>(groupOverrides.keySet());
         if (autonomousEnabled) candidates.addAll(autonomousGroups);
-        candidates.removeIf(group -> !allows(group, true));
+        candidates.removeIf(group -> !openingEnabled(group));
         return candidates;
+    }
+
+    boolean openingEnabled(UUID group) {
+        return !disabledGroups.contains(group) && forGroup(group).opening();
     }
 
     int ordinaryParticipantLimit(UUID group, OrdinaryScope scope) {

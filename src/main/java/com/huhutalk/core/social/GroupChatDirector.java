@@ -61,6 +61,10 @@ final class GroupChatDirector {
     }
 
     static List<Action> decode(String value, Set<UUID> actors, Set<Long> sequences) {
+        return decode(value, actors, sequences, false);
+    }
+
+    static List<Action> decode(String value, Set<UUID> actors, Set<Long> sequences, boolean autonomous) {
         if (value == null) return null;
         try (var reader = new JsonReader(new StringReader(value))) {
             reader.setLenient(false);
@@ -84,7 +88,7 @@ final class GroupChatDirector {
                     }
                 }
                 reader.endObject();
-                var action = decodeAction(object, actors, sequences);
+                var action = decodeAction(object, actors, sequences, autonomous);
                 if (action == null || (action.ends() || action.waits()) && reader.hasNext()) return null;
                 actions.add(action);
             }
@@ -96,7 +100,7 @@ final class GroupChatDirector {
         }
     }
 
-    private static Action decodeAction(JsonObject object, Set<UUID> actors, Set<Long> sequences) {
+    private static Action decodeAction(JsonObject object, Set<UUID> actors, Set<Long> sequences, boolean autonomous) {
         String action = string(object.get("action"));
         if ("end".equals(action) && object.size() == 1) return new Action(action, null, 0, "", "text");
         if (!("continue".equals(action) || "invite_wait".equals(action))
@@ -108,7 +112,8 @@ final class GroupChatDirector {
         long sequence = object.get("replyTo").getAsLong();
         String purpose = string(object.get("purpose"));
         String type = string(object.get("messageType"));
-        if (!actors.contains(actor) || !sequences.contains(sequence) || purpose == null || purpose.isBlank()
+        boolean validSequence = sequence == 0 ? autonomous : sequences.contains(sequence);
+        if (!actors.contains(actor) || !validSequence || purpose == null || purpose.isBlank()
                 || purpose.length() > 240 || !("text".equals(type) || "sticker_hint".equals(type))) return null;
         return new Action(action, actor, sequence, purpose, type);
     }

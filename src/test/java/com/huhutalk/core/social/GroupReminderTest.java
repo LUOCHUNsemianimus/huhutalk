@@ -101,6 +101,11 @@ public class GroupReminderTest {
         assertEquals(1, reopened.usedToday(modelStage, now));
         assertEquals(SocialPolicyStore.Status.SUCCEEDED, reopened.receipt(delivered.request().id()).orElseThrow().status());
         assertEquals(SocialPolicyStore.Status.UNKNOWN, reopened.receipt(pending.request().id()).orElseThrow().status());
+        assertTrue(reopened.groupReminderDelivered(player, group, 1));
+        assertFalse(reopened.groupReminderDelivered(other, group, 1));
+        assertFalse(reopened.groupReminderDelivered(player, UUID.randomUUID(), 1));
+        assertFalse(reopened.groupReminderDelivered(player, group, 2));
+        assertFalse(reopened.groupReminderDelivered(other, group, 2));
         assertEquals(Admission.DUPLICATE,
                 reopened.reserveGroupReminder(scope, other, group, 2, now + cooldown, cooldown).admission());
         assertEquals(Admission.DUPLICATE,

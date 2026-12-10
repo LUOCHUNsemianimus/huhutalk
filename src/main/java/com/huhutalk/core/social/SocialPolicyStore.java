@@ -745,10 +745,19 @@ public final class SocialPolicyStore {
                 : new Reservation(admission, null);
     }
 
+    synchronized boolean groupReminderDelivered(UUID recipient, UUID group, long sequence) {
+        return receipt(groupReminderId(recipient, group, sequence))
+                .filter(request -> request.status() == Status.SUCCEEDED).isPresent();
+    }
+
+    private static UUID groupReminderId(UUID recipient, UUID group, long sequence) {
+        return requestId(Stage.GROUP_REMINDER, recipient + "/" + group + "/" + sequence, 1);
+    }
+
     synchronized Reservation reserveGroupReminder(Scope speaker, UUID recipient, UUID group, long sequence,
                                                   long now, long cooldown) throws IOException {
         String key = recipient + "/" + group + "/" + sequence;
-        UUID id = requestId(Stage.GROUP_REMINDER, key, 1);
+        UUID id = groupReminderId(recipient, group, sequence);
         if (state.requests().containsKey(id)) {
             return new Reservation(Admission.DUPLICATE, null);
         }

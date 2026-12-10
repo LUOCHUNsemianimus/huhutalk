@@ -49,6 +49,15 @@ public class GroupChatDirectorTest {
         assertTrue(GroupChatDirector.decode(plan("{\"action\":\"end\"}"), Set.of(), Set.of()).getFirst().ends());
     }
 
+    @Test
+    public void autonomousOpeningCanEndSilentlyOrSpeakWithoutQuote() {
+        UUID actor = UUID.randomUUID();
+        String opening = plan(action("continue", actor, "0"));
+        assertTrue(GroupChatDirector.decode(plan("{\"action\":\"end\"}"), Set.of(), Set.of(), true).getFirst().ends());
+        assertEquals(0L, GroupChatDirector.decode(opening, Set.of(actor), Set.of(), true).getFirst().replyTo());
+        assertNull(GroupChatDirector.decode(opening, Set.of(actor), Set.of(0L)));
+    }
+
     private static String plan(String... actions) {
         return "{\"actions\":[" + String.join(",", actions) + "]}";
     }
