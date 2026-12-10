@@ -290,6 +290,11 @@ public final class GroupProviderTransport {
                         if (failed != null) transfer.cancel(true);
                     }).thenApplyAsync(response -> {
                         var receipt = readReply(response, valid);
+                        if (response.statusCode() != 200) {
+                            org.slf4j.LoggerFactory.getLogger(GroupProviderTransport.class)
+                                    .warn("Group model HTTP request failed: stage={}, provider={}, status={}",
+                                            stage, provider.id(), response.statusCode());
+                        }
                         if (observer != null && receipt.usage() != null && receipt.usage().totalTokens() != null
                                 && receipt.usage().totalTokens() > 0
                                 && receipt.usage().totalTokens() <= Integer.MAX_VALUE) {

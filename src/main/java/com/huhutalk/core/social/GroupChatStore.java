@@ -17,6 +17,7 @@ import com.huhutalk.common.chat.GroupChat.MessageType;
 import com.huhutalk.common.chat.PlayerItemMessage;
 import com.huhutalk.common.chat.PlayerImageMessageProtocol;
 import com.huhutalk.core.archive.ArchiveAssetStore;
+import com.huhutalk.core.archive.ArchiveException;
 import com.huhutalk.core.voice.VoiceAudioInfo;
 
 import com.huhutalk.core.social.GroupDialogueCycle.Event;
@@ -802,6 +803,21 @@ final class GroupChatStore {
         return new Media(message, mediaBytes(mediaPath(group, attachment)));
     }
 
+    private static java.util.stream.Stream<Message> directorStickerSources(Document document, Actor maid, UUID owner) {
+        int floor = Math.max(publicPlayerFloor(document), visibilityFloor(document, maid, owner));
+        return document.entries.subList(floor, document.entries.size()).reversed().stream()
+                .filter(entry -> entry.privatePermission == null && entry.message.type() == MessageType.STICKER)
+                .map(Entry::message);
+    }
+
+    Map<UUID, String> directorStickers(UUID group, Actor maid, UUID owner) throws IOException {
+        var result = new java.util.LinkedHashMap<UUID, String>();
+        for (var message : directorStickerSources(require(group, maid, owner), maid, owner).limit(8).toList()) {
+            result.put(message.attachment(), message.text());
+        }
+        return result;
+    }
+
     Message maidImageSource(UUID group, Actor maid, UUID owner, String messageId) throws IOException {
         var document = require(group, maid, owner);
         var source = quoteSource(document, visibilityFloor(document, maid, owner), messageId);
@@ -848,9 +864,15 @@ final class GroupChatStore {
         } else ArchiveAssetStore.validatePngBytes(bytes);
         var entries = new ArrayList<>(document.entries);
         entries.add(new Entry(request, message, List.of()));
+        writeWithMedia(document.history(entries, document.readThrough, document.reminders), asset, bytes);
+        return new Sent(document.group, message, true, false, Set.of(), document.muted,
+                document.cleared, source == null ? null : source.sender());
+    }
+
+    private void writeWithMedia(Document updated, Path asset, byte[] bytes) throws IOException {
         writeMedia(asset, bytes);
         try {
-            write(document.history(entries, document.readThrough, document.reminders));
+            write(updated);
         } catch (IOException failure) {
             try {
                 Files.deleteIfExists(asset);
@@ -859,8 +881,6 @@ final class GroupChatStore {
             }
             throw failure;
         }
-        return new Sent(document.group, message, true, false, Set.of(), document.muted,
-                document.cleared, source == null ? null : source.sender());
     }
 
     Group requireAvatarManager(UUID id, Actor player) throws IOException {
@@ -1124,14 +1144,40 @@ final class GroupChatStore {
     Sent send(UUID id, Actor actor, UUID owner, UUID request, String text, List<Mention> mentions, String quoteId,
               GroupPrivateSharing.Permission privatePermission, Snapshot replyCycle, boolean waitForPlayer,
               Message directorQuote) throws IOException {
+        return send(id, actor, owner, request, text, mentions, quoteId, privatePermission, replyCycle,
+                waitForPlayer, directorQuote, null);
+    }
+
+    Sent send(UUID id, Actor actor, UUID owner, UUID request, String text, List<Mention> mentions, String quoteId,
+              GroupPrivateSharing.Permission privatePermission, Snapshot replyCycle, boolean waitForPlayer,
+              Message directorQuote, UUID stickerId) throws IOException {
         Document document = require(id, actor, owner);
+        byte[] sticker = null;
+        if (stickerId != null && actor.kind() == Kind.MAID && replyCycle != null && replyCycle.cycle() != null
+                && replyCycle.cycle().quota() != null && replyCycle.cycle().quota().unbounded()
+                && !waitForPlayer && privatePermission == null && mentions.isEmpty()) {
+            var candidate = directorStickerSources(document, actor, owner)
+                    .filter(message -> message.attachment().equals(stickerId)).findFirst().orElse(null);
+            if (candidate != null) {
+                try {
+                    var bytes = mediaBytes(mediaPath(id, candidate.attachment()));
+                    ArchiveAssetStore.validatePngBytes(bytes);
+                    sticker = bytes;
+                } catch (java.nio.file.NoSuchFileException | IllegalArgumentException | ArchiveException unavailable) {
+                    // The authorized asset is unavailable. Use the actor's separately supplied text.
+                }
+            }
+        }
+        var type = sticker == null ? MessageType.TEXT : MessageType.STICKER;
+        var attachment = sticker == null ? null : GroupItemEscrow.id(id, actor, request);
+        if (sticker != null) text = "";
         if (privatePermission != null && (server == null || !actor.equals(Actor.maid(privatePermission.maid()))
                 || !privatePermission.owner().equals(owner) || quoteId != null
                 || !GroupPrivateSharing.allows(server, document.group, document.group.members(), privatePermission))) {
             throw new SecurityException("Private group share permission changed");
         }
         Objects.requireNonNull(request);
-        GroupChat.requireText(text, GroupChat.MAX_TEXT);
+        if (sticker == null) GroupChat.requireText(text, GroupChat.MAX_TEXT);
         mentions = List.copyOf(mentions);
         var source = quoteId == null ? null : quoteSource(document, visibilityFloor(document, actor, owner), quoteId);
         if (replyCycle != null && replyCycle.cycle() != null && replyCycle.cycle().quota() != null
@@ -1142,7 +1188,8 @@ final class GroupChatStore {
         String committedQuote = directorQuote == null ? quoteId : archiveId(id, directorQuote.sequence());
         for (Entry entry : document.entries) {
             if (entry.request.equals(request) && entry.message.sender().equals(actor)) {
-                if (entry.message.type() != MessageType.TEXT || !entry.message.text().equals(text)
+                if (entry.message.type() != type || !entry.message.text().equals(text)
+                        || sticker != null && !Arrays.equals(sticker, mediaBytes(mediaPath(id, attachment)))
                         || !entry.mentions.equals(mentions)
                         || !Objects.equals(privatePermission, entry.privatePermission)
                         || !Objects.equals(committedQuote, entry.message.quote() == null ? null : entry.message.quote().id())) {
@@ -1183,7 +1230,7 @@ final class GroupChatStore {
         Set<Actor> targets = validateMentions(document.group, actor, text, mentions);
         var quote = source == null ? null : ConversationArchive.Quote.from(archiveRow(document, source));
         Message message = new Message(document.entries.size() + 1L, actor, text, System.currentTimeMillis(),
-                MessageType.TEXT, null, quote);
+                type, attachment, quote);
         ArrayList<Entry> entries = new ArrayList<>(document.entries);
         entries.add(new Entry(request, message, mentions, privatePermission));
         List<GroupReminderSource> added = privatePermission == null
@@ -1196,7 +1243,8 @@ final class GroupChatStore {
         if (replyCycle != null) {
             updated = updated.dialogue(document.cycle.completeReply(message.sequence(), waitForPlayer), document.cycleEvents);
         }
-        write(updated);
+        if (sticker == null) write(updated);
+        else writeWithMedia(updated, mediaPath(id, attachment), sticker);
         return new Sent(document.group, message, true, !added.isEmpty(), targets, document.muted,
                 document.cleared, source == null ? null : source.sender());
     }

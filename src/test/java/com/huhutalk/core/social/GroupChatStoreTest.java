@@ -680,6 +680,55 @@ public class GroupChatStoreTest {
         assertEquals(GroupDialogueCycle.State.ENDED, store.dialogueSnapshot(id).cycle().state());
     }
 
+    @Test public void directedStickerCommitsWithDialogueAndReplaysAsGroupMedia() throws Exception {
+        var world = temporary.newFolder().toPath();
+        var store = new GroupChatStore(world);
+        var maids = List.of(first.actor());
+        var group = store.create(alice, UUID.randomUUID(), "Dialogue", maids, ignored -> first).group().id();
+        var other = store.create(alice, UUID.randomUUID(), "Other", maids, ignored -> first).group().id();
+        var output = new ByteArrayOutputStream();
+        assertTrue(ImageIO.write(new BufferedImage(4, 3, BufferedImage.TYPE_INT_ARGB), "png", output));
+        var png = output.toByteArray();
+        var type = GroupChat.MessageType.STICKER;
+        var asset = store.sendMedia(group, alice.actor(), UUID.randomUUID(), type, "Cheers", png).message();
+        var foreign = store.sendMedia(other, alice.actor(), UUID.randomUUID(), type, "", png).message();
+        assertEquals(Map.of(asset.attachment(), "Cheers"), store.directorStickers(group, first.actor(), first.owner()));
+
+        var prompt = store.send(group, alice.actor(), null, UUID.randomUUID(), "Good news!").message();
+        var checkpoint = store.admitSmartInput(store.dialogueSnapshot(group), prompt);
+        store.startOrdinaryContext(checkpoint, prompt, maids, 0, 0, 0);
+        var quote = GroupChatStore.archiveId(group, prompt.sequence());
+        var request = UUID.randomUUID();
+        var bound = store.bindDialogueReply(store.dialogueSnapshot(group), first.actor(), UUID.randomUUID(), request, prompt);
+        var posted = store.send(group, first.actor(), first.owner(), request, "Great!", List.of(),
+                quote, null, bound, false, prompt, asset.attachment()).message();
+        var reopened = new GroupChatStore(world);
+        var committed = reopened.dialogueSnapshot(group);
+        assertEquals(type, posted.type());
+        assertEquals(prompt.sequence() + 1, posted.sequence());
+        assertEquals(posted.sequence(), committed.cycle().committedThrough());
+        assertEquals(1, committed.cycle().successfulTurns());
+        assertArrayEquals(png, reopened.readMedia(group, alice.actor(), posted.sequence(), posted.attachment()).bytes());
+        assertFalse(reopened.send(group, first.actor(), first.owner(), request, "Great!", List.of(),
+                quote, null, bound, false, prompt, asset.attachment()).appended());
+        assertEquals(committed, reopened.dialogueSnapshot(group));
+
+        var secondRequest = UUID.randomUUID();
+        var second = reopened.bindDialogueReply(committed, first.actor(), UUID.randomUUID(), secondRequest, prompt);
+        var fallback = reopened.send(group, first.actor(), first.owner(), secondRequest, "Nice work.", List.of(),
+                quote, null, second, false, prompt, foreign.attachment()).message();
+        assertEquals(GroupChat.MessageType.TEXT, fallback.type());
+        assertEquals("Nice work.", fallback.text());
+
+        var thirdRequest = UUID.randomUUID();
+        var third = reopened.bindDialogueReply(reopened.dialogueSnapshot(group), first.actor(),
+                UUID.randomUUID(), thirdRequest, prompt);
+        var unknown = reopened.send(group, first.actor(), first.owner(), thirdRequest, "Well done.", List.of(),
+                quote, null, third, false, prompt, UUID.randomUUID()).message();
+        assertEquals(GroupChat.MessageType.TEXT, unknown.type());
+        assertEquals("Well done.", unknown.text());
+    }
+
     @Test public void smartInputSupersedesWaitingAndRejectsLateOrDuplicateWorkAcrossReopen() throws Exception {
         var world = temporary.newFolder().toPath();
         var store = new GroupChatStore(world);

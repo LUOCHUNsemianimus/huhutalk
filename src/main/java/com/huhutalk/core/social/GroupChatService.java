@@ -195,10 +195,17 @@ public final class GroupChatService {
     static Message sendAsMaid(MinecraftServer server, Entity maid, UUID group, UUID requestId, String text,
                               Message trigger, GroupDialogueCycle.Snapshot cycle, boolean waitForPlayer,
                               Message directorQuote) throws IOException {
+        return sendAsMaid(server, maid, group, requestId, text, trigger, cycle, waitForPlayer, directorQuote, null);
+    }
+
+    static Message sendAsMaid(MinecraftServer server, Entity maid, UUID group, UUID requestId, String text,
+                              Message trigger, GroupDialogueCycle.Snapshot cycle, boolean waitForPlayer,
+                              Message directorQuote, UUID stickerId) throws IOException {
         var member = authenticatedMaid(server, maid);
         var store = store(server);
         var quote = store.maidReplyQuote(group, member.actor(), member.owner(), trigger);
-        var sent = store.send(group, member.actor(), member.owner(), requestId, text, List.of(), quote, null, cycle, waitForPlayer, directorQuote);
+        var sent = store.send(group, member.actor(), member.owner(), requestId, text, List.of(), quote, null,
+                cycle, waitForPlayer, directorQuote, stickerId);
         if (sent.appended()) {
             if (sent.reminderAdded()) GroupReminderService.track(server, group);
             broadcastMessage(server, sent, null);

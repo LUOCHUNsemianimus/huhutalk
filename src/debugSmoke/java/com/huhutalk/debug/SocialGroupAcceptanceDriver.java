@@ -21,6 +21,8 @@ import com.huhutalk.core.chat.PlayerTextMessageStore;
 import com.huhutalk.core.contact.PlayerContactBook;
 import com.huhutalk.core.social.GroupChatScheduler;
 import com.huhutalk.core.social.GroupChatService;
+import com.huhutalk.core.social.GroupChatService.OrdinaryMode;
+import com.huhutalk.core.social.groupdialogue.GroupPaymentService;
 import com.huhutalk.core.social.SocialPolicyStore;
 import com.huhutalk.core.social.SocialPolicyStore.Activity;
 import com.huhutalk.core.social.SocialPolicyStore.Interaction;
@@ -101,6 +103,7 @@ public final class SocialGroupAcceptanceDriver {
     private static final String QUESTION = "@酒狐 今天东边小麦哪半边浇过水？请结合试验田记录，可以请禾苗补充灌溉记录。";
     private static final String PRIVATE_CANARY = "CANARY_GROUP_PRIVATE_825";
     private static final String OPEN_QUESTION = "你们对旧风车有什么想法？请用英语回复，并回应上一位的看法（如果有）。";
+    private static final String DIRECTOR_QUESTION = OPEN_QUESTION + "聊完就收尾，不用问我问题。";
     private static final String IMAGE_CAPTION =
             "大家看看，图中是哪一种 Minecraft 生物？请把它下方的字母和数字也写出来。";
     private static final String IMAGE_SIGN = "MOSS 47";
@@ -203,7 +206,8 @@ public final class SocialGroupAcceptanceDriver {
         }
     }
 
-    private enum Phase { SETUP, CREATE_PLAYER_GROUP, PUBLIC_SEED, PLAYER_SETTINGS, PLAYER_TURNS, PLAYER_HISTORY,
+    private enum Phase { SETUP, CREATE_PLAYER_GROUP, DIRECTOR_TURN, DIRECTOR_HISTORY, DIRECTOR_AUTONOMY,
+        PUBLIC_SEED, PLAYER_SETTINGS, PLAYER_TURNS, PLAYER_HISTORY,
         FOLLOW_UP_TURN, UNREACHABLE_FOLLOW_UP, UNREACHABLE_TURN, ORDINARY_TURN,
         DISCUSSION_COOLDOWN, DISCUSSION_TURNS,
         CREATE_OPENING_GROUP, OPENING_COOLDOWN, OPENING_SETTINGS, OPENING_TURN, OPENING_HISTORY,
@@ -243,6 +247,10 @@ public final class SocialGroupAcceptanceDriver {
         long imageEarliest;
         long imageSequence;
         ImageUpload imageUpload;
+        long directorQuietSince;
+        long autonomyStartedAt;
+        long autonomyQuietSince;
+        int autonomyPaidCalls;
 
         Run(MinecraftServer server, ServerPlayer owner) throws IOException {
             this.server = server;
@@ -265,12 +273,105 @@ public final class SocialGroupAcceptanceDriver {
                     var answer = takeClient();
                     if (answer == null) return;
                     playerGroup = addPeerMaid(answer);
+                    if (Boolean.getBoolean("huhutalk.acceptanceDirectorOnly")) {
+                        var payments = GroupChatScheduler.payments(server);
+                        payments.enableSponsor(owner, playerGroup.id(), 12);
+                        var settings = GroupChatService.readOrdinaryParticipation(owner, playerGroup.id());
+                        settings = GroupChatService.updateOrdinaryParticipation(owner, playerGroup.id(),
+                                settings.version(), OrdinaryMode.SMART, List.of());
+                        require(settings.mode() == OrdinaryMode.SMART && settings.effectiveCapacity() == 2,
+                                "director_smart_sponsor_unavailable");
+                        sendClient(request(Action.SEND, playerGroup.id(), DIRECTOR_QUESTION, List.of()));
+                        moveTo(Phase.DIRECTOR_TURN, 180);
+                        return;
+                    }
                     var seeded = peer.ask(request(Action.SEND, playerGroup.id(), PUBLIC_FACT, List.of()));
                     require(ok(seeded) && seeded.messages().size() == 1
                             && seeded.messages().getFirst().sender().equals(Actor.player(peer.player.getUUID())),
                             "public_seed_transport");
                     transport.put("controlledPublicSeed", seeded.messages().getFirst());
                     moveTo(Phase.PUBLIC_SEED, 15);
+                }
+                case DIRECTOR_TURN -> {
+                    var answer = takeClient();
+                    if (answer != null) {
+                        require(ok(answer) && answer.messages().size() == 1, "director_client_send_rejected");
+                        transport.put("actualClientSendReceipt", answer.messages().getFirst());
+                    }
+                    if (waitRequest != null) return;
+                    var committed = GroupChatService.maidHistory(server, wineFox, playerGroup.id(), 0).messages();
+                    var ledger = GroupChatScheduler.payments(server).ledger().stream()
+                            .filter(entry -> playerGroup.id().equals(entry.group())).toList();
+                    if (ledger.stream().anyMatch(entry -> entry.status() == GroupPaymentService.Status.FAILED)) {
+                        write("group-director-live.json", Map.of("clientPublicMessages", committed, "ledger", ledger));
+                        throw new FixtureFailure("director_provider_failure");
+                    }
+                    long lastReply = ledger.stream().filter(entry -> entry.stage() == GroupPaymentService.Stage.REPLY
+                                    && entry.settledAt() != null)
+                            .mapToLong(GroupPaymentService.Entry::settledAt).max().orElse(Long.MAX_VALUE);
+                    var lastJudgment = ledger.stream()
+                            .filter(entry -> entry.stage() == GroupPaymentService.Stage.JUDGMENT
+                                    && entry.submittedAt() != null && entry.submittedAt() >= lastReply
+                                    && entry.status() == GroupPaymentService.Status.SUCCEEDED)
+                            .mapToLong(GroupPaymentService.Entry::submittedAt).max().orElse(-1);
+                    if (directorActors(committed).size() < 2 || lastJudgment < lastReply
+                            || ledger.stream().anyMatch(entry -> entry.settledAt() == null)) {
+                        directorQuietSince = 0;
+                        return;
+                    }
+                    if (directorQuietSince == 0) directorQuietSince = System.nanoTime();
+                    if (System.nanoTime() - directorQuietSince < Duration.ofSeconds(5).toNanos()) return;
+                    sendClient(request(Action.HISTORY, playerGroup.id(), "", List.of()));
+                    moveTo(Phase.DIRECTOR_HISTORY, 20);
+                }
+                case DIRECTOR_HISTORY -> {
+                    var answer = takeClient();
+                    if (answer == null) return;
+                    verifyDirector(answer);
+                    if (Boolean.getBoolean("huhutalk.acceptanceDirectorAutonomous")) {
+                        policy.setWorld(worldPolicy(12).withFreeWorld(true));
+                        autonomyStartedAt = System.currentTimeMillis();
+                        sendClient(updateScheduling(playerGroup, PLAYER_SCHEDULING, OPENING_SCHEDULING));
+                        moveTo(Phase.DIRECTOR_AUTONOMY, 160);
+                    } else {
+                        finish(null);
+                    }
+                }
+                case DIRECTOR_AUTONOMY -> {
+                    var answer = takeClient();
+                    if (answer != null) {
+                        require(ok(answer) && OPENING_SCHEDULING.equals(answer.scheduling()), "director_opening_save_failed");
+                    }
+                    if (waitRequest != null) return;
+                    var ledger = GroupChatScheduler.payments(server).ledger().stream()
+                            .filter(entry -> playerGroup.id().equals(entry.group())
+                                    && entry.trigger() == com.huhutalk.core.social.GroupDialogueScheduler.Trigger.IDLE
+                                    && entry.reservedAt() >= autonomyStartedAt).toList();
+                    if (ledger.isEmpty()) return;
+                    if (ledger.stream().anyMatch(entry -> entry.status() == GroupPaymentService.Status.FAILED)) {
+                        write("group-director-autonomous.json", Map.of("ledger", ledger));
+                        throw new FixtureFailure("director_autonomous_provider_failure");
+                    }
+                    if (ledger.size() != autonomyPaidCalls || ledger.stream().anyMatch(entry -> entry.settledAt() == null)) {
+                        autonomyQuietSince = 0;
+                        autonomyPaidCalls = ledger.size();
+                        return;
+                    }
+                    if (autonomyQuietSince == 0) autonomyQuietSince = System.nanoTime();
+                    if (System.nanoTime() - autonomyQuietSince < Duration.ofSeconds(7).toNanos()) return;
+                    var eventFile = root.resolve("huhutalk-group-event-budget.json");
+                    require(Files.isRegularFile(eventFile), "autonomous_event_budget_missing");
+                    var entries = JsonParser.parseString(Files.readString(eventFile)).getAsJsonObject().getAsJsonObject("entries");
+                    var status = entries.entrySet().stream().map(row -> row.getValue().getAsJsonObject().get("status").getAsString()).toList();
+                    var history = GroupChatService.maidHistory(server, wineFox, playerGroup.id(), 0).messages();
+                    write("group-director-autonomous.json", Map.of("history", history, "ledger", ledger,
+                            "eventStatuses", status, "quietMillis", Duration.ofNanos(System.nanoTime() - autonomyQuietSince).toMillis()));
+                    require(ledger.stream().anyMatch(entry -> entry.stage() == GroupPaymentService.Stage.JUDGMENT
+                            && entry.status() == GroupPaymentService.Status.SUCCEEDED), "autonomous_director_missing");
+                    require(status.size() == 1 && (status.contains("USED") || status.contains("ENDED")),
+                            "autonomous_event_multiple_or_unsettled");
+                    checks.put("group-director-autonomous", true);
+                    finish(null);
                 }
                 case PUBLIC_SEED -> {
                     if (stops(playerGroup).isEmpty()) return;
@@ -432,6 +533,16 @@ public final class SocialGroupAcceptanceDriver {
                     var answer = takeClient();
                     if (answer == null) return;
                     readTranscripts("autonomous", openingGroup, answer);
+                    write("group-director-observation.json", Map.of(
+                            "scope", "existing real-provider opening scenario",
+                            "clientPublicMessages", answer.messages(),
+                            "distinctPublicActors", answer.messages().stream().map(Message::sender).distinct().count(),
+                            "providerSubmissions", events(openingGroup, "provider_submitted"),
+                            "providerResults", events(openingGroup, "result"),
+                            "paymentReceipts", readRequests(root),
+                            "stickerSequences", answer.messages().stream()
+                                    .filter(message -> message.type() == com.huhutalk.common.chat.GroupChat.MessageType.STICKER)
+                                    .map(Message::sequence).toList()));
                     verifyOpening(answer.messages());
                     imageEarliest = System.currentTimeMillis() + Duration.ofSeconds(21).toMillis();
                     moveTo(Phase.IMAGE_COOLDOWN, 35);
@@ -460,7 +571,8 @@ public final class SocialGroupAcceptanceDriver {
             require(readRequests(root).isEmpty(), "template_has_social_requests");
             require(!Files.exists(root.resolve("huhutalk_group_scheduling.jsonl")), "template_has_group_audit");
             Files.writeString(root.resolve("huhutalk_group_scheduling.json"), JSON.toJson(Map.of(
-                    "autonomousEnabled", false, "playerRounds", BASE_SCHEDULING.playerRounds(),
+                    "autonomousEnabled", false, "playerRounds", Boolean.getBoolean("huhutalk.acceptanceDirectorOnly")
+                            ? PLAYER_SCHEDULING.playerRounds() : BASE_SCHEDULING.playerRounds(),
                     "autonomousRounds", BASE_SCHEDULING.autonomousRounds(), "autonomousGroups", Set.of(),
                     "disabledMaids", Set.of(), "disabledGroups", Set.of())));
             peer = new ControlledPlayer(server, owner.serverLevel(), peerPushes);
@@ -533,6 +645,38 @@ public final class SocialGroupAcceptanceDriver {
             for (int i = 0; i < transcript.size(); i++) {
                 require(transcript.get(i).sequence() == i + 1L, "group_sequence_gap");
             }
+        }
+
+        List<Actor> directorActors(List<Message> messages) {
+            return messages.stream().map(Message::sender)
+                    .filter(actor -> actor.equals(wineFoxActor) || actor.equals(seedlingActor)).distinct().toList();
+        }
+
+        void verifyDirector(Response answer) throws IOException {
+            readTranscripts("director", playerGroup, answer);
+            var messages = answer.messages();
+            var actors = directorActors(messages);
+            var payments = GroupChatScheduler.payments(server);
+            var ledger = payments.ledger().stream().filter(entry -> playerGroup.id().equals(entry.group())).toList();
+            var sponsor = payments.sponsorStatus(owner, playerGroup.id(), true);
+            write("group-director-live.json", Map.of("clientPublicMessages", messages, "publicActors", actors,
+                    "ledger", ledger, "sponsorUsed", sponsor.used(), "stops", stops(playerGroup),
+                    "observedQuietMillis", Duration.ofNanos(System.nanoTime() - directorQuietSince).toMillis(),
+                    "scope", "SMART open question over actual client payload; no sticker selection assertion"));
+            require(!messages.isEmpty() && messages.getFirst().sender().equals(Actor.player(owner.getUUID()))
+                    && messages.getFirst().text().equals(DIRECTOR_QUESTION), "director_question_missing");
+            var settled = ledger.stream().filter(entry -> entry.status() == GroupPaymentService.Status.SUCCEEDED
+                    && entry.payerType() == GroupPaymentService.PayerType.SPONSOR
+                    && owner.getUUID().equals(entry.payer())
+                    && GroupPaymentService.Provider.DEEPSEEK_LLM.id().equals(entry.provider())
+                    && entry.usage() != null && entry.usage().totalTokens() != null
+                    && entry.usage().totalTokens() > 0).toList();
+            require(sponsor.used() > 0 && settled.stream().anyMatch(entry ->
+                    entry.stage() == GroupPaymentService.Stage.JUDGMENT), "director_paid_judgment_missing");
+            require(actors.size() == 2 && actors.stream().allMatch(actor -> settled.stream().anyMatch(entry ->
+                    entry.stage() == GroupPaymentService.Stage.REPLY && actor.id().equals(entry.maid()))),
+                    "director_distinct_paid_actors_missing");
+            checks.put("group-director-live", true);
         }
 
         void verifyPlayer(List<Message> messages) throws IOException {
@@ -864,7 +1008,10 @@ public final class SocialGroupAcceptanceDriver {
 
     private static void report(Map<String, Boolean> results, String failure) throws IOException {
         var checks = new LinkedHashMap<String, Object>();
-        for (String id : CHECKS) {
+        var expected = Boolean.getBoolean("huhutalk.acceptanceDirectorAutonomous")
+                ? List.of("group-director-live", "group-director-autonomous")
+                : Boolean.getBoolean("huhutalk.acceptanceDirectorOnly") ? List.of("group-director-live") : CHECKS;
+        for (String id : expected) {
             String file = id + ".json";
             if (!Files.isRegularFile(output().resolve(file))) write(file,
                     Map.of("status", "not_run", "reason", failure == null ? "missing" : failure));

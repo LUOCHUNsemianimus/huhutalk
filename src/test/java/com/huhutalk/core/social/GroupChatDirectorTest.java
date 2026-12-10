@@ -37,6 +37,18 @@ public class GroupChatDirectorTest {
         assertNull(GroupChatDirector.decode(plan(second, first), Set.of(actor), Set.of(12L, 13L)));
         assertEquals(GroupChatDirector.child(actor, 0), GroupChatDirector.child(actor, 0));
         assertNotEquals(GroupChatDirector.child(actor, 0), GroupChatDirector.child(actor, 1));
+        var waited = GroupChatDirector.decode(plan(first, "{\"action\":\"invite_wait\"}"),
+                Set.of(actor), Set.of(12L));
+        assertEquals(1, waited.size());
+        assertTrue(waited.getFirst().waits());
+        assertEquals(actor, waited.getFirst().actorId());
+        assertNull(GroupChatDirector.decode(plan("{\"action\":\"invite_wait\"}"), Set.of(actor), Set.of(12L)));
+        UUID other = UUID.randomUUID();
+        String partial = "{\"action\":\"invite_wait\",\"actorId\":\"%s\",\"purpose\":\"ask\"}".formatted(other);
+        var both = GroupChatDirector.decode(plan(first, partial), Set.of(actor, other), Set.of(12L));
+        assertEquals(other, both.getLast().actorId());
+        assertEquals(12, both.getLast().replyTo());
+        assertNull(GroupChatDirector.decode(plan(first, partial), Set.of(actor), Set.of(12L)));
     }
 
     @Test
@@ -45,8 +57,17 @@ public class GroupChatDirectorTest {
         String action = action("continue", actor, "12");
         assertNull(GroupChatDirector.decode(plan(action), Set.of(UUID.randomUUID()), Set.of(12L)));
         assertNull(GroupChatDirector.decode(plan(action.replace("12", "\"12\"")), Set.of(actor), Set.of(12L)));
-        assertNull(GroupChatDirector.decode(plan(action.replace("}", ",\"text\":\"future\"}")), Set.of(actor), Set.of(12L)));
+        var withCommentary = GroupChatDirector.decode(plan(action.replace("}", ",\"text\":\"future\"}")),
+                Set.of(actor), Set.of(12L));
+        assertEquals("answer", withCommentary.getFirst().purpose());
+        assertNull(GroupChatDirector.decode(plan(action.replace("}", ",\"actorId\":\"" + actor + "\"}")),
+                Set.of(actor), Set.of(12L)));
         assertTrue(GroupChatDirector.decode(plan("{\"action\":\"end\"}"), Set.of(), Set.of()).getFirst().ends());
+        assertTrue(GroupChatDirector.decode("{\"action\":\"end\"}", Set.of(), Set.of()).getFirst().ends());
+        assertNull(GroupChatDirector.decode("{\"action\":\"end\",\"actorId\":\"unexpected\"}", Set.of(), Set.of()));
+        assertTrue(GroupChatDirector.decode(plan("{\"action\":\"end\",\"actorId\":null,\"replyTo\":null,\"reason\":\"complete\"}"),
+                Set.of(), Set.of()).getFirst().ends());
+        assertNull(GroupChatDirector.decode(plan(action.replace("12", "null")), Set.of(actor), Set.of(12L)));
     }
 
     @Test
