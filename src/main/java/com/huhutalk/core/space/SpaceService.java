@@ -245,8 +245,8 @@ public final class SpaceService {
                 if (result instanceof S2CSpacePacket.Published published
                         && SpaceStore.isAutomaticCommentPost(published.post())
                         && store(server, state).hasSmartCommentPlan(player.getUUID(), published.post().id())) {
-                    queueAutomaticInteraction(server, state, player.getUUID(), player,
-                            new AutomaticInteraction(published.post().id(), null, null));
+                    queueSmartInteraction(server, state, player.getUUID(), player,
+                            published.post().id(), null, null);
                 }
             }
         } catch (ArchiveException e) {
@@ -1520,7 +1520,11 @@ public final class SpaceService {
     }
 
     private static SpaceStore store(MinecraftServer server, State state) {
-        return new SpaceStore(server.getWorldPath(LevelResource.ROOT), maid -> state.owner(server, maid));
+        return new SpaceStore(server.getWorldPath(LevelResource.ROOT), maid -> state.owner(server, maid))
+                .onMaidPublication(post -> {
+                    UUID owner = state.owner(server, post.author().id());
+                    if (owner != null) queueSmartInteraction(server, state, owner, null, post.id(), null, null);
+                });
     }
 
     /** Uses the same relationship and contact privacy as the space audience controls. */
@@ -1621,7 +1625,14 @@ public final class SpaceService {
                                          SpaceModels.Comment comment) {
         if (!MaidModPresence.isLoaded()) return;
         try {
-            var recipient = store(server, state).automaticReplyRecipient(postId, comment).orElse(null);
+            var space = store(server, state);
+            var recipient = space.automaticReplyRecipient(postId, comment).orElse(null);
+            UUID threadOwner = recipient == null ? space.smartOwner(postId, comment.author()).orElse(null)
+                    : state.owner(server, recipient.id());
+            if (threadOwner != null && playerParticipation(server, threadOwner, true).mode() == ParticipationMode.SMART) {
+                queueSmartInteraction(server, state, threadOwner, null, postId, comment.id(), recipient);
+                return;
+            }
             if (recipient == null) return;
             var tracked = state.maids.get(recipient.id());
             if (tracked == null) return;
@@ -1643,9 +1654,18 @@ public final class SpaceService {
         }
     }
 
+    private static void queueSmartInteraction(MinecraftServer server, State state, UUID owner, ServerPlayer publisher,
+                                              UUID postId, UUID replyId, SpaceSubject recipient) {
+        if (!MaidModPresence.isLoaded() || playerParticipation(server, owner, true).mode() != ParticipationMode.SMART) return;
+        queueAutomaticInteraction(server, state, owner, publisher,
+                new AutomaticInteraction(postId, replyId, recipient, new SmartOpportunity(
+                        state.lifeClock.getAsLong(), false)));
+    }
+
     private static void queueAutomaticInteraction(MinecraftServer server, State state, UUID ownerId,
                                                   ServerPlayer publisher, AutomaticInteraction event) {
-        if (event.equals(state.activeAutoComment) || state.autoComments.containsKey(event)
+        if (event.sameTrigger(state.activeAutoComment)
+                || state.autoComments.keySet().stream().anyMatch(event::sameTrigger)
                 || state.autoComments.size() + (state.activeAutoComment == null ? 0 : 1) >= MAX_PENDING_AUTO_COMMENTS) return;
         try {
             var policy = socialPolicy(server);
@@ -1657,7 +1677,7 @@ public final class SpaceService {
                 return;
             }
             var permissions = new LinkedHashMap<String, SocialPolicyStore.OutingPermission>();
-            var candidates = event.replying() ? List.of(event.recipient().id())
+            var candidates = event.replying() && event.smart() == null ? List.of(event.recipient().id())
                     : state.maids.keySet().stream().sorted().toList();
             for (String id : candidates) {
                 var maid = state.maids.get(id).entity();
@@ -1685,7 +1705,8 @@ public final class SpaceService {
         if (queued == null) return;
         var event = queued.getKey();
         var publisher = queued.getValue().publisher();
-        if (!event.replying() && !isOnline(server, publisher)) return;
+        if (publisher != null && !isOnline(server, publisher)) return;
+        if (event.smart() == null && !event.replying() && publisher == null) return;
         try {
             var policy = socialPolicy(server);
             var ownerId = queued.getValue().ownerId();
@@ -1694,7 +1715,8 @@ public final class SpaceService {
                 logAutomaticInteraction(event, "budget_denied");
                 return;
             }
-            if (now - queued.getValue().queuedAt() >= TimeUnit.MINUTES.toMillis(2)) {
+            long openedAt = event.smart() == null ? queued.getValue().queuedAt() : event.smart().openedAt();
+            if (now - openedAt >= TimeUnit.MINUTES.toMillis(2)) {
                 logAutomaticInteraction(event, "queue_expired");
                 return;
             }
@@ -1706,7 +1728,7 @@ public final class SpaceService {
                 if (tracked == null || !policy.canDeliver(scope, Channel.SPACE_INTERACTION, saved.getValue())) continue;
                 var maid = tracked.entity();
                 if (!(maid.level() instanceof ServerLevel level)) continue;
-                if (event.replying() && (policy.spaceReplyCoolingDown(scope, now)
+                if (event.smart() == null && event.replying() && (policy.spaceReplyCoolingDown(scope, now)
                         || MaidSpacePublishing.spaceReplyBusy(server, ownerId, maid, id))) {
                     state.autoComments.put(event, queued.getValue());
                     return;
@@ -1717,6 +1739,10 @@ public final class SpaceService {
                 if (identity.id().equals(id)) {
                     candidates.put(identity, new AutomaticCommentCandidate(tracked, level, model.get(), saved.getValue()));
                 }
+            }
+            if (event.smart() != null) {
+                startSmartInteraction(server, state, policy, queued.getValue(), event, candidates, now);
+                return;
             }
             if (event.replying() && candidates.isEmpty()) {
                 logAutomaticInteraction(event, "no_eligible_candidate");
@@ -1756,6 +1782,157 @@ public final class SpaceService {
         } catch (IOException | RuntimeException failure) {
             HuhuTalk.LOGGER.warn("Could not start automatic space interaction for {}", event.reference(), failure);
         }
+    }
+
+    private static void startSmartInteraction(MinecraftServer server, State state, SocialPolicyStore policy,
+                                              QueuedInteraction queued, AutomaticInteraction event,
+                                              Map<SpaceSubject, AutomaticCommentCandidate> candidates, long now)
+            throws IOException {
+        UUID owner = queued.ownerId();
+        if (playerParticipation(server, owner, true).mode() != ParticipationMode.SMART) return;
+        var space = store(server, state);
+        var visible = new LinkedHashMap<SpaceSubject, SpaceStore.SmartThread>();
+        var available = new ArrayList<SpaceSubject>();
+        for (var entry : candidates.entrySet()) {
+            var actor = entry.getKey();
+            var view = space.smartThread(owner, actor, event.postId(), event.replyId(), !event.replying()).orElse(null);
+            if (view == null) continue;
+            visible.put(actor, view);
+            if (!event.replying() && view.alreadyCommented()) continue;
+            var trigger = view.comments().stream().filter(row -> row.id().equals(event.replyId())).findFirst().orElse(null);
+            if (trigger != null && trigger.author().equals(actor)) continue;
+            var scope = new SocialPolicyStore.Scope(owner, actor.id());
+            if (policy.spaceInteractionReady(scope, event.stage(), event.reference(), 1, now)
+                    && (!event.replying() || !MaidSpacePublishing.spaceReplyBusy(
+                            server, owner, entry.getValue().tracked().entity(), actor.id()))) {
+                available.add(actor);
+            }
+        }
+        var selected = event.recipient() == null ? available.stream().findFirst().orElse(null) : event.recipient();
+        if (selected == null || !visible.containsKey(selected)) return;
+        if (!available.contains(selected)) {
+            var scope = new SocialPolicyStore.Scope(owner, selected.id());
+            if (event.replying() && (policy.spaceReplyCoolingDown(scope, now)
+                    || MaidSpacePublishing.spaceReplyBusy(server, owner, candidates.get(selected).tracked().entity(), selected.id()))) {
+                state.autoComments.put(event, queued.afterAttempt(now + 1000));
+            }
+            return;
+        }
+        var view = visible.get(selected);
+        var scope = new SocialPolicyStore.Scope(owner, selected.id());
+        var candidate = candidates.get(selected);
+        SocialPolicyStore.Request request;
+        synchronized (policy) {
+            if (!event.smart().continuation() && !space.claimSmartOpportunity(
+                    owner, selected, event.postId(), event.replyId())) return;
+            request = policy.reserveSpaceInteraction(scope, event.stage(), event.reference(), 1,
+                    now, candidate.model().tracksDispatch()).request();
+        }
+        if (request == null) return;
+
+        var otherActors = new LinkedHashMap<String, String>();
+        for (var actor : visible.keySet()) {
+            if (!actor.equals(selected)) {
+                otherActors.put(actor.id(), reminderName(candidates.get(actor).tracked().entity().getDisplayName()));
+            }
+        }
+        var maid = candidate.tracked().entity();
+        var current = MaidSpacePublishing.observeGroupActivity(maid);
+        var ids = view.comments().stream().map(SpaceModels.Comment::id).collect(java.util.stream.Collectors.toSet());
+        var messages = view.comments().stream().map(row -> {
+            var senderRole = com.huhutalk.core.social.GroupChatIdentityProjection.role(
+                    row.author().kind() == SpaceSubject.Kind.PLAYER, row.author().equals(selected));
+            return Map.of("comment", row, "speaker", senderRole, "name", smartName(server, state, row.author()));
+        }).toList();
+        var prompt = new com.google.gson.Gson().toJson(Map.of(
+                "post", Map.of("id", view.post().id(), "author", view.post().author(),
+                        "name", smartName(server, state, view.post().author()), "text", view.post().text(),
+                        "imageCount", view.post().images().size()),
+                "self", Map.of("id", selected.id(), "name", reminderName(maid.getDisplayName()), "role",
+                        com.huhutalk.integration.maid.MaidSocialModel.roleTemplate(maid).orElse(""),
+                        "taskMode", current.taskId(), "schedule", current.schedule(),
+                        "followingOwner", current.followingOwner(), "capabilities", policy.activityPermissions(scope)),
+                "comments", messages, "candidates", otherActors,
+                "allowedAction", event.replying() ? "reply" : "comment", "triggerComment", event.replyId() == null ? "" : event.replyId().toString()));
+
+        state.activeAutoComment = event;
+        SpaceSendEligibility eligible = () -> event.equals(state.activeAutoComment)
+                && playerParticipation(server, owner, true).mode() == ParticipationMode.SMART
+                && state.lifeClock.getAsLong() - event.smart().openedAt() < TimeUnit.MINUTES.toMillis(2)
+                && automaticInteractionEligible(server, state, queued.publisher(), event, candidate, request)
+                && space.smartThread(owner, selected, event.postId(), event.replyId(), !event.replying())
+                        .filter(latest -> latest.comments().stream().map(SpaceModels.Comment::id)
+                                .collect(java.util.stream.Collectors.toSet()).containsAll(ids)).isPresent();
+        var observer = spaceDispatchObserver(server, state, policy, candidate, request, eligible);
+        try {
+            if (state.spaceRequestTrace != null) state.spaceRequestTrace.accept(request, prompt);
+            candidate.model().smartRequest(prompt, observer).whenCompleteAsync((reply, failure) -> {
+                if (STATES.get(server) != state || !event.equals(state.activeAutoComment)) return;
+                try {
+                    if (state.spaceResponseTrace != null) state.spaceResponseTrace.accept(request, reply);
+                    if (failure != null || reply == null) {
+                        policy.settle(request.id(), Status.UNKNOWN, "no_callback", null, null);
+                        return;
+                    }
+                    if (reply.status() != Status.SUCCEEDED) {
+                        policy.settle(request.id(), reply.status(), reply.result(), reply.usage(), null);
+                        return;
+                    }
+                    if (!eligible.isCurrent() || !policy.canDeliverSpaceInteraction(
+                            request, candidate.permission(), state.lifeClock.getAsLong())) {
+                        policy.settle(request.id(), Status.FAILED, "eligibility_changed", reply.usage(), null);
+                        return;
+                    }
+                    var decision = SpaceInteractionDecision.decode(reply.text(), event.replyId(), ids, otherActors.keySet());
+                    // A response cannot change the permission or the ledger stage already reserved.
+                    if (decision == null || decision.text() != null
+                            && (decision.replyTo() != null) != event.replying()) {
+                        policy.settle(request.id(), Status.FAILED, "invalid_response", reply.usage(), null);
+                        return;
+                    }
+                    UUID nextTarget = event.replyId();
+                    String result = decision.nextMaid() == null ? "silent" : "social_pass";
+                    if (decision.text() != null) {
+                        var written = space.writeSmartComment(owner, selected, event.postId(), event.replyId(), decision);
+                        if (written.isEmpty()) {
+                            policy.settle(request.id(), Status.FAILED, "eligibility_or_duplicate", reply.usage(), null);
+                            return;
+                        }
+                        nextTarget = written.get().id();
+                        result = decision.replyTo() == null ? "space_comment" : "space_reply";
+                        notifyChange(server, false);
+                    }
+                    boolean settled = policy.settle(request.id(), Status.SUCCEEDED, result, reply.usage(), null);
+                    if (settled && decision.nextMaid() != null) {
+                        var next = new AutomaticInteraction(event.postId(), nextTarget, SpaceSubject.maid(decision.nextMaid()),
+                                new SmartOpportunity(event.smart().openedAt(), true));
+                        state.autoComments.putIfAbsent(next, queued.afterAttempt(state.lifeClock.getAsLong()));
+                    }
+                } catch (IOException | RuntimeException error) {
+                    HuhuTalk.LOGGER.warn("Could not finish smart space interaction {}", request.id(), error);
+                    try {
+                        policy.settle(request.id(), Status.UNKNOWN, "delivery_or_receipt_error",
+                                reply == null ? null : reply.usage(), null);
+                    } catch (IOException receiptError) {
+                        HuhuTalk.LOGGER.warn("Could not settle smart space interaction {}", request.id(), receiptError);
+                    }
+                } finally {
+                    state.activeAutoComment = null;
+                }
+            }, server);
+        } catch (RuntimeException failure) {
+            state.activeAutoComment = null;
+            policy.settle(request.id(), Status.UNKNOWN, "dispatch_error", null, null);
+        }
+    }
+
+    private static String smartName(MinecraftServer server, State state, SpaceSubject actor) {
+        if (actor.kind() == SpaceSubject.Kind.MAID) {
+            var maid = state.maids.get(actor.id());
+            return maid == null ? actor.id() : reminderName(maid.entity().getDisplayName());
+        }
+        var player = server.getPlayerList().getPlayer(UUID.fromString(actor.id()));
+        return player == null ? actor.id() : player.getGameProfile().getName();
     }
 
     private static Map.Entry<AutomaticInteraction, QueuedInteraction> removeDueInteraction(
@@ -1864,7 +2041,8 @@ public final class SpaceService {
         var scope = request.scope();
         var maid = candidate.tracked().entity();
         var level = candidate.level();
-        return (event.replying() || (isOnline(server, publisher) && publisher.getUUID().equals(scope.owner())))
+        return (event.smart() != null ? publisher == null || isOnline(server, publisher)
+                    : event.replying() || isOnline(server, publisher) && publisher.getUUID().equals(scope.owner()))
                 && state.maids.get(scope.maidId()) == candidate.tracked()
                 && maid.level() == level && server.getLevel(level.dimension()) == level
                 && MaidSpacePublishing.automaticCommentModel(server, scope.owner(), maid).isPresent()
@@ -1924,7 +2102,7 @@ public final class SpaceService {
     }
 
     private static boolean isOnline(MinecraftServer server, ServerPlayer owner) {
-        return owner.isAlive() && owner.getServer() == server
+        return owner != null && owner.isAlive() && owner.getServer() == server
                 && server.getPlayerList().getPlayer(owner.getUUID()) == owner;
     }
 
@@ -2348,7 +2526,17 @@ public final class SpaceService {
 
     private record TrackedMaid(TamableAnimal entity, UUID owner) {}
     private record ReminderTask(UUID postId, String maidId) {}
-    private record AutomaticInteraction(UUID postId, UUID replyId, SpaceSubject recipient) {
+    private record SmartOpportunity(long openedAt, boolean continuation) {}
+
+    private record AutomaticInteraction(UUID postId, UUID replyId, SpaceSubject recipient, SmartOpportunity smart) {
+        AutomaticInteraction(UUID postId, UUID replyId, SpaceSubject recipient) {
+            this(postId, replyId, recipient, null);
+        }
+        boolean sameTrigger(AutomaticInteraction other) {
+            return other != null && postId.equals(other.postId) && Objects.equals(replyId, other.replyId)
+                    && Objects.equals(recipient, other.recipient);
+        }
+
         boolean replying() { return replyId != null; }
         Stage stage() { return replying() ? Stage.SPACE_REPLY : Stage.SPACE_COMMENT; }
         UUID reference() { return replying() ? replyId : postId; }

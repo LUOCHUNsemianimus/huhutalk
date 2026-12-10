@@ -97,6 +97,34 @@ public class SpaceStoreTest {
         assertEquals(1, reopened.detail(SpaceSubject.player(owner), post.id()).orElseThrow().likeCount());
     }
 
+    @Test public void smartOpportunityPersistsAndOnlyCurrentOwnerCanCommitAReply() throws Exception {
+        Path world = folder.getRoot().toPath();
+        UUID owner = UUID.randomUUID();
+        var currentOwner = new AtomicReference<>(owner);
+        var first = SpaceSubject.maid("first");
+        var second = SpaceSubject.maid("second");
+        var store = new SpaceStore(world, id -> currentOwner.get());
+        var post = store.publishParticipatingPost(owner, UUID.randomUUID(), PlayerVisibility.PUBLIC,
+                "Picnic at the farm", MediaKind.IMAGE, List.of(), List.of(), () -> 100L, List::of,
+                SpaceParticipationSettings.DEFAULT_TIMING, List::of, SpaceParticipationSettings.DEFAULT_RANDOM_LIKE);
+        assertTrue(store.claimSmartOpportunity(owner, first, post.id(), null));
+        var comment = store.writeSmartComment(owner, first, post.id(), null,
+                new SpaceInteractionDecision("I can bring lunch", null, second.id())).orElseThrow();
+
+        var reopened = new SpaceStore(world, id -> currentOwner.get());
+        assertFalse(reopened.claimSmartOpportunity(owner, second, post.id(), null));
+        assertTrue(reopened.claimSmartOpportunity(owner, second, post.id(), comment.id()));
+        assertFalse(reopened.claimSmartOpportunity(owner, first, post.id(), comment.id()));
+        var decision = new SpaceInteractionDecision("I'll bring tea", comment.id(), null);
+        currentOwner.set(UUID.randomUUID());
+        assertTrue(reopened.writeSmartComment(owner, second, post.id(), comment.id(), decision).isEmpty());
+        currentOwner.set(owner);
+        var reply = reopened.writeSmartComment(owner, second, post.id(), comment.id(), decision).orElseThrow();
+        assertEquals(second, reply.author());
+        assertEquals(new ReplyTarget(comment.id(), first), reply.replyTo());
+        assertTrue(reopened.writeSmartComment(owner, second, post.id(), comment.id(), decision).isEmpty());
+    }
+
     @Test public void randomLikeChecksCurrentOwnershipReadAccessAndAuthorization() throws Exception {
         Path world = folder.getRoot().toPath();
         UUID owner = UUID.randomUUID();

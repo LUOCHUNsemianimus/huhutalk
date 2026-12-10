@@ -77,6 +77,13 @@ public final class SpaceStore {
                 new PlayerTextMessageStore(worldRoot)::hasConversation);
     }
 
+    private Consumer<Post> maidPublication = ignored -> {};
+
+    SpaceStore onMaidPublication(Consumer<Post> callback) {
+        maidPublication = callback;
+        return this;
+    }
+
     SpaceStore(Path worldRoot, Function<String, UUID> currentMaidOwner, PlayerInteraction interactions) {
         directory = Objects.requireNonNull(worldRoot, "worldRoot").toAbsolutePath().normalize()
                 .resolve("huhutalk_space");
@@ -224,7 +231,8 @@ public final class SpaceStore {
     boolean hasSmartCommentPlan(UUID owner, UUID postId) throws IOException {
         var author = SpaceSubject.player(owner);
         return visiblePost(load(author), author, postId).filter(post -> author.equals(post.post().author()))
-                .map(post -> post.automaticComment() != null && !post.automaticComment().finished())
+                .map(post -> post.automaticComment() != null && !post.automaticComment().finished()
+                        && !post.smartOpportunities().contains(postId))
                 .orElse(false);
     }
 
@@ -1049,6 +1057,70 @@ public final class SpaceStore {
 
     record AutomaticCommentClaim(UUID postId, SpaceSubject maid, int attempt, String text) {}
 
+    record SmartThread(Post post, List<Comment> comments, boolean alreadyCommented) {}
+
+    Optional<UUID> smartOwner(UUID postId, SpaceSubject viewer) throws IOException {
+        return visiblePost(load(viewer), viewer, postId).map(stored -> {
+            SpaceSubject author = stored.post().author();
+            return author.kind() == PLAYER ? UUID.fromString(author.id()) : currentMaidOwner.apply(author.id());
+        });
+    }
+
+    Optional<SmartThread> smartThread(UUID owner, SpaceSubject maid, UUID postId, UUID trigger,
+                                      boolean newTopLevel) throws IOException {
+        if (!owner.equals(currentMaidOwner.apply(maid.id()))) return Optional.empty();
+        var snapshot = load(maid);
+        var stored = visiblePost(snapshot, maid, postId).orElse(null);
+        if (stored == null || !new Access(snapshot, SpaceSubject.player(owner)).canRead(stored)
+                || newTopLevel && stored.reminders().contains(maid.id())) return Optional.empty();
+        var post = stored.post();
+        if (post.text().isBlank() && post.images().isEmpty()) return Optional.empty();
+        if (trigger != null) {
+            var incoming = findComment(stored, trigger);
+            if (incoming == null || !new Access(snapshot, incoming.author()).canRead(stored)) return Optional.empty();
+        }
+        var recent = new ArrayList<Comment>();
+        // Only include participants who still have access, and keep an older triggering message addressable.
+        int start = Math.max(0, stored.comments().size() - 12);
+        for (int i = 0; i < stored.comments().size(); i++) {
+            Comment comment = stored.comments().get(i).comment();
+            if ((i >= start || comment.id().equals(trigger))
+                    && new Access(snapshot, comment.author()).canRead(stored)) {
+                recent.add(comment);
+            }
+        }
+        return Optional.of(new SmartThread(post, List.copyOf(recent),
+                maid.equals(post.author()) || hasComment(stored, new RequestKey(maid, maidCommentRequestId(postId)))));
+    }
+
+    boolean claimSmartOpportunity(UUID owner, SpaceSubject maid, UUID postId, UUID trigger) throws IOException {
+        if (smartThread(owner, maid, postId, trigger, trigger == null).isEmpty()) return false;
+        var snapshot = load(maid);
+        var stored = visiblePost(snapshot, maid, postId).orElseThrow();
+        UUID key = trigger == null ? postId : trigger;
+        if (!stored.smartOpportunities().add(key)) return false;
+        save(snapshot);
+        return true;
+    }
+
+    Optional<Comment> writeSmartComment(UUID owner, SpaceSubject maid, UUID postId, UUID trigger,
+                                        SpaceInteractionDecision decision) throws IOException {
+        if (smartThread(owner, maid, postId, trigger, trigger == null).isEmpty()) return Optional.empty();
+        var snapshot = load(maid);
+        var stored = visiblePost(snapshot, maid, postId).orElseThrow();
+        if (decision.replyTo() != null) {
+            var parent = findComment(stored, decision.replyTo());
+            if (parent == null || !new Access(snapshot, parent.author()).canRead(stored)) return Optional.empty();
+            var target = replyTarget(stored, parent, maid);
+            if (target.isEmpty() || target.get().alreadyReplied()) return Optional.empty();
+            return Optional.of(writeMaidReply(snapshot, stored, parent, maid, decision.text()));
+        }
+        if (maid.equals(stored.post().author())) return Optional.empty();
+        var written = new ArrayList<Comment>(1);
+        addMaidComment(snapshot, stored, maid, decision.text(), written::add);
+        return written.stream().findFirst();
+    }
+
     Optional<SpaceSubject> automaticReplyRecipient(UUID postId, Comment incoming) throws IOException {
         return visiblePost(load(incoming.author()), incoming.author(), postId)
                 .map(stored -> addressedMaid(stored.post(), incoming));
@@ -1327,7 +1399,7 @@ public final class SpaceStore {
         var likeDueTimes = new LinkedHashMap<String, Long>();
         var stored = new StoredPost(requestId, post, new HashSet<>(), new ArrayList<>(), automaticComment,
                 source == null ? null : source.name(), topicOwner, photoOrigin, alsoInAlbum, reminders, null,
-                dueTimes, likeDueTimes);
+                dueTimes, likeDueTimes, null);
         if (visibility == PlayerVisibility.PUBLIC && randomLike.enabled() && randomLike.probability() > 0) {
             UUID owner = UUID.fromString(author.id());
             long due = reminderClock.getAsLong() + 1_000L * randomLike.delaySeconds();
@@ -1348,6 +1420,7 @@ public final class SpaceStore {
         save(snapshot);
         if (!stored.randomLikeDueTimes().isEmpty()) likesScheduled.run();
         onCreated.accept(post);
+        if (author.kind() == MAID) maidPublication.accept(post);
         return post;
     }
 
@@ -1612,8 +1685,9 @@ public final class SpaceStore {
                               AutomaticComment automaticComment, String maidSourceId, UUID topicOwner,
                               PostPhoto photoOrigin, boolean alsoInAlbum, List<String> reminders,
                               Map<String, ReminderOutcome> reminderOutcomes, Map<String, Long> reminderDueTimes,
-                              Map<String, Long> randomLikeDueTimes) {
+                              Map<String, Long> randomLikeDueTimes, Set<UUID> smartOpportunities) {
         private StoredPost {
+            smartOpportunities = smartOpportunities == null ? new HashSet<>() : new HashSet<>(smartOpportunities);
             reminders = reminders == null ? List.of() : List.copyOf(reminders);
             reminderOutcomes = reminderOutcomes == null ? new HashMap<>() : new HashMap<>(reminderOutcomes);
             reminderDueTimes = reminderDueTimes == null ? Map.of() : Map.copyOf(reminderDueTimes);
@@ -1654,7 +1728,8 @@ public final class SpaceStore {
 
         StoredPost withAutomaticComment(Snapshot snapshot, AutomaticComment state) {
             StoredPost updated = new StoredPost(requestId, post, likes, comments, state, maidSourceId, topicOwner,
-                    photoOrigin, alsoInAlbum, reminders, reminderOutcomes, reminderDueTimes, randomLikeDueTimes);
+                    photoOrigin, alsoInAlbum, reminders, reminderOutcomes, reminderDueTimes, randomLikeDueTimes,
+                    smartOpportunities);
             snapshot.posts().set(Math.toIntExact(post.sequence() - 1), updated);
             return updated;
         }

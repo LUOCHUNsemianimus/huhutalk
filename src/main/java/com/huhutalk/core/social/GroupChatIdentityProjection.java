@@ -6,10 +6,10 @@ import com.huhutalk.common.chat.GroupChat.Kind;
 import com.huhutalk.common.chat.GroupChat.MessageType;
 import java.util.List;
 
-final class GroupChatIdentityProjection {
+public final class GroupChatIdentityProjection {
     private GroupChatIdentityProjection() {}
 
-    enum Role { PLAYER, SELF, OTHER_MAID }
+    public enum Role { PLAYER, SELF, OTHER_MAID }
 
     record Identity(Actor actor, String name, Role role) {}
 
@@ -17,8 +17,11 @@ final class GroupChatIdentityProjection {
                 MessageType type, String text, Quote quote, Identity quotedAuthor) {}
 
     static Identity identity(Actor actor, String name, Actor self) {
-        return new Identity(actor, name, actor.kind() == Kind.PLAYER ? Role.PLAYER
-                : actor.equals(self) ? Role.SELF : Role.OTHER_MAID);
+        return new Identity(actor, name, role(actor.kind() == Kind.PLAYER, actor.equals(self)));
+    }
+
+    public static Role role(boolean player, boolean sameActor) {
+        return player ? Role.PLAYER : sameActor ? Role.SELF : Role.OTHER_MAID;
     }
 
     static List<Line> lines(List<GroupChatStore.HistoryLine> history, Actor self) {

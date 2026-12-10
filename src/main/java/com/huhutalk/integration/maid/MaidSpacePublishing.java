@@ -371,6 +371,10 @@ public final class MaidSpacePublishing {
     public interface AutomaticCommentModel {
         CompletableFuture<Reply> request(String text, boolean replying);
 
+        default CompletableFuture<Reply> smartRequest(String context, DispatchObserver observer) {
+            return request(context, true, observer);
+        }
+
         default boolean tracksDispatch() {
             return false;
         }
@@ -386,6 +390,13 @@ public final class MaidSpacePublishing {
 
     private record SelectedAutomaticModel(SpaceModelSelection selection)
             implements AutomaticCommentModel {
+        @Override
+        public CompletableFuture<Reply> smartRequest(String context, DispatchObserver observer) {
+            return selection.isCurrent()
+                    ? CommentMaidSpaceTool.requestSmartInteraction(selection.manager(), selection.site(), context, observer)
+                    : changedModel();
+        }
+
         @Override
         public boolean tracksDispatch() {
             // The fixed TLM site constructs the exact client intercepted by the mixin.
