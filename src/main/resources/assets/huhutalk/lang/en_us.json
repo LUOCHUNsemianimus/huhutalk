@@ -1180,6 +1180,8 @@
   "message.huhutalk.voice_call.video_request_unavailable": "Your maid can't start a video call right now.",
   "gui.huhutalk.call.history.duration": "Call duration %s",
   "message.huhutalk.voice_call.busy": "The maid is in a call. Please try again later.",
+  "message.huhutalk.voice_call.text_queue_full": "The call already has messages waiting. Try sending this one again shortly.",
+  "message.huhutalk.voice_call.text_save_failed": "This message could not be saved to the chat. Please send it again.",
   "message.huhutalk.voice_call.generic": "Voice call is unavailable right now. Please try again later.",
   "message.huhutalk.voice_call.no_permission": "No permission for voice calls.",
   "message.huhutalk.voice_call.no_phone": "This maid isn't wearing a phone.",

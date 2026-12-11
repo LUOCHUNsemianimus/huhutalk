@@ -885,6 +885,13 @@ public final class VoiceConversationSmokeBackend {
         public synchronized void chat(com.github.tartaricacid.touhoulittlemaid.ai.manager.entity.LLMCallback callback) {
             chatCalls++;
             lastUser = lastUser(callback.getMessages());
+            if (Boolean.getBoolean("huhutalk.privateVideoTextReplay") && lastUser != null
+                    && lastUser.startsWith("主人发来的")) {
+                VoiceCallSmokeBackend.check("video-text-source", callback instanceof VoiceCallChatCallback
+                        && callback.getMessages().stream().anyMatch(message -> "SYSTEM".equals(message.role().name())
+                                && message.message().contains("private phone text typed by your owner")),
+                        "call actor received typed owner input rather than microphone transcript");
+            }
             if (!callback.isOnServerThread()) {
                 VoiceBubbleSmokeBackend.check("llmOnServerThread", false,
                         "MaidChatHandler invoked mock client off server thread");

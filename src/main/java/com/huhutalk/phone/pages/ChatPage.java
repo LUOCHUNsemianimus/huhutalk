@@ -130,6 +130,7 @@ public class ChatPage implements PhoneCameraHost {
     private final java.util.Map<ChatMessage, Quote> sentQuotes = new java.util.IdentityHashMap<>();
     private final java.util.Map<ChatMessage, String> knownMaidIds = new java.util.IdentityHashMap<>();
     private final java.util.Map<UUID, ChatMessage> pendingMaidSends = new java.util.HashMap<>();
+    private UUID latestMaidTextRequest;
     private boolean windowedPlayer;
     private boolean historicalMaid;
     private boolean timelineOlder;
@@ -1540,6 +1541,7 @@ public class ChatPage implements PhoneCameraHost {
         var connection = Minecraft.getInstance().getConnection();
         UUID requestId = connection != null && net.neoforged.neoforge.network.registration.NetworkRegistry.hasChannel(
                 connection, ConversationTimelinePayloads.MaidSent.TYPE.id()) ? UUID.randomUUID() : null;
+        latestMaidTextRequest = requestId;
         if (requestId != null) pendingMaidSends.put(requestId, bubble);
         ChatHistoryStorage.appendMessage(stableId, text, null, null, true, false, null, null, requestId);
         ChatHistoryStorage.setDraft(stableId, "");
@@ -4625,6 +4627,10 @@ public class ChatPage implements PhoneCameraHost {
         if (PhoneOverlay.getCurrentPage() instanceof ChatPage page && page.matchesMaid(packet.stableId())) {
             var bubble = page.pendingMaidSends.remove(packet.requestId());
             if (bubble != null) page.originals.put(bubble, packet.original());
+            if (packet.requestId().equals(page.latestMaidTextRequest)
+                    && packet.original().id().startsWith(ConversationArchive.VIDEO_CALL_TEXT_PREFIX)) {
+                page.waitingResponse = false;
+            }
             PhoneOverlay.requestRedraw();
         }
     }

@@ -202,12 +202,6 @@ public class MaidChatHandler {
                     new S2CMaidChatInfoPacket(stableId, SystemText.of("message.huhutalk.chat.no_phone"), false));
             return;
         }
-        // 同一女仆正在语音通话：普通手机聊天入口明确拒绝，避免与通话抢同一份 history。
-        if (VoiceCallService.hasActiveCallForMaid(stableId)) {
-            rejectWhileInVoiceCall(player, stableId);
-            return;
-        }
-
         // 业务层长度上限：codec 上限是 32767 字符，避免异常长消息烧 LLM 额度/撑大离线存档
         if (message == null || message.isBlank()) {
             return;
@@ -223,6 +217,27 @@ public class MaidChatHandler {
         if (site == null || !site.enabled()) {
             PacketDistributor.sendToPlayer(player,
                     new S2CMaidChatErrorPacket(stableId, SystemText.of("message.huhutalk.chat.ai_unavailable")));
+            return;
+        }
+
+        if (VoiceCallService.hasActiveCallForMaid(stableId)) {
+            if (agentGoalEnabled && archiveTurn == null && !requestVideo) {
+                try {
+                    var admission = VoiceCallService.submitPhoneText(player, maid, stableId,
+                            message, quoteId, quoteContext, requestId);
+                    switch (admission.status()) {
+                        case ACCEPTED -> acknowledgeArchivedText(player, stableId, requestId,
+                                admission.turn().playerMessageId());
+                        case NO_VIDEO -> rejectWhileInVoiceCall(player, stableId);
+                        case QUEUE_FULL -> showVideoTextError(player, stableId, "text_queue_full");
+                    }
+                } catch (ArchiveException failure) {
+                    LOGGER.warn("Could not archive private video text for {}", stableId, failure);
+                    showVideoTextError(player, stableId, "text_save_failed");
+                }
+            } else {
+                rejectWhileInVoiceCall(player, stableId);
+            }
             return;
         }
 
@@ -393,13 +408,24 @@ public class MaidChatHandler {
      */
     public static boolean handleVoiceCall(ServerPlayer player, String stableId, String message,
                                            VoiceCallService.CallToken token) {
+        return handleCallInput(player, stableId, message, token, null, null);
+    }
+
+    public static boolean handleVideoCallText(ServerPlayer player, String stableId, String message,
+            VoiceCallService.CallToken token, ArchiveTurnContext original, String quoteContext) {
+        return original != null && VoiceCallService.isCurrentVideoTurn(token, player, stableId)
+                && handleCallInput(player, stableId, message, token, original, quoteContext);
+    }
+
+    private static boolean handleCallInput(ServerPlayer player, String stableId, String message,
+            VoiceCallService.CallToken token, ArchiveTurnContext original, String quoteContext) {
         MinecraftServer server = player.getServer();
         if (server == null || !server.isSameThread() || token == null
                 || !VoiceCallService.isActive(token)) {
             return false;
         }
-        if (message == null || message.isBlank()
-                || message.length() > VoiceCallProtocol.MAX_TRANSCRIPT_CHARS) {
+        int limit = original == null ? VoiceCallProtocol.MAX_TRANSCRIPT_CHARS : MAX_MESSAGE_LEN;
+        if (message == null || message.isBlank() || message.length() > limit) {
             return false;
         }
         EntityMaid maid = findMaidByStableId(server, stableId);
@@ -413,13 +439,15 @@ public class MaidChatHandler {
         }
 
         boolean video = VoiceCallService.isCurrentVideoTurn(token, player, stableId);
-        ArchiveTurnContext archiveTurn = null;
-        try {
-            archiveTurn = video ? ArchiveService.recordVideoCallTranscript(server, player, maid, stableId, message)
-                    : ArchiveService.recordPlayerText(server, player, maid, stableId, message);
-        } catch (ArchiveException exception) {
-            LOGGER.error("[HuhuTalk] 通话原话归档失败，继续通话但不归档本轮 stableId={}",
-                    stableId, exception);
+        ArchiveTurnContext archiveTurn = original;
+        if (archiveTurn == null) {
+            try {
+                archiveTurn = video ? ArchiveService.recordVideoCallTranscript(server, player, maid, stableId, message)
+                        : ArchiveService.recordPlayerText(server, player, maid, stableId, message);
+            } catch (ArchiveException exception) {
+                LOGGER.error("[HuhuTalk] 通话原话归档失败，继续通话但不归档本轮 stableId={}",
+                        stableId, exception);
+            }
         }
         final ArchiveTurnContext archiveTurnIn = archiveTurn;
         manager.addUserHistory(message);
@@ -432,6 +460,13 @@ public class MaidChatHandler {
             }
             List<LLMMessage> messages = buildMessages(manager, message);
             prependSourceContext(messages, player, maid);
+            if (original != null) {
+                ChatRequestContext.appendSystemBeforeLastUser(messages, """
+                        The last user message is private phone text typed by your owner during this video call.
+                        You received it as text and did not hear it through the microphone. Respond aloud in this call.
+                        """.strip(), maid.level().getGameTime());
+                ChatRequestContext.appendSystemBeforeLastUser(messages, quoteContext, maid.level().getGameTime());
+            }
             ChatRequestContext.appendSystemBeforeLastUser(messages,
                     VoiceCallChatCallback.callSystemPrompt()
                             + (video
@@ -477,6 +512,11 @@ public class MaidChatHandler {
     private static void rejectWhileInVoiceCall(ServerPlayer player, String stableId) {
         PacketDistributor.sendToPlayer(player, new S2CMaidChatErrorPacket(stableId,
                 SystemText.of("message.huhutalk.voice_call.busy")));
+    }
+
+    private static void showVideoTextError(ServerPlayer player, String stableId, String reason) {
+        PacketDistributor.sendToPlayer(player, new S2CMaidChatErrorPacket(stableId,
+                SystemText.of("message.huhutalk.voice_call." + reason)));
     }
 
     /**

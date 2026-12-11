@@ -1180,6 +1180,8 @@
   "message.huhutalk.voice_call.video_request_unavailable": "女仆现在无法发起视频邀请。",
   "gui.huhutalk.call.history.duration": "通话时长 %s",
   "message.huhutalk.voice_call.busy": "女仆正在通话中，请稍后再试。",
+  "message.huhutalk.voice_call.text_queue_full": "通话中还有几条文字等着处理，请稍后重发。",
+  "message.huhutalk.voice_call.text_save_failed": "这条文字没能保存到私聊，请重发。",
   "message.huhutalk.voice_call.generic": "通话暂时不可用，请稍后重试。",
   "message.huhutalk.voice_call.no_permission": "没有通话权限。",
   "message.huhutalk.voice_call.no_phone": "该女仆没有佩戴手机。",

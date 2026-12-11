@@ -175,6 +175,34 @@ public final class ArchiveService {
                 ArchiveSource.VIDEO_CALL_TRANSCRIPT, VIDEO_CALL_COVERAGE);
     }
 
+    public record VideoCallTextReceipt(ArchiveTurnContext turn, boolean created) {}
+
+    /** Preserve the original private message and its citation before handing it to the call. */
+    public static VideoCallTextReceipt recordVideoCallText(MinecraftServer server, ServerPlayer player,
+            EntityMaid maid, String maidStableId, String text, String quoteId, UUID requestId) {
+        requireServerThread(server);
+        requirePlayerMaidScope(server, player, maid, maidStableId);
+        String id = ConversationArchive.VIDEO_CALL_TEXT_PREFIX + (requestId == null ? UUID.randomUUID() : requestId);
+        var archive = store(server);
+        var existing = requestId == null ? null : archive.findByMessageId(player.getUUID(), maidStableId, id).orElse(null);
+        if (existing != null) {
+            if (existing.role() != ArchiveRole.PLAYER || existing.source() != ArchiveSource.ONLINE_PHONE_TEXT
+                    || !existing.text().equals(text) || !java.util.Objects.equals(existing.quotedMessageId(), quoteId)) {
+                throw new ArchiveException(ArchiveException.Code.CONFLICT, "Video text request has different content");
+            }
+            return new VideoCallTextReceipt(new ArchiveTurnContext(player.getUUID(), maidStableId,
+                    existing.turnId(), id, existing.originWorldId(), existing.source()), false);
+        }
+        String worldId = originWorldId(server);
+        String turnId = UUID.randomUUID().toString();
+        var draft = new ArchiveRecord(id, turnId, null, ArchiveSource.ONLINE_PHONE_TEXT, ArchiveRole.PLAYER,
+                text, System.currentTimeMillis(), worldId, player.serverLevel().getGameTime(),
+                0L, List.of(), null, null, quoteId);
+        archive.appendOrCreate(player.getUUID(), maidStableId, worldId, ArchiveCoverage.ONLINE_PHONE_TEXT_PARTIAL, draft);
+        return new VideoCallTextReceipt(new ArchiveTurnContext(player.getUUID(), maidStableId, turnId,
+                id, worldId, ArchiveSource.ONLINE_PHONE_TEXT), true);
+    }
+
     private static ArchiveTurnContext recordPlayerText(MinecraftServer server, ServerPlayer player,
             EntityMaid maid, String maidStableId, String text, UUID outingReply, String quoteId,
             ArchiveSource source, ArchiveCoverage coverage) {

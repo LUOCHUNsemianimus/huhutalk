@@ -23,6 +23,7 @@ import com.huhutalk.common.voice.VoiceMessageRef;
 import com.huhutalk.common.voice.VoiceProtocol;
 import com.huhutalk.core.archive.ArchiveException;
 import com.huhutalk.core.archive.ArchiveService;
+import com.huhutalk.core.archive.ArchiveTurnContext;
 import com.huhutalk.core.chat.HuhuTalkChatCallback;
 import com.huhutalk.core.chat.MaidChatHandler;
 import com.huhutalk.core.chat.PhoneChatSourceController;
@@ -35,6 +36,7 @@ import net.neoforged.neoforge.network.PacketDistributor;
 
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -81,6 +83,33 @@ public final class VoiceCallService {
                 throw new IllegalArgumentException("turn must be positive");
             }
         }
+    }
+
+    public enum PhoneTextStatus { ACCEPTED, QUEUE_FULL, NO_VIDEO }
+
+    public record PhoneTextAdmission(PhoneTextStatus status, ArchiveTurnContext turn) {}
+
+    /** Only the caller's own video session may receive a message from the normal phone text entry. */
+    public static PhoneTextAdmission submitPhoneText(ServerPlayer player, EntityMaid maid, String maidId,
+            String text, String quoteId, String quoteContext, UUID requestId) {
+        MinecraftServer server = player.getServer();
+        if (server == null || !server.isSameThread() || !isCurrentPlayer(server, player)) {
+            return new PhoneTextAdmission(PhoneTextStatus.NO_VIDEO, null);
+        }
+        State state = STATES.get(server);
+        Call call = state == null ? null : state.byPlayer.get(player.getUUID());
+        if (call == null || !call.videoSession || !call.maidStableId.equals(maidId)
+                || state.byMaid.get(maidId) != call || !maid.isAlive() || maid.getServer() != server
+                || !maid.isOwnedBy(player) || !PhoneHelper.hasPhone(maid)) {
+            return new PhoneTextAdmission(PhoneTextStatus.NO_VIDEO, null);
+        }
+        if (call.phoneText.isFull()) return new PhoneTextAdmission(PhoneTextStatus.QUEUE_FULL, null);
+        var receipt = ArchiveService.recordVideoCallText(server, player, maid, maidId, text, quoteId, requestId);
+        if (receipt.created()) {
+            call.phoneText.add(new PhoneText(text, quoteContext, receipt.turn()));
+            dispatchPhoneText(player, call);
+        }
+        return new PhoneTextAdmission(PhoneTextStatus.ACCEPTED, receipt.turn());
     }
 
     /** 网络层入口。<b>必须在服务端主线程调用。</b> */
@@ -473,6 +502,7 @@ public final class VoiceCallService {
             if (call.deadlineTick > 0L && now >= call.deadlineTick) {
                 failTurn(call, VoiceCallProtocol.ErrorCode.TIMEOUT);
             }
+            dispatchPhoneText(player, call);
         }
     }
 
@@ -584,6 +614,16 @@ public final class VoiceCallService {
                     call.maidStableId, VoiceCallProtocol.ErrorCode.MAID_OFFLINE);
             return;
         }
+        startInputTurn(state.server, player, call, request.text(), null);
+    }
+
+    private static void dispatchPhoneText(ServerPlayer player, Call call) {
+        PhoneText input = call.phoneText.poll(call.phase);
+        if (input != null) startInputTurn(player.getServer(), player, call, input.text(), input);
+    }
+
+    private static void startInputTurn(MinecraftServer server, ServerPlayer player, Call call, String text,
+                                       PhoneText input) {
         cancelSynthesis(call);
         clearSpeech(call);
         call.turn++;
@@ -591,12 +631,17 @@ public final class VoiceCallService {
         call.completedTurn = -1;
         call.completedPart = -1;
         call.phase = VoiceCallState.Phase.THINKING;
-        call.deadlineTick = state.server.getTickCount() + THINKING_TIMEOUT_TICKS;
+        call.deadlineTick = server.getTickCount() + THINKING_TIMEOUT_TICKS;
         CallToken token = new CallToken(call.callId, call.turn);
         sendState(call);
-        boolean dispatched = MaidChatHandler.handleVoiceCall(player, call.maidStableId,
-                request.text(), token);
-        if (!dispatched) {
+        try {
+            boolean dispatched = input == null
+                    ? MaidChatHandler.handleVoiceCall(player, call.maidStableId, text, token)
+                    : MaidChatHandler.handleVideoCallText(player, call.maidStableId, text, token,
+                            input.archiveTurn(), input.quoteContext());
+            if (!dispatched) failReply(token, VoiceCallProtocol.ErrorCode.CHAT_FAILED);
+        } catch (RuntimeException failure) {
+            HuhuTalk.LOGGER.warn("Could not start private call input for {}", call.callId, failure);
             failReply(token, VoiceCallProtocol.ErrorCode.CHAT_FAILED);
         }
     }
@@ -1013,6 +1058,7 @@ public final class VoiceCallService {
         private final EntityMaid maidAtDial;
         private final boolean maidInitiated;
         private final long connectedAtNanos = System.nanoTime();
+        private final PhoneTextInbox phoneText = new PhoneTextInbox();
         private VoiceCallState.Phase phase = VoiceCallState.Phase.LISTENING;
         private int turn;
         private int part;
@@ -1045,6 +1091,26 @@ public final class VoiceCallService {
             this.maidInitiated = maidInitiated;
             this.lastHeartbeatTick = nowTick;
             this.nextValidationTick = nowTick + VALIDATION_INTERVAL_TICKS;
+        }
+    }
+
+    record PhoneText(String text, String quoteContext, ArchiveTurnContext archiveTurn) {}
+
+    static final class PhoneTextInbox {
+        private static final int CAPACITY = 8;
+        private final ArrayDeque<PhoneText> inputs = new ArrayDeque<>();
+
+        boolean isFull() {
+            return inputs.size() >= CAPACITY;
+        }
+
+        void add(PhoneText text) {
+            if (isFull()) throw new IllegalStateException("Video call text queue is full");
+            inputs.addLast(text);
+        }
+
+        PhoneText poll(VoiceCallState.Phase phase) {
+            return VoiceCallState.acceptsTranscript(phase) ? inputs.pollFirst() : null;
         }
     }
 }

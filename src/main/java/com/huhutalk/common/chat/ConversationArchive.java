@@ -14,6 +14,7 @@ public final class ConversationArchive {
     public static final int PREVIEW_LIMIT = 240;
     public static final int TEXT_LIMIT = 4096;
     public static final String VIDEO_CALL_SUMMARY_PREFIX = "video-call:";
+    public static final String VIDEO_CALL_TEXT_PREFIX = "video-text:";
 
     private ConversationArchive() {}
 

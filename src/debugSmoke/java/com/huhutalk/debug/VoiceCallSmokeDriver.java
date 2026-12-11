@@ -12,8 +12,13 @@ import com.huhutalk.common.voice.VoiceMessageRef;
 import com.huhutalk.common.voice.VoiceUploadProtocol;
 import com.huhutalk.core.voice.BailianVoiceCredentials;
 import com.huhutalk.core.voice.QwenTtsClient;
+import com.huhutalk.core.archive.ArchiveService;
+import com.huhutalk.core.archive.ArchiveRole;
+import com.huhutalk.common.chat.ConversationArchive;
 import com.huhutalk.network.C2SVoiceCallPacket;
+import com.huhutalk.network.C2SVideoCameraModePacket;
 import com.huhutalk.phone.PhoneOverlay;
+import com.huhutalk.phone.pages.ChatPage;
 import com.huhutalk.phone.pages.VoiceCallPage;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
@@ -72,6 +77,10 @@ public final class VoiceCallSmokeDriver {
     private static final long INITIAL_TIMEOUT_NANOS = 300_000_000_000L;
     private static final long FINAL_TIMEOUT_NANOS = 330_000_000_000L;
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+    private static final boolean PRIVATE_VIDEO_TEXT = Boolean.getBoolean("huhutalk.privateVideoTextReplay");
+    private static final String VIDEO_TEXT_FIRST = "主人发来的第一条视频私聊文字";
+    private static final String VIDEO_TEXT_SECOND = "主人发来的第二条视频私聊文字";
+    private static ChatPage videoTextChat;
 
     private static final List<Map<String, Object>> ROUNDS = new ArrayList<>();
     private static final Map<String, Object> PATHS = new LinkedHashMap<>();
@@ -260,6 +269,9 @@ public final class VoiceCallSmokeDriver {
             case 29 -> preparePhoneRemoval(mc);
             case 30 -> waitPhoneRemoval(mc);
             case 31 -> restorePhoneAndCleanup(mc);
+            case 40 -> sendVideoText();
+            case 41 -> waitVideoTextRounds();
+            case 42 -> finishVideoText();
             case 90 -> tickCleanup(mc);
             default -> beginFinish("unknownPhase", false, "phase=" + phase);
         }
@@ -383,7 +395,14 @@ public final class VoiceCallSmokeDriver {
                     callId.equals(info.callId()), "client=" + callId + " server=" + info.callId());
             VoiceCallSmokeBackend.check("serverTurnInitialZero", info.turn() == 0,
                     "turn=" + info.turn());
-            phase = 10;
+            if (PRIVATE_VIDEO_TEXT) {
+                PacketDistributor.sendToServer(new C2SVideoCameraModePacket(UUID.fromString(callId), 1, true));
+                videoTextChat = new ChatPage(stableId, MAID_NAME);
+                PhoneOverlay.pushPage(videoTextChat);
+                phase = 40;
+            } else {
+                phase = 10;
+            }
             ticks = 0;
             return;
         }
@@ -391,6 +410,75 @@ public final class VoiceCallSmokeDriver {
             beginFinish("dialAccepted", false,
                     "active=" + VoiceCallClient.isActive()
                             + " clientCall=" + callId + " error=" + VoiceCallClient.errorKey());
+        }
+    }
+
+    private static void sendVideoText() {
+        if (++ticks < 20) return;
+        try {
+            var input = ChatPage.class.getDeclaredField("currentInput");
+            var send = ChatPage.class.getDeclaredMethod("sendCurrentMessage");
+            input.setAccessible(true);
+            send.setAccessible(true);
+            for (String text : List.of(VIDEO_TEXT_FIRST, VIDEO_TEXT_SECOND)) {
+                input.set(videoTextChat, text);
+                send.invoke(videoTextChat);
+            }
+        } catch (ReflectiveOperationException failure) {
+            beginFinish("video-text-send", false, failure.toString());
+            return;
+        }
+        phase = 41;
+        ticks = 0;
+    }
+
+    private static void waitVideoTextRounds() {
+        if (++ticks > 700) {
+            beginFinish("video-text-played", false, "last state: " + serverCallInfo());
+            return;
+        }
+        var info = serverCallInfo();
+        if (info == null || !currentCallId.equals(info.callId())) return;
+        if (info.turn() == 1 && info.phase() == VoiceCallState.Phase.SPEAKING) {
+            if (!VoiceCallSmokeBackend.trueCheck("video-text-first-playing")) {
+                VoiceCallSmokeBackend.check("video-text-first-playing", true, "first round in the same call");
+                requestShot("video-phone-text");
+            }
+        }
+        if (info.turn() != 2 || info.phase() != VoiceCallState.Phase.LISTENING) return;
+        VoiceCallSmokeBackend.check("video-text-played", VoiceConversationSmokeBackend.llmChatCalls() == 2
+                && VIDEO_TEXT_SECOND.equals(VoiceConversationSmokeBackend.llmLastUser()),
+                "two real call turns completed and played in order");
+        try {
+            var waiting = ChatPage.class.getDeclaredField("waitingResponse");
+            waiting.setAccessible(true);
+            VoiceCallSmokeBackend.check("video-text-ack", !waiting.getBoolean(videoTextChat),
+                    "private chat acknowledgement cleared waiting state");
+        } catch (ReflectiveOperationException failure) {
+            beginFinish("video-text-ack", false, failure.toString());
+            return;
+        }
+        VoiceCallSmokeBackend.requestServer(current -> {
+            var snapshot = ArchiveService.store(current).load(ownerId, stableId).orElseThrow();
+            var input = snapshot.records().stream().filter(row -> row.role() == ArchiveRole.PLAYER
+                    && row.messageId().startsWith(ConversationArchive.VIDEO_CALL_TEXT_PREFIX)).toList();
+            boolean matched = input.stream().map(row -> row.text()).toList().equals(
+                    List.of(VIDEO_TEXT_FIRST, VIDEO_TEXT_SECOND));
+            boolean replies = input.stream().allMatch(row -> snapshot.records().stream()
+                    .anyMatch(reply -> reply.role() == ArchiveRole.MAID && row.messageId().equals(reply.relatedMessageId())));
+            VoiceCallSmokeBackend.check("video-text-archive", matched && replies,
+                    "both original private messages appear once with a linked response");
+        });
+        phase = 42;
+        ticks = 0;
+    }
+
+    private static void finishVideoText() {
+        if (VoiceCallSmokeBackend.trueCheck("video-text-archive")) {
+            VoiceCallClient.hangup();
+            beginFinish(null, true, "phone text replay complete");
+        } else if (++ticks > 100) {
+            beginFinish("video-text-archive", false, "missing archive check");
         }
     }
 
@@ -1068,10 +1156,10 @@ public final class VoiceCallSmokeDriver {
             }
         }
         List<String> missingRounds = new ArrayList<>();
-        for (int i = completedRounds + 1; i <= TARGET_ROUNDS; i++) {
+        for (int i = completedRounds + 1; !PRIVATE_VIDEO_TEXT && i <= TARGET_ROUNDS; i++) {
             missingRounds.add("round" + pad(i));
         }
-        boolean screenshotsOk = SCREENSHOTS.size() >= 2;
+        boolean screenshotsOk = SCREENSHOTS.size() >= (PRIVATE_VIDEO_TEXT ? 1 : 2);
         for (String path : SCREENSHOTS) {
             screenshotsOk &= Files.isRegularFile(Path.of(path));
         }
@@ -1079,7 +1167,7 @@ public final class VoiceCallSmokeDriver {
             missing.add("screenshot_call-hidden/screenshot_call-page");
         }
         boolean completed = missing.isEmpty() && failed.isEmpty()
-                && completedRounds == TARGET_ROUNDS
+                && (PRIVATE_VIDEO_TEXT || completedRounds == TARGET_ROUNDS)
                 && !VoiceBubbleSmokeBackend.isFatal();
 
         Map<String, Object> root = new LinkedHashMap<>();
@@ -1159,6 +1247,8 @@ public final class VoiceCallSmokeDriver {
     // ------------------------------------------------------------------
 
     private static List<String> requiredChecks() {
+        if (PRIVATE_VIDEO_TEXT) return List.of("video-text-first-playing", "video-text-source",
+                "video-text-played", "video-text-ack", "video-text-archive");
         List<String> required = new ArrayList<>();
         for (String name : List.of("displayResolution", "displayGui2", "displayFov70",
                 "displayPitch0", "phonePageOpen", "dialRequested", "dialAccepted",
