@@ -2039,9 +2039,13 @@ public final class GroupChatPage extends PhonePage {
             ordinaryPeopleRows(people);
             ordinaryQuotaRows(quota);
         }
-        return SpaceSettingsLayout.layout(font(), width(), scrollOffset(), List.of(
-                SpaceSettingsLayout.group(tr("ordinary_page.people"), people, List.of()),
-                SpaceSettingsLayout.group(tr("ordinary_page.quota"), quota, List.of())));
+        var groups = new ArrayList<SpaceSettingsLayout.Group>();
+        groups.add(SpaceSettingsLayout.group(tr("ordinary_page.people"), people, List.of()));
+        if (!quota.isEmpty()) {
+            groups.add(SpaceSettingsLayout.group(tr(editingSmartReplies()
+                    ? "ordinary_page.mode_smart" : "ordinary_page.quota"), quota, List.of()));
+        }
+        return SpaceSettingsLayout.layout(font(), width(), scrollOffset(), groups);
     }
 
     private void ordinaryPeopleRows(List<SpaceSettingsLayout.Row> rows) {
@@ -2122,6 +2126,7 @@ public final class GroupChatPage extends PhonePage {
             rows.add(SpaceSettingsLayout.note(tr("ordinary_page.smart_limits")));
             return;
         }
+        if (!showsLegacyGroupControls()) return;
         if (supportsTextScheduling()) {
             if (textSnapshot == null) {
                 rows.add(SpaceSettingsLayout.note(textStatus.isEmpty() ? tr("loading") : textStatus));
@@ -2292,6 +2297,7 @@ public final class GroupChatPage extends PhonePage {
 
     private void loadOpeningSettings() {
         if (supportsScheduling()) request(Action.SCHEDULING, group.id(), 0, "", List.of(), false);
+        sendOrdinaryParticipation(null);
         if (supportsAutonomy() && pendingAutonomy == null) sendAutonomy(null, null);
         if (supportsIdleRoster()) sendIdleRoster(null);
         if (supportsIdleQuota()) sendIdleQuota(null, null);
@@ -2305,12 +2311,15 @@ public final class GroupChatPage extends PhonePage {
             groups.add(SpaceSettingsLayout.group(tr("opening_page.enable"), openingToggleRows(), List.of()));
             groups.add(SpaceSettingsLayout.group(tr("opening_page.timing"), openingTimingRows(), List.of()));
             groups.add(SpaceSettingsLayout.group(tr("opening_page.people"), openingPeopleRows(), List.of()));
-            groups.add(SpaceSettingsLayout.group(tr("opening_page.quota"), openingQuotaRows(), List.of()));
+            if (showsLegacyGroupControls()) {
+                groups.add(SpaceSettingsLayout.group(tr("opening_page.quota"), openingQuotaRows(), List.of()));
+            }
         }
         return SpaceSettingsLayout.layout(font(), width(), scrollOffset(), groups);
     }
 
     private void loadContinuationSettings() {
+        sendOrdinaryParticipation(null);
         if (supportsHighBudget()) sendHighBudget(false);
         if (supportsCadence()) sendCadence(null, null);
         if (supportsWaitPolicy()) sendWaitPolicy(null);
@@ -2325,11 +2334,16 @@ public final class GroupChatPage extends PhonePage {
         var groups = new ArrayList<SpaceSettingsLayout.Group>();
         if (!current() || !available() || removed) {
             groups.add(SpaceSettingsLayout.group("", List.of(SpaceSettingsLayout.note(tr("directory.disconnected"))), List.of()));
-        } else {
+        } else if (smartGroupControls()) {
+            groups.add(SpaceSettingsLayout.group(tr("directory.continuation"),
+                    continuationCadenceRows(), List.of(SpaceSettingsLayout.note(tr("continuation_page.smart_help")))));
+        } else if (showsLegacyGroupControls()) {
             groups.add(SpaceSettingsLayout.group(tr("directory.continuation"), continuationToggleRows(),
                     List.of(SpaceSettingsLayout.note(tr("continuation_page.help")))));
             groups.add(SpaceSettingsLayout.group(tr("continuation_page.interval"), continuationCadenceRows(), List.of()));
             groups.add(SpaceSettingsLayout.group(tr("continuation_page.wait"), continuationPolicyRows(), List.of()));
+        } else {
+            groups.add(SpaceSettingsLayout.group("", groupModeRows(), List.of()));
         }
         return SpaceSettingsLayout.layout(font(), width(), scrollOffset(), groups);
     }
@@ -2368,8 +2382,9 @@ public final class GroupChatPage extends PhonePage {
         var rows = new ArrayList<SpaceSettingsLayout.Row>();
         boolean editable = cadenceCanEdit && pendingCadence == null && canEditScheduling();
         String value = tr("continuation_page.seconds", cadenceSnapshot.seconds());
-        rows.add(editable ? SpaceSettingsLayout.nav(tr("continuation_page.minimum"), () -> value, this::editCadence)
-                : SpaceSettingsLayout.control(tr("continuation_page.minimum"), value, null));
+        String label = tr(smartGroupControls() ? "continuation_page.smart_interval" : "continuation_page.minimum");
+        rows.add(editable ? SpaceSettingsLayout.nav(label, () -> value, this::editCadence)
+                : SpaceSettingsLayout.control(label, value, null));
         if (!cadenceStatus.isEmpty()) rows.add(SpaceSettingsLayout.note(cadenceStatus));
         if (editable) rows.add(SpaceSettingsLayout.action(tr("ordinary_page.use_default"),
                 () -> sendCadence(cadenceSnapshot, null))
@@ -2410,9 +2425,15 @@ public final class GroupChatPage extends PhonePage {
         boolean editable = idle() && canEditScheduling();
         rows.add(settingsToggle(tr("opening_page.allow"), draftScheduling.opening(), editable,
                 this::toggleLegacyOpening));
-        rows.add(ordinaryNumber(tr("opening_page.rounds"), draftScheduling.autonomousRounds(),
-                0, GroupChat.MAX_ROUNDS, editable, value -> setLegacyRounds(false, value)));
-        rows.add(SpaceSettingsLayout.note(tr("opening_page.rounds_help")));
+        if (smartGroupControls()) {
+            rows.add(SpaceSettingsLayout.note(tr("opening_page.smart_help")));
+        } else if (showsLegacyGroupControls()) {
+            rows.add(ordinaryNumber(tr("opening_page.rounds"), draftScheduling.autonomousRounds(),
+                    0, GroupChat.MAX_ROUNDS, editable, value -> setLegacyRounds(false, value)));
+            rows.add(SpaceSettingsLayout.note(tr("opening_page.rounds_help")));
+        } else {
+            rows.addAll(groupModeRows());
+        }
         if (editable) {
             rows.add(SpaceSettingsLayout.action(tr("opening_page.save_open"), () -> send(new Request(
                     UUID.randomUUID(), Action.UPDATE_SCHEDULING, group.id(), 0, "", List.of(),
@@ -2544,6 +2565,18 @@ public final class GroupChatPage extends PhonePage {
     private static List<SpaceSettingsLayout.Row> loadingSchedulingRows(String status, Runnable refresh, boolean busy) {
         return List.of(SpaceSettingsLayout.note(status.isEmpty() ? tr("loading") : status),
                 SpaceSettingsLayout.action(tr("refresh"), refresh).enabled(!busy));
+    }
+
+    private boolean smartGroupControls() {
+        return ordinarySnapshot != null && ordinarySnapshot.mode() == OrdinaryMode.SMART;
+    }
+
+    private boolean showsLegacyGroupControls() {
+        return !supportsOrdinaryParticipation() || ordinarySnapshot != null && !smartGroupControls();
+    }
+
+    private List<SpaceSettingsLayout.Row> groupModeRows() {
+        return loadingSchedulingRows(ordinaryStatus, () -> sendOrdinaryParticipation(null), pendingOrdinary != null);
     }
 
     private static SpaceSettingsLayout.Row settingsToggle(String label, boolean value, boolean editable, Runnable action) {
@@ -5154,11 +5187,13 @@ public final class GroupChatPage extends PhonePage {
     private String groupSettingsSummary() {
         var facts = new ArrayList<String>();
         facts.add(tr("advanced_page.group", group.name()));
+        boolean legacy = showsLegacyGroupControls();
+        boolean smart = smartGroupControls();
         if (savedScheduling != null) {
             facts.add(tr("scheduling_opening", tr(savedScheduling.opening() ? "scheduling_on" : "scheduling_off")));
-            facts.add(tr("scheduling_autonomous_rounds", savedScheduling.autonomousRounds()));
+            if (legacy) facts.add(tr("scheduling_autonomous_rounds", savedScheduling.autonomousRounds()));
         }
-        if (textSnapshot != null && (ordinarySnapshot == null || ordinarySnapshot.mode() != OrdinaryMode.SMART)) {
+        if (textSnapshot != null && legacy) {
             facts.add(tr("text_profile_n", textSnapshot.profile().participants(), GroupChat.MAX_MEMBERS));
             facts.add(tr("text_profile_r", textSnapshot.profile().repliesPerParticipant()));
         }
@@ -5166,7 +5201,8 @@ public final class GroupChatPage extends PhonePage {
             facts.add(ordinarySnapshot.mode() == OrdinaryMode.SMART ? tr("ordinary_page.smart_limits")
                     : tr("ordinary_applied", ordinaryModeName(ordinarySnapshot.mode()), ordinarySnapshot.capacity()));
         }
-        if (highSnapshot != null) {
+        if (smart) facts.add(tr("continuation_page.smart_help"));
+        if (highSnapshot != null && legacy) {
             facts.add(tr("directory.continuation") + " " + tr(highSnapshot.effective() ? "high_effective"
                     : highSnapshot.enabled() ? "high_limited" : "high_off"));
         }
@@ -5176,9 +5212,11 @@ public final class GroupChatPage extends PhonePage {
             facts.add(autonomyGreeting(profile));
         }
         if (idleRoster != null) facts.add(tr("idle_roster_applied", ordinaryModeName(idleRoster.mode())));
-        if (waitPolicySnapshot != null) facts.add(continuationPolicyName(waitPolicySnapshot.policy()));
-        if (cadenceSnapshot != null) facts.add(tr("advanced_page.saved_interval", cadenceSnapshot.seconds()));
-        if (idleQuotaSnapshot != null && idleQuotaSnapshot.profile() != null) {
+        if (waitPolicySnapshot != null && legacy) facts.add(continuationPolicyName(waitPolicySnapshot.policy()));
+        if (cadenceSnapshot != null && (smart || legacy)) {
+            facts.add(tr(smart ? "advanced_page.smart_interval" : "advanced_page.saved_interval", cadenceSnapshot.seconds()));
+        }
+        if (legacy && idleQuotaSnapshot != null && idleQuotaSnapshot.profile() != null) {
             var profile = idleQuotaSnapshot.profile();
             facts.add(tr("advanced_page.saved_opening_count", profile.participants(), profile.repliesPerParticipant()));
         }
