@@ -668,6 +668,7 @@ public final class SocialPolicyStore {
         if (!effective(scope).social() || !ownerRestrictions(scope.owner()).worldGreeting()) {
             return new Reservation(Admission.DISABLED, null);
         }
+        if (recentGroupContact(scope.owner(), now)) return new Reservation(Admission.COOLDOWN, null);
         boolean coolingDown = state.requests().values().stream()
                 .anyMatch(request -> request.stage() == Stage.WORLD_EVENT && request.scope().owner().equals(scope.owner())
                         && now - request.startedAt() < WORLD_EVENT_COOLDOWN);
@@ -764,6 +765,7 @@ public final class SocialPolicyStore {
         if (!allowsGroupReminder(speaker, recipient)) {
             return new Reservation(Admission.DISABLED, null);
         }
+        if (recentWorldContact(recipient, now)) return new Reservation(Admission.COOLDOWN, null);
         boolean coolingDown = state.requests().values().stream().anyMatch(request ->
                 request.stage() == Stage.GROUP_REMINDER && now - request.startedAt() < cooldown
                         && (request.reference().startsWith(recipient + "/")
@@ -781,6 +783,23 @@ public final class SocialPolicyStore {
     private boolean allowsGroupReminder(Scope speaker, UUID recipient) {
         return ownerRestrictions(recipient).groupReminder() && effectiveOwner(recipient).social()
                 && effective(speaker).social();
+    }
+
+    private boolean recentGroupContact(UUID recipient, long now) {
+        String recipientKey = recipient + "/";
+        return state.requests().values().stream().anyMatch(request -> request.stage() == Stage.GROUP_REMINDER
+                && request.reference().startsWith(recipientKey) && blocksOtherContact(request, now));
+    }
+
+    private boolean recentWorldContact(UUID recipient, long now) {
+        return state.requests().values().stream().anyMatch(request -> request.stage() == Stage.WORLD_EVENT
+                && request.scope().owner().equals(recipient) && blocksOtherContact(request, now)
+                && (request.status() != Status.SUCCEEDED || "delivered".equals(request.result())));
+    }
+
+    private static boolean blocksOtherContact(Request request, long now) {
+        return !released(request) && request.status() != Status.FAILED
+                && (request.status() == Status.RESERVED || now - request.startedAt() < WORLD_EVENT_COOLDOWN);
     }
 
     synchronized boolean groupCoolingDown(Scope scope, long now, long cooldown) {
@@ -1124,6 +1143,7 @@ public final class SocialPolicyStore {
             throws IOException {
         if (!canDeliverRequest(reserved, now) || reserved.day() != Math.max(state.day(), Math.floorDiv(now, DAY))
                 || !ownerRestrictions(reserved.scope().owner()).worldGreeting()
+                || recentGroupContact(reserved.scope().owner(), now)
                 || !unattempted(reserved)) return false;
         return beginDispatch(reserved, provider, model);
     }

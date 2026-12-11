@@ -1619,7 +1619,10 @@ public final class GroupVideoService {
         if (turn.director != null || turn.smartDirect) {
             instruction += "\n" + GroupVideoDirector.ACTOR;
             if (turn.action != null && turn.action.waits()) {
-                instruction += " Address the player directly and ask the question needed to continue.";
+                instruction += " Address the player directly, ask the one question needed to continue and stop. "
+                        + "Do not repeat the question, request an answer again or claim that the player has already been asked.";
+            } else if (turn.action != null) {
+                instruction += " Leave any question that requires a player reply to the director's separate invitation.";
             }
         }
         String input = new com.google.gson.Gson().toJson(prompt);

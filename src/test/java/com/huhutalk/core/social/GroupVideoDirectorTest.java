@@ -42,6 +42,23 @@ public class GroupVideoDirectorTest {
     }
 
     @Test
+    public void invitationIsOnlySpokenActionRegardlessOfEarlierSpeakers() {
+        var run = new GroupVideoDirector(request(GroupDialogueScheduler.Trigger.CONTEXT,
+                GroupDialogueScheduler.Source.VIDEO_TRANSCRIPT), 0, 0);
+        var actor = UUID.randomUUID();
+        var other = new GroupChatDirector.Action("continue", UUID.randomUUID(), 15, "suggest a picnic spot", "text");
+        var question = new GroupChatDirector.Action("continue", actor, 15, "ask when the player is free", "text");
+        var wait = new GroupChatDirector.Action("invite_wait", actor, 0, "wait for the date", "text");
+        assertTrue(run.install(List.of(other, question, wait)));
+        assertEquals(List.of(wait), List.copyOf(run.actions));
+        var otherSpeaker = new GroupChatDirector.Action("invite_wait", other.actorId(), 15, wait.purpose(), "text");
+        assertTrue(run.install(List.of(other, question, otherSpeaker)));
+        assertEquals(List.of(otherSpeaker), List.copyOf(run.actions));
+        assertTrue(run.install(List.of(other, question)));
+        assertEquals(List.of(other, question), List.copyOf(run.actions));
+    }
+
+    @Test
     public void keepsAudioTagsAndRemovesVisualCuesFromBothAudioAndCaption() {
         var voiced = GroupVideoDirector.Speech.parse("（点头）[giggles]我在这儿呢。（挥手）");
         assertNotNull(voiced);
@@ -54,6 +71,12 @@ public class GroupVideoDirectorTest {
         assertEquals("[curious]主人，等我一下。", direction.audioText());
         assertEquals("主人，等我一下。", direction.subtitle());
         assertEquals("第一句。 第二句。", GroupVideoDirector.Speech.parse("第一句。\n第二句。").subtitle());
+        var localized = GroupVideoDirector.Speech.parse("［ 好奇 ］主人，[轻笑]你哪天有空呀？");
+        assertEquals("[curious]主人，[giggles]你哪天有空呀？", localized.audioText());
+        assertEquals("主人，你哪天有空呀？", localized.subtitle());
+        assertEquals("♪", GroupVideoDirector.Speech.parse("[ GIGGLES ]").subtitle());
+        assertEquals("我在找[奖励清单]。", GroupVideoDirector.Speech.parse("[假装很凶]我在找[奖励清单]。").audioText());
+        assertNull(GroupVideoDirector.Speech.parse("[whispers]"));
     }
 
     @Test

@@ -5,6 +5,8 @@ import com.huhutalk.common.voice.VoiceExpression;
 
 import java.util.ArrayDeque;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 
@@ -19,6 +21,9 @@ final class GroupVideoDirector {
             Use a visible replyTo from messages. For a later action that should react to the previous spoken reply,
             set replyTo to 0. Never predict the next caption sequence. Purpose is guidance, not a line to recite.
             A named direct question may already have been answered; successfulTurns counts played replies.
+            If the player needs to answer now, return one invite_wait action to ask the question and wait.
+            If the maids should discuss first, return a separate plan with continue actions so they can discuss
+            before deciding whether to invite the player. When a plan includes invite_wait, only that action speaks.
             """;
     static final String ACTOR = """
             Speak aloud in character. Usually give one or two short spoken sentences, a reaction or a follow-up.
@@ -56,7 +61,9 @@ final class GroupVideoDirector {
         // A weak decision cannot silently consume a player's new question before any audible reply.
         if (plan == null || !autonomous() && turns == 0 && plan.getFirst().ends()) return false;
         actions.clear();
-        actions.addAll(plan);
+        // Once the director asks for player input, only the designated maid speaks.
+        if (plan.getLast().waits()) actions.addLast(plan.getLast());
+        else actions.addAll(plan);
         return true;
     }
 
@@ -64,9 +71,15 @@ final class GroupVideoDirector {
         // Supported visual cues are stripped anywhere. Models also put free-form directions before the first words.
         private static final Pattern LEADING_DIRECTION = Pattern.compile(
                 "^(\\s*(?:\\[[a-z][a-z ]{0,30}\\]\\s*)*)(?:[（(][^（）()\\r\\n]{1,48}[）)]|\\*[^*\\r\\n]{1,48}\\*)\\s*");
+        private static final Pattern VOICE_TAG = Pattern.compile("[\\[［]([^\\[\\]［］\\r\\n]{1,40})[\\]］]");
+        private static final Map<String, String> VOICE_ALIASES = Map.ofEntries(
+                Map.entry("好奇", "[curious]"), Map.entry("惊讶", "[amazed]"), Map.entry("兴奋", "[excited]"),
+                Map.entry("生气", "[angry]"), Map.entry("难过", "[sad]"), Map.entry("认真", "[serious]"),
+                Map.entry("轻笑", "[giggles]"), Map.entry("偷笑", "[giggles]"), Map.entry("大笑", "[laughing]"),
+                Map.entry("叹气", "[sighing]"), Map.entry("咳嗽", "[cough]"), Map.entry("清嗓", "[clears throat]"));
 
         static Speech parse(String raw) {
-            String words = VoiceCallCues.parse(raw).text();
+            String words = normalizeTags(VoiceCallCues.parse(raw).text());
             var direction = LEADING_DIRECTION.matcher(words);
             while (direction.find()) {
                 words = direction.replaceFirst("$1");
@@ -78,7 +91,24 @@ final class GroupVideoDirector {
                     || subtitle.isEmpty() && VoiceExpression.NONVERBAL_TAGS.stream().noneMatch(audio::contains)) {
                 return null;
             }
-            return new Speech(audio, subtitle.isEmpty() ? audio : subtitle);
+            return new Speech(audio, subtitle.isEmpty() ? "♪" : subtitle);
+        }
+
+        private static String normalizeTags(String words) {
+            var tags = VOICE_TAG.matcher(words);
+            var normalized = new StringBuilder();
+            while (tags.find()) {
+                String label = tags.group(1).strip().toLowerCase(Locale.ROOT).replaceAll("\\s+", " ");
+                String canonical = VOICE_ALIASES.getOrDefault(label, "[" + label + "]");
+                boolean supported = VoiceExpression.CONTROL_TAGS.contains(canonical)
+                        || VoiceExpression.NONVERBAL_TAGS.contains(canonical);
+                boolean leadingCue = words.substring(0, tags.start()).isBlank()
+                        && label.matches("[\\p{IsHan}]{1,6}|[a-z]+(?: [a-z]+){0,3}");
+                String replacement = supported ? canonical : leadingCue ? "" : tags.group();
+                tags.appendReplacement(normalized, java.util.regex.Matcher.quoteReplacement(replacement));
+            }
+            tags.appendTail(normalized);
+            return VoiceExpression.stripDisabledTags(normalized.toString());
         }
     }
 }

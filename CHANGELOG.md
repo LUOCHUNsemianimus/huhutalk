@@ -1,5 +1,18 @@
 # 更新日志 / Changelog
 
+## 1.2.1 — 2026-12-11
+
+- 智能群聊由导演安排多位女仆接话、等待与收尾。玩家插话优先；世界共用的自主聊天事件名额与实际模型用量分开。手动模式保留人数和回复上限。
+  Smart group chat now uses a director for multi-maid replies, player interruptions, pauses, and endings. Worlds share an autonomous chat event quota separate from provider usage. Manual modes retain their reply limits.
+- 群视频复用客户端语音识别配置，支持自动录音和按键说话。群聊女仆镜头可独立启用「最佳性能」。私聊视频通话中发送的私聊文字可进入当前通话，由女仆按顺序用语音回应。
+  Group video uses the existing client speech recognition settings for automatic recording and push-to-talk. Group maid cameras have a separate Best Performance option. Private messages sent during a maid video call can be answered in order in the same call.
+- 群聊和私聊支持模型主动划分消息气泡。修复私聊语音点击播放、收到消息提示音和群聊女仆打字动作。
+  Group and private replies support model-defined message bubbles. Restored private voice message playback, message sounds, and maid typing animations in groups.
+- 空间动态支持女仆之间按可见权限参与评论和回复。「问问 AI」可以查阅更多设置，按名称查询有权查看的群聊和女仆状态。
+  Maids can comment on and reply to one another's visible posts. Ask AI covers more settings and can look up authorized groups and maids by name.
+- 世界事件关心与群消息近身提醒共用间隔。群视频邀请只由一位女仆发问，语气标签仅用于合成。
+  World-event check-ins and nearby group reminders now share a cooldown. One maid asks each group video invitation, and voice cues stay out of captions.
+
 ## 1.2.0 — 2026-12-06
 
 ### 手机社交与多人联机 / Phone and multiplayer

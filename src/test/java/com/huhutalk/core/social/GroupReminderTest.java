@@ -135,4 +135,36 @@ public class GroupReminderTest {
                 reopened.reserveGroupReminder(scope, player, group, 5, later, cooldown).admission());
         assertEquals(3, new SocialPolicyStore(root).usedToday(now));
     }
+
+    @Test public void groupReminderAndWorldContactShareRecipientAdmission() throws Exception {
+        var root = temporary.newFolder().toPath();
+        var policy = new SocialPolicyStore(root);
+        UUID player = UUID.randomUUID();
+        UUID another = UUID.randomUUID();
+        var scope = new Scope(player, UUID.randomUUID().toString());
+        var otherScope = new Scope(another, UUID.randomUUID().toString());
+        var rules = new SocialPolicyStore.Restrictions(false, false, false, false, true, true, true, true);
+        policy.setOwnerRestrictions(player, rules);
+        policy.setOwnerRestrictions(another, rules);
+        UUID group = UUID.randomUUID();
+        long now = Duration.ofDays(100).plusHours(1).toMillis();
+        long cooldown = Duration.ofMinutes(5).toMillis();
+        var reminder = policy.reserveGroupReminder(scope, player, group, 1, now, cooldown);
+        assertEquals(Admission.RESERVED, reminder.admission());
+        assertEquals(Admission.COOLDOWN,
+                policy.reserveWorldEvent(scope, UUID.randomUUID(), now, null, false).admission());
+        assertTrue(policy.settle(reminder.request().id(), SocialPolicyStore.Status.SUCCEEDED, "in_person_reminder", null, null));
+        var reopened = new SocialPolicyStore(root);
+        assertEquals(Admission.COOLDOWN,
+                reopened.reserveWorldEvent(scope, UUID.randomUUID(), now + 1, null, false).admission());
+        var world = reopened.reserveWorldEvent(otherScope, UUID.randomUUID(), now, null, false);
+        assertEquals(Admission.RESERVED, world.admission());
+        assertEquals(Admission.COOLDOWN,
+                reopened.reserveGroupReminder(otherScope, another, group, 2, now, cooldown).admission());
+        assertTrue(reopened.settle(world.request().id(), SocialPolicyStore.Status.SUCCEEDED, "silent", null, null));
+        assertEquals(Admission.RESERVED,
+                reopened.reserveGroupReminder(otherScope, another, group, 2, now, cooldown).admission());
+        assertEquals(Admission.RESERVED,
+                reopened.reserveWorldEvent(scope, UUID.randomUUID(), now + cooldown, null, false).admission());
+    }
 }
