@@ -1208,10 +1208,15 @@ public final class GroupChatPage extends PhonePage {
             if (page.chatPage != null && page.chatPage.sameSession()) page.chatPage.applyOptions(update);
             if (page.callOrigin != null && page.callOrigin.sameSession()) page.callOrigin.applyOptions(update);
         }
-        if (update.notice() == Notice.NONE || row == null
-                || com.huhutalk.client.settings.HuhuTalkClientSettings.isDndEnabled()) return;
+        if (update.notice() == Notice.NONE || row == null) return;
+        boolean newMessage = GroupInboxClient.consumeMessageNotice(update.group());
+        if (com.huhutalk.client.settings.HuhuTalkClientSettings.isDndEnabled()) return;
         boolean open = PhoneOverlay.isPhoneEntered() && current instanceof GroupChatPage page
                 && page.demo == null && page.view == View.CHAT && page.group.id().equals(update.group());
+        if (newMessage) {
+            if (open) com.huhutalk.init.HuhuTalkSounds.playMsgReceiveUi();
+            else com.huhutalk.init.HuhuTalkSounds.playMsgReceiveOuter();
+        }
         if (update.notice() == Notice.MENTION || !open) {
             String key = update.notice() == Notice.MENTION ? "notice_mention" : "notice";
             player.displayClientMessage(Component.translatable("gui.huhutalk.group_chat." + key, row.group().name()), true);

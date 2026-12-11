@@ -34,8 +34,10 @@ public final class PhoneChatSourceController {
     /** 窗口兜底时长（tick）：默认 30 秒。覆盖 LLM 思考 + 回复渲染；正常路径会提前关闭。 */
     private static final int WINDOW_TICKS = 30 * 20;
 
-    /** 女仆 UUID -> 应关闭窗口的 tick */
-    private static final Map<UUID, Long> OPEN = new HashMap<>();
+    private static final Object PRIVATE_CHAT = new Object();
+    private static final Map<UUID, Window> OPEN = new HashMap<>();
+
+    private record Window(MinecraftServer server, String stableId, Map<Object, Long> sources) {}
 
     private PhoneChatSourceController() {
     }
@@ -45,6 +47,17 @@ public final class PhoneChatSourceController {
      * 服务端主线程调用；重复调用只刷新到期时间，不重复广播。
      */
     public static void open(EntityMaid maid) {
+        open(maid, PRIVATE_CHAT);
+    }
+
+    /** Each group reply owns its window independently of private chat or another group reply. */
+    public static Runnable openGroupReply(EntityMaid maid) {
+        Object source = new Object();
+        open(maid, source);
+        return () -> close(maid, source);
+    }
+
+    private static void open(EntityMaid maid, Object source) {
         if (maid == null || maid.level().getServer() == null) {
             return;
         }
@@ -53,14 +66,13 @@ public final class PhoneChatSourceController {
             LOGGER.warn("[PhoneChatSource] open 失败：女仆 {} 尚未生成 stableId", maid.getUUID());
             return;
         }
-        long expire = maid.level().getServer().getTickCount() + WINDOW_TICKS;
-        boolean wasOpen = OPEN.put(maid.getUUID(), expire) != null;
-        // 诊断：每一次 open 调用都打印（含"已在窗口内仅刷新"的情况）。
-        // 手机聊天每来一条消息都会调这里；若这里频繁出现 wasOpen=true，说明消息在重叠到达。
-        LOGGER.info("[PhoneChatSource] open 调用: stableId={} wasOpen={} (true=只刷新不重播动画)",
-                stableId, wasOpen);
+        var server = maid.level().getServer();
+        long expire = server.getTickCount() + WINDOW_TICKS;
+        var window = OPEN.computeIfAbsent(maid.getUUID(), ignored -> new Window(server, stableId, new HashMap<>()));
+        boolean wasOpen = !window.sources().isEmpty();
+        window.sources().put(source, expire);
         if (!wasOpen) {
-            broadcast(maid.level().getServer(), stableId, true);
+            broadcast(server, stableId, true);
         }
     }
 
@@ -69,17 +81,15 @@ public final class PhoneChatSourceController {
      * 幂等：窗口本未开启时不广播。
      */
     public static void close(EntityMaid maid) {
-        if (maid == null || maid.level().getServer() == null) {
-            return;
-        }
-        if (OPEN.remove(maid.getUUID()) == null) {
-            return;
-        }
-        String stableId = stableIdOf(maid);
-        if (stableId != null) {
-            LOGGER.info("[PhoneChatSource] 关闭来源窗口: stableId={}", stableId);
-            broadcast(maid.level().getServer(), stableId, false);
-        }
+        close(maid, PRIVATE_CHAT);
+    }
+
+    private static void close(EntityMaid maid, Object source) {
+        if (maid == null) return;
+        var window = OPEN.get(maid.getUUID());
+        if (window == null || window.sources().remove(source) == null || !window.sources().isEmpty()) return;
+        OPEN.remove(maid.getUUID());
+        broadcast(window.server(), window.stableId(), false);
     }
 
     /** 服务端每 tick：窗口超时兜底关闭（LLM 长时间无响应时的保护）。 */
@@ -88,25 +98,20 @@ public final class PhoneChatSourceController {
             return;
         }
         long now = server.getTickCount();
-        Iterator<Map.Entry<UUID, Long>> it = OPEN.entrySet().iterator();
+        Iterator<Window> it = OPEN.values().iterator();
         while (it.hasNext()) {
-            Map.Entry<UUID, Long> e = it.next();
-            if (e.getValue() > now) {
-                continue;
-            }
+            var window = it.next();
+            if (window.server() != server) continue;
+            window.sources().values().removeIf(expiry -> expiry <= now);
+            if (!window.sources().isEmpty()) continue;
             it.remove();
-            EntityMaid maid = findMaid(server, e.getKey());
-            String stableId = maid != null ? stableIdOf(maid) : null;
-            if (stableId != null) {
-                broadcast(server, stableId, false);
-            } else {
-                LOGGER.debug("[PhoneChatSource] 窗口超时但找不到女仆 {}，仅移除登记", e.getKey());
-            }
+            broadcast(server, window.stableId(), false);
         }
     }
 
-    /** 世界停止 / 玩家登出防御：清空所有窗口（客户端随重连自会重置缓存）。 */
+    /** Stop the windows on shutdown or logout, including on clients that remain in the world. */
     public static void clearAll() {
+        for (Window window : OPEN.values()) broadcast(window.server(), window.stableId(), false);
         OPEN.clear();
     }
 
@@ -128,13 +133,4 @@ public final class PhoneChatSourceController {
         return null;
     }
 
-    /** 在服务端所有已加载维度里按 UUID 查找女仆实体。 */
-    private static EntityMaid findMaid(MinecraftServer server, UUID uuid) {
-        for (net.minecraft.server.level.ServerLevel level : server.getAllLevels()) {
-            if (level.getEntity(uuid) instanceof EntityMaid maid) {
-                return maid;
-            }
-        }
-        return null;
-    }
 }

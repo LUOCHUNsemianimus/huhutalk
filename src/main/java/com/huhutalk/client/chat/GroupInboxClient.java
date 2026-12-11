@@ -31,6 +31,7 @@ public final class GroupInboxClient {
     private static long nextRequest;
     private static long deadline;
     private static int timeouts;
+    private static UUID newMessageNotice;
 
     private GroupInboxClient() {}
 
@@ -49,6 +50,7 @@ public final class GroupInboxClient {
             pending = cursor = null;
             more = false;
             nextRequest = 0;
+            newMessageNotice = null;
         }
     }
 
@@ -109,6 +111,7 @@ public final class GroupInboxClient {
             return;
         }
         if (response.status() != Status.OK || response.groups().size() != 1) return;
+        if (response.request() == null) newMessageNotice = null;
         var group = response.groups().getFirst();
         var previous = ROWS.get(group.id());
         var latest = previous == null ? null : previous.latest();
@@ -120,8 +123,10 @@ public final class GroupInboxClient {
                 if (response.request() == null) {
                     long previousSequence = latest == null ? 0 : latest.sequence();
                     var self = Actor.player(player.getUUID());
-                    unread += (int) response.messages().stream()
+                    int addedUnread = (int) response.messages().stream()
                             .filter(row -> row.sequence() > previousSequence && !row.sender().equals(self)).count();
+                    unread += addedUnread;
+                    if (addedUnread > 0) newMessageNotice = group.id();
                 }
                 latest = added;
                 activity = added.timestampMillis();
@@ -129,6 +134,13 @@ public final class GroupInboxClient {
         }
         ROWS.put(group.id(), new Summary(group, latest, activity, unread));
         PhoneScreenTarget.markDirty();
+    }
+
+    /** The server follows a live message push with its existing, recipient-specific notice. */
+    public static boolean consumeMessageNotice(UUID group) {
+        if (!group.equals(newMessageNotice)) return false;
+        newMessageNotice = null;
+        return true;
     }
 
     public static void receive(OptionsUpdate update, Player player) {

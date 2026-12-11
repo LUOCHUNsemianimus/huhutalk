@@ -369,7 +369,7 @@ public final class VoiceBubbleSmokeDriver {
                 ticks = 0;
             }
             case 16 -> {
-                if (++ticks < 5) {
+                if (++ticks < waitForPhoneInputTicks()) {
                     return;
                 }
                 sawLoadingAtZero = false;
@@ -411,7 +411,7 @@ public final class VoiceBubbleSmokeDriver {
                 ticks = 0;
             }
             case 20 -> {
-                if (++ticks < 5) {
+                if (++ticks < waitForPhoneInputTicks()) {
                     return;
                 }
                 clickBubble(page, generatedRef);
@@ -436,7 +436,7 @@ public final class VoiceBubbleSmokeDriver {
                 ticks = 0;
             }
             case 23 -> {
-                if (++ticks < 5) {
+                if (++ticks < waitForPhoneInputTicks()) {
                     return;
                 }
                 // 加载期间立即切页，等待晚到网络/解码也不得 PLAYING。
@@ -457,7 +457,7 @@ public final class VoiceBubbleSmokeDriver {
                 ticks = 0;
             }
             case 25 -> {
-                if (++ticks < 5) {
+                if (++ticks < waitForPhoneInputTicks()) {
                     return;
                 }
                 if (voicePlayer(page) != null) {
@@ -920,6 +920,11 @@ public final class VoiceBubbleSmokeDriver {
         return null;
     }
 
+    private static int waitForPhoneInputTicks() {
+        // Overlay input consumes clicks during page and container animations.
+        return Boolean.getBoolean("huhutalk.voiceBubbleCheckOverlayHit") ? 20 : 5;
+    }
+
     private static boolean clickBubble(ChatPage target, VoiceMessageRef ref) {
         int[] box = bubbleBox(target, ref);
         if (box == null) {
@@ -927,6 +932,17 @@ public final class VoiceBubbleSmokeDriver {
         }
         bubbleX = box[0] + box[2] / 2.0;
         bubbleY = box[1] + box[3] / 2.0;
+        if (Boolean.getBoolean("huhutalk.voiceBubbleCheckOverlayHit")) {
+            try {
+                var statusBar = PhoneOverlay.class.getDeclaredField("STATUSBAR_H");
+                statusBar.setAccessible(true);
+                return PhoneOverlay.handlePhoneLocalMouse(bubbleX, bubbleY + PhoneText.px(statusBar.getInt(null)),
+                        GLFW.GLFW_MOUSE_BUTTON_LEFT, GLFW.GLFW_PRESS);
+            } catch (ReflectiveOperationException failure) {
+                error("overlayVoiceClick", failure);
+                return false;
+            }
+        }
         return target.mouseClicked(bubbleX, bubbleY, GLFW.GLFW_MOUSE_BUTTON_LEFT, GLFW.GLFW_PRESS);
     }
 

@@ -120,6 +120,7 @@ public final class GroupChatScheduler {
         if (runtime == null) return;
         for (var room : runtime.rooms.values()) {
             room.scheduler.close();
+            if (room.turn != null) room.turn.closeTyping();
             if (room.turn != null && room.turn.input != null && room.turn.input.autonomous()) {
                 runtime.finishReplyCycle(room.turn);
                 room.turn = null;
@@ -448,6 +449,7 @@ public final class GroupChatScheduler {
         GroupChatDirector.Action directorAction;
         Message directorQuote;
         Set<UUID> directorStickerIds = Set.of();
+        Runnable closeTyping;
         long deadline;
 
         Turn(Request request, Input input, Observation observation, Group group) {
@@ -456,6 +458,13 @@ public final class GroupChatScheduler {
             this.observation = observation;
             deadline = input == null ? System.nanoTime() + EXPIRY : input.deadline;
             audience = group.members();
+        }
+
+        void closeTyping() {
+            if (closeTyping == null) return;
+            Runnable close = closeTyping;
+            closeTyping = null;
+            close.run();
         }
     }
 
@@ -2682,9 +2691,11 @@ public final class GroupChatScheduler {
                 boolean finalOutingOffered = outingOffered;
                 boolean finalSpaceOffered = spaceOffered;
                 var world = turn.worldReceipt;
+                if (turn.closeTyping == null) turn.closeTyping = MaidSocialModel.openGroupTyping(candidate.entity());
                 transport.jsonReply(operation, requestInstruction, requestPayload, worldObserver(turn))
                         .whenComplete((result, failure) -> server.execute(() -> {
                     if (room.turn != turn) {
+                        turn.closeTyping();
                         settleWorld(turn, world, failure == null ? result.outcome() : null);
                         return;
                     }
@@ -2717,6 +2728,7 @@ public final class GroupChatScheduler {
                     } catch (IOException | SecurityException rejected) {
                         HuhuTalk.LOGGER.warn("Could not deliver group reply", rejected);
                     } finally {
+                        if (!continuing) turn.closeTyping();
                         if (turn.worldReceipt == world) settleWorld(turn, world, failure == null ? result.outcome() : null);
                         if (!continuing && room.turn == turn) {
                             if (turn.input != null && turn.input.ordinaryScope != null && turn.replyCycle != null) {
@@ -2736,6 +2748,7 @@ public final class GroupChatScheduler {
                     }
                 }));
             } catch (IOException | RuntimeException failure) {
+                turn.closeTyping();
                 revokeModel(turn, operation);
                 if (turn.replyCycle == null) throw failure;
                 try {
@@ -2857,6 +2870,7 @@ public final class GroupChatScheduler {
         }
 
         private void finishReplyCycle(Turn turn) {
+            turn.closeTyping();
             try {
                 if (turn.modelPayment == null) releaseWorld(turn);
                 else revokeModel(turn, turn.modelPayment);

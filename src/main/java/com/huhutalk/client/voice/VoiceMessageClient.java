@@ -23,7 +23,8 @@ import java.util.concurrent.TimeoutException;
  *
  * <p>只由显式 {@link #generate(String)} 触发云合成；{@link #read(String, VoiceMessageRef)}
  * 只读取已落盘音频，绝不自动改写 world 或重新合成。所有响应先按连接代次、请求 nonce、
- * maid/message/world/ref 身份匹配，旧响应直接丢弃。pending 最多 2 项（一次生成 + 一次读取）。</p>
+ * maid/message/world/ref 身份匹配。旧响应直接丢弃；世界不符的错误可明确结束该次读取。
+ * pending 最多 2 项（一次生成 + 一次读取）。</p>
  *
  * <p>生成状态：{@link GenerationState}；错误码为服务端 {@link VoiceProtocol.ErrorCode#name()}
  * 或客户端固定码 {@code TIMEOUT}/{@code SEND_FAILED}。</p>
@@ -40,6 +41,8 @@ public final class VoiceMessageClient {
     private static final String BOOTSTRAP_WORLD = "voice-bootstrap";
     private static final long GENERATION_TIMEOUT_MS = 110_000L;
     private static final long READ_TIMEOUT_MS = 20_000L;
+    private static final int MAX_READ_RETRIES = 2;
+    private static final long READ_RETRY_DELAY_MS = 350L;
 
     private static long epoch;
     private static long sequence;
@@ -114,17 +117,19 @@ public final class VoiceMessageClient {
                 cancelReadIfCurrent(pending);
             }
         });
-        try {
-            send(new VoiceProtocol.Request(pending.requestId, maidId, ref.messageId(),
-                    ref.serverWorldId(), VoiceProtocol.Operation.READ));
-        } catch (RuntimeException exception) {
-            if (read == pending) {
-                read = null;
-            }
-            result.completeExceptionally(exception);
-        }
+        sendRead(pending);
         PhoneOverlay.requestRedraw();
         return result;
+    }
+
+    private static void sendRead(PendingRead pending) {
+        pending.retryAt = 0;
+        try {
+            send(new VoiceProtocol.Request(pending.requestId, pending.maidId, pending.ref.messageId(),
+                    pending.ref.serverWorldId(), VoiceProtocol.Operation.READ));
+        } catch (RuntimeException exception) {
+            failRead(pending, exception);
+        }
     }
 
     /** 网络处理器投递入口；只有匹配当前 pending 的响应会改变状态。 */
@@ -139,7 +144,7 @@ public final class VoiceMessageClient {
             return;
         }
         PendingRead pendingRead = read;
-        if (pendingRead != null && pendingRead.requestId.equals(response.requestId())) {
+        if (pendingRead != null && pendingRead.retryAt == 0 && pendingRead.requestId.equals(response.requestId())) {
             if (matchesRead(pendingRead, response)) {
                 handleRead(pendingRead, response);
             }
@@ -171,9 +176,9 @@ public final class VoiceMessageClient {
         if (!isPlayer) {
             if (onCurrentChat) {
                 // 与文字消息一致：页面在但手机收起时补一声界面外提示音。
-                if (!PhoneOverlay.isVisible()
-                        && !NotificationManager.preferences(NotificationManager.ContactType.MAID, maidId).muted()) {
-                    HuhuTalkSounds.playMsgReceiveOuter();
+                if (!NotificationManager.preferences(NotificationManager.ContactType.MAID, maidId).muted()) {
+                    if (PhoneOverlay.isPhoneEntered()) HuhuTalkSounds.playMsgReceiveUi();
+                    else HuhuTalkSounds.playMsgReceiveOuter();
                 }
             } else {
                 NotificationManager.addUnread(maidId);
@@ -199,6 +204,9 @@ public final class VoiceMessageClient {
             currentRead.assembler = null;
             currentRead.future.completeExceptionally(
                     new TimeoutException("voice read timed out"));
+        } else if (currentRead != null && currentRead.retryAt != 0 && now >= currentRead.retryAt) {
+            currentRead.requestId = newRequestId();
+            sendRead(currentRead);
         }
     }
 
@@ -293,9 +301,17 @@ public final class VoiceMessageClient {
                     pending.future.complete(audio);
                 }
             }
-            case ERROR -> failRead(pending, new IllegalStateException(
+            case ERROR -> {
+                if (response.error() == VoiceProtocol.ErrorCode.RATE_LIMITED
+                        && pending.retryAt == 0 && pending.retries < MAX_READ_RETRIES) {
+                    pending.retries++;
+                    pending.retryAt = System.currentTimeMillis() + READ_RETRY_DELAY_MS * pending.retries;
+                    return;
+                }
+                failRead(pending, new IllegalStateException(
                     "voice read failed: "
                             + (response.error() == null ? "INTERNAL" : response.error().name())));
+            }
         }
     }
 
@@ -321,10 +337,13 @@ public final class VoiceMessageClient {
         if (pending.epoch != epoch
                 || !pending.requestId.equals(response.requestId())
                 || !pending.maidId.equals(response.maidStableId())
-                || !pending.ref.serverWorldId().equals(response.serverWorldId())
                 || !pending.ref.messageId().equals(response.messageId())) {
             return false;
         }
+        if (response.status() == VoiceProtocol.Status.ERROR && response.error() == VoiceProtocol.ErrorCode.STALE_WORLD) {
+            return true;
+        }
+        if (!pending.ref.serverWorldId().equals(response.serverWorldId())) return false;
         // READ 绝不接受另一个 ref/world；ERROR 没有 ref，其余必须与请求的引用完全一致。
         return response.status() == VoiceProtocol.Status.ERROR
                 || pending.ref.equals(response.ref());
@@ -403,12 +422,14 @@ public final class VoiceMessageClient {
 
     private static final class PendingRead {
         private final long epoch;
-        private final String requestId;
+        private String requestId;
         private final String maidId;
         private final VoiceMessageRef ref;
         private final CompletableFuture<byte[]> future;
         private VoiceChunkAssembler assembler;
         private long deadline;
+        private int retries;
+        private long retryAt;
 
         private PendingRead(long epoch, String requestId, String maidId,
                             VoiceMessageRef ref, VoiceChunkAssembler assembler,

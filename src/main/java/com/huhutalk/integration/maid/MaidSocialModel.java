@@ -19,6 +19,7 @@ import com.google.gson.JsonParseException;
 import com.huhutalk.common.PhoneHelper;
 import com.huhutalk.core.archive.ArchiveService;
 import com.huhutalk.core.chat.HuhuTalkChatCallback;
+import com.huhutalk.core.chat.PhoneChatSourceController;
 import com.huhutalk.core.chat.SignalDelayManager;
 import com.huhutalk.core.social.OutingService.Why;
 import com.huhutalk.core.voice.PlayerCallSignalService;
@@ -47,6 +48,10 @@ import java.util.concurrent.TimeUnit;
 
 /** Optional TLM boundary. The model sees only the two messages supplied for this request. */
 public final class MaidSocialModel {
+    public static Runnable openGroupTyping(Entity entity) {
+        return entity instanceof EntityMaid maid && maid.isAlive() && PhoneHelper.hasPhone(maid)
+                ? PhoneChatSourceController.openGroupReply(maid) : () -> {};
+    }
     private static final Gson GSON = new Gson();
     private MaidSocialModel() {}
 
