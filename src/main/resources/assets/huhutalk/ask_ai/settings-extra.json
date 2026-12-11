@@ -120,6 +120,39 @@
       }
     },
     {
+      "id": "settings.video.group_quality",
+      "labelKey": "gui.huhutalk.call.video.group_best_performance",
+      "path": {
+        "zh_cn": "手机 → 我的资料 → 设置 → 群视频",
+        "en_us": "Phone → My Profile → Settings → Group video"
+      },
+      "meaning": {
+        "zh_cn": "控制本机负责捕获的群视频女仆镜头画质。",
+        "en_us": "Controls the group maid cameras captured on this client."
+      },
+      "requirements": {
+        "zh_cn": "在群视频通话中生效。私聊画质和玩家镜头均有各自设置。",
+        "en_us": "Applies during group video calls. Private calls and player cameras use their own controls."
+      },
+      "save": {
+        "zh_cn": "切换「群视频女仆 · 最佳性能」即保存。",
+        "en_us": "Changing Group maid video · Best performance saves immediately."
+      },
+      "defaultBehavior": {
+        "zh_cn": "默认关闭，沿用群视频女仆原来的镜头和光影配置。",
+        "en_us": "Off by default, retaining the previous group maid camera and shader behavior."
+      },
+      "effect": {
+        "zh_cn": "开启后只画女仆人物和固定背景，可省掉额外的世界渲染。群视频帧率仍用独立设置。",
+        "en_us": "On renders maids against a fixed backdrop and skips the extra world render. Group video frame rate remains independently configurable."
+      },
+      "value": { "type": "boolean", "default": false },
+      "aliases": {
+        "zh_cn": ["群视频画质", "群聊视频画质", "群视频最佳性能", "群视频性能档"],
+        "en_us": ["group video quality", "group best performance", "group video best performance"]
+      }
+    },
+    {
       "id": "settings.video.shaders",
       "labelKey": "gui.huhutalk.call.video.shaders",
       "path": {

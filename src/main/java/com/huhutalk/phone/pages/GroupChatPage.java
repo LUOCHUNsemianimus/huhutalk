@@ -2064,7 +2064,9 @@ public final class GroupChatPage extends PhonePage {
         rows.add(editable ? SpaceSettingsLayout.control(tr("ordinary_page.mode"), ordinaryMenu)
                 : SpaceSettingsLayout.control(tr("ordinary_page.mode"),
                         tr("ordinary_page.mode_" + state.mode().name().toLowerCase(Locale.ROOT)), null));
-        rows.add(SpaceSettingsLayout.note(tr("ordinary_page.capacity", state.capacity())));
+        if (state.mode() != OrdinaryMode.SMART) {
+            rows.add(SpaceSettingsLayout.note(tr("ordinary_page.capacity", state.capacity())));
+        }
         if (!editable) rows.add(SpaceSettingsLayout.note(tr("scheduling_read_only")));
         if (state.version() == 0) rows.add(SpaceSettingsLayout.note(tr("ordinary_page.fallback")));
         if (state.reason() != null) {
@@ -2116,6 +2118,10 @@ public final class GroupChatPage extends PhonePage {
     }
 
     private void ordinaryQuotaRows(List<SpaceSettingsLayout.Row> rows) {
+        if (editingSmartReplies()) {
+            rows.add(SpaceSettingsLayout.note(tr("ordinary_page.smart_limits")));
+            return;
+        }
         if (supportsTextScheduling()) {
             if (textSnapshot == null) {
                 rows.add(SpaceSettingsLayout.note(textStatus.isEmpty() ? tr("loading") : textStatus));
@@ -2775,11 +2781,19 @@ public final class GroupChatPage extends PhonePage {
     }
 
     private int textProfileRows() {
-        return !supportsTextScheduling() ? 0 : textSnapshot == null ? 1 : 8;
+        return !supportsTextScheduling() ? 0 : editingSmartReplies() || textSnapshot == null ? 1 : 8;
+    }
+
+    private boolean editingSmartReplies() {
+        return ordinarySnapshot != null && ordinaryMode == OrdinaryMode.SMART;
     }
 
     private void renderTextProfile(GuiGraphics g, int x, int y) {
         int h = rowHeight();
+        if (editingSmartReplies()) {
+            label(g, tr("ordinary_page.smart_limits"), x, y, rowWidth(), h);
+            return;
+        }
         label(g, textStatus.isEmpty() ? tr("text_profile_title") : textStatus, x, y, rowWidth(), h);
         if (textSnapshot == null) return;
         var profile = textSnapshot.profile();
@@ -5144,12 +5158,13 @@ public final class GroupChatPage extends PhonePage {
             facts.add(tr("scheduling_opening", tr(savedScheduling.opening() ? "scheduling_on" : "scheduling_off")));
             facts.add(tr("scheduling_autonomous_rounds", savedScheduling.autonomousRounds()));
         }
-        if (textSnapshot != null) {
+        if (textSnapshot != null && (ordinarySnapshot == null || ordinarySnapshot.mode() != OrdinaryMode.SMART)) {
             facts.add(tr("text_profile_n", textSnapshot.profile().participants(), GroupChat.MAX_MEMBERS));
             facts.add(tr("text_profile_r", textSnapshot.profile().repliesPerParticipant()));
         }
         if (ordinarySnapshot != null) {
-            facts.add(tr("ordinary_applied", ordinaryModeName(ordinarySnapshot.mode()), ordinarySnapshot.capacity()));
+            facts.add(ordinarySnapshot.mode() == OrdinaryMode.SMART ? tr("ordinary_page.smart_limits")
+                    : tr("ordinary_applied", ordinaryModeName(ordinarySnapshot.mode()), ordinarySnapshot.capacity()));
         }
         if (highSnapshot != null) {
             facts.add(tr("directory.continuation") + " " + tr(highSnapshot.effective() ? "high_effective"

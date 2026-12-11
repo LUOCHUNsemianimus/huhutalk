@@ -1189,6 +1189,8 @@ public final class AskAiPage extends PhonePage {
                         case REALISTIC -> "realistic";
                         case ULTRA_PERFORMANCE -> "ultra";
                     });
+            case "settings.video.group_quality" -> shippedFactLine("gui.huhutalk.call.video."
+                    + (HuhuTalkClientSettings.isGroupVideoBestPerformance() ? "ultra" : "performance"));
             case "settings.video.shaders" -> AskAiGroupSettingsRead.fillShipped(
                     shippedFactLine("gui.huhutalk.ask_ai.video_shader_status"),
                     shaderSetting(false, false), shaderSetting(false, true),

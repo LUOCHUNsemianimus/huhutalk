@@ -142,6 +142,8 @@ public class SettingsPage extends PhonePage {
     private final PhoneSwitch uiAnimSwitch = new PhoneSwitch();
     /** 「群视频默认使用游戏视角」：只决定自己新群视频的初始朝向，通话中仍可翻转。 */
     private final PhoneSwitch groupDefaultRearSwitch = new PhoneSwitch();
+    private final PhoneSwitch groupBestPerformance = new PhoneSwitch()
+            .onChange(HuhuTalkClientSettings::setGroupVideoBestPerformance);
     private final PhoneSwitch privatePlayerShaders = videoShaderSwitch(false, false);
     private final PhoneSwitch privateMaidShaders = videoShaderSwitch(false, true);
     private final PhoneSwitch groupPlayerShaders = videoShaderSwitch(true, false);
@@ -334,6 +336,9 @@ public class SettingsPage extends PhonePage {
                         .pad(ROW_PAD).labelScale(0.8f))));
 
         out.add(new Section("gui.huhutalk.call.video.group_settings", List.of(
+                row("gui.huhutalk.call.video.group_best_performance", groupBestPerformance),
+                PhoneRow.of(() -> PhoneText.tr("gui.huhutalk.call.video.group_best_performance_note"))
+                        .pad(ROW_PAD).labelScale(0.8f),
                 row("gui.huhutalk.call.video.fps.group", groupVideoFpsDropdown).rowHeight(0),
                 // 只描述自己的群视频初始来源与生效范围，避免被理解成改变他人画面或私聊。
                 row("gui.huhutalk.phone_settings.row.group_default_rear", groupDefaultRearSwitch),
@@ -568,6 +573,7 @@ public class SettingsPage extends PhonePage {
         messageAnimSwitch.setValue(HuhuTalkClientSettings.isMessageAnimationEnabled());
         uiAnimSwitch.setValue(HuhuTalkClientSettings.isUiAnimationEnabled());
         groupDefaultRearSwitch.setValue(HuhuTalkClientSettings.isGroupVideoDefaultRear());
+        groupBestPerformance.setValue(HuhuTalkClientSettings.isGroupVideoBestPerformance());
         privatePlayerShaders.setValue(HuhuTalkClientSettings.isVideoShadersEnabled(false, false));
         privateMaidShaders.setValue(HuhuTalkClientSettings.isVideoShadersEnabled(false, true));
         groupPlayerShaders.setValue(HuhuTalkClientSettings.isVideoShadersEnabled(true, false));

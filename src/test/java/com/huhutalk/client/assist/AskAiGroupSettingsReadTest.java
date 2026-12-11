@@ -49,12 +49,12 @@ public class AskAiGroupSettingsReadTest {
         assertEquals(Outcome.OK, result.outcome());
         assertTrue(result.hasFacts());
         assertEquals(List.of(Fact.PARTICIPANTS), result.selected());
-        assertEquals(PARTICIPANTS_INTRO_ZH + "\n" + "参与人数上限：3 位女仆。", result.facts());
+        assertEquals(PARTICIPANTS_INTRO_ZH + "\n" + "手动模式保存的人数上限：3 位女仆。智能安排不受此值限制。", result.facts());
         // renderFacts 先逐条渲染事实行，最后渲染总览标题行。
         assertEquals(List.of("gui.huhutalk.ask_ai.group_fact.participants",
                 "gui.huhutalk.ask_ai.group_facts_intro"), text.keys());
         // 只投影所问字段：不带回复数、来源、启用/禁用等其他群状态或原始键名。
-        assertFalse(result.facts().contains("每位女仆最多回复"));
+        assertFalse(result.facts().contains("手动模式保存的每人回复上限"));
         assertFalse(result.facts().contains("设置来源"));
         assertFalse(result.facts().contains("已启用"));
         assertFalse(result.facts().contains("已禁用"));
@@ -69,7 +69,7 @@ public class AskAiGroupSettingsReadTest {
                 ok(first, snapshot(2, 1, TextProfileSource.GROUP_OVERRIDE, false)), null,
                 "每位女仆最多回复几次？", text);
         assertEquals(Outcome.OK, firstResult.outcome());
-        assertEquals(PARTICIPANTS_INTRO_ZH + "\n" + "每位女仆最多回复：1 次。", firstResult.facts());
+        assertEquals(PARTICIPANTS_INTRO_ZH + "\n" + "手动模式保存的每人回复上限：1 次。智能安排不受此值限制。", firstResult.facts());
 
         var second = AskAiGroupSettingsRead.begin(GROUP, SESSION, SCOPE, true);
         assertNotEquals(first.id(), second.id());
@@ -78,7 +78,7 @@ public class AskAiGroupSettingsReadTest {
                 ok(second, snapshot(5, 3, TextProfileSource.WORLD_DEFAULT, true)), null,
                 "每位女仆最多回复几次？", text);
         assertEquals(Outcome.OK, secondResult.outcome());
-        assertEquals(PARTICIPANTS_INTRO_ZH + "\n" + "每位女仆最多回复：3 次。", secondResult.facts());
+        assertEquals(PARTICIPANTS_INTRO_ZH + "\n" + "手动模式保存的每人回复上限：3 次。智能安排不受此值限制。", secondResult.facts());
         assertNotEquals(firstResult.facts(), secondResult.facts());
         assertFalse(secondResult.facts().contains("1 次"));
     }
@@ -97,8 +97,8 @@ public class AskAiGroupSettingsReadTest {
                 "还有呢？", text, firstResult.selected());
         assertEquals(Outcome.OK, reused.outcome());
         assertEquals(List.of(Fact.PARTICIPANTS), reused.selected());
-        assertEquals(PARTICIPANTS_INTRO_ZH + "\n" + "参与人数上限：3 位女仆。", reused.facts());
-        assertFalse(reused.facts().contains("每位女仆最多回复"));
+        assertEquals(PARTICIPANTS_INTRO_ZH + "\n" + "手动模式保存的人数上限：3 位女仆。智能安排不受此值限制。", reused.facts());
+        assertFalse(reused.facts().contains("手动模式保存的每人回复上限"));
         assertFalse(reused.facts().contains("设置来源"));
         assertFalse(reused.facts().contains("已启用"));
         assertFalse(reused.facts().contains("已禁用"));
@@ -219,7 +219,7 @@ public class AskAiGroupSettingsReadTest {
         Result accepted = AskAiGroupSettingsRead.accept(first, first, SESSION, SCOPE,
                 ok(first, current), null, question, text);
         assertEquals(Outcome.OK, accepted.outcome());
-        assertEquals(PARTICIPANTS_INTRO_ZH + "\n" + "参与人数上限：3 位女仆。", accepted.facts());
+        assertEquals(PARTICIPANTS_INTRO_ZH + "\n" + "手动模式保存的人数上限：3 位女仆。智能安排不受此值限制。", accepted.facts());
     }
 
     @Test public void explicitOverviewRendersAllPackagedEnglishFacts() {
@@ -232,8 +232,8 @@ public class AskAiGroupSettingsReadTest {
         assertEquals(Outcome.OK, result.outcome());
         assertEquals(List.of(Fact.values()), result.selected());
         assertEquals(PARTICIPANTS_INTRO_EN + "\n"
-                + "Maximum participating maids: 4.\n"
-                + "Replies per maid: 2.\n"
+                + "Saved manual participant limit: 4 maids. Smart mode is independent of this limit.\n"
+                + "Saved manual reply limit: 2 per maid. Smart mode is independent of this limit.\n"
                 + "Settings source: Group override.\n"
                 + "Group text scheduling is currently enabled.", result.facts());
         assertFalse(result.facts().contains("gui.huhutalk."));
@@ -250,7 +250,7 @@ public class AskAiGroupSettingsReadTest {
         assertEquals(List.of(Fact.DISABLED), disabled.selected());
         assertEquals(PARTICIPANTS_INTRO_ZH + "\n" + "本群文字调度当前已禁用。", disabled.facts());
         assertFalse(disabled.facts().contains("参与人数上限"));
-        assertFalse(disabled.facts().contains("每位女仆最多回复"));
+        assertFalse(disabled.facts().contains("手动模式保存的每人回复上限"));
         assertFalse(disabled.facts().contains("设置来源"));
 
         var enabledAttempt = AskAiGroupSettingsRead.begin(GROUP, SESSION, SCOPE, true);
@@ -273,7 +273,7 @@ public class AskAiGroupSettingsReadTest {
         assertEquals(List.of(Fact.SOURCE), result.selected());
         assertEquals(PARTICIPANTS_INTRO_ZH + "\n" + "设置来源：世界默认。", result.facts());
         assertFalse(result.facts().contains("参与人数上限"));
-        assertFalse(result.facts().contains("每位女仆最多回复"));
+        assertFalse(result.facts().contains("手动模式保存的每人回复上限"));
         assertFalse(result.facts().contains("已启用"));
         assertFalse(result.facts().contains("已禁用"));
         // 来源标签本身也是一层随包翻译，未解析的键名不会流入事实。

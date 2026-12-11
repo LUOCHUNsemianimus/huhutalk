@@ -48,7 +48,7 @@ final class SocialSettingsPage extends PhonePage {
     private final PhoneTextInput limit = new PhoneTextInput().maxLength(32)
             .onCommit(value -> PhoneScreenTarget.markDirty());
     private final PhoneTextInput eventLimit = new PhoneTextInput().maxLength(10)
-            .onCommit(value -> PhoneScreenTarget.markDirty());
+            .onCommit(value -> saveEventLimit());
     private CompletableFuture<EventBudgetReceipt> pendingEvents;
     private EventBudgetReceipt events;
     private String eventStatus = "";
@@ -169,7 +169,8 @@ final class SocialSettingsPage extends PhonePage {
                 events = receipt;
                 eventLimit.value(Integer.toString(receipt.limit()));
             } else {
-                events = null;
+                if (!write) events = null;
+                if (events != null) eventLimit.value(Integer.toString(events.limit()));
                 eventStatus = error == null ? receipt.status().name().toLowerCase(Locale.ROOT) : "no_receipt";
             }
             PhoneScreenTarget.markDirty();
@@ -178,17 +179,23 @@ final class SocialSettingsPage extends PhonePage {
     }
 
     private void saveEventLimit() {
+        if (events == null) return;
         try {
             int value = Integer.parseInt(eventLimit.value().strip());
             if (value >= 0) {
-                requestEvents(true, value);
+                if (value != events.limit()) {
+                    requestEvents(true, value);
+                } else {
+                    eventLimit.value(Integer.toString(value));
+                    eventStatus = "";
+                    PhoneScreenTarget.markDirty();
+                }
                 return;
             }
-        } catch (NumberFormatException invalid) {
-            eventStatus = "invalid_limit";
-            return;
-        }
+        } catch (NumberFormatException invalid) { }
         eventStatus = "invalid_limit";
+        eventLimit.value(Integer.toString(events.limit()));
+        PhoneScreenTarget.markDirty();
     }
 
     private void clearSource() {
@@ -293,13 +300,18 @@ final class SocialSettingsPage extends PhonePage {
                 add(rows, tr("activity_hint_" + activity.name().toLowerCase(Locale.ROOT)), null, null);
                 if (session.supportsEventBudget()) {
                     if (events != null) {
-                        add(rows, tr("event_budget", events.remaining(), events.limit()), null, null);
                         if (snapshot.canEditWorld()) {
-                            boolean canSave = editable && pendingEvents == null;
-                            rows.add(new Row(List.of(), nextTop(rows), eventLimit.preferredHeight(font()), null,
-                                    canSave ? eventLimit::startEditing : null, null, eventLimit));
-                            add(rows, tr("event_budget_save"), null, canSave ? this::saveEventLimit : null);
+                            boolean canEditLimit = editable && pendingEvents == null;
+                            var lines = font().split(Component.literal(tr("event_budget_limit")),
+                                    Math.max(1, (int) (eventLimitLabelWidth() / topBarTextScale())));
+                            int height = Math.max(lines.size() * topBarLineHeight(),
+                                    eventLimit.preferredHeight(font())) + 2 * pad();
+                            rows.add(new Row(lines, nextTop(rows), height, null,
+                                    canEditLimit ? eventLimit::startEditing : null, null, eventLimit));
                         }
+                        add(rows, tr("event_budget", events.remaining(), events.limit()), null, null);
+                    } else if (pendingEvents == null && !eventStatus.isEmpty()) {
+                        add(rows, tr("event_budget_retry"), null, () -> requestEvents(false, 0));
                     }
                     if (!eventStatus.isEmpty()) add(rows, tr(eventStatus), null, null);
                 }
@@ -449,7 +461,19 @@ final class SocialSettingsPage extends PhonePage {
             }
             if (row.input() != null) {
                 row.input().setEnabled(row.action() != null);
-                row.input().bounds(pad(), top, w - 2 * pad(), row.height());
+                if (row.input() == eventLimit) {
+                    int editWidth = eventLimitWidth();
+                    int editHeight = eventLimit.preferredHeight(font());
+                    eventLimit.bounds(w - pad() - editWidth, top + (row.height() - editHeight) / 2, editWidth, editHeight);
+                    int textY = y + top + (row.height() - row.lines().size() * topBarLineHeight()) / 2;
+                    for (var line : row.lines()) {
+                        PhoneText.draw(g, font(), line, x + 2 * pad(), textY,
+                                row.action() == null ? colors().textMuted() : colors().textPrimary(), topBarTextScale());
+                        textY += topBarLineHeight();
+                    }
+                } else {
+                    row.input().bounds(pad(), top, w - 2 * pad(), row.height());
+                }
                 row.input().render(g, x, y);
                 continue;
             }
@@ -469,6 +493,14 @@ final class SocialSettingsPage extends PhonePage {
                 lineY += topBarLineHeight();
             }
         }
+    }
+
+    private int eventLimitWidth() {
+        return Math.min(PhoneText.px(70), (width() - 2 * pad()) / 2);
+    }
+
+    private int eventLimitLabelWidth() {
+        return width() - eventLimitWidth() - 4 * pad();
     }
 
     private void placeMenu(PhoneDropdown menu, int top) {
@@ -503,6 +535,15 @@ final class SocialSettingsPage extends PhonePage {
             } else if (row.checked() != null) {
                 placeSwitch(row, top);
                 if (toggle.mousePressed(x, y, button)) {
+                    PhoneScreenTarget.markDirty();
+                    return true;
+                }
+            } else if (row.input() == eventLimit && row.action() != null) {
+                int editWidth = eventLimitWidth();
+                int editHeight = eventLimit.preferredHeight(font());
+                if (hit(width() - pad() - editWidth, top + (row.height() - editHeight) / 2,
+                        editWidth, editHeight, x, y)) {
+                    row.action().run();
                     PhoneScreenTarget.markDirty();
                     return true;
                 }

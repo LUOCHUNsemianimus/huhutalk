@@ -136,6 +136,14 @@ public final class HuhuTalkClientSettings {
      * 读盘按关闭处理。
      */
     private static boolean groupVideoDefaultRear = false;
+    private static boolean groupVideoBestPerformance;
+
+    public static boolean isGroupVideoBestPerformance() { return groupVideoBestPerformance; }
+
+    public static void setGroupVideoBestPerformance(boolean enabled) {
+        groupVideoBestPerformance = enabled;
+        save();
+    }
 
     public record CallMicrophone(boolean automatic, int thresholdDbfs, int silenceMillis) {
         public CallMicrophone {
@@ -898,6 +906,7 @@ public final class HuhuTalkClientSettings {
                     : normalizeVideoCallFps(readInt(data.groupVideoCallFps, DEFAULT_VIDEO_CALL_FPS));
             // 可空 Boolean + 缺失时按 false：老配置没有该字段时保持默认关闭。
             groupVideoDefaultRear = data.groupVideoDefaultRear != null && data.groupVideoDefaultRear;
+            groupVideoBestPerformance = Boolean.TRUE.equals(data.groupVideoBestPerformance);
             callMicrophone = new CallMicrophone(data.callMicAutomatic == null || data.callMicAutomatic,
                     data.callMicThreshold == null ? -38 : data.callMicThreshold,
                     data.callMicSilence == null ? 600 : data.callMicSilence);
@@ -1097,6 +1106,7 @@ public final class HuhuTalkClientSettings {
             data.videoCallFps = new JsonPrimitive(videoCallFps);
             data.groupVideoCallFps = new JsonPrimitive(groupVideoCallFps);
             data.groupVideoDefaultRear = groupVideoDefaultRear;
+            data.groupVideoBestPerformance = groupVideoBestPerformance;
             var mic = callMicrophone;
             data.callMicAutomatic = mic.automatic();
             data.callMicThreshold = mic.thresholdDbfs();
@@ -1167,6 +1177,7 @@ public final class HuhuTalkClientSettings {
         JsonElement groupVideoCallFps;
         /** 可空：缺失/非 true 时默认关闭（老配置文件没有该字段）。 */
         Boolean groupVideoDefaultRear;
+        Boolean groupVideoBestPerformance;
         Boolean callMicAutomatic;
         Integer callMicThreshold;
         Integer callMicSilence;

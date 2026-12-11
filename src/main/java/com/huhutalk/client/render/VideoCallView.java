@@ -401,7 +401,8 @@ public final class VideoCallView {
             return;
         }
         if (mc.isPaused() || mc.noRender || SelfieCameraTarget.isRendering()) return;
-        boolean portrait = VideoCallPortrait.replacesShadedCamera(true, true);
+        boolean portrait = HuhuTalkClientSettings.isGroupVideoBestPerformance()
+                || VideoCallPortrait.replacesShadedCamera(true, true);
         GROUP_MAID_FRAMES.beginFrame(cameras, System.nanoTime(), HuhuTalkClientSettings.getGroupVideoCallFps());
         while (PlayerCallVideoCapture.hasGroupMaidEncoderCapacity()) {
             var camera = GROUP_MAID_FRAMES.next();
