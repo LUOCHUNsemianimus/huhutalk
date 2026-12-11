@@ -27,7 +27,7 @@ public final class GroupMediaClient {
     private static Pending<Void> upload;
     private static Pending<byte[]> read;
     private static Draft retry;
-    private static long avatarRevision;
+    private static final java.util.Map<UUID, Long> AVATAR_REVISIONS = new java.util.HashMap<>();
 
     private GroupMediaClient() {}
 
@@ -36,16 +36,22 @@ public final class GroupMediaClient {
         return connection != null && NetworkRegistry.hasChannel(connection, Packet.TYPE.id());
     }
 
+    public static boolean visionAvailable() {
+        var connection = Minecraft.getInstance().getConnection();
+        return available() && NetworkRegistry.hasChannel(connection,
+                com.huhutalk.network.GroupMediaPayloads.VisionBegin.TYPE.id());
+    }
+
     public static boolean avatarsAvailable() {
         var connection = Minecraft.getInstance().getConnection();
         return available() && NetworkRegistry.hasChannel(connection, AvatarChanged.TYPE.id());
     }
 
     public static void avatarChanged(UUID group) {
-        if (group != null) avatarRevision++;
+        if (group != null) AVATAR_REVISIONS.merge(group, 1L, Long::sum);
     }
 
-    public static long avatarRevision() { return avatarRevision; }
+    public static long avatarRevision(UUID group) { return AVATAR_REVISIONS.getOrDefault(group, 0L); }
 
     public static CompletableFuture<Void> setAvatar(UUID group, byte[] png) {
         tick();
@@ -76,7 +82,10 @@ public final class GroupMediaClient {
         var connection = Minecraft.getInstance().getConnection();
         boolean changed = session != connection;
         session = connection;
-        if (changed) retry = null;
+        if (changed) {
+            retry = null;
+            AVATAR_REVISIONS.clear();
+        }
         long now = System.nanoTime();
         if (upload != null && (changed || now >= upload.deadline || upload.result.isDone())) {
             var expired = upload;
@@ -91,18 +100,25 @@ public final class GroupMediaClient {
     }
 
     public static CompletableFuture<Void> send(UUID group, MessageType type, String caption, byte[] bytes) {
+        return send(group, type, caption, bytes, false);
+    }
+
+    public static CompletableFuture<Void> send(UUID group, MessageType type, String caption, byte[] bytes, boolean vision) {
         tick();
-        if (!available() || upload != null || bytes == null || caption.length() > GroupChat.MAX_TEXT
+        if (!available() || vision && (type != MessageType.IMAGE || !visionAvailable())
+                || upload != null || bytes == null || caption.length() > GroupChat.MAX_TEXT
                 || bytes.length < 1 || bytes.length > PlayerImageMessageProtocol.MAX_IMAGE_BYTES) {
             return CompletableFuture.failedFuture(new IllegalStateException("Group media upload unavailable"));
         }
         String hash = VoiceUploadProtocol.sha256Hex(bytes);
-        if (retry == null || !retry.matches(group, type, caption, hash)) {
-            retry = new Draft(UUID.randomUUID(), group, type, caption, hash);
+        if (retry == null || !retry.matches(group, type, caption, hash, vision)) {
+            retry = new Draft(UUID.randomUUID(), group, type, caption, hash, vision);
         }
         var pending = new Pending<Void>(retry.request(), group, type);
         upload = pending;
-        PacketDistributor.sendToServer(Packet.begin(pending.request, group, type, caption, bytes.length, hash));
+        var begin = Packet.begin(pending.request, group, type, caption, bytes.length, hash);
+        PacketDistributor.sendToServer(vision
+                ? new com.huhutalk.network.GroupMediaPayloads.VisionBegin(begin) : begin);
         sendChunks(pending.request, group, bytes);
         return pending.result;
     }
@@ -178,9 +194,10 @@ public final class GroupMediaClient {
         }
     }
 
-    private record Draft(UUID request, UUID group, MessageType type, String caption, String hash) {
-        boolean matches(UUID group, MessageType type, String caption, String hash) {
-            return this.group.equals(group) && this.type == type && this.caption.equals(caption) && this.hash.equals(hash);
+    private record Draft(UUID request, UUID group, MessageType type, String caption, String hash, boolean vision) {
+        boolean matches(UUID group, MessageType type, String caption, String hash, boolean vision) {
+            return this.group.equals(group) && this.type == type && this.caption.equals(caption)
+                    && this.hash.equals(hash) && this.vision == vision;
         }
     }
 

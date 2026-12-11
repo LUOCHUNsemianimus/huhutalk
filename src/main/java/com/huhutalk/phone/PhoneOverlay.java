@@ -50,6 +50,7 @@ import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.util.FormattedCharSequence;
+import net.minecraft.world.InteractionHand;
 import net.minecraft.world.level.Level;
 import net.neoforged.fml.ModList;
 import org.lwjgl.glfw.GLFW;
@@ -84,14 +85,13 @@ public class PhoneOverlay {
      * <p>
      * 拆开之后「掏出即渲染」才成立：玩家把手伸进主手 = 掏手机，
      * 不需要再按一次 O 才算"打开"，也<b>不再需要低头到阈值才亮屏</b> ——
-     * 低头阈值从此只管「操控」（光标能动 + 相机降速），不管「显示」。
+     * 主手的低头阈值只用于光标输入与视角减速。副手模型屏在任意视角均可操控。
      */
     public enum RenderMode {
         /** 不画任何东西（但 {@link #phoneOpen} 可以仍是 true，页面栈保留） */
         NONE,
         /**
-         * 贴到玩家主手那台 3D 手机的屏幕面上（离屏纹理）。
-         * 判据见 {@link #hasModelScreen()}：主手真的是 Pro 手机 + 第一人称。
+         * 贴到第一人称手持 Pro 手机的屏幕面上（离屏纹理），见 {@link #hasModelScreen()}。
          */
         MODEL,
         /**
@@ -338,26 +338,7 @@ public class PhoneOverlay {
 
     // -------------------- 「操控屏幕」状态机 --------------------
     //
-    // 目的：鼠标同时驱动视角与光标时，玩家想把光标移到屏幕上沿，视角却先抬起来看不到屏幕了。
-    // 量化过：光标走完全屏需要约 1950 鼠标像素，同样的位移会让俯仰变化约 292° —— 两个速度差 5~20 倍，
-    // 所以只能压低视角转速（或改手机倾角），单纯调光标灵敏度在数学上不可能成立。
-    //
-    // 判定：持有 Pro 手机 + 掏出手机（Overlay 已开）+ 低头 >= LOOK_DOWN_DEG。
-    //   · 在内：光标可动、视角转速 ×CAMERA_TURN_SCALE
-    //   · 在外：光标冻结、视角完全原版
-    //
-    // ⚠ 进入与退出**共用同一个阈值**（无滞回带）。这是刻意的取舍：
-    //   状态是俯仰角的纯函数 → 玩家随时抬头越过阈值就能退出，绝不会"进了出不来"，
-    //   而且他感到变慢的那一刻必然正低头看着手机屏幕，能自然归因。
-
-    /**
-     * 进入/退出「操控屏幕」的低头阈值（度）。MC 约定：xRot <b>正值</b> 代表低头。
-     * <p>
-     * 取 40 而不是 30 的原因（实机结论）：从 0° 低头到 30° 的过程正是<b>手机模型从前倾转到正对视线</b>
-     * 的过程 —— 30° 时屏幕虽然能操作，但还没回正、读着别扭。40° 基本就是"屏幕正对你"的姿态。
-     * <p>
-     * <b>人工微调入口</b>：改这一个常量即可（没有别处硬编码 30/40）。
-     */
+    /** 主手手机的光标启用阈值。Minecraft 以正俯仰角表示低头。 */
     private static final float LOOK_DOWN_DEG = 40f;
     /**
      * 俯仰低通时间常数（毫秒）。
@@ -578,32 +559,21 @@ public class PhoneOverlay {
         return ProPhoneHandRenderer.heldPhoneHand(mc.player) != null;
     }
 
-    /**
-     * 当前是否处于「操控屏幕」态（独立光标可动、侧键落到手机屏上）。两种渲染形式判据不同：
-     * <ul>
-     *   <li><b>FLOATING</b>：{@link #isFloatingScreen()} 为真即可 —— 悬浮窗是 O 显式召唤的
-     *       屏幕空间 UI，<b>不要求手持手机、也不要求低头</b>；鼠标移动照常转视角，
-     *       且<b>不降速</b>（降速守卫见 {@code ClientModEvents.onCalculatePlayerTurn}
-     *       对 FLOATING 的直接返回）。</li>
-     *   <li><b>MODEL</b>：三个条件<b>同时</b>成立才算 ——「UI 已掏出（{@link #isVisible()}）」
-     *       +「主手确实拿着 Pro 手机」（{@link #isHoldingPhone()}）
-     *       +「低头 ≥ {@link #LOOK_DOWN_DEG} 度」。</li>
-     * </ul>
-     * 另外「光标停在顶栏」由调用方 {@code ClientModEvents.onCalculatePlayerTurn} 单独放行
-     * （见 {@link #isCursorInTopBar()}）。
-     * <p>
-     * <b>⚠ MODEL 第 2 条不能省</b>（实机 bug）：曾经只判前两条，于是"空手低头"也会进这个态 ——
-     * 视角被静默降到 0.25 倍速，玩家却找不到任何理由。FLOATING 之所以能免掉这两条，
-     * 是因为它由 O 显式开启、又不走降速那条通路，不存在"莫名变慢"的归因问题。
-     * <p>
-     * 这是<b>纯函数</b>（除俯仰低通外无内部状态），MODEL 态随时抬头就能退出，
-     * 不存在"进了出不来"的情况。
-     */
+    /** 悬浮窗和副手手机始终允许光标输入，主手手机沿用低头阈值。 */
     public static boolean isScreenControl() {
-        if (isFloatingScreen()) {
-            return true;
-        }
-        return isModelScreen() && isHoldingPhone() && filteredPitch >= LOOK_DOWN_DEG;
+        return isFloatingScreen() || hasModelScreen()
+                && allowsModelCursor(ProPhoneHandRenderer.heldPhoneHand(Minecraft.getInstance().player), filteredPitch);
+    }
+
+    static boolean allowsModelCursor(InteractionHand hand, float pitch) {
+        return hand == InteractionHand.OFF_HAND || hand == InteractionHand.MAIN_HAND && pitch >= LOOK_DOWN_DEG;
+    }
+
+    /** 仅主手看手机时降低视角速度。副手和悬浮窗的光标与原版转向并行。 */
+    public static boolean shouldSlowCameraTurn() {
+        if (!hasModelScreen() || isCursorInTopBar()) return false;
+        var hand = ProPhoneHandRenderer.heldPhoneHand(Minecraft.getInstance().player);
+        return hand == InteractionHand.MAIN_HAND && allowsModelCursor(hand, filteredPitch);
     }
 
     /**
@@ -636,8 +606,7 @@ public class PhoneOverlay {
         if (rawDx == 0.0 && rawDy == 0.0) {
             return;
         }
-        // 不在「操控屏幕」态（没低头看屏幕）时光标冻结 ——
-        // 这是「手机只做加法」原则的唯一例外，且严格限定在持有 Pro 手机 + 掏出手机时。
+        // 主手抬头或模型屏不可用时，独立光标保持在原位。
         if (!isScreenControl()) {
             return;
         }
@@ -1108,7 +1077,7 @@ public class PhoneOverlay {
      * <p>
      * 由 {@code ClientModEvents.onClientTick} 调用（不需要渲染上下文，只改状态）。
      * <p>
-     * 副手模型屏与视线对齐。低头阈值仍用于主动操控 UI，避免正常使用主手时减慢转向。
+     * 副手模型屏与视线对齐，可在任意俯仰角操控。
      * <p>
      * <b>为什么只认上升沿</b>：见 {@link #holderWasActive}。
      * 收起（O）之后只要不放下手机就不再自动打开，玩家说了算。
@@ -1491,7 +1460,7 @@ public class PhoneOverlay {
      * 「贴到模型上」这件事此刻是否成立。
      * <p>
      * 先要求 {@link #isModelScreen()}（当前渲染形式确实是 MODEL，且 UI 可见），再委托给
-     * {@link ProPhoneHandRenderer#isActive()} —— 即「主手真的是 Pro 手机 + 第一人称」。
+     * {@link ProPhoneHandRenderer#isActive()} 判断是否处于第一人称且手持 Pro 手机。
      * 刻意<b>不</b>包含低头阈值：掏出来就该亮屏，阈值只管操控（见 {@link #isScreenControl()}）。
      * <p>
      * <b>⚠ 为什么必须含 {@code isModelScreen()} 这一步</b>：O 切到 FLOATING、或 UI 停在 MODEL

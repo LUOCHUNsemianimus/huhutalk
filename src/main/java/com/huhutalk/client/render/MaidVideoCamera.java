@@ -14,7 +14,6 @@ import com.huhutalk.common.voice.VideoCameraAngles;
 import com.huhutalk.client.voice.VoiceCallClient;
 import org.joml.Quaternionf;
 import com.mojang.blaze3d.vertex.PoseStack;
-import com.mojang.logging.LogUtils;
 import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.LightTexture;
@@ -29,7 +28,6 @@ import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.ClipContext;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
-import org.slf4j.Logger;
 
 import java.util.Optional;
 
@@ -52,7 +50,6 @@ public final class MaidVideoCamera {
     private static final double CUFF_CLEARANCE = 0.21D;
     /** 光心沿屏幕右方向移到手掌侧缘，让手/袖落在画面左下而嘴部居中（格）。 */
     private static final double HAND_EDGE_SHIFT = 0.20D;
-    private static final String WINE_FOX_MODEL_ID = "geckolib:winefox";
     /** 头骨 pivot 与脸中心的经验差（模型单位，1 单位 = 1/16 格）。 */
     private static final float HEAD_LIFT_UNITS = 3.0F;
     /** 瞄准点再向脸前方（模型本地 -Z）挪一点，避免视线落在头骨中心。 */
@@ -67,7 +64,6 @@ public final class MaidVideoCamera {
     private static final float LIVE_PITCH_RATE = 100.0F;
     private static final long LIVE_PITCH_MAX_STEP_NANOS = 100_000_000L;
 
-    private static final Logger LOGGER = LogUtils.getLogger();
     private static final MaidRearCameraAvoidance REAR = new MaidRearCameraAvoidance();
 
     private static boolean probeActive;
@@ -105,23 +101,23 @@ public final class MaidVideoCamera {
      */
     @SuppressWarnings({"rawtypes", "unchecked"})
     public static void probe(Minecraft mc, EntityMaid maid, DeltaTracker deltaTracker) {
-        boolean liveWineFox = maid != null && !VideoCallView.isMaidSnapshot(maid)
-                && WINE_FOX_MODEL_ID.equals(maid.getModelId());
+        boolean liveCalibratedMaid = maid != null && !VideoCallView.isMaidSnapshot(maid)
+                && MaidVideoPhoneRig.usesSharedCalibration(maid);
         String stableId = maid instanceof StableIdProvider provider ? provider.getStableId() : null;
-        VideoCameraAngles angles = liveWineFox ? VoiceCallClient.videoCameraAngles(stableId) : null;
+        VideoCameraAngles angles = liveCalibratedMaid ? VoiceCallClient.videoCameraAngles(stableId) : null;
         String call = VoiceCallClient.connectedCallId();
-        boolean trackPitch = liveWineFox && call != null && stableId != null
+        boolean trackPitch = liveCalibratedMaid && call != null && stableId != null
                 && stableId.equals(VoiceCallClient.maidId()) && VideoCameraAngles.ZERO.equals(angles)
                 && !VoiceCallClient.maidRearCamera();
         if (!java.util.Objects.equals(trackPitch ? call : null, lastLiveCall)) clearLivePose();
         rawLivePose = null;
-        if (!liveWineFox || maid != lastLiveSubject || maid.level() != lastLiveLevel
+        if (!liveCalibratedMaid || maid != lastLiveSubject || maid.level() != lastLiveLevel
                 || !angles.equals(lastLiveAngles)) {
             clearLivePose();
         }
         probeCurrent(mc, maid, deltaTracker);
         long now = System.nanoTime();
-        if (liveWineFox && mc != null && mc.level != null && maid.level() == mc.level
+        if (liveCalibratedMaid && mc != null && mc.level != null && maid.level() == mc.level
                 && !maid.isRemoved() && maid.isAlive()) {
             if (pose != null) {
                 if (trackPitch) {
@@ -257,7 +253,7 @@ public final class MaidVideoCamera {
             return;
         }
 
-        boolean wineFox = WINE_FOX_MODEL_ID.equals(maid.getModelId());
+        boolean wineFox = MaidVideoPhoneRig.usesSharedCalibration(maid);
         Vec3 target = headVec.add(faceFront.x * FACE_FRONT_OFFSET,
                 faceFront.y * FACE_FRONT_OFFSET, faceFront.z * FACE_FRONT_OFFSET);
         Vec3 camera;
@@ -327,7 +323,7 @@ public final class MaidVideoCamera {
             roll = (float) Math.toDegrees(Math.atan2(-phoneUp.dot(left), phoneUp.dot(up)));
             if (!Float.isFinite(roll)) return;
         }
-        // 非酒狐的物理前摄沿用旧光心/有效性检测，只在快照上叠加与酒狐 rig 等义的 yaw/pitch/roll。
+        // 通用前摄沿用原光心及有效性检测，快照在此基础上叠加取景角度。
         if (!wineFox) {
             VideoCameraAngles snapshotAngles = VideoCallView.snapshotAngles();
             if (!snapshotAngles.equals(VideoCameraAngles.ZERO)) {
@@ -339,7 +335,7 @@ public final class MaidVideoCamera {
                 }
             }
         }
-        // 酒狐使用物理前摄的近面；其他模型保留原有距离自适应近面。
+        // 共享校准使用物理前摄的近面，通用前摄随距离调整。
         float nearPlane = wineFox
                 ? 0.03F
                 : Mth.clamp(0.42F * (float) camera.distanceTo(target), 0.05F, 0.45F);
@@ -354,9 +350,6 @@ public final class MaidVideoCamera {
         pose = new Pose(camera.x, camera.y, camera.z, yaw, pitch, roll, defaultYaw, defaultPitch, nearPlane,
                 camera.distanceTo(metricFace), camera.subtract(metricFace).normalize().dot(
                         new Vec3(faceFront.x, faceFront.y, faceFront.z)));
-        LOGGER.debug("[HuhuTalk/Video] hand=({}, {}, {}) head=({}, {}, {}) camera=({}, {}, {}) yaw={} pitch={}",
-                handVec.x, handVec.y, handVec.z, headVec.x, headVec.y, headVec.z,
-                camera.x, camera.y, camera.z, yaw, pitch);
     }
 
     /** 当前帧可用的相机位姿；主体/世界不匹配或探针失败时为 null（调用方回退安全镜头）。 */

@@ -8,7 +8,7 @@ import net.minecraft.client.Minecraft;
 
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.Executor;
+import net.minecraft.network.chat.Component;
 import java.util.function.Function;
 
 /**
@@ -35,8 +35,7 @@ public final class PhoneVoicePlayer {
         this.maidId = Objects.requireNonNull(maidId, "maidId");
         this.demoIsolated = demoIsolated;
         this.audioSource = ref -> VoiceMessageClient.read(this.maidId, ref);
-        Executor callbacks = command -> Minecraft.getInstance().execute(command);
-        this.session = new VoicePlaybackSession(callbacks);
+        this.session = new VoicePlaybackSession(PhoneVoicePlayer::completeOnClient);
     }
 
     /** 玩家会话使用独立音频来源，不绑定女仆口型。 */
@@ -46,8 +45,14 @@ public final class PhoneVoicePlayer {
         this.maidId = null;
         this.demoIsolated = false;
         this.audioSource = Objects.requireNonNull(audioSource, "audioSource");
-        Executor callbacks = command -> Minecraft.getInstance().execute(command);
-        this.session = new VoicePlaybackSession(callbacks);
+        this.session = new VoicePlaybackSession(PhoneVoicePlayer::completeOnClient);
+    }
+
+    private static void completeOnClient(Runnable command) {
+        Minecraft.getInstance().execute(() -> {
+            command.run();
+            PhoneOverlay.requestRedraw();
+        });
     }
 
     /** 同条点击在播放/暂停/继续间切换；另一条会关闭旧条并加载新条。 */
@@ -67,9 +72,12 @@ public final class PhoneVoicePlayer {
     }
 
     private void toggleInternal(VoiceMessageRef ref, byte[] previewBytes) {
-        if (ref == null || demoIsolated || VoiceAudioFocus.isCallActive()) {
-            // 隔离演示页不读真实历史、不发包、不播放真实语音；通话占用音频焦点时
-            // 普通聊天语音/预览让路，不改原有离页暂停/清零语义。
+        if (ref == null || demoIsolated) return;
+        if (VoiceAudioFocus.isCallActive()) {
+            var player = Minecraft.getInstance().player;
+            if (player != null) {
+                player.displayClientMessage(Component.translatable("gui.huhutalk.chat.voice_play_in_call"), true);
+            }
             return;
         }
         PhoneVoicePlayer previous = active;
@@ -122,7 +130,9 @@ public final class PhoneVoicePlayer {
             player.reset();
             return;
         }
+        VoicePlaybackSession.State previous = player.session.state();
         VoicePlaybackSession.State state = player.session.tick();
+        if (state != previous) PhoneOverlay.requestRedraw();
         if (state == VoicePlaybackSession.State.PLAYING && player.maidId != null) {
             // 只发布当前真实播放源；暂停/失败/自然结束的下一 tick 会立即 clear。
             MaidLipSyncManager.publish(player, player.maidId,

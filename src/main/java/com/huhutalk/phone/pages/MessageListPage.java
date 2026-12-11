@@ -434,7 +434,8 @@ public class MessageListPage extends PhonePage {
             var author = group.group().member(latest.sender());
             String sender = author == null ? GroupChatPage.tr("unknown") : author.name();
             String message = GroupChatPage.displayMessage(latest);
-            preview = sender + ": " + message.lines().findFirst().orElse("");
+            preview = latest.type() == com.huhutalk.common.chat.GroupChat.MessageType.CALL_RECORD
+                    ? message : sender + ": " + message.lines().findFirst().orElse("");
         }
         renderConversationText(g, x, y, w, top, avatar, group.group().name(), preview);
     }

@@ -159,10 +159,14 @@ public final class AskAiPage extends PhonePage {
     private boolean editingKey;
     private boolean showSettings;
     private boolean showSources;
+    private boolean showExamples;
     private String connectionStatus = "";
     private String status = "";
     /** Question accepted into the pending exchange; shown on the right until an answer is stored. */
     private String pendingQuestion = "";
+    private UUID quickSetupRequest;
+    private long quickSetupDeadline;
+    private boolean quickSetupNeedsKey;
     private boolean scrollToLatest;
     private int height;
 
@@ -191,6 +195,7 @@ public final class AskAiPage extends PhonePage {
         pendingQuestion = "";
         composer.value("");
         searched = !history.isEmpty();
+        showExamples = false;
         scrollToLatest = !history.isEmpty();
         groupDirectoryChooser = false;
         maidDirectoryChooser = false;
@@ -254,10 +259,15 @@ public final class AskAiPage extends PhonePage {
 
     private boolean busy() {
         return reading != null || pending != null || groupReading != null || directoryReading != null
-                || maidReading != null || maidVoiceReading != null;
+                || maidReading != null || maidVoiceReading != null || quickSetupRequest != null;
     }
 
     private void stopRequest() {
+        if (quickSetupRequest != null) {
+            // The server may already have applied the request.
+            quickSetupRequest = null;
+            status = "quick_setup_unknown";
+        }
         if (directoryReading != null) {
             AskAiGroupDirectory.cancel(directoryReading);
             directoryReading = null;
@@ -308,6 +318,10 @@ public final class AskAiPage extends PhonePage {
         if (question.isBlank()) {
             return;
         }
+        if (quickSetupCommand(question)) {
+            quickSetup(question);
+            return;
+        }
         // 只有桌面通用作用域先做本地群名/女仆名预检；群/女仆页面继续直接走各自既有流程。
         if (groupId.isEmpty() && maidId.isEmpty()) {
             boolean groupHint = wantsGroupDirectory(question);
@@ -333,6 +347,62 @@ public final class AskAiPage extends PhonePage {
             }
         }
         submit(question);
+    }
+
+    private static boolean quickSetupCommand(String question) {
+        String command = question.replaceFirst("[.!?。！？]+$", "").strip();
+        return command.equals("帮我配置") || command.equals("帮我配置群聊")
+                || command.equalsIgnoreCase("help me configure") || command.equalsIgnoreCase("set up group chat");
+    }
+
+    private void quickSetup(String question) {
+        if (groupId.isEmpty()) {
+            composer.value("");
+            GroupChatPage.openQuickSetupPicker(question);
+            return;
+        }
+        composer.value("");
+        pendingQuestion = question;
+        searched = true;
+        scrollToLatest = true;
+        var connection = Minecraft.getInstance().getConnection();
+        if (connection == null || !groupSession.equals(Session.current())
+                || !net.neoforged.neoforge.network.registration.NetworkRegistry.hasChannel(connection,
+                        com.huhutalk.network.GroupQuickSetupPayloads.Request.TYPE.id())
+                || !net.neoforged.neoforge.network.registration.NetworkRegistry.hasChannel(connection,
+                        com.huhutalk.network.GroupQuickSetupPayloads.Reply.TYPE.id())) {
+            finishQuickSetup("quick_setup_unavailable");
+            return;
+        }
+        quickSetupRequest = UUID.randomUUID();
+        quickSetupDeadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(8);
+        status = "quick_setup_saving";
+        net.neoforged.neoforge.network.PacketDistributor.sendToServer(
+                new com.huhutalk.network.GroupQuickSetupPayloads.Request(quickSetupRequest, UUID.fromString(groupId)));
+        PhoneOverlay.requestRedraw();
+    }
+
+    public static void receiveQuickSetup(com.huhutalk.network.GroupQuickSetupPayloads.Reply reply) {
+        if (!(PhoneOverlay.getCurrentPage() instanceof AskAiPage page) || !page.current()
+                || !reply.request().equals(page.quickSetupRequest)
+                || !reply.group().toString().equals(page.groupId) || !page.groupSession.equals(Session.current())) return;
+        page.quickSetupNeedsKey = reply.result() == com.huhutalk.core.social.GroupChatService.QuickSetup.NEEDS_KEY;
+        page.finishQuickSetup(switch (reply.result()) {
+            case READY -> "quick_setup_ready";
+            case NEEDS_KEY -> "quick_setup_needs_key";
+            case OTHER_SPONSOR -> "quick_setup_other_sponsor";
+            case DENIED -> "quick_setup_denied";
+            case UNAVAILABLE -> "quick_setup_unknown";
+        });
+    }
+
+    private void finishQuickSetup(String answer) {
+        quickSetupRequest = null;
+        record(new AskAiClient.Turn(pendingQuestion, tr(answer)));
+        pendingQuestion = "";
+        status = "";
+        scrollToLatest = true;
+        PhoneOverlay.requestRedraw();
     }
 
     /** 通过预检（或预检不再适用）后，走原有提交流程；不再重入群名预检。 */
@@ -1236,6 +1306,9 @@ public final class AskAiPage extends PhonePage {
 
     @Override
     protected void renderContent(GuiGraphics g, int x, int y, int w, int h, float tick) {
+        if (quickSetupRequest != null && System.nanoTime() - quickSetupDeadline >= 0) {
+            finishQuickSetup("quick_setup_unknown");
+        }
         actions.clear();
         int view = contentViewHeight();
         if (scrollToLatest) {
@@ -1245,7 +1318,7 @@ public final class AskAiPage extends PhonePage {
         // Everything above the pinned composer scrolls; clip it to the scroll viewport.
         g.enableScissor(x, y, x + w, y + view);
         try {
-            layoutContent(g, x, y, w);
+            layoutContent(g, x, y, w, view);
         } finally {
             g.disableScissor();
         }
@@ -1257,7 +1330,7 @@ public final class AskAiPage extends PhonePage {
         }
     }
 
-    private void layoutContent(GuiGraphics g, int x, int y, int w) {
+    private void layoutContent(GuiGraphics g, int x, int y, int w, int view) {
         int pad = PhoneText.px(7);
         int bodyWidth = Math.max(1, w - 2 * pad);
         int next = pad;
@@ -1290,29 +1363,22 @@ public final class AskAiPage extends PhonePage {
             next = card(g, x + pad, y, bodyWidth, next, null, tr(connectionStatus), false);
         }
 
-        if (!searched) {
-            int heroHeight = PhoneText.px(38);
-            int icon = PhoneText.px(30);
-            int heroY = y + scrollY(next);
-            PhoneShapes.fillRoundedRect(g, x + pad, heroY, bodyWidth, heroHeight, pad, colors().accentSoft());
-            int iconY = heroY + (heroHeight - icon) / 2;
-            DesktopIconTexture.draw(g, DesktopIconTexture.get(ICON), x + pad + PhoneText.px(4), iconY, icon, icon,
-                    DesktopIconTexture.SIZE, DesktopIconTexture.SIZE);
-            int titleLeft = 2 * pad + icon;
-            int titleWidth = w - titleLeft - 2 * pad;
-            PhoneText.drawLeftIn(g, font(), tr("intro"), x + titleLeft, heroY, titleWidth,
-                    heroHeight, 0, colors().textPrimary(), PhoneText.scale(0.92f));
-            next += heroHeight + pad;
-        }
-
-        // Help, examples, settings and sources sit above the conversation so the latest turn is
-        // always the last thing above the composer.
-        if (!searched || (topics.isEmpty() && history.isEmpty() && pendingQuestion.isEmpty() && !busy())) {
-            String example = groupId.isEmpty() ? maidId.isEmpty() ? "example_social" : "example_maid_settings"
-                    : "example_group_settings";
-            next = rowButton(g, x, y, w, next, example, () -> askExample(example));
-            next = rowButton(g, x, y, w, next, "example_voice", () -> askExample("example_voice"));
-            next = rowButton(g, x, y, w, next, "example_maid", () -> askExample("example_maid"));
+        boolean showStarterQuestions = !busy() && history.isEmpty() && pendingQuestion.isEmpty()
+                && (!searched || topics.isEmpty());
+        if (showStarterQuestions) {
+            if (!searched && status.isEmpty() && !editingKey && connectionStatus.isEmpty() && !showExamples) {
+                int examplesTop = view - pad - rowButtonStep();
+                next = Math.max(examplesTop, drawWelcome(g, x + pad, y, bodyWidth, next, examplesTop));
+            }
+            next = rowButton(g, x, y, w, next, showExamples ? "hide_examples" : "show_examples",
+                    () -> showExamples = !showExamples);
+            if (showExamples) {
+                String example = groupId.isEmpty() ? maidId.isEmpty() ? "example_social" : "example_maid_settings"
+                        : "example_group_settings";
+                next = rowButton(g, x, y, w, next, example, () -> askExample(example));
+                next = rowButton(g, x, y, w, next, "example_voice", () -> askExample("example_voice"));
+                next = rowButton(g, x, y, w, next, "example_maid", () -> askExample("example_maid"));
+            }
         } else if (!busy() && !topics.isEmpty()) {
             if (!liveSettings.isBlank()) {
                 next = rowButton(g, x, y, w, next, showSettings ? "hide_settings" : "show_settings",
@@ -1347,6 +1413,9 @@ public final class AskAiPage extends PhonePage {
         if (!status.isEmpty()) {
             next = card(g, x + pad, y, bodyWidth, next, null, tr(status), false);
         }
+        if (!busy() && quickSetupNeedsKey && !groupId.isEmpty()) {
+            next = rowButton(g, x, y, w, next, "quick_setup_sponsor", () -> GroupDialoguePaymentPage.open(UUID.fromString(groupId)));
+        }
         if (groupDirectoryChooser && !busy()) {
             next = rowButton(g, x, y, w, next, "open_group_chooser",
                     GroupChatPage::openSchedulingPicker);
@@ -1364,6 +1433,28 @@ public final class AskAiPage extends PhonePage {
             next = rowButton(g, x, y, w, next, "retry", this::retry);
         }
         height = next + pad;
+    }
+
+    /** Center the welcome between the connection control and the optional questions. */
+    private int drawWelcome(GuiGraphics g, int x, int y, int width, int top, int bottom) {
+        int gap = PhoneText.px(7);
+        float scale = PhoneText.scale(1.05f);
+        var lines = wrap(tr("intro"), width, scale);
+        int lineHeight = PhoneText.height(font(), scale) + PhoneText.px(2);
+        int textHeight = lines.size() * lineHeight;
+        int available = bottom - top - 3 * gap - textHeight;
+        int icon = Math.min(width, Math.min(PhoneText.px(56), Math.max(PhoneText.px(26), available)));
+        int blockHeight = icon + gap + textHeight;
+        int blockTop = top + Math.max(gap, (bottom - top - blockHeight) / 2);
+        int iconTop = y + scrollY(blockTop);
+        DesktopIconTexture.draw(g, DesktopIconTexture.get(ICON), x + (width - icon) / 2, iconTop, icon, icon,
+                DesktopIconTexture.SIZE, DesktopIconTexture.SIZE);
+        int textTop = iconTop + icon + gap;
+        for (var line : lines) {
+            PhoneText.drawCenteredIn(g, font(), line, x, textTop, width, lineHeight, colors().textPrimary(), scale);
+            textTop += lineHeight;
+        }
+        return blockTop + blockHeight + gap;
     }
 
     /** Pinned multiline composer with the explicit send/cancel control. */
@@ -1450,7 +1541,11 @@ public final class AskAiPage extends PhonePage {
         int pad = PhoneText.px(7);
         int h = PhoneText.px(19);
         button(g, x, y, pad, at, width - 2 * pad, h, key, false, action);
-        return at + h + PhoneText.px(4);
+        return at + rowButtonStep();
+    }
+
+    private int rowButtonStep() {
+        return PhoneText.px(19) + PhoneText.px(4);
     }
 
     private void button(GuiGraphics g, int originX, int originY, int x, int at, int w, int h, String key,

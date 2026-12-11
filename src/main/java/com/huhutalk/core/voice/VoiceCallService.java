@@ -11,6 +11,7 @@ import com.huhutalk.common.voice.MaidCallInvitation;
 import com.huhutalk.common.voice.VoiceCallProtocol;
 import com.huhutalk.network.C2SMaidCallAnswerPacket;
 import com.huhutalk.network.S2CMaidCallInvitationPacket;
+import com.huhutalk.common.voice.MaidVideoCalibration;
 import com.huhutalk.common.voice.VideoCameraAngles;
 import com.huhutalk.network.S2CVideoCameraAnglesPacket;
 import com.huhutalk.network.S2CMaidVideoCameraFacingPacket;
@@ -213,7 +214,7 @@ public final class VoiceCallService {
         Call call = videoCameraCall(token, player);
         if (call == null || !NetworkRegistry.hasChannel(player.connection, S2CVideoCameraAnglesPacket.TYPE.id())) return false;
         EntityMaid maid = MaidChatHandler.findMaidByStableId(player.getServer(), call.maidStableId);
-        return maid instanceof IMaid model && "geckolib:winefox".equals(model.getModelId());
+        return maid instanceof IMaid model && MaidVideoCalibration.usesSharedWineFoxPose(model.getModelId());
     }
 
     public static boolean hasVideoCameraFacing(CallToken token, ServerPlayer player) {

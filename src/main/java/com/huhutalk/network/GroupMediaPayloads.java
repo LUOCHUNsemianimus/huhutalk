@@ -138,7 +138,25 @@ public final class GroupMediaPayloads {
         @Override public Type<AvatarChanged> type() { return TYPE; }
     }
 
+    public record VisionBegin(Packet upload) implements CustomPacketPayload {
+        public static final Type<VisionBegin> TYPE = new Type<>(
+                ResourceLocation.fromNamespaceAndPath("huhutalk", "group_image_vision"));
+        static final StreamCodec<RegistryFriendlyByteBuf, VisionBegin> CODEC = StreamCodec.of(
+                (buf, value) -> Packet.CODEC.encode(buf, value.upload()), buf -> new VisionBegin(Packet.CODEC.decode(buf)));
+
+        public VisionBegin {
+            if (upload.operation() != Operation.BEGIN || upload.mediaType() != MessageType.IMAGE) {
+                throw new IllegalArgumentException("An image upload is required");
+            }
+        }
+
+        @Override public Type<VisionBegin> type() { return TYPE; }
+    }
+
     static void register(PayloadRegistrar registrar) {
+        registrar.playToServer(VisionBegin.TYPE, VisionBegin.CODEC, (value, context) -> context.enqueueWork(() -> {
+            if (context.player() instanceof ServerPlayer player) GroupMediaService.handle(player, value.upload(), true);
+        }));
         registrar.playToClient(AvatarChanged.TYPE, AvatarChanged.CODEC, (update, context) ->
                 context.enqueueWork(() -> {
                     if (FMLEnvironment.dist == Dist.CLIENT) GroupMediaClient.avatarChanged(update.group());

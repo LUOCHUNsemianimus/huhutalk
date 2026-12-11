@@ -381,7 +381,12 @@ final class GroupChatStore {
     }
 
     record HistoryLine(Actor sender, String author, long sequence, long timestampMillis, MessageType type,
-                       String text, ConversationArchive.Quote quote, Actor quoteSender) {
+                       String text, ConversationArchive.Quote quote, Actor quoteSender, String attachmentFact) {
+        HistoryLine(Actor sender, String author, long sequence, long timestampMillis, MessageType type,
+                    String text, ConversationArchive.Quote quote, Actor quoteSender) {
+            this(sender, author, sequence, timestampMillis, type, text, quote, quoteSender, null);
+        }
+
         HistoryLine(Actor sender, String author, long sequence, long timestampMillis, MessageType type,
                     String text, ConversationArchive.Quote quote) {
             this(sender, author, sequence, timestampMillis, type, text, quote, null);
@@ -399,7 +404,7 @@ final class GroupChatStore {
             if (source != null && !archiveId(group, source.sequence()).equals(reference.id())) source = null;
             return new HistoryLine(row.sender(), author(document, row), row.sequence(), row.timestampMillis(),
                     row.type(), row.text(), source == null ? null : ConversationArchive.Quote.from(archiveRow(document, source)),
-                    source == null ? null : source.sender());
+                    source == null ? null : source.sender(), attachmentFact(document, row));
         }).toList();
     }
 
@@ -516,7 +521,8 @@ final class GroupChatStore {
         for (long index = Math.max(floor, afterExclusive); index < end; index++) {
             var entry = document.entries.get(Math.toIntExact(index));
             // The model audience consists of maids. Private shares are player-only.
-            if (entry.privatePermission != null || !history.visibleAuthor(entry.message.sender())) continue;
+            if (entry.privatePermission != null || entry.message.type() == MessageType.CALL_RECORD
+                    || !history.visibleAuthor(entry.message.sender())) continue;
             var message = entry.message;
             var quote = message.quote();
             Actor quoteSender = null;
@@ -527,7 +533,7 @@ final class GroupChatStore {
                 if (quote != null) quoteSender = source.sender();
             }
             messages.add(new HistoryLine(message.sender(), author(document, message), message.sequence(),
-                    message.timestampMillis(), message.type(), message.text(), quote, quoteSender));
+                    message.timestampMillis(), message.type(), message.text(), quote, quoteSender, attachmentFact(document, message)));
         }
         return new AuthorizedHistory(committedThrough, messages);
     }
@@ -938,6 +944,58 @@ final class GroupChatStore {
         }
     }
 
+    void saveImageDescription(UUID group, Message message, String description) throws IOException {
+        var document = require(group, message.sender(), null);
+        if (message.type() != MessageType.IMAGE || message.sequence() <= visibilityFloor(document, message.sender(), null)
+                || message.sequence() > document.entries.size()
+                || !document.entries.get(Math.toIntExact(message.sequence() - 1)).message.equals(message)) {
+            throw new SecurityException("Image is no longer visible");
+        }
+        String cleaned = description.strip();
+        int length = cleaned.codePointCount(0, cleaned.length());
+        if (length > 600) cleaned = cleaned.substring(0, cleaned.offsetByCodePoints(0, 600));
+        writeMedia(imageDescriptionPath(group, message.attachment()), cleaned.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    private Path imageDescriptionPath(UUID group, UUID attachment) {
+        return mediaPath(group, attachment).resolveSibling(attachment + ".description");
+    }
+
+    private String attachmentFact(Document document, Message message) {
+        if (message.type() == MessageType.ITEM) {
+            var item = document.items.get(message.attachment());
+            if (item == null) return null;
+            String contents = item.stacks().stream().map(stack -> stack.count() + " × " + stack.itemId())
+                    .collect(java.util.stream.Collectors.joining(", "));
+            if (!item.split()) return "Items offered to the group: " + contents + ". Status: " + itemState(item);
+            return "Item transfer: " + contents + ". "
+                    + itemShares(document, item).stream().map(share -> share.targets().getFirst().name()
+                            + " (" + share.targets().getFirst().actor().id() + "): " + itemState(share) + " "
+                            + share.stacks().stream().map(stack -> stack.count() + " × " + stack.itemId())
+                                    .collect(java.util.stream.Collectors.joining(", ")))
+                            .collect(java.util.stream.Collectors.joining("; "));
+        }
+        if (message.type() != MessageType.IMAGE) return null;
+        var path = imageDescriptionPath(document.group.id(), message.attachment());
+        try (var stream = Files.newInputStream(path)) {
+            return "Visual description: " + new String(stream.readNBytes(2400), java.nio.charset.StandardCharsets.UTF_8);
+        } catch (java.nio.file.NoSuchFileException missing) {
+            return null;
+        } catch (IOException failure) {
+            HuhuTalk.LOGGER.warn("Could not read group image description {}", message.attachment(), failure);
+            return null;
+        }
+    }
+
+    private static String itemState(GroupItemEscrow item) {
+        return switch (item.stage()) {
+            case CLAIMED -> "delivered";
+            case RETURNED -> "returned to sender";
+            case RETURN, RETURNING -> "being returned to sender";
+            default -> "delivery not confirmed";
+        };
+    }
+
     private Path mediaPath(UUID group, UUID attachment) {
         return root.resolve("media").resolve(group.toString()).resolve(attachment.toString());
     }
@@ -959,6 +1017,16 @@ final class GroupChatStore {
         return new ItemView(document.group, item);
     }
 
+    List<GroupItemEscrow> itemShares(UUID group, GroupItemEscrow parent) throws IOException {
+        return itemShares(load(group), parent);
+    }
+
+    private static List<GroupItemEscrow> itemShares(Document document, GroupItemEscrow parent) {
+        return parent.targets().stream().map(target -> document.items.get(GroupItemEscrow.id(document.group.id(),
+                parent.sender(), GroupItemEscrow.shareRequest(parent.id(), target.actor()))))
+                .filter(Objects::nonNull).toList();
+    }
+
     GroupItemEscrow outgoing(UUID group, Actor sender, UUID request, String text,
                              List<Integer> slots, List<Actor> targets) throws IOException {
         var document = require(group, sender, null);
@@ -973,6 +1041,12 @@ final class GroupChatStore {
     GroupItemEscrow prepareItem(UUID group, Actor sender, UUID request, String text, List<Integer> slots,
                                 List<Actor> targets, List<PlayerItemMessage.Stack> stacks, long gameTime)
             throws IOException {
+        return prepareItem(group, sender, request, text, slots, targets, stacks, gameTime, false);
+    }
+
+    GroupItemEscrow prepareItem(UUID group, Actor sender, UUID request, String text, List<Integer> slots,
+                                List<Actor> targets, List<PlayerItemMessage.Stack> stacks, long gameTime,
+                                boolean split) throws IOException {
         var document = require(group, sender, null);
         UUID id = GroupItemEscrow.id(group, sender, request);
         if (document.items.containsKey(id) || document.entries.stream().anyMatch(entry ->
@@ -989,7 +1063,13 @@ final class GroupChatStore {
             selected.add(member);
         }
         var item = new GroupItemEscrow(id, request, sender, Math.addExact(gameTime, GroupItemEscrow.LIFETIME),
-                text, slots, selected, stacks, Stage.PREPARED, null);
+                text, slots, selected, stacks, Stage.PREPARED, null, null, split);
+        if (split) {
+            if (selected.isEmpty() || selected.stream().anyMatch(member -> member.actor().kind() != Kind.MAID)) {
+                throw new IllegalArgumentException("Split transfers require designated maids");
+            }
+            item.shares(group);
+        }
         replaceItem(document, id, item, document.entries);
         return item;
     }
@@ -1005,7 +1085,18 @@ final class GroupChatStore {
                 System.currentTimeMillis(), MessageType.ITEM, item.id());
         var entries = new ArrayList<>(document.entries);
         entries.add(new Entry(item.request(), message, List.of()));
-        replaceItem(document, item.id(), item.advance(Stage.OPEN, null), entries);
+        if (item.split()) {
+            var items = new HashMap<>(document.items);
+            for (var share : item.shares(group)) {
+                if (items.putIfAbsent(share.id(), share) != null) {
+                    throw new IllegalStateException("Conflicting group item share");
+                }
+            }
+            items.put(item.id(), item.advance(Stage.CLAIMED, null));
+            write(document.escrow(items, entries));
+        } else {
+            replaceItem(document, item.id(), item.advance(Stage.OPEN, null), entries);
+        }
         var targets = new HashSet<Actor>();
         for (Member target : item.targets()) {
             if (!item.eligible(document.group, target)) continue;
@@ -1359,6 +1450,31 @@ final class GroupChatStore {
         return new Sent(document.group, message, true, false, Set.of(), document.muted);
     }
 
+    Sent recordCall(UUID group, UUID call, UUID host, long seconds) throws IOException {
+        var document = load(group);
+        if (document == null || document.closed) return null;
+        var actor = Actor.player(host);
+        if (document.group.member(actor) == null && document.former.stream().noneMatch(member -> member.actor().equals(actor))) {
+            return null;
+        }
+        UUID request = UUID.nameUUIDFromBytes(("huhutalk:group-call:" + call)
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        if (document.entries.stream().anyMatch(entry -> entry.request.equals(request)
+                && entry.message.sender().equals(actor))) return null;
+        long elapsed = Math.max(0, seconds);
+        long hours = elapsed / 3600;
+        long minutes = elapsed / 60 % 60;
+        long remainder = elapsed % 60;
+        String duration = hours > 0 ? String.format(java.util.Locale.ROOT, "%02d:%02d:%02d", hours, minutes, remainder)
+                : String.format(java.util.Locale.ROOT, "%02d:%02d", minutes, remainder);
+        var message = new Message(document.entries.size() + 1L, actor, duration, System.currentTimeMillis(),
+                MessageType.CALL_RECORD, call);
+        var entries = new ArrayList<>(document.entries);
+        entries.add(new Entry(request, message, List.of()));
+        write(document.history(entries, document.readThrough, document.reminders));
+        return new Sent(document.group, message, true, false, Set.of(), document.muted);
+    }
+
     boolean hasMessageRequest(UUID group, Actor player, Actor sender, UUID request) throws IOException {
         Document document = require(group, player, null);
         return document.entries.stream().anyMatch(entry -> entry.request.equals(request)
@@ -1509,7 +1625,10 @@ final class GroupChatStore {
                 var item = stored.getValue();
                 if (!stored.getKey().equals(item.id()) || !known.contains(item.sender())
                         || !item.id().equals(GroupItemEscrow.id(id, item.sender(), item.request()))
-                        || (item.stage() != Stage.PREPARED) != publishedItems.contains(item.id())) {
+                        || (item.parent() == null && item.stage() != Stage.PREPARED) != publishedItems.contains(item.id())
+                        || item.parent() != null && (doc.items.get(item.parent()) == null
+                            || !doc.items.get(item.parent()).split() || !publishedItems.contains(item.parent())
+                            || !item.request().equals(GroupItemEscrow.shareRequest(item.parent(), item.targets().getFirst().actor())))) {
                     throw new IllegalArgumentException("Invalid group item state");
                 }
             }
@@ -1676,19 +1795,32 @@ final class GroupChatStore {
         return dialogueSnapshot(dialogueDocument(group));
     }
 
+    private boolean currentSmartSource(Document document, Message source) {
+        if (source.sequence() <= 0 || source.sequence() > document.entries.size()
+                || source.sender().kind() != Kind.PLAYER || !allowed(document.group, source.sender(), null)
+                || !source.equals(publicQuoteSource(document, publicPlayerFloor(document),
+                        archiveId(document.group.id(), source.sequence()), source.sequence()))) return false;
+        if (source.type() == MessageType.TEXT) return source.sequence() == document.entries.size();
+        if (attachmentFact(document, source) == null) return false;
+        // Recognition may finish after an already-running maid reply. A newer player input takes precedence.
+        return document.entries.subList(Math.toIntExact(source.sequence()), document.entries.size()).stream()
+                .noneMatch(entry -> entry.privatePermission == null
+                        && entry.message.sender().kind() == Kind.PLAYER);
+    }
+
+    boolean currentSmartAttachment(UUID group, Message source) throws IOException {
+        return currentSmartSource(load(group), source);
+    }
+
     Snapshot admitSmartInput(Snapshot expected, Message source) throws IOException {
         var document = compareDialogue(expected.group(), expected);
         var event = GroupDialogueCycle.publicMentionEvent(expected.group(), source.sequence());
-        if (source.sequence() <= 0 || source.sequence() != expected.ledgerThrough()
-                || document.cycleEvents.contains(event.id())
-                || source.sender().kind() != Kind.PLAYER || source.type() != MessageType.TEXT
-                || !allowed(document.group, source.sender(), null)
-                || !document.entries.getLast().message.equals(source)) return null;
+        if (document.cycleEvents.contains(event.id()) || !currentSmartSource(document, source)) return null;
 
         var previous = document.cycle;
         var cycle = new GroupDialogueCycle(previous != null && previous.state().active() ? previous.id() : event.id(),
                 event, GroupDialogueCycle.SMART_INPUT, previous == null ? 1 : previous.version() + 1,
-                source.sequence(), source.text(), List.of(), 0, State.ENDED, null, source.sequence(), null);
+                expected.ledgerThrough(), source.text(), List.of(), 0, State.ENDED, null, source.sequence(), null);
         var events = new HashSet<>(document.cycleEvents);
         events.add(event.id());
         write(document.dialogue(cycle, Set.copyOf(events)));

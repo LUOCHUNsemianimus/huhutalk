@@ -380,6 +380,7 @@ public final class GroupChatPayloads {
         GroupTextSchedulingPayloads.register(registrar);
         GoalControlPayloads.register(optional);
         GroupItemPayloads.register(optional);
+        GroupQuickSetupPayloads.register(optional);
         GroupMediaPayloads.register(optional);
         optional.playBidirectional(ReadThrough.TYPE, ReadThrough.CODEC, (packet, context) -> {
             var player = context.player();
@@ -523,13 +524,16 @@ public final class GroupChatPayloads {
 
     public static Message legacyMessage(Message message) {
         if (message == null || message.type() == MessageType.TEXT) return message;
+        if (message.type() == MessageType.CALL_RECORD) {
+            return new Message(message.sequence(), message.sender(), GroupChat.archiveText(message), message.timestampMillis());
+        }
         return new Message(message.sequence(), message.sender(), message.text().isBlank() ? switch (message.type()) {
             case SPACE_POST -> GroupChat.SPACE_POST_PLACEHOLDER;
             case ITEM -> "[Items]";
             case STICKER -> "[Sticker]";
             case IMAGE -> "[Image]";
             case VOICE -> "[Voice message]";
-            case TEXT -> message.text();
+            case TEXT, CALL_RECORD -> message.text();
         } : message.text(),
                 message.timestampMillis());
     }

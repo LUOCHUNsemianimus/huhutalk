@@ -29,7 +29,6 @@ import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.EventBusSubscriber;
 import net.neoforged.neoforge.client.event.RenderHandEvent;
-import org.slf4j.Logger;
 
 /**
  * Pro 手机的第一人称手持渲染，分别采用原版地图的双手和副手姿势。
@@ -78,7 +77,6 @@ public final class ProPhoneHandRenderer {
     /** 总开关：false = 完全走原版手持渲染（期 0 的一键回退）。 */
     public static boolean ENABLED = true;
 
-    private static final Logger LOGGER = com.mojang.logging.LogUtils.getLogger();
 
     // ==================== 可调常量（期 0 人工微调区） ====================
 
@@ -163,25 +161,6 @@ public final class ProPhoneHandRenderer {
     private static final float CAM_ROT_Y = 0.0F;
     /** 相机模式翻滚（画面左右镜像/颠倒时先动这个） */
     private static final float CAM_ROT_Z = 0.0F;
-
-    /**
-     * 相机模式诊断探针（默认关）。
-     * <p>
-     * 置 {@code true} 后，只要处于相机模式就每 2 秒往 {@code latest.log} 打一行
-     * {@code [HuhuTalk/CamPose]}，内容是实时的 {@code xRot / tilt / 各相机常量}。
-     * <p>
-     * <b>它能一眼区分两类失败</b>，不再靠猜：
-     * <ul>
-     *   <li><b>日志根本没出现</b> → {@link PhoneOverlay#isCameraMode()} 没返回 true，
-     *       相机分支压根没执行（那旋转就来自别处，或页面状态没设上）；</li>
-     *   <li><b>日志出现且 {@code tilt≈0}</b> → 姿态计算是对的，
-     *       旋转来自别的地方（臂部动画、{@code swingProgress}、或 FBO 屏幕四边形）。</li>
-     * </ul>
-     * 与 {@code PhoneScreenTarget.DIAG} 同一个套路：<b>只按时间节流，不按内容</b>
-     * （内容每帧都变，按内容判重等于没节流）。
-     */
-    private static final boolean CAM_DIAG = false;
-    private static long camDiagLastAt = 0L;
 
     // ==================== 入口 ====================
 
@@ -349,7 +328,6 @@ public final class ProPhoneHandRenderer {
         } else if (raisedPose) {
             applyCameraPose(poseStack, tilt);
             applyCameraPose(referencePose, tilt);
-            camDiag(player.getXRot(), pitch, tilt);
         }
 
         // 相机取景姿态需要完整对齐；地图姿态从 30° 到 40° 平滑启用，
@@ -399,23 +377,6 @@ public final class ProPhoneHandRenderer {
         poseStack.mulPose(Axis.ZP.rotationDegrees(CAM_ROT_Z));
     }
 
-    /** 见 {@link #CAM_DIAG}。只按时间节流。 */
-    private static void camDiag(float xRot, float interpPitch, float tilt) {
-        if (!CAM_DIAG) {
-            return;
-        }
-        long now = System.currentTimeMillis();
-        if (now - camDiagLastAt < 2000L) {
-            return;
-        }
-        camDiagLastAt = now;
-        LOGGER.info("[HuhuTalk/CamPose] xRot={} interpPitch={} tilt={} refPitch={} offsets=({},{},{}) rots=({},{},{})",
-                String.format(java.util.Locale.ROOT, "%.2f", xRot),
-                String.format(java.util.Locale.ROOT, "%.2f", interpPitch),
-                String.format(java.util.Locale.ROOT, "%.4f", tilt),
-                CAM_TILT_REF_PITCH, CAM_OFFSET_X, CAM_OFFSET_Y, CAM_OFFSET_Z,
-                CAM_ROT_X, CAM_ROT_Y, CAM_ROT_Z);
-    }
 
     /**
      * 单手（用于双手持握的两条手臂）：逐字照抄原版 {@code ItemInHandRenderer.renderMapHand}。

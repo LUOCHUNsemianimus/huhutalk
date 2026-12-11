@@ -7,6 +7,7 @@ import com.github.tartaricacid.touhoulittlemaid.geckolib3.geo.animated.AnimatedG
 import com.github.tartaricacid.touhoulittlemaid.geckolib3.geo.animated.ILocationModel;
 import com.github.tartaricacid.touhoulittlemaid.geckolib3.util.RenderUtils;
 import com.huhutalk.client.PhoneChatSourceCache;
+import com.huhutalk.client.voice.GroupVideoClient;
 import com.huhutalk.client.voice.VoiceCallClient;
 import com.huhutalk.common.PhoneHelper;
 import com.huhutalk.common.StableIdProvider;
@@ -66,8 +67,8 @@ import net.minecraft.world.item.ItemStack;
  * 除发消息窗口外，发起者视角里已接通、stableId 匹配的女仆也会持机：视频页
  * （{@link VideoCallPage} 在当前导航栈页）用视频姿势，其余通话页用语音贴耳姿势。
  * 手机界面隐藏时 {@link PhoneOverlay#getCurrentPage()} 仍是栈顶页，所以模式不丢；
- * 切回非视频页即回到语音姿势。拨号/失败/挂断只认 {@link VoiceCallClientState.Status#ACTIVE}，
- * 因此不会误触发。手机本体、挂点和渲染仍完全复用本层，未新增网络或通话状态。
+ * 单聊切回非视频页即回到语音姿势。群通话按已接通的名单和语音或视频模式选择姿势，
+ * 与当前显示的群视频画面页数无关。
  */
 public class PhoneInHandLayer<T extends Mob, R extends IGeoEntityRenderer<T>> extends GeoLayerRenderer<T, R> {
 
@@ -126,29 +127,26 @@ public class PhoneInHandLayer<T extends Mob, R extends IGeoEntityRenderer<T>> ex
             return;
         }
 
-        // 大正视频通话使用手机挂点校准，并按通话角度做镜头微调。
-        boolean wineFoxVideo = MaidVideoPhoneRig.isWineFox(maid) && isCallVideoPose(maid);
-        boolean wineFoxRail = wineFoxVideo;
+        // Use the same head and wrist locators as the calibrated front camera.
         PoseStack headStack = null;
-        if (wineFoxRail) {
-            headStack = new PoseStack();
-            headStack.last().pose().set(poseStack.last().pose());
-            RenderUtils.prepMatrixForLocator(headStack, geoModel.headBones());
+        if (MaidVideoPhoneRig.usesSharedCalibration(maid) && isCallVideoPose(maid)
+                && !geoModel.headBones().isEmpty()) {
+            var head = new PoseStack();
+            head.last().pose().set(poseStack.last().pose());
+            if (!RenderUtils.prepMatrixForLocator(head, geoModel.headBones())) headStack = head;
         }
         poseStack.pushPose();
         boolean scaleIsZero = RenderUtils.prepMatrixForLocator(poseStack, geoModel.rightHandBones());
         if (!scaleIsZero) {
-            if (wineFoxRail) {
+            if (headStack != null) {
                 MaidVideoPhoneRig.apply(poseStack, headStack.last().pose());
-                if (wineFoxVideo) {
-                    MaidVideoPhoneRig.applyOffsets(poseStack, VoiceCallClient.videoCameraAngles(stableId));
-                }
+                MaidVideoPhoneRig.applyOffsets(poseStack, VoiceCallClient.videoCameraAngles(stableId));
             } else {
                 poseStack.translate(0, BASE_TRANSLATE_Y, BASE_TRANSLATE_Z);
                 poseStack.mulPose(Axis.XP.rotationDegrees(BASE_ROTATE_X));
                 poseStack.scale(SCALE, SCALE, SCALE);
             }
-            this.itemInHandRenderer.renderItem(maid, phone, wineFoxRail ? ItemDisplayContext.NONE : ItemDisplayContext.THIRD_PERSON_RIGHT_HAND,
+            this.itemInHandRenderer.renderItem(maid, phone, headStack != null ? ItemDisplayContext.NONE : ItemDisplayContext.THIRD_PERSON_RIGHT_HAND,
                     false, poseStack, bufferSource, packedLight);
         }
         poseStack.popPose();
@@ -217,19 +215,13 @@ public class PhoneInHandLayer<T extends Mob, R extends IGeoEntityRenderer<T>> ex
                 && animated.bones().containsKey("RightForeArm");
     }
 
-    /**
-     * 本地发起者视角里，该女仆是否是「已接通通话」的对方。
-     * <p>
-     * 只读 {@link VoiceCallClient} 的既有已接通状态和 stableId，不读取 transcript，
-     * 也不新增客户端状态。DIALING/失败/挂断/断线都返回 false。
-     */
+    /** The maid is connected to a private or group call on this client. */
     static boolean isCallPose(Entity entity) {
-        if (!(entity instanceof EntityMaid maid)
-                || VoiceCallClient.status() != VoiceCallClientState.Status.ACTIVE) {
-            return false;
-        }
-        String stableId = (maid instanceof StableIdProvider provider) ? provider.getStableId() : null;
-        return stableId != null && stableId.equals(VoiceCallClient.maidId());
+        if (!(entity instanceof EntityMaid maid) || !(maid instanceof StableIdProvider provider)) return false;
+        String stableId = provider.getStableId();
+        return GroupVideoClient.isMaidInCall(stableId)
+                || (stableId != null && VoiceCallClient.status() == VoiceCallClientState.Status.ACTIVE
+                        && stableId.equals(VoiceCallClient.maidId()));
     }
 
     /**
@@ -239,9 +231,13 @@ public class PhoneInHandLayer<T extends Mob, R extends IGeoEntityRenderer<T>> ex
      * 立刻变为语音姿势。画面档位（真实/性能）不影响模式判断。
      */
     static boolean isCallVideoPose(Entity entity) {
+        if (entity instanceof EntityMaid maid && maid instanceof StableIdProvider provider
+                && GroupVideoClient.isMaidInCall(provider.getStableId())) {
+            return !GroupVideoClient.isActiveVoice();
+        }
         return isCallPose(entity)
                 && PhoneOverlay.getCurrentPage() instanceof VideoCallPage page
-                && !page.isVoiceCall() && page.callMaidId().equals(VoiceCallClient.maidId());
+                && !page.isVoiceCall() && java.util.Objects.equals(page.callMaidId(), VoiceCallClient.maidId());
     }
 
     /** 已接通通话且当前不是视频页 → 语音贴耳姿势。 */

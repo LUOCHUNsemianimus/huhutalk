@@ -60,6 +60,11 @@ final class GroupChatPlayback {
         return reveal == null ? parts : parts.subList(0, reveal.visible());
     }
 
+    boolean revealed(long sequence) {
+        var reveal = pending.get(sequence);
+        return reveal == null || !reveal.unit() && reveal.visible() > 0;
+    }
+
     boolean complete(long sequence) {
         return !pending.containsKey(sequence);
     }

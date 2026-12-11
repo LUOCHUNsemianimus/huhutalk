@@ -61,7 +61,8 @@ public final class GroupChatService {
             com.huhutalk.common.chat.ConversationArchive.Direction direction, long sequence, String target) throws IOException {
         var timeline = store(player.getServer()).timeline(group, Actor.player(player.getUUID()), direction, sequence, target);
         var window = timeline.window();
-        var rows = window.rows().stream().map(message -> GroupSpaceForwardService.project(player, message)).toList();
+        var rows = window.rows().stream().map(message -> message.type() == MessageType.CALL_RECORD
+                ? messageFor(player, message) : GroupSpaceForwardService.project(player, message)).toList();
         return new com.huhutalk.network.ConversationTimelinePayloads.GroupWindow(timeline.group(),
                 new com.huhutalk.common.chat.ConversationArchive.Window<>(rows, window.older(), window.newer()), timeline.former());
     }
@@ -573,6 +574,33 @@ public final class GroupChatService {
                 request.group(), request.expected(), request.seconds());
         return new GroupAutonomyPayloads.CadenceResult(request.id(), request.group(), result.status(),
                 result.snapshot(), result.canEdit());
+    }
+
+    public enum QuickSetup { READY, NEEDS_KEY, OTHER_SPONSOR, DENIED, UNAVAILABLE }
+
+    public static QuickSetup quickSetup(ServerPlayer player, UUID groupId) {
+        if (!GroupChatScheduler.paymentConnection(player)) return QuickSetup.DENIED;
+        try {
+            var server = requireOrdinaryParticipationPlayer(player);
+            var actor = Actor.player(player.getUUID());
+            var groups = store(server);
+            var group = groups.playerGroup(groupId, actor);
+            if (!group.members().getFirst().actor().equals(actor)) return QuickSetup.DENIED;
+            var root = server.getWorldPath(LevelResource.ROOT);
+            var payments = GroupChatScheduler.payments(server);
+            GroupChatSchedulingSettings.configureQuietDirector(root, groupId, groups.createGreeting(groupId));
+            GroupChatScheduler.audienceChanged(server, groupId);
+            return switch (payments.prepareStarterSponsor(player, groupId, 50)) {
+                case READY -> QuickSetup.READY;
+                case NEEDS_KEY -> QuickSetup.NEEDS_KEY;
+                case OTHER_SPONSOR -> QuickSetup.OTHER_SPONSOR;
+            };
+        } catch (SecurityException denied) {
+            return QuickSetup.DENIED;
+        } catch (IOException | IllegalStateException unavailable) {
+            HuhuTalk.LOGGER.warn("Could not complete group quick setup {}", groupId, unavailable);
+            return QuickSetup.UNAVAILABLE;
+        }
     }
 
     public enum OrdinaryMode { SMART, SELECTED, ALL }
@@ -1118,6 +1146,11 @@ public final class GroupChatService {
         }
     }
 
+    static void recordCall(MinecraftServer server, UUID group, UUID call, UUID host, long elapsedSeconds) throws IOException {
+        var sent = store(server).recordCall(group, call, host, elapsedSeconds);
+        if (sent != null) broadcast(server, sent.group(), List.of(sent.message()), null);
+    }
+
     static void broadcastItem(MinecraftServer server, GroupChatStore.Sent sent) {
         broadcastAttachment(server, sent);
     }
@@ -1167,6 +1200,8 @@ public final class GroupChatService {
         }
         boolean supported = switch (message.type()) {
             case TEXT, SPACE_POST -> true;
+            case CALL_RECORD -> NetworkRegistry.hasChannel(player.connection,
+                    com.huhutalk.network.GroupVideoPayloads.Progress.TYPE.id());
             case ITEM -> GroupItemService.supported(player);
             case STICKER, IMAGE -> GroupMediaService.supported(player);
             case VOICE -> GroupMediaService.supported(player) && (message.sender().kind() == Kind.PLAYER || maidMedia);

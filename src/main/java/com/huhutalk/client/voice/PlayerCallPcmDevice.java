@@ -33,8 +33,19 @@ public final class PlayerCallPcmDevice {
     private volatile boolean muted, playbackMuted;
 
     public PlayerCallPcmDevice() {
+        this(false);
+    }
+
+    PlayerCallPcmDevice(boolean useConfiguredMicrophone) {
         this(new Provider() {
-            public TargetDataLine input() throws LineUnavailableException { return AudioSystem.getTargetDataLine(FORMAT); }
+            public TargetDataLine input() throws LineUnavailableException {
+                if (useConfiguredMicrophone && com.huhutalk.integration.maid.MaidModPresence.isLoaded()) {
+                    var line = CallSpeechInput.configuredMicrophone();
+                    if (line == null) throw new LineUnavailableException();
+                    return line;
+                }
+                return AudioSystem.getTargetDataLine(FORMAT);
+            }
             public SourceDataLine output() throws LineUnavailableException { return AudioSystem.getSourceDataLine(FORMAT); }
         });
     }

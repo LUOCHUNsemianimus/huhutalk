@@ -260,12 +260,13 @@ public final class MaidSpacePublishing {
 
     private record SpaceModelResolution(SourceStatus status, SpaceModelSelection selection) {}
 
-    private record SpaceModelSelection(MaidAIChatManager manager, String siteId, String configuredModel,
+    private record SpaceModelSelection(MaidAIChatManager manager, String configuredSite, String configuredModel,
                                        LLMSite site, String model) {
         boolean isCurrent() {
             var server = manager.getMaid().getServer();
             if (server == null || !server.isSameThread()
-                    || !siteId.equals(manager.llmSite) || !Objects.equals(configuredModel, manager.llmModel)) {
+                    || !Objects.equals(configuredSite, manager.llmSite)
+                    || !Objects.equals(configuredModel, manager.llmModel)) {
                 return false;
             }
             var current = resolveSpaceModel(manager).selection();
@@ -279,14 +280,19 @@ public final class MaidSpacePublishing {
         if (!AIConfig.LLM_ENABLED.get()) return new SpaceModelResolution(SourceStatus.LLM_DISABLED, null);
         String siteId = manager.llmSite;
         String configuredModel = manager.llmModel;
-        var site = siteId == null || siteId.isBlank() ? null : AvailableSites.getLLMSite(siteId);
+        // Unconfigured maids use the same default site (and its existing credentials) as private chat.
+        // An explicit invalid or disabled override still stops before dispatch.
+        boolean inheritsSite = siteId == null || siteId.isBlank();
+        var site = inheritsSite ? manager.getLLMSite() : AvailableSites.getLLMSite(siteId);
         if (site == null) return new SpaceModelResolution(SourceStatus.SITE_MISSING, null);
         if (!site.enabled()) return new SpaceModelResolution(SourceStatus.SITE_DISABLED, null);
 
         String model = "";
         if (site instanceof SupportModelSelect select) {
             if (select.models().isEmpty()) return new SpaceModelResolution(SourceStatus.MODEL_MISSING, null);
-            if (configuredModel == null || configuredModel.isBlank()) {
+            if (inheritsSite) {
+                model = manager.getLLMModel();
+            } else if (configuredModel == null || configuredModel.isBlank()) {
                 model = select.getDefaultModel();
             } else {
                 model = configuredModel;

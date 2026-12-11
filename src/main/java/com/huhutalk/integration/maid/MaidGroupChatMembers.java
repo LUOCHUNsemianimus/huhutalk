@@ -124,12 +124,15 @@ public final class MaidGroupChatMembers {
     }
 
     public static Entity pickupMaid(ServerPlayer owner, Member member) {
-        var maid = MaidStableIdHelper.findMaid(owner.getServer(), member.actor().id().toString());
-        if (maid == null || !owner.getUUID().equals(member.owner())
-                || !owner.getUUID().equals(maid.getOwnerUUID()) || !InventorySaveReceipt.canSaveEntity(maid)) {
-            return null;
-        }
-        return authenticated(owner.getServer(), maid).actor().equals(member.actor()) ? maid : null;
+        return owner.getUUID().equals(member.owner()) ? transferDestination(owner.getServer(), member) : null;
+    }
+
+    public static Entity transferDestination(MinecraftServer server, Member member) {
+        var maid = MaidStableIdHelper.findMaid(server, member.actor().id().toString());
+        if (maid == null || !java.util.Objects.equals(member.owner(), maid.getOwnerUUID())
+                || !InventorySaveReceipt.canSaveEntity(maid)) return null;
+        var identity = identity(server, maid);
+        return identity != null && identity.actor().equals(member.actor()) ? maid : null;
     }
 
     public static IItemHandlerModifiable pickupBackpack(Entity entity) {

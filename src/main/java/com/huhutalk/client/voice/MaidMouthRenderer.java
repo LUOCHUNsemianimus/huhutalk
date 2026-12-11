@@ -72,8 +72,10 @@ public final class MaidMouthRenderer {
         if (pose.isEmpty()) {
             return;
         }
-        String modelId = VideoCallView.isMaidCamera(maid) ? maid.getModelId() : null;
-        if (pose.get() == MouthPose.OPEN_SMILE1_INVERTED && WINE_FOX.equals(modelId)) {
+        boolean camera = VideoCallView.isMaidCamera(maid);
+        boolean groupCall = maid instanceof StableIdProvider provider && GroupVideoClient.isMaidInCall(provider.getStableId());
+        String modelId = camera || groupCall ? maid.getModelId() : null;
+        if (camera && pose.get() == MouthPose.OPEN_SMILE1_INVERTED && WINE_FOX.equals(modelId)) {
             for (Map.Entry<String, AnimatedGeoBone> entry : model.bones().entrySet()) {
                 if ("xiao".equalsIgnoreCase(entry.getKey())) {
                     AnimatedGeoBone bone = entry.getValue();
@@ -88,7 +90,7 @@ public final class MaidMouthRenderer {
                 }
             }
         }
-        frame.applyCubesForModel(mouthBones(modelId, model, VideoCallView.isMaidCamera(maid)), pose.get(), modelId);
+        frame.applyCubesForModel(mouthBones(modelId, model, camera), pose.get(), modelId);
     }
 
     /**

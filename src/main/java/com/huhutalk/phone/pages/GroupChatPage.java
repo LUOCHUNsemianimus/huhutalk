@@ -114,6 +114,7 @@ public final class GroupChatPage extends PhonePage {
     private Group avatarGroup;
     private final Set<Actor> selected = new LinkedHashSet<>();
     private final TreeMap<Long, Message> messages = new TreeMap<>();
+    private final java.util.TreeSet<Long> pendingReceiveSounds = new java.util.TreeSet<>();
     private final GroupChatPlayback playback = new GroupChatPlayback();
     private record HistoryAnchor(long sequence, int part, int y) {}
     private record CoveredPlayback(UUID group, UUID source, GroupChatPlayback.Timing timing, HistoryAnchor anchor) {}
@@ -365,12 +366,7 @@ public final class GroupChatPage extends PhonePage {
     private Actor confirmTarget;
     private final ImageActionDrawer groupAvatarDrawer = new ImageActionDrawer("avatar");
     private boolean avatarSources;
-    private boolean avatarReading;
     private boolean avatarUploading;
-    private long avatarRevision = -1;
-    private long avatarReadAt;
-    private byte[] avatarBytes;
-    private SpaceDisplay.Texture groupAvatarTexture;
     private final java.util.LinkedHashSet<UUID> callSelection = new java.util.LinkedHashSet<>();
     private GroupChatPage callOrigin;
     private boolean callVoice;
@@ -434,6 +430,14 @@ public final class GroupChatPage extends PhonePage {
     static void openSchedulingPicker() {
         PhoneOverlay.pushPage(new GroupChatPage(View.GROUPS, null, true));
     }
+
+    static void openQuickSetupPicker(String question) {
+        var picker = new GroupChatPage(View.GROUPS, null, true);
+        picker.quickSetupQuestion = question;
+        PhoneOverlay.pushPage(picker);
+    }
+
+    private String quickSetupQuestion;
 
     private static void openScheduling(Group group) {
         var settings = new GroupChatPage(View.SCHEDULING, group);
@@ -751,19 +755,13 @@ public final class GroupChatPage extends PhonePage {
         editingName = null;
         groupAvatarDrawer.reset();
         avatarSources = false;
-        avatarRevision = -1;
-        avatarReadAt = 0;
-        avatarBytes = null;
-        if (groupAvatarTexture != null) {
-            groupAvatarTexture.release();
-            groupAvatarTexture = null;
-        }
     }
 
     @SubscribeEvent
     public static void tick(ClientTickEvent.Post event) {
         GroupInboxClient.tick();
         GroupMediaClient.tick();
+        GroupAvatar.syncConnection();
         GroupItemPage.tick();
         GroupOutingPage.tick();
         if (PhoneOverlay.getCurrentPage() instanceof GroupDialoguePaymentPage payment) payment.tickReadRetry();
@@ -895,7 +893,6 @@ public final class GroupChatPage extends PhonePage {
             page.historyStatus = tr("timeout");
             dirty();
         }
-        if (page.view == View.MEMBERS) page.refreshGroupAvatar(now);
         if (page.view == View.CONTACT_CREATE && page.more && page.idle()
                 && page.status.isEmpty() && now - page.nextCandidates >= 0) page.loadCandidates();
         if (page.roomExpires != 0 && now - page.roomExpires >= 0) {
@@ -1209,13 +1206,16 @@ public final class GroupChatPage extends PhonePage {
             if (page.callOrigin != null && page.callOrigin.sameSession()) page.callOrigin.applyOptions(update);
         }
         if (update.notice() == Notice.NONE || row == null) return;
-        boolean newMessage = GroupInboxClient.consumeMessageNotice(update.group());
+        var newMessages = GroupInboxClient.consumeMessageNotice(update.group());
         if (com.huhutalk.client.settings.HuhuTalkClientSettings.isDndEnabled()) return;
         boolean open = PhoneOverlay.isPhoneEntered() && current instanceof GroupChatPage page
-                && page.demo == null && page.view == View.CHAT && page.group.id().equals(update.group());
-        if (newMessage) {
-            if (open) com.huhutalk.init.HuhuTalkSounds.playMsgReceiveUi();
-            else com.huhutalk.init.HuhuTalkSounds.playMsgReceiveOuter();
+                && page.demo == null && page.view == View.CHAT && page.group != null
+                && page.group.id().equals(update.group());
+        if (!newMessages.isEmpty()) {
+            if (open && current instanceof GroupChatPage page && !page.windowNewer) {
+                page.pendingReceiveSounds.addAll(newMessages);
+                page.playRevealedReceiveSounds();
+            } else if (!open) com.huhutalk.init.HuhuTalkSounds.playMsgReceiveOuter();
         }
         if (update.notice() == Notice.MENTION || !open) {
             String key = update.notice() == Notice.MENTION ? "notice_mention" : "notice";
@@ -1423,11 +1423,16 @@ public final class GroupChatPage extends PhonePage {
             long sequence = message.sequence();
             if (sequence <= clearedThrough || messages.putIfAbsent(sequence, message.visibleAfter(clearedThrough)) != null) continue;
             boolean newTail = !older && sequence > previous;
+            if (message.type() == MessageType.CALL_RECORD) {
+                previous = Math.max(previous, sequence);
+                continue;
+            }
             UUID reply = message.replyTurn();
             boolean animate = live && (historyLoaded || coveredPlayback != null) && newTail
                     && HuhuTalkClientSettings.isMessageAnimationEnabled();
             if (live && newTail && message.sender().kind() == GroupChat.Kind.PLAYER) {
                 playback.flush();
+                playRevealedReceiveSounds();
             }
             if (reply != null) {
                 if (animate && !message.sender().equals(self())) {
@@ -1507,18 +1512,39 @@ public final class GroupChatPage extends PhonePage {
         }
     }
 
+    private void playRevealedReceiveSounds() {
+        boolean revealed = false;
+        for (var rows = pendingReceiveSounds.iterator(); rows.hasNext();) {
+            long sequence = rows.next();
+            var message = messages.get(sequence);
+            if (message != null && !playback.revealed(sequence)) continue;
+            rows.remove();
+            revealed |= message != null;
+        }
+        if (revealed && current() && PhoneOverlay.isPhoneEntered()
+                && !HuhuTalkClientSettings.isDndEnabled()) {
+            com.huhutalk.init.HuhuTalkSounds.playMsgReceiveUi();
+        }
+    }
+
     private void advancePlayback() {
         if (!playback.active()) return;
         boolean atEnd = scrollOffset() >= maxScroll();
         boolean changed = HuhuTalkClientSettings.isMessageAnimationEnabled()
                 ? playback.advance(playback.now()) : playback.flush();
-        if (changed) refreshPlayback(atEnd);
+        if (changed) {
+            refreshPlayback(atEnd);
+            playRevealedReceiveSounds();
+        }
     }
 
     private void flushPlayback() {
         if (!playback.active()) return;
         boolean atEnd = scrollOffset() >= maxScroll();
-        if (playback.flush()) refreshPlayback(atEnd);
+        if (playback.flush()) {
+            refreshPlayback(atEnd);
+            playRevealedReceiveSounds();
+        }
     }
 
     private void refreshPlayback(boolean atEnd) {
@@ -1556,6 +1582,10 @@ public final class GroupChatPage extends PhonePage {
     }
 
     private void sendMessage() {
+        sendMessage(false);
+    }
+
+    private void sendMessage(boolean vision) {
         if (!canCommit()) return;
         flushPlayback();
         if (GroupMediaClient.available() && extensions.hasGroupImage()) {
@@ -1564,7 +1594,7 @@ public final class GroupChatPage extends PhonePage {
                 dirty();
                 return;
             }
-            sendGroupMedia(MessageType.IMAGE, input.value(), extensions.groupImage());
+            sendGroupMedia(MessageType.IMAGE, input.value(), extensions.groupImage(), vision);
             return;
         }
         var targets = supportsOptions() ? mentions.mentions(group) : List.<GroupChat.Mention>of();
@@ -3138,7 +3168,7 @@ public final class GroupChatPage extends PhonePage {
     @Override protected String title() {
         return switch (view) {
             case GROUPS -> forwardPost != null ? SpacePhonePage.tr("forward_group")
-                    : tr(selectForScheduling ? "scheduling_select" : "title");
+                    : tr(quickSetupQuestion != null ? "quick_setup_select" : selectForScheduling ? "scheduling_select" : "title");
             case CREATE, CONTACT_CREATE -> tr("create");
             case NEARBY -> tr("nearby");
             case ADD_MAIDS -> tr("add_maids");
@@ -3500,7 +3530,12 @@ public final class GroupChatPage extends PhonePage {
         label(g, memberLabel(member), x + textOffset, y, rowWidth() - textOffset, rowHeight());
     }
 
-    private int sendWidth() { return Math.max(40, width() / 4); }
+    private int sendWidth() {
+        int standard = Math.max(40, width() / 4);
+        if (!imageVisionChoice()) return standard;
+        return Math.max(standard, Math.min(rowWidth() / 2,
+                PhoneText.width(font(), tr("media.show_maids"), PhoneText.scale(0.85f)) + 2 * pad()));
+    }
     private int toolsWidth() { return !GroupMediaClient.available() && GroupItemPage.available() ? rowHeight() : 0; }
     private int extensionHeight() { return GroupMediaClient.available() ? extensions.extensionHeight() : 0; }
     private int composerLeft() { return pad() + toolsWidth(); }
@@ -3524,7 +3559,15 @@ public final class GroupChatPage extends PhonePage {
         return draftLines;
     }
 
-    private int composerHeight() { return ChatPage.composerHeight(composerLines()); }
+    private boolean imageVisionChoice() {
+        return extensions != null && extensions.hasGroupImage() && GroupMediaClient.visionAvailable()
+                && group != null && group.members().stream().anyMatch(member -> member.actor().kind() == GroupChat.Kind.MAID);
+    }
+
+    private int composerHeight() {
+        int height = ChatPage.composerHeight(composerLines());
+        return imageVisionChoice() ? Math.max(height, rowHeight() * 2) : height;
+    }
 
     private int composerStart(List<String> lines) {
         int cursorLine = ChatPage.cursorIndexToLineCol(lines, mentions.cursor())[0];
@@ -3587,6 +3630,9 @@ public final class GroupChatPage extends PhonePage {
     }
 
     static String displayMessage(Message message) {
+        if (message.type() == MessageType.CALL_RECORD) {
+            return PhoneText.tr("gui.huhutalk.call.history.duration", message.text());
+        }
         if (GroupChatMedia.isImage(message)) return message.text();
         if (message.type().media()) {
             String label = tr("media." + message.type().name().toLowerCase(Locale.ROOT));
@@ -3598,6 +3644,7 @@ public final class GroupChatPage extends PhonePage {
 
     private int authorHeight() { return PhoneText.height(font(), PhoneText.scale(0.78f)) + PhoneText.px(2); }
     private int bubbleRowHeight(MessageBubble bubble) {
+        if (bubble.message().type() == MessageType.CALL_RECORD) return authorHeight() + PhoneText.px(8);
         return authorHeight() + Math.max(ChatPage.AVATAR,
                 bubble.message().type() == MessageType.SPACE_POST ? SpaceForwardBubble.height()
                         : fileRow(bubble) ? fileHeight(bubble)
@@ -3706,14 +3753,26 @@ public final class GroupChatPage extends PhonePage {
         ChatPage.drawComposer(g, font(), x + composerLeft(), y + composer, composerWidth(), composerHeight(), input.value(),
                 placeholder, lines, draftStart, input.focused(), mentions.cursor());
         int sendHeight = Math.min(composerHeight(), authorHeight() + 2 * pad());
-        ChatPage.drawSendButton(g, font(), x + w - pad() - sendWidth(), y + composer + (composerHeight() - sendHeight) / 2,
-                sendWidth(), sendHeight, canCommit());
+        if (imageVisionChoice()) {
+            int left = x + w - pad() - sendWidth();
+            int half = composerHeight() / 2;
+            button(g, tr("media.send_image"), left, y + composer, sendWidth(), canCommit());
+            button(g, tr("media.show_maids"), left, y + composer + half, sendWidth(), canCommit());
+        } else {
+            ChatPage.drawSendButton(g, font(), x + w - pad() - sendWidth(), y + composer + (composerHeight() - sendHeight) / 2,
+                    sendWidth(), sendHeight, canCommit());
+        }
         if (GroupMediaClient.available()) extensions.renderGroupExtensions(g, font(), x, y + h, w);
         if (mentionStart >= 0) renderMentionPicker(g, x, y, composer);
     }
 
     private void drawBubble(GuiGraphics g, MessageBubble row, int x, int y, int w, int clipTop, int clipBottom) {
         var message = row.message();
+        if (message.type() == MessageType.CALL_RECORD) {
+            PhoneText.drawCenteredIn(g, font(), displayMessage(message), x + pad(), y, w - 2 * pad(),
+                    bubbleRowHeight(row), colors().textSecondary(), PhoneText.scale(0.8f));
+            return;
+        }
         var bubble = row.metrics();
         boolean own = demo == null ? message.sender().equals(self()) : message.sender().id().equals(demo.self());
         var file = fileRow(row) ? fileMetrics(row, x, w, own) : null;
@@ -3800,7 +3859,15 @@ public final class GroupChatPage extends PhonePage {
             return true;
         }
         if (y >= composer && y < contentViewHeight() - pad() - extensionHeight()) {
-            if (isSendHit(x, y)) sendMessage();
+            if (isSendHit(x, y)) {
+                if (!imageVisionChoice()) sendMessage();
+                else {
+                    int localY = (int) (y - composer);
+                    int lower = composerHeight() / 2;
+                    if (localY < rowHeight()) sendMessage();
+                    else if (localY >= lower && localY < lower + rowHeight()) sendMessage(true);
+                }
+            }
             else if (toolsWidth() > 0 && x >= pad() && x < composerLeft() && idle()) openItemPicker();
             else if (isComposerHit(x, y)) editMessage(composerCursorAt(x, y));
             return true;
@@ -3856,11 +3923,15 @@ public final class GroupChatPage extends PhonePage {
     }
 
     void sendGroupMedia(MessageType type, String caption, byte[] bytes) {
+        sendGroupMedia(type, caption, bytes, false);
+    }
+
+    private void sendGroupMedia(MessageType type, String caption, byte[] bytes, boolean vision) {
         if (!canSendGroupMedia()) return;
         flushPlayback();
         status = "";
         mediaSending = true;
-        GroupMediaClient.send(group.id(), type, caption, bytes).whenComplete((ignored, failure) -> {
+        GroupMediaClient.send(group.id(), type, caption, bytes, vision).whenComplete((ignored, failure) -> {
             mediaSending = false;
             if (!sameSession()) return;
             if (failure != null) status = tr("media.failed");
@@ -4284,9 +4355,10 @@ public final class GroupChatPage extends PhonePage {
             label(g, settingsStatus(), x + settingsInset(), y + top, settingsWidth(), settingsRowHeight());
         }
         if (memberMenuMotion.active() || confirmation != null || editingName != null) renderSettingsMenu(g, x, y, h);
+        var avatar = GroupAvatar.custom(group);
         groupAvatarDrawer.render(g, font(), colors(), x, y, w, h, settingsRowHeight(), canEditAvatar(),
-                true, avatarBytes != null, (left, top, pictureW, pictureH) -> {
-                    if (groupAvatarTexture != null) groupAvatarTexture.draw(g, left, top, pictureW, pictureH);
+                true, avatar != null && avatar.png() != null, (left, top, pictureW, pictureH) -> {
+                    if (avatar != null && avatar.texture() != null) avatar.texture().draw(g, left, top, pictureW, pictureH);
                     else {
                         int size = Math.min(pictureW, pictureH);
                         GroupAvatar.draw(g, group, left + (pictureW - size) / 2, top + (pictureH - size) / 2, size);
@@ -4335,31 +4407,6 @@ public final class GroupChatPage extends PhonePage {
         return !avatarUploading && canEditScheduling() && GroupMediaClient.avatarsAvailable();
     }
 
-    private void refreshGroupAvatar(long now) {
-        long version = GroupMediaClient.avatarRevision();
-        if (avatarReading || avatarRevision == version || now < avatarReadAt || !GroupMediaClient.avatarsAvailable()) return;
-        avatarReading = true;
-        avatarReadAt = now + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(400);
-        UUID groupId = group.id();
-        GroupMediaClient.readAvatar(groupId).whenComplete((png, failure) -> {
-            avatarReading = false;
-            if (failure != null || !current() || view != View.MEMBERS || !group.id().equals(groupId)) return;
-            if (groupAvatarTexture != null) groupAvatarTexture.release();
-            groupAvatarTexture = null;
-            avatarBytes = null;
-            avatarRevision = version;
-            if (png != null) {
-                try {
-                    groupAvatarTexture = SpaceDisplay.Texture.load(png);
-                    avatarBytes = png;
-                } catch (IOException invalid) {
-                    HuhuTalk.LOGGER.warn("Could not display group avatar {}", groupId, invalid);
-                }
-            }
-            dirty();
-        });
-    }
-
     private void uploadAvatar(byte[] png) {
         if (!current() || !canEditAvatar()) return;
         if (png == null) {
@@ -4371,7 +4418,6 @@ public final class GroupChatPage extends PhonePage {
             avatarUploading = false;
             if (!current()) return;
             if (failure != null) PhoneOverlay.showBubble(SpacePhonePage.tr("failed"));
-            else avatarRevision = -1;
             dirty();
         });
     }
@@ -4414,8 +4460,7 @@ public final class GroupChatPage extends PhonePage {
         int sizeOfGroup = avatarSize();
         int ax = x + avatarX();
         int ay = y + scrollY(avatarY());
-        if (groupAvatarTexture == null) GroupAvatar.draw(g, group, ax, ay, sizeOfGroup);
-        else groupAvatarTexture.drawCover(g, ax, ay, sizeOfGroup, sizeOfGroup);
+        GroupAvatar.draw(g, group, ax, ay, sizeOfGroup);
         int nameLeft = ax + sizeOfGroup + pad();
         int nameWidth = width() - (nameLeft - x) - 2 * pad();
         float nameScale = PhoneText.scale(1.0f);
@@ -4508,8 +4553,10 @@ public final class GroupChatPage extends PhonePage {
             boolean onAvatar = settingsView == SettingsView.OVERVIEW
                     && x >= settingsInset() && x < settingsInset() + settingsWidth()
                     && hit(avatarX(), avatarY(), avatarSize(), avatarSize(), x, logicalY(y));
+            var avatar = GroupAvatar.custom(group);
+            byte[] png = avatar == null ? null : avatar.png();
             groupAvatarDrawer.click(y, contentViewHeight(), settingsRowHeight(), onAvatar, canEditAvatar(), true,
-                    avatarBytes != null, () -> avatarSources = true, () -> ImageActionDrawer.download(avatarBytes));
+                    png != null, () -> avatarSources = true, () -> ImageActionDrawer.download(png));
             dirty();
             return true;
         }
@@ -4959,6 +5006,8 @@ public final class GroupChatPage extends PhonePage {
                 Group selectedGroup = new ArrayList<>(groups.values()).get(row);
                 if (forwardPost != null) {
                     forwardTo(selectedGroup);
+                } else if (quickSetupQuestion != null) {
+                    PhoneOverlay.pushPage(AskAiPage.forGroup(selectedGroup.id().toString(), quickSetupQuestion));
                 } else if (selectForScheduling) {
                     openScheduling(selectedGroup);
                 } else {

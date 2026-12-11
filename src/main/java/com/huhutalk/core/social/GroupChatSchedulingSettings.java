@@ -367,6 +367,38 @@ record GroupChatSchedulingSettings(boolean autonomousEnabled, int playerRounds, 
         }
     }
 
+    private static final int QUIET_OPENING_SECONDS = 300;
+
+    static boolean quietDirector(Path root, UUID group) throws IOException {
+        var rows = read(root.resolve(FILE), false).getAsJsonObject("quietDirector");
+        return rows != null && rows.has(group.toString()) && rows.get(group.toString()).getAsBoolean();
+    }
+
+    static synchronized void configureQuietDirector(Path root, UUID group, boolean createGreeting) throws IOException {
+        var file = root.resolve(FILE);
+        var document = read(file, false);
+        var settings = parse(document);
+        if (settings.disabledGroups().contains(group)) throw new SecurityException("Group scheduling is disabled");
+        var scope = ordinaryScope(document, group);
+        if (scope.mode() != GroupChatService.OrdinaryMode.SMART) {
+            putGroupValue(document, "ordinaryParticipation", group,
+                    new OrdinaryScope(Math.incrementExact(scope.version()), GroupChatService.OrdinaryMode.SMART, List.of()));
+        }
+        var legacy = settings.forGroup(group);
+        putGroupValue(document, "groupOverrides", group,
+                new Scheduling(true, legacy.playerRounds(), legacy.autonomousRounds()));
+        var profile = settings.autonomySnapshot(group, createGreeting).profile();
+        putGroupValue(document, "groupAutonomyOverrides", group,
+                new AutonomyProfile(QUIET_OPENING_SECONDS, profile.greeting(), profile.existingMembers()));
+        putGroupValue(document, "quietDirector", group, true);
+        save(root, file, document);
+    }
+
+    private static void putGroupValue(JsonObject document, String section, UUID group, Object value) {
+        if (!document.has(section) || document.get(section).isJsonNull()) document.add(section, new JsonObject());
+        document.getAsJsonObject(section).add(group.toString(), JSON.toJsonTree(value));
+    }
+
     static OrdinaryScope ordinaryScope(Path root, UUID group) throws IOException {
         return ordinaryScope(read(root.resolve(FILE), false), group);
     }
@@ -390,6 +422,8 @@ record GroupChatSchedulingSettings(boolean autonomousEnabled, int playerRounds, 
             document.add("ordinaryParticipation", scopes);
         }
         scopes.add(group.toString(), JSON.toJsonTree(new OrdinaryScope(expected + 1, mode, selected)));
+        var quiet = document.getAsJsonObject("quietDirector");
+        if (quiet != null) quiet.remove(group.toString());
         save(root, file, document);
     }
 

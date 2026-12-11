@@ -25,7 +25,6 @@ import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL14;
 import org.slf4j.Logger;
 
-import java.util.Locale;
 
 /**
  * 手机「模型屏」离屏渲染靶：把 {@link PhoneOverlay} 整块 UI 画进一张离屏纹理，
@@ -149,11 +148,7 @@ public final class PhoneScreenTarget {
     private static boolean dirty = true;
     private static long lastRedrawAt = 0L;
 
-    /** 诊断日志总开关：默认关。排查模型屏问题时置 true 即可在 latest.log 看到定位信息。 */
-    private static final boolean DIAG = false;
     private static final Logger LOGGER = LogUtils.getLogger();
-    private static String lastDiag = "";
-    private static long lastDiagAt = 0L;
 
     // ==================== Iris 晚绘暂存（每帧最多一个四边形） ====================
     //
@@ -216,11 +211,6 @@ public final class PhoneScreenTarget {
             LOGGER.warn("[HuhuTalk/ModelScreen] 离屏靶创建失败，模型屏已停用", t);
             return;
         }
-
-        diag("update: fbo=" + fbo.width + "x" + fbo.height + " gs=" + usedGuiScale
-                + " canvas=" + usedCanvasW + "x" + usedCanvasH
-                + " visible=" + PhoneOverlay.isVisible()
-                + " active=" + ProPhoneHandRenderer.isActive());
 
         long now = System.currentTimeMillis();
         if (!dirty && !PhoneOverlay.hasActiveAnimation() && now - lastRedrawAt < MAX_IDLE_MS) {
@@ -359,7 +349,6 @@ public final class PhoneScreenTarget {
         }
 
         drawScreenQuad(buffer, poseStack.last().pose());
-        diagPlacement(poseStack);
     }
 
     /**
@@ -575,48 +564,6 @@ public final class PhoneScreenTarget {
             consumer.addVertex(matrix, right ? SCREEN_X1 : SCREEN_X0, top ? SCREEN_Y1 : SCREEN_Y0, SCREEN_Z)
                     .setColor(-1).setUv(u, v).setLight(light);
         }
-    }
-
-    /**
-     * 诊断探针：把屏幕中心用「当前投影 × 当前 pose」投到 NDC。
-     * <p>
-     * 这一行日志能一眼区分两类失败：
-     * <ul>
-     *   <li>{@code proj33≈0}（透视投影）且 NDC 落在屏幕中下 → 位置本身是对的；</li>
-     *   <li>{@code proj33≈1}（正交投影）或 NDC 贴到某个角 → 说明绘制时机/矩阵不对，
-     *       那种情况下屏幕会**钉在屏幕固定位置**而不跟随视角。</li>
-     * </ul>
-     */
-    private static void diagPlacement(PoseStack poseStack) {
-        Matrix4f projection = RenderSystem.getProjectionMatrix();
-        Matrix4f mvp = new Matrix4f(projection).mul(poseStack.last().pose());
-        Vector4f centre = mvp.transform(new Vector4f(0.0F, 0.0F, SCREEN_Z, 1.0F));
-        float ndcX = centre.w == 0.0F ? Float.NaN : centre.x / centre.w;
-        float ndcY = centre.w == 0.0F ? Float.NaN : centre.y / centre.w;
-        diag(String.format(Locale.ROOT,
-                "screen quad ndc=(%.3f,%.3f) proj33=%.3f(0=透视/1=正交) 预计屏幕像素≈(%.0f,%.0f)",
-                ndcX, ndcY, projection.m33(),
-                (ndcX + 1.0F) * 0.5F * Minecraft.getInstance().getWindow().getWidth(),
-                (1.0F - ndcY) * 0.5F * Minecraft.getInstance().getWindow().getHeight()));
-    }
-
-    /**
-     * 诊断日志。默认整段关闭（{@link #DIAG}）。
-     * <p>
-     * 注意只按<b>时间</b>节流、不按内容：NDC 每帧都在变，按内容判重等于没节流
-     * （上一版就是这样把日志刷到近万行）。
-     */
-    private static void diag(String message) {
-        if (!DIAG) {
-            return;
-        }
-        long now = System.currentTimeMillis();
-        if (now - lastDiagAt < 2000L) {
-            return;
-        }
-        lastDiagAt = now;
-        lastDiag = message;
-        LOGGER.info("[HuhuTalk/ModelScreen] {}", message);
     }
 
     /**

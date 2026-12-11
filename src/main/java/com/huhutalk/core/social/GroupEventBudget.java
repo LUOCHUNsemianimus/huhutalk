@@ -33,6 +33,8 @@ final class GroupEventBudget {
         return LocalDate.ofInstant(Instant.ofEpochMilli(now), ZoneOffset.UTC).toString();
     }
 
+    private static final int DEFAULT_LIMIT = 50;
+
     private State state() throws IOException {
         if (state == null) {
             try {
@@ -43,7 +45,7 @@ final class GroupEventBudget {
                     throw new IOException("Invalid group event budget");
                 }
             } catch (java.nio.file.NoSuchFileException absent) {
-                state = new State(SocialPolicyStore.WorldPolicy.DEFAULT.dailyLimit(), Map.of());
+                state = new State(DEFAULT_LIMIT, Map.of());
             } catch (com.google.gson.JsonParseException invalid) {
                 throw new IOException("Invalid group event budget", invalid);
             }

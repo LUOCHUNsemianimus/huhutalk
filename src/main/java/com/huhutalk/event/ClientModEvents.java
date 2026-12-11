@@ -160,33 +160,10 @@ public class ClientModEvents {
     /** 「操控屏幕」态下视角转动速度倍率（1.0 = 原版） */
     private static final double CAMERA_TURN_SCALE = 0.25;
 
-    /**
-     * 在「操控屏幕」态下压低视角转速。
-     * <p>
-     * <b>硬约束</b>：不处于该状态时<b>完全不碰</b>这个事件 —— 既保持原版行为，也不覆盖其他模组的修改。
-     * MODEL 态要求<b>三件事同时成立</b>：「UI 已掏出 + 主手举着 Pro 手机 + 低头 ≥ 阈值」
-     * （见 §5.7-35）。这里再额外放行一次"光标在顶栏"。
-     * 可见性与"手里到底有没有手机"两关一起查 ⇒ 绝不可能污染徒手 / 拿着别的物品 / 第三人称 / 开着界面等任何其他状态。
-     * <p>
-     * <b>FLOATING 直接放行</b>：悬浮窗的独立光标与侧键不要求低头或持有手机
-     * （{@link PhoneOverlay#isScreenControl()} 对 FLOATING 恒真），但<b>视角照常转、不降速</b> ——
-     * 降速只保留给 MODEL（手持 Pro + 低头的那一路）。所以这里先对 FLOATING 早退。
-     * <p>
-     * <b>顶栏放行</b>：光标被推到顶部状态栏时<b>也</b>不降速 —— 给玩家一条快速松手的出路
-     * （低头 90° 掏出手机时，靠 0.25 倍速抬头爬回阈值以上太难受）。此时光标仍可动，
-     * 拉下来就重新进入降速。
-     * <p>
-     * 原版曲线：{@code d2 = sens*0.6+0.2}、{@code d3 = d2³}、{@code d4 = d3*8}，最终转动量 ∝ d4。
-     * 想让转动变成 k 倍，需要 {@code d2' = d2 · k^(1/3)}，反解得 {@code sens' = (d2'−0.2)/0.6}。
-     */
+    /** 主手手机启用减速时，按原版三次方灵敏度曲线换算目标转速。 */
     @SubscribeEvent
     public static void onCalculatePlayerTurn(CalculatePlayerTurnEvent event) {
-        // FLOATING：O 显式召唤的屏幕空间窗口，光标/侧键照用，但视角不因它降速
-        if (PhoneOverlay.isFloatingScreen()
-                || !PhoneOverlay.isScreenControl()
-                || PhoneOverlay.isCursorInTopBar()) {
-            return;
-        }
+        if (!PhoneOverlay.shouldSlowCameraTurn()) return;
         double d2 = event.getMouseSensitivity() * 0.6 + 0.2;
         double scaled = d2 * Math.cbrt(CAMERA_TURN_SCALE);
         event.setMouseSensitivity(Math.max(0.0, (scaled - 0.2) / 0.6));

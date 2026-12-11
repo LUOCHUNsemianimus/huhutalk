@@ -25,9 +25,11 @@ public class GroupChatPlaybackTest {
 
         playback.show(18, parts, schedule);
         assertEquals(List.of(), playback.visibleParts(18, text));
+        assertFalse(playback.revealed(18));
         assertFalse(playback.advance(first - 1));
         assertTrue(playback.advance(first));
         assertEquals(List.of("短"), playback.visibleParts(18, text));
+        assertTrue(playback.revealed(18));
         assertFalse(playback.complete(18));
         assertTrue(playback.advance(last));
         assertTrue(playback.complete(18));

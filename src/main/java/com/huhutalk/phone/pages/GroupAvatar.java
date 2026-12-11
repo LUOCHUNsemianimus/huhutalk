@@ -10,21 +10,86 @@ import com.huhutalk.common.chat.GroupChat.Member;
 import com.huhutalk.integration.maid.MaidModPresence;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
+import net.minecraft.client.multiplayer.ClientPacketListener;
 
+import com.huhutalk.client.chat.GroupMediaClient;
+import java.io.IOException;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.UUID;
 
 final class GroupAvatar {
     private static final int BACKGROUND = 0xFFB0BEC5;
     private static final int[] INITIAL_COLORS = {0xFF526B88, 0xFF716086, 0xFF8B535B, 0xFF4D7165, 0xFF805E45};
     private static List<PlayerStickerCatalog.Entry> stickers = List.of();
 
+    private static final int MAX_CACHED_AVATARS = 96;
+    private static final LinkedHashMap<UUID, CustomAvatar> CUSTOM = new LinkedHashMap<>(16, .75f, true);
+    private static ClientPacketListener connection;
+    private static UUID reading;
+    private static long nextRead;
+
+    record CustomAvatar(byte[] png, SpaceDisplay.Texture texture, long revision) {
+        void release() {
+            if (texture != null) texture.release();
+        }
+    }
+
     private GroupAvatar() {}
+
+    static void syncConnection() {
+        var current = Minecraft.getInstance().getConnection();
+        if (current != connection) {
+            CUSTOM.values().forEach(CustomAvatar::release);
+            CUSTOM.clear();
+            connection = current;
+            reading = null;
+            nextRead = 0;
+        }
+    }
+
+    static CustomAvatar custom(Group group) {
+        syncConnection();
+        var current = connection;
+        UUID id = group.id();
+        var cached = CUSTOM.get(id);
+        long revision = GroupMediaClient.avatarRevision(id);
+        long now = System.nanoTime();
+        if (GroupMediaClient.avatarsAvailable() && (cached == null || cached.revision() != revision)
+                && reading == null && now >= nextRead) {
+            reading = id;
+            nextRead = now + 350_000_000L;
+            GroupMediaClient.readAvatar(id).whenComplete((png, failure) -> {
+                if (connection != current || Minecraft.getInstance().getConnection() != current) return;
+                reading = null;
+                if (failure != null || revision != GroupMediaClient.avatarRevision(id)) return;
+                SpaceDisplay.Texture texture = null;
+                if (png != null) {
+                    try {
+                        texture = SpaceDisplay.Texture.load(png);
+                    } catch (IOException invalid) {
+                        png = null;
+                    }
+                }
+                var previous = CUSTOM.put(id, new CustomAvatar(png, texture, revision));
+                if (previous != null) previous.release();
+                while (CUSTOM.size() > MAX_CACHED_AVATARS) CUSTOM.pollFirstEntry().getValue().release();
+                com.huhutalk.client.render.PhoneScreenTarget.markDirty();
+            });
+        }
+        return cached;
+    }
 
     static void refreshStickers() {
         stickers = MaidModPresence.isLoaded() ? PlayerStickerCatalog.list(false) : List.of();
     }
 
     static void draw(GuiGraphics g, Group group, int x, int y, int size) {
+        var image = custom(group);
+        if (image != null && image.texture() != null) {
+            image.texture().drawCover(g, x, y, size, size);
+            return;
+        }
         g.fill(x, y, x + size, y + size, BACKGROUND);
         if (!stickers.isEmpty()) {
             var sticker = stickers.get(Math.floorMod(group.id().hashCode(), stickers.size()));

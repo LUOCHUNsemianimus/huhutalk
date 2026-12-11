@@ -37,6 +37,68 @@ public class GroupChatStoreTest {
     private final Member first = maid("First", alice);
     private final Member second = maid("Second", bob);
 
+    @Test public void callRecordPersistsOnceWithoutBecomingMaidDialogue() throws Exception {
+        var world = temporary.newFolder().toPath();
+        var store = new GroupChatStore(world);
+        var group = store.create(alice, UUID.randomUUID(), "Voice", List.of(first.actor()), ignored -> first).group().id();
+        UUID call = UUID.randomUUID();
+        var sent = store.recordCall(group, call, alice.actor().id(), 3692);
+        assertEquals(GroupChat.MessageType.CALL_RECORD, sent.message().type());
+        assertEquals("01:01:32", sent.message().text());
+        assertEquals(call, sent.message().attachment());
+        assertEquals("[Call] 01:01:32", com.huhutalk.network.GroupChatPayloads.legacyMessage(sent.message()).text());
+        var reopened = new GroupChatStore(world);
+        assertNull(reopened.recordCall(group, call, alice.actor().id(), 3700));
+        assertEquals(List.of(sent.message()), reopened.history(group, alice.actor(), null, 0).messages());
+        var chat = reopened.send(group, alice.actor(), null, UUID.randomUUID(), "Back to chat").message();
+        assertEquals(List.of(chat.sequence()), historySequences(
+                reopened.authorizedHistory(group, first, List.of(first), 0, Long.MAX_VALUE)));
+        assertThrows(SecurityException.class, () -> reopened.history(group, outsider.actor(), null, 0));
+    }
+
+    @Test public void imageFactsBecomeVisibleOnceAndOlderRecognitionCannotTakeOver() throws Exception {
+        var world = temporary.newFolder().toPath();
+        var store = new GroupChatStore(world);
+        var group = store.create(alice, UUID.randomUUID(), "Picture", List.of(first.actor()), ignored -> first).group().id();
+        var image = new java.awt.image.BufferedImage(2, 2, java.awt.image.BufferedImage.TYPE_INT_ARGB);
+        var png = new java.io.ByteArrayOutputStream();
+        javax.imageio.ImageIO.write(image, "png", png);
+        var firstImage = store.sendMedia(group, alice.actor(), UUID.randomUUID(),
+                GroupChat.MessageType.IMAGE, "Look here", png.toByteArray()).message();
+        assertNull(store.admitSmartInput(store.dialogueSnapshot(group), firstImage));
+        store.saveImageDescription(group, firstImage, "A yellow tea cup");
+        var reopened = new GroupChatStore(world);
+        assertEquals("Visual description: A yellow tea cup",
+                reopened.identityRows(group, List.of(firstImage)).getFirst().attachmentFact());
+        assertNotNull(reopened.admitSmartInput(reopened.dialogueSnapshot(group), firstImage));
+        assertNull(reopened.admitSmartInput(reopened.dialogueSnapshot(group), firstImage));
+
+        var delayed = reopened.sendMedia(group, alice.actor(), UUID.randomUUID(),
+                GroupChat.MessageType.IMAGE, "", png.toByteArray()).message();
+        var newer = reopened.send(group, alice.actor(), null, UUID.randomUUID(), "Different topic").message();
+        reopened.saveImageDescription(group, delayed, "A glass of water");
+        assertNull(reopened.admitSmartInput(reopened.dialogueSnapshot(group), delayed));
+        assertNotNull(reopened.admitSmartInput(reopened.dialogueSnapshot(group), newer));
+        assertThrows(SecurityException.class, () -> reopened.history(group, outsider.actor(), null, 0));
+    }
+
+    @Test public void quietSetupUsesSmartModeAndNewWorldEventDefaultWithoutChangingExplicitLimits() throws Exception {
+        var world = temporary.newFolder().toPath();
+        var store = new GroupChatStore(world);
+        var group = store.create(alice, UUID.randomUUID(), "Quiet", List.of(first.actor()), ignored -> first).group().id();
+        GroupChatSchedulingSettings.configureQuietDirector(world, group, true);
+        var settings = GroupChatSchedulingSettings.load(world, false);
+        assertEquals(GroupChatService.OrdinaryMode.SMART, GroupChatSchedulingSettings.ordinaryScope(world, group).mode());
+        assertTrue(settings.openingEnabled(group));
+        assertEquals(300, settings.autonomySnapshot(group).profile().openingIdleSeconds());
+        assertTrue(settings.autonomySnapshot(group).profile().greeting());
+        assertTrue(GroupChatSchedulingSettings.quietDirector(world, group));
+        var budget = new SocialPolicyStore(world).groupEvents();
+        assertEquals(50, budget.balance(0).limit());
+        budget.setLimit(12);
+        assertEquals(12, new SocialPolicyStore(world).groupEvents().balance(0).limit());
+    }
+
     @Test public void eventBudgetRecoversOnlyCommittedPublicMaidTextOnOriginalUtcDay() throws Exception {
         var world = temporary.newFolder().toPath();
         var store = new GroupChatStore(world);
@@ -88,7 +150,7 @@ public class GroupChatStoreTest {
             assertNull(reopened.reserve(held.event(), held.group(), now));
         }
         var separate = new SocialPolicyStore(temporary.newFolder().toPath()).groupEvents();
-        assertEquals(SocialPolicyStore.WorldPolicy.DEFAULT.dailyLimit(), separate.balance(now).remaining());
+        assertEquals(50, separate.balance(now).remaining());
     }
 
     @Test public void outletPacingSurvivesReopeningAndHistoryWritesWithoutCrossTypeBlocking() throws Exception {

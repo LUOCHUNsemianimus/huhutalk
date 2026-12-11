@@ -35,6 +35,9 @@ public class AskAiClientTest {
     public void buildsPlainAnswerRequestAndStripsKeysFromText() {
         var request = AskAiClient.requestBody("Voice setup sk-example1234567890", null,
                 List.of(new AskAiClient.Source("Voice", "Open the settings page.")), "1.2.0", "en_us", true, "");
+        var instruction = request.getAsJsonArray("messages").get(0).getAsJsonObject();
+        assertEquals("system", instruction.get("role").getAsString());
+        assertTrue(instruction.get("content").getAsString().contains("Your name is Null"));
         assertEquals("deepseek-flash", request.get("model").getAsString());
         assertEquals("disabled", request.getAsJsonObject("thinking").get("type").getAsString());
         assertTrue(request.toString().contains("Open the settings page."));

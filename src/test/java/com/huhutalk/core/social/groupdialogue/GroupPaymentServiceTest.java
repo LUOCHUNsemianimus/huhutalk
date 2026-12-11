@@ -79,6 +79,29 @@ public class GroupPaymentServiceTest {
     }
 
     @Test
+    public void starterSponsorWaitsForFirstKeyAndThenUsesNormalVersionChecks() throws Exception {
+        var world = path();
+        requiresDeepSeek = true;
+        try (var service = open(world)) {
+            assertEquals(StarterSponsor.NEEDS_KEY, service.prepareStarterSponsor(alice, GROUP, 50));
+            var pending = service.sponsorStatus(alice, GROUP, true);
+            assertFalse(pending.enabled());
+            assertEquals(50, pending.dailyLimit());
+            assertEquals(TextState.MISSING_CREDENTIAL, pending.textSource().state());
+            assertEquals(StarterSponsor.NEEDS_KEY, service.prepareStarterSponsor(alice, GROUP, 50));
+            assertEquals(pending.version(), service.sponsorStatus(alice, GROUP, true).version());
+            assertThrows(SecurityException.class, () -> service.prepareStarterSponsor(bob, GROUP, 50));
+        }
+        try (var service = open(world)) {
+            inheritedLlm = FAKE;
+            assertEquals(TextState.READY, service.sponsoredTextState(GROUP));
+            assertTrue(service.sponsorStatus(alice, GROUP, true).enabled());
+            inheritedLlm = FAKE + "-rotated";
+            assertEquals(TextState.SPONSOR_REVOKED, service.sponsoredTextState(GROUP));
+        }
+    }
+
+    @Test
     public void inheritedDeepSeekRotationRejectsOldSponsorBindingAndKeepsTtsSeparate() throws Exception {
         inheritedLlm = "fake-inherited-deepseek-platform-key";
         inheritedTts = "fake-inherited-tts-platform-key";

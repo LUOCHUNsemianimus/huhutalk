@@ -96,13 +96,18 @@ public final class VoicePlaybackSession {
     }
 
     /** 每客户端 tick 调用；自然播放结束后回到 IDLE 并关闭旧 Clip。 */
-    public synchronized State tick() {
+    public State tick() {
+        return tick(true);
+    }
+
+    /** Tracked calls sample position here and leave completion to the audio device receipt. */
+    public synchronized State tick(boolean finishAtDuration) {
         if (state != State.PLAYING || handle == null) {
             return state;
         }
         try {
             positionMillis = Math.max(0L, handle.positionMillis());
-            long duration = Math.max(0L, handle.durationMillis());
+            long duration = finishAtDuration ? Math.max(0L, handle.durationMillis()) : 0L;
             // 短音频设备启动有延迟：不能只看 future/start 完成，必须在 PLAYING 中
             // 观测到真实帧位置走到结尾。保留 10ms 容差，避免设备按帧取整卡在末尾。
             if (duration > 0L && positionMillis >= Math.max(0L, duration - 10L)) {

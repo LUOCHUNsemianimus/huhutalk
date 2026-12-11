@@ -151,7 +151,7 @@ public final class CallAudioPlayer {
             else listener.onFailure();
             return;
         }
-        VoicePlaybackSession.State state = tracked ? session.state() : session.tick();
+        VoicePlaybackSession.State state = session.tick(!tracked);
         if (state == VoicePlaybackSession.State.PLAYING) {
             wasPlaying = true;
             playing = true;

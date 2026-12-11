@@ -1,5 +1,6 @@
 package com.huhutalk.client.render;
 
+import com.huhutalk.common.voice.MaidVideoCalibration;
 import com.mojang.blaze3d.vertex.PoseStack;
 import org.joml.Matrix4f;
 import org.joml.Quaternionf;
@@ -7,9 +8,34 @@ import org.joml.Vector3f;
 import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 public class MaidVideoPhoneRigTest {
+    @Test
+    public void fullSizeWineFoxModelsShareCalibrationAndSmallModelsKeepTheirPose() {
+        assertTrue(MaidVideoCalibration.usesSharedWineFoxPose("geckolib:winefox"));
+        assertTrue(MaidVideoCalibration.usesSharedWineFoxPose("geckolib:winefox_blue"));
+        assertTrue(MaidVideoCalibration.usesSharedWineFoxPose("geckolib:winefox_saint"));
+        assertTrue(MaidVideoCalibration.usesSharedWineFoxPose("geckolib:winefox_hanfu"));
+        assertFalse(MaidVideoCalibration.usesSharedWineFoxPose("geckolib:winefox_little"));
+        assertFalse(MaidVideoCalibration.usesSharedWineFoxPose("geckolib:winefox_mini"));
+        assertFalse(MaidVideoCalibration.usesSharedWineFoxPose("geckolib:winefox_custom"));
+        assertFalse(MaidVideoCalibration.usesSharedWineFoxPose(null));
+    }
+
+    @Test
+    public void extraTextureIdsUseTheParentModelsCalibration() {
+        assertTrue(MaidVideoCalibration.usesSharedWineFoxPose(
+                "geckolib:winefox_magical_38ffa7d8d6f062b86c6bf88ac47a4c73"));
+        String textureSuffix = "_0123456789abcdef0123456789abcdef";
+        assertTrue(MaidVideoCalibration.usesSharedWineFoxPose("geckolib:winefox_saint" + textureSuffix));
+        assertFalse(MaidVideoCalibration.usesSharedWineFoxPose("geckolib:winefox_little" + textureSuffix));
+        assertFalse(MaidVideoCalibration.usesSharedWineFoxPose("geckolib:winefox_mini" + textureSuffix));
+        assertFalse(MaidVideoCalibration.usesSharedWineFoxPose("geckolib:winefox_custom" + textureSuffix));
+        assertFalse(MaidVideoCalibration.usesSharedWineFoxPose("geckolib:winefox_saint_unrecognized"));
+    }
+
     @Test
     public void scaledWristKeepsAimAcrossRotationExtractionBoundary() {
         Matrix4f head = new Matrix4f().translation(0.012F, 0.108F - 2.0F / 16.0F,

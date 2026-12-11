@@ -120,26 +120,26 @@ public final class MaidVideoPose {
         rotate(bones.get("MHead"), 0.0F, 0.0F, 0.0F);
         rotate(bones.get("Head"), 0.0F, 0.0F, 0.0F);
         MaidCallExpression.applyVideoGeometry(maid, model);
-        alignWineFoxHead(maid, model);
+        alignHeadToPhone(maid, model);
     }
 
     /**
      * 正常世界视频：与离屏构图共用前举方向，但只更新右臂/前臂/手，
-     * 大正使用共享的手机对视校准，其余模型保留原世界头部动画。
+     * 适用的酒狐模型使用共享的手机对视校准，其余模型保留原世界头部动画。
      */
     private static void applyGeckoWorldVideo(EntityMaid maid, AnimatedGeoModel model) {
         applyGeckoVideoArm(maid, model);
-        if (MaidVideoPhoneRig.isWineFox(maid)) {
+        if (MaidVideoPhoneRig.usesSharedCalibration(maid)) {
             rotate(model.bones().get("AllHead"), 0, 0, 0);
             rotate(model.bones().get("MHead"), 0, 0, 0);
             rotate(model.bones().get("Head"), 0, 0, 0);
         }
         MaidCallExpression.applyVideoGeometry(maid, model);
-        alignWineFoxHead(maid, model);
+        alignHeadToPhone(maid, model);
     }
 
-    private static void alignWineFoxHead(EntityMaid maid, AnimatedGeoModel model) {
-        if (!MaidVideoPhoneRig.isWineFox(maid) || model.headBones().isEmpty()
+    private static void alignHeadToPhone(EntityMaid maid, AnimatedGeoModel model) {
+        if (!MaidVideoPhoneRig.usesSharedCalibration(maid) || model.headBones().isEmpty()
                 || model.rightHandBones().isEmpty()) return;
         AnimatedGeoBone head = model.bones().get("Head");
         if (head == null) return;
@@ -169,7 +169,7 @@ public final class MaidVideoPose {
         // 旋转仍由下面的视频手势绝对写入；普通聊天/语音分支不经过这里。
         setPosition(bones.get("RightArm"), 0.0F, 0.0F, GECKO_VIDEO_ARM_POSITION_Z);
         setPosition(bones.get("RightForeArm"), 0.0F, 0.0F, GECKO_VIDEO_FOREARM_POSITION_Z);
-        if (MaidVideoPhoneRig.isWineFox(maid)) {
+        if (MaidVideoPhoneRig.usesSharedCalibration(maid)) {
             float approach = MaidCallExpression.handApproach(maid);
             boolean squint = MaidCallExpression.isSquintLean(maid);
             float shrug = MaidCallExpression.shrugAmount(maid);

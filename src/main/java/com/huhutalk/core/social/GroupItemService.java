@@ -91,7 +91,8 @@ public final class GroupItemService {
         var next = PlayerItemInventoryTransfer.snapshot(player);
         var stacks = PlayerItemInventoryTransfer.planDebit(player, request.slots(), next);
         var item = store.prepareItem(group, sender, request.request(), request.text(), request.slots(),
-                request.targets(), stacks, gameTime(server));
+                request.targets(), stacks, gameTime(server), !request.targets().isEmpty()
+                        && request.targets().stream().allMatch(target -> target.kind() == Kind.MAID));
         RECOVERY.computeIfAbsent(server, ignored -> new Recovery()).groups.add(group);
         PlayerItemInventoryTransfer.apply(player, next);
         mark(player, item.id());
@@ -105,6 +106,7 @@ public final class GroupItemService {
         UUID group = request.group();
         UUID playerId = player.getUUID();
         var view = store.item(group, Actor.player(playerId), request.attachment());
+        if (view.item().split()) return splitItem(player, request, store, view);
         var item = store.expireItem(group, view.item(), gameTime(server));
         var claimants = view.group().members().stream()
                 .filter(member -> controlledBy(member, playerId) && item.eligible(view.group(), member)).toList();
@@ -122,6 +124,49 @@ public final class GroupItemService {
         if (plan == null) return details(request, item, claimants, Result.FULL);
         var delivered = deliver(server, store, group, item, recipient, destination, plan);
         return details(request, delivered, claimants, Result.OK);
+    }
+
+    private static TransferResult splitItem(ServerPlayer player, TransferRequest request,
+                                            GroupChatStore store, GroupChatStore.ItemView view) throws IOException {
+        var parent = view.item();
+        var shares = store.itemShares(request.group(), parent);
+        var claimants = shares.stream().filter(share -> share.stage() == GroupItemEscrow.Stage.OPEN)
+                .map(share -> share.targets().getFirst())
+                .filter(member -> controlledBy(member, player.getUUID()) && parent.eligible(view.group(), member)).toList();
+        if (request.operation() == Operation.INSPECT) {
+            State state = shares.stream().anyMatch(GroupItemEscrow::active) ? State.OPEN
+                    : shares.stream().allMatch(share -> share.stage() == GroupItemEscrow.Stage.CLAIMED)
+                            ? State.CLAIMED : State.RETURNED;
+            var contents = parent.stacks().stream().map(stack -> new Preview(stack.itemId(), stack.count())).toList();
+            return new TransferResult(request.request(), request.group(), Result.OK, state, contents, claimants);
+        }
+        var recipient = claimants.stream().filter(member -> member.actor().equals(request.claimant())).findFirst()
+                .orElseThrow(() -> new SecurityException("Pickup actor unavailable"));
+        var share = shares.stream().filter(entry -> entry.eligible(view.group(), recipient)).findFirst().orElseThrow();
+        var server = player.getServer();
+        var item = store.expireItem(request.group(), share, gameTime(server));
+        if (item.stage() != GroupItemEscrow.Stage.OPEN || !player.isAlive() || player.isSpectator()) {
+            return details(request, item, List.of(), Result.UNAVAILABLE);
+        }
+        var destination = MaidModPresence.isLoaded() ? MaidGroupChatMembers.pickupMaid(player, recipient) : null;
+        if (destination == null) return details(request, item, List.of(), Result.UNAVAILABLE);
+        var plan = planDelivery(destination, item);
+        if (plan == null) return details(request, item, List.of(), Result.FULL);
+        deliver(server, store, request.group(), item, recipient, destination, plan);
+        return splitItem(player, new TransferRequest(request.request(), request.group(), Operation.INSPECT,
+                request.attachment(), "", List.of(), List.of(), null), store, view);
+    }
+
+    private static void autoDeliver(MinecraftServer server, GroupChatStore store, UUID group,
+                                    GroupItemEscrow share) throws IOException {
+        if (share.parent() == null || !MaidModPresence.isLoaded()) return;
+        var member = share.targets().getFirst();
+        var current = store.group(group);
+        if (current == null || current.member(share.sender()) == null || !share.eligible(current, member)) return;
+        var destination = MaidGroupChatMembers.transferDestination(server, member);
+        if (destination == null) return;
+        var plan = planDelivery(destination, share);
+        if (plan != null) deliver(server, store, group, share, member, destination, plan);
     }
 
     private static boolean controlledBy(Member member, UUID player) {
@@ -193,7 +238,8 @@ public final class GroupItemService {
                 var recipient = new Member(item.sender(), sender.getGameProfile().getName(), null);
                 deliver(server, store, group, item, recipient, sender, plan);
             }
-            case OPEN, CLAIMED, RETURNED -> { }
+            case OPEN -> autoDeliver(server, store, group, item);
+            case CLAIMED, RETURNED -> { }
         }
     }
 
@@ -207,7 +253,20 @@ public final class GroupItemService {
         boolean debited = inventorySaved(server, sender, item.sender().id(), item.id());
         var sent = store.finishItemSend(group, item, debited);
         if (sender != null) forget(sender, item.id());
-        if (sent != null) GroupChatService.broadcastItem(server, sent);
+        if (sent != null) {
+            GroupChatService.broadcastItem(server, sent);
+            if (item.split()) {
+                for (var share : store.itemShares(group, item)) {
+                    try {
+                        autoDeliver(server, store, group, share);
+                    } catch (IOException | CompletionException failure) {
+                        HuhuTalk.LOGGER.warn("Could not settle group item share {}", share.id(), failure);
+                    }
+                }
+            }
+            if (sender != null) GroupChatScheduler.onPlayerMessage(server, sender, sent.group(),
+                    sent.message(), Set.of());
+        }
         return debited;
     }
 

@@ -46,6 +46,26 @@ public class VoicePlaybackSessionTest {
     }
 
     @Test
+    public void trackedPlaybackSamplesMouthPositionAndWaitsForDeviceReceipt() {
+        var session = new VoicePlaybackSession(DIRECT);
+        var handle = new FakeHandle(1000L);
+        session.toggle("group-speaker", key -> completed(handle));
+
+        handle.position = 320L;
+        assertEquals(VoicePlaybackSession.State.PLAYING, session.tick(false));
+        assertEquals(320L, session.positionMillis());
+
+        handle.position = 1000L;
+        assertEquals(VoicePlaybackSession.State.PLAYING, session.tick(false));
+        assertEquals(1000L, session.positionMillis());
+        assertFalse(handle.closed);
+
+        session.reset();
+        assertTrue(handle.closed);
+        assertEquals(0L, session.positionMillis());
+    }
+
+    @Test
     public void loadingSameKeyCancelsPendingLoad() {
         VoicePlaybackSession session = new VoicePlaybackSession(DIRECT);
         CompletableFuture<AudioHandle> pending = new CompletableFuture<>();

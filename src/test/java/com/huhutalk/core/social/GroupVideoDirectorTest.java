@@ -1,15 +1,43 @@
 package com.huhutalk.core.social;
 
+import com.huhutalk.common.voice.VoiceIds;
+import com.huhutalk.core.social.groupdialogue.GroupPaymentService;
 import org.junit.Test;
 
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.Assert.*;
 
 public class GroupVideoDirectorTest {
+    @Test
+    public void selectedVoiceUsesInheritedOwnerKeyForOwnerOnlyAndFallsBackToPublicVoice() {
+        UUID owner = UUID.randomUUID();
+        UUID otherPlayer = UUID.randomUUID();
+        String selected = "my-custom-voice";
+        long inherited = 1L << 62;
+        assertEquals(selected, GroupVideoService.synthesisVoice(
+                selected, synthesis(owner, inherited), owner, Set.of(owner)));
+        assertEquals(VoiceIds.DEFAULT_VOICE, GroupVideoService.synthesisVoice(
+                selected, synthesis(owner, inherited), owner, Set.of(owner, otherPlayer)));
+        assertEquals(VoiceIds.DEFAULT_VOICE, GroupVideoService.synthesisVoice(
+                selected, synthesis(otherPlayer, inherited), owner, Set.of(owner)));
+        assertEquals(VoiceIds.DEFAULT_VOICE, GroupVideoService.synthesisVoice(
+                selected, synthesis(owner, 1), owner, Set.of(owner)));
+    }
+
+    private static GroupPaymentService.Entry synthesis(UUID payer, long ttsVersion) {
+        return new GroupPaymentService.Entry(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(),
+                UUID.randomUUID(), GroupDialogueScheduler.Trigger.CONTEXT, payer,
+                new GroupDialogueScheduler.Event(GroupDialogueScheduler.Source.VIDEO_TRANSCRIPT, 1),
+                UUID.randomUUID(), GroupPaymentService.PayerType.SPONSOR, payer, 1, 1, ttsVersion,
+                "dashscope-tts", GroupPaymentService.Stage.SYNTHESIS, "2026-12-11", 0, 1,
+                GroupPaymentService.Status.RESERVED, GroupPaymentService.Failure.NONE, 0, null, null, null);
+    }
+
     @Test
     public void namedActorCanReturnAsPartOfOneShortPlanWithoutSharingPaymentRequestIds() {
         var run = new GroupVideoDirector(request(GroupDialogueScheduler.Trigger.CONTEXT,

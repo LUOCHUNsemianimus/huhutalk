@@ -32,6 +32,7 @@ public final class GroupInboxClient {
     private static long deadline;
     private static int timeouts;
     private static UUID newMessageNotice;
+    private static List<Long> newMessageSequences = List.of();
 
     private GroupInboxClient() {}
 
@@ -111,7 +112,10 @@ public final class GroupInboxClient {
             return;
         }
         if (response.status() != Status.OK || response.groups().size() != 1) return;
-        if (response.request() == null) newMessageNotice = null;
+        if (response.request() == null) {
+            newMessageNotice = null;
+            newMessageSequences = List.of();
+        }
         var group = response.groups().getFirst();
         var previous = ROWS.get(group.id());
         var latest = previous == null ? null : previous.latest();
@@ -123,10 +127,10 @@ public final class GroupInboxClient {
                 if (response.request() == null) {
                     long previousSequence = latest == null ? 0 : latest.sequence();
                     var self = Actor.player(player.getUUID());
-                    int addedUnread = (int) response.messages().stream()
-                            .filter(row -> row.sequence() > previousSequence && !row.sender().equals(self)).count();
-                    unread += addedUnread;
-                    if (addedUnread > 0) newMessageNotice = group.id();
+                    newMessageSequences = response.messages().stream()
+                            .filter(row -> row.sequence() > previousSequence && !row.sender().equals(self)).map(row -> row.sequence()).toList();
+                    unread += newMessageSequences.size();
+                    if (!newMessageSequences.isEmpty()) newMessageNotice = group.id();
                 }
                 latest = added;
                 activity = added.timestampMillis();
@@ -137,10 +141,12 @@ public final class GroupInboxClient {
     }
 
     /** The server follows a live message push with its existing, recipient-specific notice. */
-    public static boolean consumeMessageNotice(UUID group) {
-        if (!group.equals(newMessageNotice)) return false;
+    public static List<Long> consumeMessageNotice(UUID group) {
+        if (!group.equals(newMessageNotice)) return List.of();
+        var sequences = newMessageSequences;
         newMessageNotice = null;
-        return true;
+        newMessageSequences = List.of();
+        return sequences;
     }
 
     public static void receive(OptionsUpdate update, Player player) {

@@ -280,7 +280,7 @@ public final class MaidCallExpression {
 
     static float handApproach(EntityMaid maid) {
         GestureFrame frame = frameFor(maid);
-        if (frame == null || !frame.active() || !"geckolib:winefox".equals(maid.getModelId())) {
+        if (frame == null || !frame.active() || !MaidVideoPhoneRig.usesSharedCalibration(maid)) {
             return 0.0F;
         }
         return switch (frame.visual()) {
@@ -321,7 +321,7 @@ public final class MaidCallExpression {
             return;
         }
         addRotation(headBone(bones), head * amount, 0.0F, 0.0F);
-        if (MaidVideoPhoneRig.isWineFox(maid)) {
+        if (MaidVideoPhoneRig.usesSharedCalibration(maid)) {
             AnimatedGeoBone headBone = headBone(bones);
             if (headBone != null) {
                 float oldZ = headBone.getPositionZ();

@@ -11,7 +11,12 @@ import java.util.Objects;
 import java.util.UUID;
 
 record GroupItemEscrow(UUID id, UUID request, Actor sender, long expires, String text, List<Integer> slots,
-                       List<Member> targets, List<PlayerItemMessage.Stack> stacks, Stage stage, Delivery delivery) {
+                       List<Member> targets, List<PlayerItemMessage.Stack> stacks, Stage stage, Delivery delivery,
+                       UUID parent, boolean split) {
+    GroupItemEscrow(UUID id, UUID request, Actor sender, long expires, String text, List<Integer> slots,
+                    List<Member> targets, List<PlayerItemMessage.Stack> stacks, Stage stage, Delivery delivery) {
+        this(id, request, sender, expires, text, slots, targets, stacks, stage, delivery, null, false);
+    }
     static final long LIFETIME = 72_000;
 
     enum Stage { PREPARED, OPEN, CLAIMING, RETURN, RETURNING, CLAIMED, RETURNED }
@@ -35,6 +40,7 @@ record GroupItemEscrow(UUID id, UUID request, Actor sender, long expires, String
         targets = List.copyOf(targets);
         stacks = List.copyOf(stacks);
         if (slots.isEmpty() || stacks.size() != slots.size()
+                || parent != null && (targets.size() != 1 || split || stage == Stage.PREPARED)
                 || ((stage == Stage.CLAIMING || stage == Stage.RETURNING) != (delivery != null))) {
             throw new IllegalArgumentException("Invalid group item escrow");
         }
@@ -46,7 +52,37 @@ record GroupItemEscrow(UUID id, UUID request, Actor sender, long expires, String
     }
 
     GroupItemEscrow advance(Stage next, Delivery intent) {
-        return new GroupItemEscrow(id, request, sender, expires, text, slots, targets, stacks, next, intent);
+        return new GroupItemEscrow(id, request, sender, expires, text, slots, targets, stacks, next, intent, parent, split);
+    }
+
+    static UUID shareRequest(UUID parent, Actor target) {
+        return UUID.nameUUIDFromBytes(("huhutalk:group-item-share:" + parent + ":" + target.id())
+                .getBytes(StandardCharsets.UTF_8));
+    }
+
+    List<GroupItemEscrow> shares(UUID group) {
+        var result = new java.util.ArrayList<GroupItemEscrow>();
+        for (int target = 0; target < targets.size(); target++) {
+            var portions = new java.util.ArrayList<PlayerItemMessage.Stack>();
+            var portionSlots = new java.util.ArrayList<Integer>();
+            int offset = 0;
+            for (int slot = 0; slot < stacks.size(); slot++) {
+                var stack = stacks.get(slot);
+                int remainder = stack.count() % targets.size();
+                int share = stack.count() / targets.size()
+                        + (Math.floorMod(target - offset, targets.size()) < remainder ? 1 : 0);
+                offset = (offset + remainder) % targets.size();
+                if (share == 0) continue;
+                portions.add(new PlayerItemMessage.Stack(stack.itemId(), share, stack.stackNbt()));
+                portionSlots.add(slots.get(slot));
+            }
+            if (portions.isEmpty()) throw new IllegalArgumentException("Not enough items for every selected maid");
+            var member = targets.get(target);
+            UUID childRequest = shareRequest(id, member.actor());
+            result.add(new GroupItemEscrow(id(group, sender, childRequest), childRequest, sender, expires,
+                    text, portionSlots, List.of(member), portions, Stage.OPEN, null, id, false));
+        }
+        return List.copyOf(result);
     }
 
     boolean expired(long gameTime) { return gameTime >= expires; }

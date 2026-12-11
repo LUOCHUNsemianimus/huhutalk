@@ -123,6 +123,7 @@ public final class GroupPaymentService implements AutoCloseable {
     /** Server-side scheduling view for callers that have already verified group membership. */
     public synchronized TextState sponsoredTextState(UUID group) throws IOException {
         checkAvailable();
+        activatePreparedSponsor(group);
         return textSource(group, null, bindingForSponsor(group), utcDay()).state();
     }
 
@@ -151,6 +152,11 @@ public final class GroupPaymentService implements AutoCloseable {
                         long llmVersion, long ttsVersion, String provider, Stage stage, String utcDay,
                         int dailyLimit, int units, Status status, Failure failure, long reservedAt,
                         Long submittedAt, Long settledAt, Usage usage) {
+        /** The platform voice library belongs to the owner of this inherited TTS credential. */
+        public boolean usesInheritedTtsOf(UUID owner) {
+            return payer.equals(owner) && (ttsVersion & INHERITED_VERSION_TAG) != 0;
+        }
+
         private Entry transition(Status next, Failure code, long now, Usage measured) {
             return transition(next, code, now, measured, utcDay);
         }
@@ -194,7 +200,7 @@ public final class GroupPaymentService implements AutoCloseable {
 
     private record Credential(Provider provider, long version, String encrypted) {}
     private record Sponsor(UUID owner, long version, int dailyLimit, long llmVersion, long ttsVersion,
-                           Boolean enabled, boolean unlimited) {
+                           Boolean enabled, boolean unlimited, boolean waitingForCredential) {
         boolean active() {
             return enabled == null ? dailyLimit > 0 : enabled;
         }
@@ -381,6 +387,45 @@ public final class GroupPaymentService implements AutoCloseable {
         return statusOf(credential);
     }
 
+    public enum StarterSponsor { READY, NEEDS_KEY, OTHER_SPONSOR }
+
+    public synchronized StarterSponsor prepareStarterSponsor(Object connection, UUID group, int dailyLimit) throws IOException {
+        checkAvailable();
+        UUID owner = authenticate(connection);
+        if (!authority.maySponsor(group, owner)) throw new SecurityException("Sponsor permission denied");
+        if (dailyLimit <= 0) throw new IllegalArgumentException("Positive daily limit required");
+        Sponsor previous = state.sponsors().get(group);
+        if (previous != null && previous.configured() && !previous.owner().equals(owner)) {
+            return StarterSponsor.OTHER_SPONSOR;
+        }
+        int limit = previous != null && (previous.unlimited() || previous.dailyLimit() > 0)
+                ? previous.dailyLimit() : dailyLimit;
+        boolean unlimited = previous != null && previous.unlimited();
+        if (credential(owner, Slot.LLM) != null) {
+            if (bindingForSponsor(group) == null) {
+                saveSponsor(group, previous, owner, limit, unlimited, true, version(owner, Slot.LLM), version(owner, Slot.TTS));
+            }
+            return StarterSponsor.READY;
+        }
+        if (previous == null || !previous.waitingForCredential()) {
+            var next = copy();
+            long version = previous == null ? 1 : Math.incrementExact(previous.version());
+            next.sponsors().put(group, new Sponsor(owner, version, limit, version(owner, Slot.LLM),
+                    version(owner, Slot.TTS), true, unlimited, true));
+            persist(next);
+        }
+        return StarterSponsor.NEEDS_KEY;
+    }
+
+    private void activatePreparedSponsor(UUID group) throws IOException {
+        var sponsor = state.sponsors().get(group);
+        if (sponsor != null && sponsor.waitingForCredential() && sponsor.active()
+                && authority.maySponsor(group, sponsor.owner()) && credential(sponsor.owner(), Slot.LLM) != null) {
+            saveSponsor(group, sponsor, sponsor.owner(), sponsor.dailyLimit(), sponsor.unlimited(), true,
+                    version(sponsor.owner(), Slot.LLM), version(sponsor.owner(), Slot.TTS));
+        }
+    }
+
     public synchronized long enableSponsor(Object connection, UUID group, int dailyLimit) throws IOException {
         if (dailyLimit < 1) throw new IllegalArgumentException("Positive daily limit required");
         return configureSponsor(connection, group, dailyLimit, false);
@@ -415,7 +460,7 @@ public final class GroupPaymentService implements AutoCloseable {
                              Boolean enabled, long llm, long tts) throws IOException {
         long version = previous == null ? 1 : Math.incrementExact(previous.version());
         var next = copy();
-        next.sponsors().put(group, new Sponsor(owner, version, limit, llm, tts, enabled, unlimited));
+        next.sponsors().put(group, new Sponsor(owner, version, limit, llm, tts, enabled, unlimited, false));
         persist(next);
         return version;
     }
@@ -437,6 +482,8 @@ public final class GroupPaymentService implements AutoCloseable {
         Sponsor sponsor = state.sponsors().get(group);
         boolean own = sponsor != null && sponsor.owner().equals(player);
         if (!member && !own) throw new SecurityException("Group membership required");
+        activatePreparedSponsor(group);
+        sponsor = state.sponsors().get(group);
         boolean manager = authority.maySponsor(group, player);
         boolean canConfigure = manager && credential(player, Slot.LLM) != null;
         boolean active = sponsor != null && sponsor.active();
@@ -667,6 +714,7 @@ public final class GroupPaymentService implements AutoCloseable {
         Objects.requireNonNull(request);
         Objects.requireNonNull(stage);
         if (stage == Stage.RECOGNITION || !validTarget(request, stage, maid) || !authority.maySend(request, stage, maid)) return Optional.empty();
+        if (request.trigger() != Trigger.EXPLICIT) activatePreparedSponsor(request.scope().group());
         Binding binding = binding(request);
         if (!prerequisites(request, stage, maid)) return Optional.empty();
         for (Entry entry : state.entries().values()) {
@@ -844,7 +892,7 @@ public final class GroupPaymentService implements AutoCloseable {
 
     private Binding bindingForSponsor(UUID group) {
         Sponsor sponsor = state.sponsors().get(group);
-        if (sponsor == null || !sponsor.active() || !authority.maySponsor(group, sponsor.owner())
+        if (sponsor == null || sponsor.waitingForCredential() || !sponsor.active() || !authority.maySponsor(group, sponsor.owner())
                 || credential(sponsor.owner(), Slot.LLM) == null
                 || sponsor.llmVersion() != version(sponsor.owner(), Slot.LLM)
                 || sponsor.ttsVersion() != version(sponsor.owner(), Slot.TTS)) return null;

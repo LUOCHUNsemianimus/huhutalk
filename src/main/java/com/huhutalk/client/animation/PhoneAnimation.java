@@ -7,15 +7,11 @@ import com.github.tartaricacid.touhoulittlemaid.geckolib3.core.PlayState;
 import com.github.tartaricacid.touhoulittlemaid.geckolib3.core.builder.AnimationBuilder;
 import com.github.tartaricacid.touhoulittlemaid.geckolib3.core.controller.AnimationController;
 import com.github.tartaricacid.touhoulittlemaid.geckolib3.core.event.predicate.AnimationEvent;
-import com.github.tartaricacid.touhoulittlemaid.geckolib3.core.processor.IBone;
-import com.huhutalk.HuhuTalk;
-import com.huhutalk.client.PhoneAnimationHandler;
 import com.huhutalk.client.PhoneAnimationRegistration;
 import com.huhutalk.client.PhoneChatSourceCache;
 import com.huhutalk.common.StableIdProvider;
 
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -106,23 +102,6 @@ public final class PhoneAnimation {
     /** 本窗口"抬手"段的起始动画时刻（按 stableId），仅 RAISE 阶段存在。 */
     private static final Map<String, Double> RAISE_STARTED = new ConcurrentHashMap<>();
 
-    /** 诊断：已打印过首帧状态的女仆（按 stableId 去重，避免刷屏） */
-    private static final Set<String> DIAGNOSED = ConcurrentHashMap.newKeySet();
-
-    /** 诊断：predicate 被调用的总次数（用于判断控制器是否真的被调用） */
-    private static volatile long CALL_COUNT = 0L;
-
-    // ==================== 诊断（症状确认后删除） ====================
-
-    /** 上一次窗口状态取值；用于打印 true/false 边沿，跟服务端开关窗对时间 */
-    private static final Map<String, Boolean> LAST_ACTIVE = new ConcurrentHashMap<>();
-
-    /** 上一次看到的"当前动画名"；用于打印每一次 raise/hold/lower 切换（重播会留下痕迹） */
-    private static final Map<String, String> LAST_ANIM = new ConcurrentHashMap<>();
-
-    /** builder 切换次数（按 stableId）。正常每个窗口恰好 2 次：raise、hold（lower 看"动画切换"日志） */
-    private static final Map<String, Integer> SWITCH_COUNT = new ConcurrentHashMap<>();
-
     /** 每只女仆一个实例（由 {@code GeckoMaidEntityMixin} 创建）。 */
     public PhoneAnimation() {
     }
@@ -131,15 +110,10 @@ public final class PhoneAnimation {
     public static void reset() {
         PHASE.clear();
         RAISE_STARTED.clear();
-        DIAGNOSED.clear();
-        LAST_ACTIVE.clear();
-        LAST_ANIM.clear();
-        SWITCH_COUNT.clear();
     }
 
     /** 每帧由控制器调用，决定本控制器当前该播什么。 */
     public PlayState predicate(AnimationEvent<?> event, AnimationController<?> controller) {
-        CALL_COUNT++;
         // 只对女仆 Gecko 实体生效；控制器只挂在 GeckoMaidEntity 上，这里的类型检查是防御性的
         if (!(event.getAnimatableEntity() instanceof GeckoMaidEntity<?> gecko)) {
             return PlayState.STOP;
@@ -156,32 +130,6 @@ public final class PhoneAnimation {
         boolean active = PhoneChatSourceCache.isUsingPhone(stableId);
         double nowTick = event.getAnimationTick();
 
-        // ---- 诊断 A：窗口状态边沿。与服务端 [PhoneChatSource] 开关窗日志对时间 ----
-        Boolean prevActive = LAST_ACTIVE.put(key, active);
-        if (prevActive == null || prevActive != active) {
-            HuhuTalk.LOGGER.info("[HuhuTalk] 窗口状态: stableId={} active {} -> {} tick={} calls={}",
-                    key, prevActive, active, nowTick, CALL_COUNT);
-        }
-
-        // 每只女仆只打印一次首帧状态：稳定 ID 是否取到、窗口是否开启、动画能否查到
-        if (stableId != null && DIAGNOSED.add(stableId)) {
-            HuhuTalk.LOGGER.info(
-                    "[HuhuTalk] 手机动画诊断: stableId={} cacheActive={} raiseFound={} holdFound={} mergeOk={} calls={}",
-                    stableId, active,
-                    gecko.getAnimation(PhoneAnimationRegistration.ANIM_RAISE) != null,
-                    gecko.getAnimation(PhoneAnimationRegistration.ANIM_HOLD) != null,
-                    PhoneAnimationHandler.lastMergeSucceeded(),
-                    CALL_COUNT);
-        }
-
-        // ---- 诊断 B：当前动画名切换。每次 raise/hold/lower 的变化都会留一条 ----
-        String nowName = currentName(controller);
-        String prevName = LAST_ANIM.put(key, nowName);
-        if (prevName != null && !prevName.equals(nowName)) {
-            HuhuTalk.LOGGER.info("[HuhuTalk] 动画切换: stableId={} {} -> {} state={} active={} tick={} calls={}",
-                    key, prevName, nowName, controller.getAnimationState(), active, nowTick, CALL_COUNT);
-        }
-
         if (active) {
             Phase phase = PHASE.get(key);
             if (phase == null) {
@@ -190,7 +138,6 @@ public final class PhoneAnimation {
                 controller.setAnimation(RAISE);
                 PHASE.put(key, Phase.RAISE);
                 RAISE_STARTED.put(key, nowTick);
-                logSwitch(controller, key, "窗口刚开启 → 提交 raise", nowTick);
             } else if (phase == Phase.RAISE) {
                 Double started = RAISE_STARTED.get(key);
                 boolean raiseDone = started == null
@@ -205,24 +152,11 @@ public final class PhoneAnimation {
                     controller.setAnimation(HOLD);
                     PHASE.put(key, Phase.HOLD);
                     RAISE_STARTED.remove(key);
-                    logSwitch(controller, key, "raise→hold 交接", nowTick);
                 }
             } else {
                 controller.setAnimation(HOLD); // 幂等续提交
             }
 
-            // ---- 诊断 C：真实骨骼姿态。直接读控制器最终写入骨骼的角度（度）与位移，
-            //      可证明 hold 的抖动有没有被应用、幅度多大 ----
-            if (stableId != null && CALL_COUNT % 60 == 0) {
-                IBone arm = gecko.getAnimationProcessor().getBone("RightArm");
-                IBone fore = gecko.getAnimationProcessor().getBone("RightForeArm");
-                HuhuTalk.LOGGER.info(
-                        "[HuhuTalk] 姿态: state={} current={} RightArm.x={} RightForeArm.x={} ForeArm.posY={} tick={}",
-                        controller.getAnimationState(), describeCurrent(controller),
-                        deg(arm), deg(fore),
-                        fore == null ? "-" : String.format("%.2f", fore.getPositionY()),
-                        nowTick);
-            }
             return PlayState.CONTINUE;
         }
 
@@ -234,37 +168,5 @@ public final class PhoneAnimation {
             return PlayState.CONTINUE;
         }
         return PlayState.STOP;
-    }
-
-    /** 诊断：记录一次真实的 builder 切换（正常每个窗口 2 次：raise、hold）。 */
-    private static void logSwitch(AnimationController<?> controller, String key, String what, double nowTick) {
-        int n = SWITCH_COUNT.merge(key, 1, Integer::sum);
-        HuhuTalk.LOGGER.info("[HuhuTalk] builder 切换(第{}次): stableId={} {} 切换前state={} tick={}",
-                n, key, what, controller.getAnimationState(), nowTick);
-    }
-
-    /** 当前动画名（诊断用）。 */
-    private static String currentName(AnimationController<?> controller) {
-        try {
-            var anim = controller.getCurrentAnimation();
-            return anim == null ? "none" : anim.animationName;
-        } catch (Exception e) {
-            return "err";
-        }
-    }
-
-    /** 诊断：描述控制器当前正在播放的动画（名称 + 时长）。 */
-    private static String describeCurrent(AnimationController<?> controller) {
-        try {
-            var anim = controller.getCurrentAnimation();
-            return anim == null ? "none" : (anim.animationName + "@" + anim.animationLength);
-        } catch (Exception e) {
-            return "err";
-        }
-    }
-
-    /** 诊断：把骨骼的弧度旋转转成"度"打印，便于直接和动画 JSON 里的数值对照。 */
-    private static String deg(IBone bone) {
-        return bone == null ? "-" : String.format("%.2f", Math.toDegrees(bone.getRotationX()));
     }
 }

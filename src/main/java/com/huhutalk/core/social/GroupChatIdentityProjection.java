@@ -14,7 +14,7 @@ public final class GroupChatIdentityProjection {
     record Identity(Actor actor, String name, Role role) {}
 
     record Line(Actor sender, String author, Role speaker, long sequence, long timestampMillis,
-                MessageType type, String text, Quote quote, Identity quotedAuthor) {}
+                MessageType type, String text, Quote quote, Identity quotedAuthor, String attachmentFact) {}
 
     static Identity identity(Actor actor, String name, Actor self) {
         return new Identity(actor, name, role(actor.kind() == Kind.PLAYER, actor.equals(self)));
@@ -28,6 +28,7 @@ public final class GroupChatIdentityProjection {
         return history.stream().map(row -> new Line(row.sender(), row.author(),
                 identity(row.sender(), row.author(), self).role(), row.sequence(),
                 row.timestampMillis(), row.type(), row.text(), row.quote(),
-                row.quoteSender() == null ? null : identity(row.quoteSender(), row.quote().author(), self))).toList();
+                row.quoteSender() == null ? null : identity(row.quoteSender(), row.quote().author(), self),
+                row.attachmentFact())).toList();
     }
 }

@@ -193,6 +193,34 @@ public final class GroupVideoPayloads {
         @Override public Type<LocalTranscript> type() { return TYPE; }
     }
 
+    public record TranscriptReceipt(UUID call, UUID join, long sequence, boolean accepted)
+            implements CustomPacketPayload {
+        public static final Type<TranscriptReceipt> TYPE = typeId("group_video_transcript_receipt");
+        public static final StreamCodec<RegistryFriendlyByteBuf, TranscriptReceipt> CODEC = StreamCodec.of(
+                (buf, receipt) -> {
+                    buf.writeUUID(receipt.call());
+                    buf.writeUUID(receipt.join());
+                    buf.writeVarLong(receipt.sequence());
+                    buf.writeBoolean(receipt.accepted());
+                }, buf -> new TranscriptReceipt(buf.readUUID(), buf.readUUID(), buf.readVarLong(), buf.readBoolean()));
+        @Override public Type<TranscriptReceipt> type() { return TYPE; }
+    }
+
+    public enum ReplyPhase { IDLE, DIRECTING, THINKING, SYNTHESIZING, PLAYING }
+
+    public record Progress(UUID call, UUID join, long sequence, ReplyPhase phase) implements CustomPacketPayload {
+        public static final Type<Progress> TYPE = typeId("group_video_reply_progress");
+        public static final StreamCodec<RegistryFriendlyByteBuf, Progress> CODEC = StreamCodec.of(
+                (buf, progress) -> {
+                    buf.writeUUID(progress.call());
+                    buf.writeUUID(progress.join());
+                    buf.writeVarLong(progress.sequence());
+                    buf.writeEnum(progress.phase());
+                }, buf -> new Progress(buf.readUUID(), buf.readUUID(), buf.readVarLong(), buf.readEnum(ReplyPhase.class)));
+
+        @Override public Type<Progress> type() { return TYPE; }
+    }
+
     public record VisibleLine(UUID call, UUID join, long sequence, String text) implements CustomPacketPayload {
         public static final Type<VisibleLine> TYPE = typeId("group_video_visible_line");
         public static final StreamCodec<RegistryFriendlyByteBuf, VisibleLine> CODEC = StreamCodec.of(
@@ -306,6 +334,20 @@ public final class GroupVideoPayloads {
             var player = context.player();
             context.enqueueWork(() -> {
                 if (Minecraft.getInstance().player == player) GroupVideoClient.receiveVisibleLine(packet);
+            });
+        });
+        optional.playToClient(Progress.TYPE, Progress.CODEC, (packet, context) -> {
+            if (FMLEnvironment.dist != Dist.CLIENT) return;
+            var player = context.player();
+            context.enqueueWork(() -> {
+                if (Minecraft.getInstance().player == player) GroupVideoClient.receiveProgress(packet);
+            });
+        });
+        optional.playToClient(TranscriptReceipt.TYPE, TranscriptReceipt.CODEC, (packet, context) -> {
+            if (FMLEnvironment.dist != Dist.CLIENT) return;
+            var player = context.player();
+            context.enqueueWork(() -> {
+                if (Minecraft.getInstance().player == player) GroupVideoClient.receiveTranscriptReceipt(packet);
             });
         });
         optional.playToServer(JoinedTranscript.TYPE, JoinedTranscript.CODEC,

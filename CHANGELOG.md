@@ -1,5 +1,29 @@
 # 更新日志 / Changelog
 
+## 1.2.2 — 2026-12-11
+
+### English
+
+- **Group chat** — Choose **Show maids** when sending a picture to use your configured vision model. The director and replying maids share one description per image. Items sent to selected maids are split among them and give the director one chance to respond.
+- **Group calls** — Improved local microphone selection and transcript delivery. The call screen shows when a reply is being planned, generated, synthesized, or played. Finished calls leave a duration record in the group chat.
+- **Chat polish** — Group message sounds follow the appearance of their bubbles, and the inbox uses custom group avatars. The whole private voice-message bubble is clickable for playback.
+- **Ask AI** — Meet **Null** on the redesigned welcome screen. Group owners can type **帮我配置** to apply a quieter Smart Director preset and set up sponsorship using their existing DeepSeek credential, or get a link to configure it if missing.
+- **Maid interaction** — Space interactions can inherit the configured model and credential. New worlds start with **50** shared autonomous group events per day. Existing saved limits remain in effect.
+- **Handheld video** — Full-size built-in Wine Fox models and their color variants share the bent-arm and camera calibration. The two smaller Wine Fox models keep their extended-arm pose. Off-hand phone controls work at any look angle with normal camera sensitivity.
+
+### 中文
+
+- **群聊附件**：发图时可选「让女仆看图」，复用已配置的识图模型，每张图只识别一次，导演和参与回复的女仆共用描述。传物品给指定女仆时会分配给各位，并给导演一次调度机会。
+- **群通话**：改进本地麦克风选择和转写投递。通话页会显示安排回复、思考、合成和播放状态。通话结束后在群聊保留时长记录。
+- **聊天体验**：群消息提示音随气泡出现，消息列表显示自定义群头像。私聊语音的整个气泡均可点击播放。
+- **问问 AI**：新首页由 **Null** 向玩家问好。群主可输入「帮我配置」，启用较低活跃度的智能导演并设置群赞助。已有可用的 DeepSeek Key 会沿用，缺少时提供配置入口。
+- **女仆互动**：空间动态互动可以沿用已配置的模型和 Key。新世界的每日群自主事件额度默认改为 **50**，已有存档继续使用保存的额度。
+- **手持视频**：常规体型酒狐及其内置换色款共用弯肘持机和镜头校准，小酒狐与小小酒狐继续伸臂。副手持机在任意视角均可操作，视角保持原有灵敏度。
+
+**Minecraft 1.21.1 · NeoForge 21.1.243+ · Java 21.** Update both client and server for multiplayer.
+
+**Minecraft 1.21.1 · NeoForge 21.1.243 或更高的 1.21.1 版本 · Java 21。** 多人服请同时更新客户端和服务端。
+
 ## 1.2.1 — 2026-12-11
 
 - 智能群聊由导演安排多位女仆接话、等待与收尾。玩家插话优先；世界共用的自主聊天事件名额与实际模型用量分开。手动模式保留人数和回复上限。

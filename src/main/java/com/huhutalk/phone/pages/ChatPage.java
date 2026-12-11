@@ -156,6 +156,7 @@ public class ChatPage implements PhoneCameraHost {
     // ==================== 语音消息（生成 / 播放） ====================
     /** 本页唯一的播放器；reset 由 onOpen/onClose/enterCameraMode 统一驱动。 */
     private final PhoneVoicePlayer voicePlayer;
+    private List<VoiceHit> renderedVoiceHits = List.of();
     /** 上次合并历史 voice 时的 VoiceMessageClient.revision；-1 强制下次刷新重新扫描。 */
     private int lastVoiceRevision = -1;
 
@@ -1816,6 +1817,7 @@ public class ChatPage implements PhoneCameraHost {
         int w = phoneW();
 
         // 相机模式：替代整个聊天界面渲染
+        renderedVoiceHits = List.of();
         if (cameraActive) {
             renderCameraMode(g, font, baseX, baseY, w);
             return;
@@ -1880,6 +1882,7 @@ public class ChatPage implements PhoneCameraHost {
         scrollOffset = Math.max(0, Math.min(scrollOffset, maxScroll));
 
         g.enableScissor(baseX, msgTop, baseX + w, msgBottom);
+        List<VoiceHit> voiceHits = new ArrayList<>();
         int y = msgBottom - 4 + scrollOffset;
         for (int i = n - 1; i >= 0 && y > msgTop; i--) {
             ChatMessage m = messages.get(i);
@@ -1900,9 +1903,16 @@ public class ChatPage implements PhoneCameraHost {
                 totalBubble = box.height() + (groupTop ? timeH() : 0);
             } else {
                 totalBubble = drawBubble(g, font, baseX, y, w, m, showAvatar, groupTop);
+                if (m.voice() != null) {
+                    var box = voiceBubbleMetrics(font, 0, y - baseY, w, m);
+                    int top = Math.max(box.top(), msgTop - baseY);
+                    int bottom = Math.min(box.top() + box.height(), msgBottom - baseY);
+                    if (bottom > top) voiceHits.add(new VoiceHit(m, box.left(), top, box.width(), bottom - top));
+                }
             }
             y -= totalBubble + 4;
         }
+        renderedVoiceHits = voiceHits;
         g.disableScissor();
         if (!timelineStatus.isEmpty()) {
             PhoneText.drawCenteredIn(g, font, timelineStatus, baseX, msgTop, w, lh() + 4,
@@ -3073,11 +3083,6 @@ public class ChatPage implements PhoneCameraHost {
         IncomingVideoCallScreen.renderDialing(g, stableId, maidName, maidDialVideo, x, y, width, height);
         if (maidDialFirstFrame == 0L) {
             maidDialFirstFrame = System.nanoTime();
-            var mc = Minecraft.getInstance();
-            LOGGER.info("Maid dialing first frame session={} video={} sent={} frame={} resolution={}x{} guiScale={} fov={} pitch={}",
-                    dial.session(), maidDialVideo, dial.sentAtNanos(), maidDialFirstFrame,
-                    mc.getWindow().getWidth(), mc.getWindow().getHeight(), mc.getWindow().getGuiScale(),
-                    mc.options.fov().get(), mc.player == null ? null : mc.player.getXRot());
         }
         return true;
     }
@@ -3193,9 +3198,6 @@ public class ChatPage implements PhoneCameraHost {
         var dial = currentMaidDial();
         if (dial != null && dial.acceptedAtNanos() != 0L && maidDialFirstFrame != 0L
                 && System.nanoTime() - Math.max(maidDialFirstFrame, dial.sentAtNanos()) >= 1_000_000_000L) {
-            LOGGER.info("Maid call page entry session={} video={} sent={} frame={} accepted={} entry={} elapsedMillis={}",
-                    dial.session(), maidDialVideo, dial.sentAtNanos(), maidDialFirstFrame,
-                    dial.acceptedAtNanos(), System.nanoTime(), VoiceCallClient.elapsedMillis());
             dismissMaidDialing();
             PhoneOverlay.pushPage(new VideoCallPage(stableId, maidName, !maidDialVideo));
             return;
@@ -4363,33 +4365,18 @@ public class ChatPage implements PhoneCameraHost {
 
     // ==================== 语音气泡点击播放 ====================
 
-    /**
-     * 检测本次左键点是否落在消息可见区内的某条语音气泡上，是则切换播放/暂停并返回 true。
-     * 消息布局与 render 同源：自底部逆序回溯，y 从 {@code inputTop(0)-2-4+scrollOffset} 起，
-     * 每条减去 {@code bubbleHeight+4}；命中框只取语音气泡本体，不含头像、时间与输入扩展面板。
-     */
-    private boolean tryPlayVoiceAt(double relX, double relY, int w) {
-        int msgTop = navH();
-        int msgBottom = historyBottom(0);
-        if (relY < msgTop || relY > msgBottom || messages.isEmpty()) {
-            return false;
+    private record VoiceHit(ChatMessage message, int left, int top, int width, int height) {}
+
+    private ChatMessage renderedVoiceAt(double x, double y) {
+        for (VoiceHit bubble : renderedVoiceHits) {
+            if (hit(x, y, bubble.left(), bubble.top(), bubble.width(), bubble.height())) return bubble.message();
         }
-        Font font = Minecraft.getInstance().font;
-        int[] gs = computeGroupStart();
-        int y = msgBottom - 4 + scrollOffset;
-        for (int i = messages.size() - 1; i >= 0 && y > msgTop; i--) {
-            ChatMessage m = messages.get(i);
-            if (m.voice() != null) {
-                VoiceBubbleMetrics box = voiceBubbleMetrics(font, 0, y, w, m);
-                if (hit(relX, relY, box.left(), box.top(), box.width(), box.height())) {
-                    voicePlayer.toggle(m.voice());
-                    PhoneOverlay.requestRedraw();
-                    return true;
-                }
-            }
-            y -= bubbleHeight(font, m, w, gs[i] == i) + 4;
-        }
-        return false;
+        return null;
+    }
+
+    private void toggleVoice(ChatMessage message) {
+        voicePlayer.toggle(message.voice());
+        PhoneOverlay.requestRedraw();
     }
 
     // ==================== 物品气泡点击领取（M→P） ====================
@@ -4652,6 +4639,8 @@ public class ChatPage implements PhoneCameraHost {
 
     @Override
     public boolean beginPrimaryHold(double x, double y) {
+        heldMessage = renderedVoiceAt(x, y);
+        if (heldMessage != null) return true;
         if (!cameraActive && beginSideVoiceHold(x, y)) return true;
         heldMessage = messageAt(x, y);
         return heldMessage != null;
@@ -4659,7 +4648,9 @@ public class ChatPage implements PhoneCameraHost {
 
     @Override
     public boolean updatePrimaryHold(double x, double y, boolean reachedThreshold) {
-        return sideVoiceHold || heldMessage != null && heldMessage == messageAt(x, y);
+        if (sideVoiceHold) return true;
+        if (heldMessage == null) return false;
+        return heldMessage == (heldMessage.voice() == null ? messageAt(x, y) : renderedVoiceAt(x, y));
     }
 
     @Override
@@ -4667,7 +4658,11 @@ public class ChatPage implements PhoneCameraHost {
         if (endSideVoiceHold(cancelled)) return;
         var message = heldMessage;
         heldMessage = null;
-        if (cancelled || !longPress || message == null) return;
+        if (cancelled || message == null) return;
+        if (!longPress) {
+            if (message.voice() != null) toggleVoice(message);
+            return;
+        }
         var original = originals.get(message);
         if (original != null) {
             setDraftQuote(original);
@@ -4777,15 +4772,15 @@ public class ChatPage implements PhoneCameraHost {
             return true;
         }
 
+        var voice = renderedVoiceAt(relX, relY);
+        if (voice != null) {
+            toggleVoice(voice);
+            return true;
+        }
         if (goalControls.click(relX, relY - historyBottom(0) - 2, w)) return true;
         var quote = draftQuote();
         if (quote != null && relY >= inputTop(0) - quoteDockHeight(Minecraft.getInstance().font) && relY < inputTop(0)) {
             if (relX >= w - quoteDockHeight(Minecraft.getInstance().font)) setDraftQuote(null);
-            return true;
-        }
-
-        // 语音气泡：点消息区里的语音条切换播放/暂停
-        if (tryPlayVoiceAt(relX, relY, w)) {
             return true;
         }
 

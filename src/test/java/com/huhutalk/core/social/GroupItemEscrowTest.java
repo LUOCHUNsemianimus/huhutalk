@@ -94,6 +94,34 @@ public class GroupItemEscrowTest {
         assertTrue(new GroupChatStore(world).activeItems(group).isEmpty());
     }
 
+    @Test public void splitTransferKeepsOnePublicMessageAndIndependentDurableShares() throws Exception {
+        var world = temporary.newFolder().toPath();
+        var store = new GroupChatStore(world);
+        UUID group = create(store);
+        var secondMaid = new Member(Actor.maid(UUID.randomUUID()), "Second", sender.actor().id());
+        store.addMaids(sender.actor().id(), group, List.of(secondMaid.actor()), ignored -> secondMaid);
+        var targets = List.of(maid.actor(), secondMaid.actor());
+        var stacks = List.of(new PlayerItemMessage.Stack("minecraft:iron_ingot", 7, "{id:iron}"),
+                new PlayerItemMessage.Stack("minecraft:gold_ingot", 3, "{id:gold}"));
+        var prepared = store.prepareItem(group, sender.actor(), UUID.randomUUID(), "", List.of(0, 1),
+                targets, stacks, 100, true);
+
+        var sent = store.finishItemSend(group, prepared, true);
+        var reopened = new GroupChatStore(world);
+        var shares = reopened.itemShares(group, prepared);
+        assertEquals(List.of(sent.message()), reopened.history(group, sender.actor(), null, 0).messages());
+        assertEquals(List.of(4, 1), shares.getFirst().stacks().stream().map(PlayerItemMessage.Stack::count).toList());
+        assertEquals(List.of(3, 2), shares.getLast().stacks().stream().map(PlayerItemMessage.Stack::count).toList());
+        assertThrows(SecurityException.class, () -> reopened.reserveItem(group, shares.getFirst(), delivery(secondMaid), 101));
+        var reserved = reopened.reserveItem(group, shares.getFirst(), delivery(maid), 101);
+        reopened.finishItemDelivery(group, reserved, true, 101);
+        var fact = reopened.identityRows(group, List.of(sent.message())).getFirst().attachmentFact();
+        assertTrue(fact.contains("delivered"));
+        assertTrue(fact.contains("delivery not confirmed"));
+        assertNotNull(reopened.admitSmartInput(reopened.dialogueSnapshot(group), sent.message()));
+        assertNull(reopened.admitSmartInput(reopened.dialogueSnapshot(group), sent.message()));
+    }
+
     @Test public void unconfirmedDebitPublishesNothingAndAllowsRetry() throws Exception {
         Path world = temporary.newFolder().toPath();
         var store = new GroupChatStore(world);

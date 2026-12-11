@@ -148,6 +148,14 @@ public final class CallSpeechInput {
         }
     }
 
+    static TargetDataLine configuredMicrophone() throws javax.sound.sampled.LineUnavailableException {
+        Mixer.Info info = MaidCallSpeechBridge.microphoneInfo(FORMAT);
+        if (info == null) return null;
+        Mixer mixer = AudioSystem.getMixer(info);
+        DataLine.Info lineInfo = new DataLine.Info(TargetDataLine.class, FORMAT);
+        return mixer.isLineSupported(lineInfo) ? (TargetDataLine) mixer.getLine(lineInfo) : null;
+    }
+
     /** Recognizes a VAD utterance supplied by the caller's already open PCM capture. */
     public void recognizePcm(byte[] pcm, Listener listener) {
         if (pcm == null || pcm.length == 0 || pcm.length > MAX_WAV_PCM_BYTES) return;
@@ -222,18 +230,11 @@ public final class CallSpeechInput {
                 postFailure(current, "message.huhutalk.voice_call.mic_busy");
                 return;
             }
-            Mixer.Info info = MaidCallSpeechBridge.microphoneInfo(FORMAT);
-            if (info == null) {
+            opened = configuredMicrophone();
+            if (opened == null) {
                 postFailure(current, "message.huhutalk.voice_call.no_mic");
                 return;
             }
-            Mixer mixer = AudioSystem.getMixer(info);
-            DataLine.Info lineInfo = new DataLine.Info(TargetDataLine.class, FORMAT);
-            if (!mixer.isLineSupported(lineInfo)) {
-                postFailure(current, "message.huhutalk.voice_call.no_mic");
-                return;
-            }
-            opened = (TargetDataLine) mixer.getLine(lineInfo);
             opened.open(FORMAT);
             // 迟到打开：取消可能发生在 open 期间。先核对 job 再 start，失效则由本 worker
             // 关闭设备且不启动采集，不能把旧 line 发布给新 job。

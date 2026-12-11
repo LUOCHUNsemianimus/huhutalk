@@ -12,6 +12,7 @@ import com.huhutalk.client.voice.GroupVideoClient;
 import com.huhutalk.client.voice.VoiceCallClient;
 import com.huhutalk.common.voice.GroupVideoLayout;
 import com.huhutalk.common.chat.GroupChat.Actor;
+import com.huhutalk.common.chat.GroupChat.Kind;
 import com.huhutalk.network.GroupVideoPayloads.Action;
 import com.huhutalk.network.GroupVideoPayloads.Status;
 import com.huhutalk.client.voice.PlayerCallClient;
@@ -414,8 +415,9 @@ public final class VideoCallPage extends PhonePage {
         int titleInset = margin * 2 + flipSize;
         int titleWidth = Math.max(1, width - 2 * titleInset);
         centerText(graphics, state.name(), x + titleInset, y + margin, titleWidth, flipSize / 2, 0.85F);
-        String subtitle = voice ? VoiceCallPage.formatElapsed(GroupVideoClient.elapsedMillis())
-                : PhoneText.tr("gui.huhutalk.group_video.participants", state.members().size());
+        String elapsed = VoiceCallPage.formatElapsed(GroupVideoClient.elapsedMillis());
+        String subtitle = voice ? elapsed
+                : PhoneText.tr("gui.huhutalk.group_video.participants", state.members().size()) + " · " + elapsed;
         int rosterY = y + margin + flipSize / 2;
         int rosterHeight = flipSize - flipSize / 2;
         drawLabeledControl(graphics, CallIcon.MEMBERS, subtitle, x + titleInset, rosterY,
@@ -441,6 +443,18 @@ public final class VideoCallPage extends PhonePage {
         }
         int gridBottom = controlsY - (pageCount > 1 ? px(30) : margin);
         int gridWidth = width - 2 * margin;
+        if ((!voice || state.members().stream().anyMatch(member -> member.actor().kind() == Kind.MAID))
+                && gridWidth > 0 && gridBottom - gridTop >= px(48)) {
+            int lineHeight = px(12);
+            centerText(graphics, GroupVideoClient.speechStatus().getString(), x + margin, y + gridTop,
+                    gridWidth, lineHeight, 0.8F);
+            gridTop += lineHeight;
+            String recognized = GroupVideoClient.recognizedSpeech();
+            if (!recognized.isEmpty()) {
+                centerText(graphics, recognized, x + margin, y + gridTop, gridWidth, lineHeight, 0.85F);
+                gridTop += lineHeight;
+            }
+        }
         if (gridWidth > 0 && gridBottom > gridTop) {
             drawGroupGrid(graphics, state, Actor.player(player.getUUID()), page, pageCount,
                     x + margin, y + gridTop, gridWidth, gridBottom - gridTop);

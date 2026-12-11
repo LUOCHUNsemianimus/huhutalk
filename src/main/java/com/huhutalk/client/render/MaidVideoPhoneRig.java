@@ -2,6 +2,7 @@ package com.huhutalk.client.render;
 
 import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
 import com.mojang.blaze3d.vertex.PoseStack;
+import com.huhutalk.common.voice.MaidVideoCalibration;
 import com.huhutalk.common.voice.VideoCameraAngles;
 import org.joml.Matrix4f;
 import org.joml.Quaternionf;
@@ -13,6 +14,10 @@ final class MaidVideoPhoneRig {
     static boolean isWineFox(EntityMaid maid) {
         return "geckolib:winefox".equals(maid.getModelId());
     }
+    static boolean usesSharedCalibration(EntityMaid maid) {
+        return MaidVideoCalibration.usesSharedWineFoxPose(maid.getModelId());
+    }
+
     static void applyOffsets(PoseStack stack, VideoCameraAngles angles) {
         if (angles.equals(VideoCameraAngles.ZERO)) return;
         Matrix4f phone = stack.last().pose();

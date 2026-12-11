@@ -88,7 +88,7 @@ public final class GroupChat {
     }
 
     public enum MessageType {
-        TEXT, ITEM, STICKER, IMAGE, VOICE, SPACE_POST;
+        TEXT, ITEM, STICKER, IMAGE, VOICE, SPACE_POST, CALL_RECORD;
 
         public boolean media() {
             return this == STICKER || this == IMAGE || this == VOICE;
@@ -122,6 +122,10 @@ public final class GroupChat {
                 if (attachment != null) throw new IllegalArgumentException("Unexpected attachment");
             } else if (attachment == null || text == null || text.length() > MAX_TEXT) {
                 throw new IllegalArgumentException("Invalid group attachment");
+            }
+            if (type == MessageType.CALL_RECORD && (sender.kind() != Kind.PLAYER || quote != null
+                    || replyTurn != null || !text.matches("[0-9]{2,}:[0-5][0-9](?::[0-5][0-9])?"))) {
+                throw new IllegalArgumentException("Invalid group call record");
             }
             if (quote != null && (type == MessageType.ITEM || quote.sequence() >= sequence)) {
                 throw new IllegalArgumentException("Invalid group quote position");
@@ -168,6 +172,7 @@ public final class GroupChat {
         return switch (message.type()) {
             case SPACE_POST -> SPACE_POST_PLACEHOLDER;
             case TEXT -> message.text();
+            case CALL_RECORD -> "[Call] " + message.text();
             case ITEM -> ConversationArchive.Media.ITEMS.summary(message.text());
             case IMAGE -> ConversationArchive.Media.IMAGE.summary(message.text());
             case STICKER -> ConversationArchive.Media.STICKER.summary(message.text());
