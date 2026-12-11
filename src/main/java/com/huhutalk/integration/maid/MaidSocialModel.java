@@ -52,6 +52,12 @@ public final class MaidSocialModel {
         return entity instanceof EntityMaid maid && maid.isAlive() && PhoneHelper.hasPhone(maid)
                 ? PhoneChatSourceController.openGroupReply(maid) : () -> {};
     }
+
+    public static void groupReplyPublished(Entity entity) {
+        if (entity instanceof EntityMaid maid && maid.isAlive() && PhoneHelper.hasPhone(maid)) {
+            PhoneChatSourceController.groupReplyPublished(maid);
+        }
+    }
     private static final Gson GSON = new Gson();
     private MaidSocialModel() {}
 

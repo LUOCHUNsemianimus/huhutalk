@@ -52,4 +52,47 @@ public class GroupChatPlaybackTest {
         playback.clearThrough(12);
         assertFalse(playback.advance(400));
     }
+
+    @Test public void twoArrivalsKeepTheirOrderUntilAPlayerInterrupts() {
+        var playback = new GroupChatPlayback();
+        long start = 10_000;
+        var schedule = ChatPage.typingSchedule(List.of("甲", "乙", "丙"), start);
+        playback.queueUnit(20, "甲", start);
+        playback.queueUnit(21, "乙", start);
+        playback.queueUnit(22, "丙", schedule.getFirst() - 1);
+
+        assertEquals(20, playback.nextSequence());
+        assertFalse(playback.advance(schedule.getFirst() - 1));
+        assertTrue(playback.advance(schedule.getFirst()));
+        assertTrue(playback.visible(20));
+        assertFalse(playback.visible(21));
+        assertFalse(playback.visible(22));
+        assertTrue(playback.advance(schedule.get(1)));
+        assertTrue(playback.visible(21));
+        assertFalse(playback.visible(22));
+
+        assertTrue(playback.flush());
+        assertTrue(playback.visible(22));
+        assertEquals(0, playback.nextSequence());
+        playback.queueUnit(23, "丁", schedule.get(1));
+        assertTrue(playback.advance(schedule.getLast()));
+        assertTrue(playback.visible(23));
+    }
+
+    @Test public void legacySegmentsAndStructuredBubblesShareTheSameTypingTimeline() {
+        var playback = new GroupChatPlayback();
+        long start = 10_000;
+        var parts = List.of("甲", "乙");
+        var schedule = ChatPage.typingSchedule(List.of("甲", "乙", "丙"), start);
+        playback.queueSegments(20, parts, start);
+        playback.queueUnit(21, "丙", start + 1);
+        assertTrue(playback.advance(schedule.getFirst()));
+        assertEquals(List.of("甲"), playback.visibleParts(20, "甲乙"));
+        assertFalse(playback.visible(21));
+        assertTrue(playback.advance(schedule.get(1)));
+        assertEquals(parts, playback.visibleParts(20, "甲乙"));
+        assertFalse(playback.visible(21));
+        assertTrue(playback.advance(schedule.getLast()));
+        assertTrue(playback.visible(21));
+    }
 }

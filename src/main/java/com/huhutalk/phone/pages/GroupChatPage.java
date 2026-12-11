@@ -1418,8 +1418,7 @@ public final class GroupChatPage extends PhonePage {
         int oldRows = older ? chatRowsHeight() : 0;
         int oldGap = older ? firstBubbleY(contentViewHeight()) + scrollOffset() - historyTop() : 0;
         long previous = messages.isEmpty() ? 0 : messages.lastKey();
-        UUID playingReply = null;
-        long playAt = playback.now();
+        long now = playback.now();
         for (Message message : additions) {
             long sequence = message.sequence();
             if (sequence <= clearedThrough || messages.putIfAbsent(sequence, message.visibleAfter(clearedThrough)) != null) continue;
@@ -1427,21 +1426,24 @@ public final class GroupChatPage extends PhonePage {
             UUID reply = message.replyTurn();
             boolean animate = live && (historyLoaded || coveredPlayback != null) && newTail
                     && HuhuTalkClientSettings.isMessageAnimationEnabled();
-            if (newTail && (reply == null || !reply.equals(playingReply))) {
+            if (live && newTail && message.sender().kind() == GroupChat.Kind.PLAYER) {
                 playback.flush();
-                playingReply = reply;
-                playAt = playback.now();
             }
             if (reply != null) {
                 if (animate && !message.sender().equals(self())) {
-                    playAt = ChatPage.typingSchedule(List.of(message.text()), playAt).getFirst();
-                    playback.queueUnit(sequence, playAt);
+                    playback.queueUnit(sequence, message.text(), now);
                 }
             } else if (message.type() == MessageType.TEXT && !message.sender().equals(self())) {
                 String text = displayMessage(message);
                 var parts = live && !HuhuTalkClientSettings.isMessageAnimationEnabled()
                         ? List.of(text) : ChatPage.messageSegments(text);
-                playback.show(sequence, parts, animate ? ChatPage.typingSchedule(parts, playback.now()) : List.of());
+                if (animate && parts.size() == 1 && message.sender().kind() == GroupChat.Kind.MAID) {
+                    playback.queueUnit(sequence, text, now);
+                } else if (animate) {
+                    playback.queueSegments(sequence, parts, now);
+                } else {
+                    playback.show(sequence, parts, List.of());
+                }
             }
             previous = Math.max(previous, sequence);
         }
@@ -1449,6 +1451,14 @@ public final class GroupChatPage extends PhonePage {
         wraps = null;
         if (older) setScrollOffset(scrollOffset() + chatRowsHeight() - oldRows - oldGap);
         else if (latest || atEnd) setScrollOffset(Integer.MAX_VALUE);
+    }
+
+    public boolean isMaidTyping(String stableId) {
+        if (demo != null || view != View.CHAT || removed || !sameSession()
+                || !HuhuTalkClientSettings.isMessageAnimationEnabled()) return false;
+        var message = messages.get(playback.nextSequence());
+        return message != null && message.sender().kind() == GroupChat.Kind.MAID
+                && message.sender().id().toString().equals(stableId);
     }
 
     private static UUID sourceIdentity(Message message) {

@@ -2994,13 +2994,18 @@ public final class GroupChatScheduler {
 
         private Message publishReply(Room room, Turn turn, String text, Message trigger, boolean waits,
                                      UUID legacySticker, List<ChatReplyUnits.Unit> units) throws IOException {
+            var entity = turn.selected.entity();
+            Message posted;
             if (legacySticker != null && units.isEmpty()) {
-                return GroupChatService.sendAsMaid(server, turn.selected.entity(), room.scope.group(),
+                posted = GroupChatService.sendAsMaid(server, entity, room.scope.group(),
                         turn.request.id(), text, trigger, turn.replyCycle, waits, turn.directorQuote, legacySticker);
+            } else {
+                var published = units.isEmpty() ? ChatReplyUnits.legacy(text, null) : units;
+                posted = GroupChatService.sendMaidReplyUnits(server, entity, room.scope.group(),
+                        turn.request.id(), text, trigger, turn.replyCycle, waits, turn.directorQuote, published);
             }
-            var published = units.isEmpty() ? ChatReplyUnits.legacy(text, null) : units;
-            return GroupChatService.sendMaidReplyUnits(server, turn.selected.entity(), room.scope.group(),
-                    turn.request.id(), text, trigger, turn.replyCycle, waits, turn.directorQuote, published);
+            MaidSocialModel.groupReplyPublished(entity);
+            return posted;
         }
 
         private void deliver(Room room, Turn turn, String value, GroupPaymentService.Reservation operation,

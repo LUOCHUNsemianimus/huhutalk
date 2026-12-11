@@ -33,8 +33,10 @@ public final class PhoneChatSourceController {
 
     /** 窗口兜底时长（tick）：默认 30 秒。覆盖 LLM 思考 + 回复渲染；正常路径会提前关闭。 */
     private static final int WINDOW_TICKS = 30 * 20;
+    private static final int GROUP_PRESENTATION_TICKS = 2 * 20;
 
     private static final Object PRIVATE_CHAT = new Object();
+    private static final Object GROUP_PRESENTATION = new Object();
     private static final Map<UUID, Window> OPEN = new HashMap<>();
 
     private record Window(MinecraftServer server, String stableId, Map<Object, Long> sources) {}
@@ -47,17 +49,22 @@ public final class PhoneChatSourceController {
      * 服务端主线程调用；重复调用只刷新到期时间，不重复广播。
      */
     public static void open(EntityMaid maid) {
-        open(maid, PRIVATE_CHAT);
+        open(maid, PRIVATE_CHAT, WINDOW_TICKS);
     }
 
     /** Each group reply owns its window independently of private chat or another group reply. */
     public static Runnable openGroupReply(EntityMaid maid) {
         Object source = new Object();
-        open(maid, source);
+        open(maid, source, WINDOW_TICKS);
         return () -> close(maid, source);
     }
 
-    private static void open(EntityMaid maid, Object source) {
+    /** A committed reply remains visible during the transition from generation to message playback. */
+    public static void groupReplyPublished(EntityMaid maid) {
+        open(maid, GROUP_PRESENTATION, GROUP_PRESENTATION_TICKS);
+    }
+
+    private static void open(EntityMaid maid, Object source, int ticks) {
         if (maid == null || maid.level().getServer() == null) {
             return;
         }
@@ -67,7 +74,7 @@ public final class PhoneChatSourceController {
             return;
         }
         var server = maid.level().getServer();
-        long expire = server.getTickCount() + WINDOW_TICKS;
+        long expire = server.getTickCount() + ticks;
         var window = OPEN.computeIfAbsent(maid.getUUID(), ignored -> new Window(server, stableId, new HashMap<>()));
         boolean wasOpen = !window.sources().isEmpty();
         window.sources().put(source, expire);

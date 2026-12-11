@@ -1,5 +1,8 @@
 package com.huhutalk.client;
 
+import com.huhutalk.phone.PhoneOverlay;
+import com.huhutalk.phone.pages.GroupChatPage;
+
 import java.util.HashSet;
 import java.util.Set;
 
@@ -35,6 +38,12 @@ public final class PhoneChatSourceCache {
     /** 该女仆当前是否处于手机来源窗口内（动画 predicate 每帧查询，走 HashSet 无分配）。 */
     public static boolean isActive(String stableId) {
         return stableId != null && ACTIVE.contains(stableId);
+    }
+
+    /** Keep the character using the phone while this viewer's live group bubble is still typing. */
+    public static boolean isUsingPhone(String stableId) {
+        return isActive(stableId) || stableId != null && PhoneOverlay.isPhoneEntered()
+                && PhoneOverlay.getCurrentPage() instanceof GroupChatPage group && group.isMaidTyping(stableId);
     }
 
     /** 退出世界时清空，避免残留（服务端会在重连后重新同步）。 */

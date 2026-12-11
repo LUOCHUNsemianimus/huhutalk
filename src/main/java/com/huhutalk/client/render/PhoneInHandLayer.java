@@ -102,7 +102,7 @@ public class PhoneInHandLayer<T extends Mob, R extends IGeoEntityRenderer<T>> ex
         String stableId = (maid instanceof StableIdProvider provider) ? provider.getStableId() : null;
         boolean callPose = isCallPose(maid);
         if (VideoCallView.isMaidCamera(maid)
-                || !(callPose || PhoneChatSourceCache.isActive(stableId))) {
+                || !(callPose || PhoneChatSourceCache.isUsingPhone(stableId))) {
             return;
         }
         // 主手物品此时已被 {@code GeckoLayerMaidHeldMixin} 隐藏掉了（她正拿着手机，
@@ -180,7 +180,7 @@ public class PhoneInHandLayer<T extends Mob, R extends IGeoEntityRenderer<T>> ex
         }
         String stableId = (maid instanceof StableIdProvider provider) ? provider.getStableId() : null;
         boolean callPose = isCallPose(maid);
-        if (!callPose && !PhoneChatSourceCache.isActive(stableId)) {
+        if (!callPose && !PhoneChatSourceCache.isUsingPhone(stableId)) {
             return false;
         }
         if (!hasPhone(maid) || !hasDrawableAttachment(geoModel)) {
