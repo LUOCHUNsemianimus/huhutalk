@@ -13,6 +13,9 @@ import com.huhutalk.client.render.PhoneInHandLayer;
 import com.huhutalk.core.agent.AgentGoalBeginTool;
 import com.huhutalk.core.agent.AgentGoalCancelTool;
 import com.huhutalk.core.agent.AgentGoalObserveTool;
+import com.huhutalk.core.agent.AgentAutonomousWork;
+import com.huhutalk.core.agent.AgentNativeFishing;
+import com.huhutalk.core.agent.TaskAutonomousWork;
 import com.huhutalk.core.archive.GetPhoneMessageTool;
 import com.huhutalk.core.archive.SearchPhoneHistoryTool;
 import com.huhutalk.core.chat.CommentMaidSpaceTool;
@@ -30,6 +33,7 @@ import net.minecraft.world.entity.Mob;
 import net.minecraft.world.item.ItemStack;
 import net.minecraftforge.api.distmarker.Dist;
 import net.minecraftforge.api.distmarker.OnlyIn;
+import net.minecraftforge.common.MinecraftForge;
 
 /**
  * 车万女仆(TLM)扩展入口。
@@ -40,6 +44,7 @@ import net.minecraftforge.api.distmarker.OnlyIn;
  */
 @LittleMaidExtension
 public class HuhuTalkTLMExtension implements ILittleMaid {
+    private static boolean agentListenersRegistered;
 
     @Override
     public void bindMaidBauble(BaubleManager manager) {
@@ -61,6 +66,12 @@ public class HuhuTalkTLMExtension implements ILittleMaid {
 
     @Override
     public void addMaidTask(TaskManager manager) {
+        manager.add(TaskAutonomousWork.INSTANCE);
+        if (!agentListenersRegistered) {
+            MinecraftForge.EVENT_BUS.addListener(AgentAutonomousWork::onMaidTick);
+            AgentNativeFishing.listen();
+            agentListenersRegistered = true;
+        }
         manager.add(TaskMoveTo.INSTANCE);
         // 远程补给：主人血量/饱食度低时自动从她背包里出东西（需求 2.1，图标金苹果）
         manager.add(TaskRemoteSupply.INSTANCE);
