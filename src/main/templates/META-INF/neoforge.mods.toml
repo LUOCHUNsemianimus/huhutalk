@@ -36,7 +36,7 @@ authors="罗春"
 
 # 模组简介（多行，mandatory）
 description='''
-狐狐Talk（huhutalk）是一款车万女仆（Touhou Little Maid）的附属模组。
+狐狐Talk（HuhuTalk）支持玩家间通信。使用女仆功能时，请在客户端和服务端安装车万女仆（Touhou Little Maid）${tlm_min_version} 或更高的兼容版本。
 
 它为女仆补充了无法远程聊天的空缺，提供了专属于手机 UI 的聊天方式、新的消息接收路径、以及隐私模式的开关。
 你可以通过手机随时与女仆保持联系，还支持用自然语言指挥女仆前往指定坐标、驻留或回到身边（move to / come / stay）。
@@ -80,7 +80,7 @@ requiredMods = ["touhou_little_maid"]
 [[dependencies.${mod_id}]]
     modId="touhou_little_maid"
     type="optional"
-    versionRange="[1.5.0,)"
+    versionRange="[${tlm_min_version},)"
     ordering="AFTER"
     side="BOTH"
 

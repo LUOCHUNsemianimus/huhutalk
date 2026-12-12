@@ -1,8 +1,8 @@
 # HuhuTalk
 
-[简体中文](README.md) · [Changelog](CHANGELOG.md) · [1.1.1 release notes](docs/releases/1.1.1.md)
+[简体中文](README.md) · [Changelog](CHANGELOG.md)
 
-A phone-style remote chat and photography add-on for **Touhou Little Maid** on **Minecraft 1.21.1 / NeoForge**. Current version: **1.1.1**.
+HuhuTalk brings player messaging, phone photography and optional remote chat with Touhou Little Maid to **Minecraft 1.21.1 / NeoForge**.
 
 ## Features
 
@@ -24,13 +24,15 @@ A phone-style remote chat and photography add-on for **Touhou Little Maid** on *
 | Minecraft | 1.21.1 |
 | Java | 21 |
 | NeoForge | 21.1.243 or a newer build for 1.21.1 |
-| Touhou Little Maid | Required; metadata minimum 1.5.0, development verification uses 1.5.3 for NeoForge 1.21.1 |
+| Touhou Little Maid | Optional. Starting with HuhuTalk 1.2.3, use Touhou Little Maid 1.5.3 or a newer compatible release for NeoForge 1.21.1 if installed. |
 | JourneyMap | Optional, for waypoint-related features |
 | Iris / shader packs | Optional; distributed separately |
 
-Install the required components and place `huhutalk-1.1.1.jar` in your instance's `mods` folder. Use matching mod versions on the client and multiplayer server. Back up existing worlds and configuration before upgrading. Touhou Little Maid is required to use this add-on.
+Place the HuhuTalk JAR in your instance's `mods` folder. Player messaging works without Touhou Little Maid. For maid features, install matching versions of both mods on the server and clients. Back up existing worlds and configuration before upgrading.
 
-Configure Touhou Little Maid's chat model service first, then configure vision in the desktop Settings app if needed. Editing provider credentials follows Touhou Little Maid's server-side permissions. The first-entry starter kit for each world contains a Pro phone, smartwatch and Wi-Fi block. See the in-game Manual app for controls; key bindings can be changed in Minecraft settings.
+With HuhuTalk 1.2.1 or 1.2.2 and Touhou Little Maid 1.5.2, creating a maid entity can crash the game. Upgrade Touhou Little Maid to 1.5.3. See [Issue #2](https://github.com/LUOCHUNsemianimus/huhutalk/issues/2).
+
+For maid chat, configure Touhou Little Maid's chat model service first, then configure vision in the desktop Settings app if needed. Editing provider credentials follows Touhou Little Maid's server-side permissions. The first-entry starter kit for each world contains a Pro phone, smartwatch and Wi-Fi block. See the in-game Manual app for controls; key bindings can be changed in Minecraft settings.
 
 ## Shaders and E-ink Screen
 
@@ -50,7 +52,7 @@ With Java 21, run from the repository root:
 gradlew.bat build
 ```
 
-The output is `build/libs/huhutalk-1.1.1.jar`. Add `--offline --console=plain` when dependencies are cached. The repository's `gradle.properties` contains local developer proxy settings; adjust them for your network. Shader development dependencies are opt-in with `-PshaderDev=true` and are not bundled in the mod. See [shader development](docs/shader-dev.md).
+The JAR is written to `build/libs/`. Add `--offline --console=plain` when dependencies are cached. The repository's `gradle.properties` contains local developer proxy settings; adjust them for your network. Shader development dependencies are opt-in with `-PshaderDev=true` and are not bundled in the mod. See [shader development](docs/shader-dev.md).
 
 ## Feedback and license
 

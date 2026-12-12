@@ -3,7 +3,6 @@
   "minVersion": "0.8",
   "package": "com.huhutalk.integration.maid.mixin.gecko",
   "compatibilityLevel": "JAVA_17",
-  "refmap": "huhutalk.refmap.json",
   "client": [
     "GeckoMaidEntityMixin",
     "GeckoModelLoaderMixin",

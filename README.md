@@ -1,8 +1,8 @@
 # HuhuTalk（狐狐 Talk）
 
-[English](README.en.md) · [更新日志 / Changelog](CHANGELOG.md) · [1.1.1 发布说明](docs/releases/1.1.1.md)
+[English](README.en.md) · [更新日志 / Changelog](CHANGELOG.md)
 
-为 **Minecraft 1.21.1 / NeoForge** 上的 **Touhou Little Maid（车万女仆）** 提供手机式远程聊天与摄影体验。当前版本：**1.1.1**。
+狐狐 Talk 为 **Minecraft 1.21.1 / NeoForge** 提供玩家间通信、手机摄影和可选的车万女仆远程聊天功能。
 
 ## 功能
 
@@ -24,13 +24,15 @@
 | Minecraft | 1.21.1 |
 | Java | 21 |
 | NeoForge | 21.1.243 或更高的 1.21.1 对应版本 |
-| Touhou Little Maid | 必需，元数据最低 1.5.0；开发验收使用 1.5.3 NeoForge 1.21.1 |
+| Touhou Little Maid | 可选。从 HuhuTalk 1.2.3 起，若安装车万女仆，请使用 1.5.3 或更高的兼容版本（NeoForge 1.21.1） |
 | JourneyMap | 可选，用于路径点相关功能 |
 | Iris / 光影包 | 可选，不随本模组分发 |
 
-安装上述必需组件，将 `huhutalk-1.1.1.jar` 放入所用实例的 `mods` 文件夹。联网服务器与客户端需要匹配的模组版本。升级已有世界前请备份存档及配置；本模组不能脱离车万女仆单独使用。
+将 HuhuTalk 的 JAR 放入实例的 `mods` 文件夹。玩家互聊无需安装车万女仆。要使用女仆功能，请在客户端和服务端安装相同版本的 HuhuTalk 和车万女仆。升级已有世界前请备份存档及配置。
 
-进入游戏后先配置车万女仆的聊天模型服务，再按需在桌面「设置」App 配置识图。平台密钥配置权限沿用车万女仆的服务端规则。每个世界首次进入的礼包包含 Pro 版手机、电话手表与 Wi-Fi 方块。操作细节见手机内「手册」App，键位可在 Minecraft 控制设置中修改。
+使用 HuhuTalk 1.2.1 或 1.2.2 搭配车万女仆 1.5.2 时，创建女仆实体可能导致崩溃。请将车万女仆升级到 1.5.3，详见 [Issue #2](https://github.com/LUOCHUNsemianimus/huhutalk/issues/2)。
+
+使用女仆聊天时，先配置车万女仆的聊天模型服务，再按需在桌面「设置」App 配置识图。平台密钥配置权限沿用车万女仆的服务端规则。每个世界首次进入的礼包包含 Pro 版手机、电话手表与 Wi-Fi 方块。操作细节见手机内「手册」App，键位可在 Minecraft 控制设置中修改。
 
 ## 光影与墨水屏
 
@@ -50,7 +52,7 @@
 gradlew.bat build
 ```
 
-产物位于 `build/libs/huhutalk-1.1.1.jar`。依赖已缓存时可加 `--offline --console=plain`。仓库 `gradle.properties` 含开发者本地代理配置，请按自己的网络环境调整。光影开发依赖仅在显式 `-PshaderDev=true` 时启用，见[光影开发环境](docs/shader-dev.md)，不会打包进模组。
+产物位于 `build/libs/`。依赖已缓存时可加 `--offline --console=plain`。仓库 `gradle.properties` 含开发者本地代理配置，请按自己的网络环境调整。光影开发依赖仅在显式 `-PshaderDev=true` 时启用，见[光影开发环境](docs/shader-dev.md)，不会打包进模组。
 
 ## 反馈与协议
 

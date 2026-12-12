@@ -33,7 +33,8 @@ abstract class MaidSpaceReplyChatMixin extends MaidAIChatData {
         huhutalk$withTurn(turn, () -> original.call(text, client, sender));
     }
 
-    @WrapOperation(method = "chat", at = @At(value = "INVOKE",
+    // TLM 1.5.2 goes straight to normalChat without a compression continuation.
+    @WrapOperation(method = "chat", require = 0, at = @At(value = "INVOKE",
             target = "Lcom/github/tartaricacid/touhoulittlemaid/ai/manager/entity/summary/HistorySummaryManager;tryCompressBeforeChat(Ljava/lang/Runnable;)Z"))
     private boolean huhutalk$carryOwnerThroughSummary(HistorySummaryManager history, Runnable continuation,
                                                      Operation<Boolean> original) {
