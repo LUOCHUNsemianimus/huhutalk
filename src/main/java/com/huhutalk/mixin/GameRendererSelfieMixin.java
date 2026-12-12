@@ -3,11 +3,13 @@ package com.huhutalk.mixin;
 import com.huhutalk.client.render.SelfieCameraTarget;
 import com.huhutalk.client.render.SelfieRenderAccess;
 import net.minecraft.client.renderer.GameRenderer;
+import net.minecraft.world.entity.Entity;
 import org.joml.Matrix4f;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.gen.Accessor;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.ModifyArg;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
@@ -37,6 +39,13 @@ public abstract class GameRendererSelfieMixin implements SelfieRenderAccess.Game
     @Override
     @Accessor("renderBlockOutline")
     public abstract void huhutalk$setRenderBlockOutline(boolean value);
+
+    @ModifyArg(method = "renderLevel", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/client/Camera;setup(Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/world/entity/Entity;ZZF)V"),
+            index = 1)
+    private Entity huhutalk$passCameraSubject(Entity subject) {
+        return SelfieCameraTarget.cameraSubject(subject);
+    }
 
     @Inject(method = "getProjectionMatrix(D)Lorg/joml/Matrix4f;", at = @At("RETURN"), cancellable = true)
     private void huhutalk$selfieProjection(double fov, CallbackInfoReturnable<Matrix4f> cir) {

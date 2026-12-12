@@ -27,7 +27,8 @@ public record ArchiveEvent(
         String relatedEventId,
         String visualSite,
         String visualModel,
-        String emoteResource
+        String emoteResource,
+        java.util.UUID postId
 ) {
     public static final int MAX_ITEMS = 256;
     public static final int MAX_VISUAL_FIELD_LENGTH = 256;
@@ -35,7 +36,22 @@ public record ArchiveEvent(
     private static final Pattern RESOURCE_LOCATION =
             Pattern.compile("[a-z0-9_.-]+:[a-z0-9_./-]+");
 
+    public ArchiveEvent(ArchiveEventKind kind, ArchiveTransferDirection direction,
+                        ArchiveTransferOutcome outcome, List<ArchiveItemSummary> items,
+                        String transferId, String relatedEventId, String visualSite,
+                        String visualModel, String emoteResource) {
+        this(kind, direction, outcome, items, transferId, relatedEventId, visualSite, visualModel, emoteResource, null);
+    }
+
+    public static ArchiveEvent spacePostForwarded(java.util.UUID postId) {
+        return new ArchiveEvent(ArchiveEventKind.SPACE_POST_FORWARDED, null, null, List.of(),
+                null, null, null, null, null, postId);
+    }
+
     public ArchiveEvent {
+        if ((kind == ArchiveEventKind.SPACE_POST_FORWARDED) != (postId != null)) {
+            throw new ArchiveException(ArchiveException.Code.VALIDATION, "Invalid forwarded post reference");
+        }
         if (kind == null) {
             throw new ArchiveException(ArchiveException.Code.VALIDATION,
                     "archive event kind must not be null");
@@ -115,7 +131,7 @@ public record ArchiveEvent(
             readOnlyItems.add(item.readOnlyCopy());
         }
         return new ArchiveEvent(kind, direction, outcome, readOnlyItems, null, null,
-                visualSite, visualModel, emoteResource);
+                visualSite, visualModel, emoteResource, postId);
     }
 
     public static ArchiveEvent imageSent() {
@@ -169,6 +185,7 @@ public record ArchiveEvent(
                 ? JsonNull.INSTANCE : new JsonPrimitive(visualModel));
         object.add("emoteResource", emoteResource == null
                 ? JsonNull.INSTANCE : new JsonPrimitive(emoteResource));
+        if (postId != null) object.addProperty("postId", postId.toString());
         return object;
     }
 
@@ -200,13 +217,15 @@ public record ArchiveEvent(
         String visualSite = ArchiveItemSummary.optionalString(object, "visualSite");
         String visualModel = ArchiveItemSummary.optionalString(object, "visualModel");
         String emoteResource = ArchiveItemSummary.optionalString(object, "emoteResource");
+        String post = ArchiveItemSummary.optionalString(object, "postId");
         return new ArchiveEvent(kind, direction, outcome, items, transferId, relatedEventId,
-                visualSite, visualModel, emoteResource);
+                visualSite, visualModel, emoteResource, post == null ? null : java.util.UUID.fromString(post));
     }
 
     public boolean sameContent(ArchiveEvent other) {
         return other != null
                 && kind == other.kind
+                && Objects.equals(postId, other.postId)
                 && direction == other.direction
                 && outcome == other.outcome
                 && items.equals(other.items)

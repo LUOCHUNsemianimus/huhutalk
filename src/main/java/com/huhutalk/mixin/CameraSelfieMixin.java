@@ -2,6 +2,11 @@ package com.huhutalk.mixin;
 
 import com.huhutalk.client.render.SelfieCameraTarget;
 import net.minecraft.client.Camera;
+import net.minecraft.world.level.BlockGetter;
+import net.minecraft.world.entity.Entity;
+import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.ModifyArg;
@@ -26,17 +31,29 @@ import org.spongepowered.asm.mixin.injection.ModifyVariable;
  */
 @Mixin(Camera.class)
 public abstract class CameraSelfieMixin {
+    @Shadow protected abstract void setPosition(double x, double y, double z);
+    @Shadow protected abstract void setRotation(float yaw, float pitch);
+
+    @Inject(method = "setup", at = @At("RETURN"))
+    private void huhutalk$maidLens(BlockGetter level, Entity subject, boolean detached, boolean mirrored,
+                                  float tick, CallbackInfo ci) {
+        var view = SelfieCameraTarget.maidVideoView();
+        if (view != null && SelfieCameraTarget.usesCallSubject(subject)) {
+            setPosition(view.position().x, view.position().y, view.position().z);
+            setRotation(view.yaw(), view.pitch());
+        }
+    }
 
     /** {@code setup} 的第 1 个 boolean 实参：detached */
     @ModifyVariable(method = "setup", at = @At("HEAD"), argsOnly = true, ordinal = 0)
     private boolean huhutalk$selfieDetached(boolean detached) {
-        return SelfieCameraTarget.isRendering() || detached;
+        return SelfieCameraTarget.isRendering() ? !SelfieCameraTarget.isRearViewPass() : detached;
     }
 
     /** {@code setup} 的第 2 个 boolean 实参：thirdPersonReverse（正面/镜像） */
     @ModifyVariable(method = "setup", at = @At("HEAD"), argsOnly = true, ordinal = 1)
     private boolean huhutalk$selfieFlipped(boolean thirdPersonReverse) {
-        return SelfieCameraTarget.isRendering() || thirdPersonReverse;
+        return SelfieCameraTarget.isRendering() ? !SelfieCameraTarget.isRearViewPass() : thirdPersonReverse;
     }
 
     /**

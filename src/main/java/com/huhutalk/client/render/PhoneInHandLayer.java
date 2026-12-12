@@ -1,6 +1,9 @@
 package com.huhutalk.client.render;
 
 import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
+import com.github.tartaricacid.touhoulittlemaid.geckolib3.geo.animated.AnimatedGeoModel;
+import com.huhutalk.common.voice.MaidVideoCalibration;
+import com.huhutalk.client.voice.GroupVideoClient;
 import com.github.tartaricacid.touhoulittlemaid.geckolib3.geo.GeoLayerRenderer;
 import com.github.tartaricacid.touhoulittlemaid.geckolib3.geo.IGeoEntityRenderer;
 import com.github.tartaricacid.touhoulittlemaid.geckolib3.geo.animated.ILocationModel;
@@ -104,7 +107,7 @@ public class PhoneInHandLayer<T extends Mob, R extends IGeoEntityRenderer<T>> ex
         // 只在「手机来源窗口」内渲染 —— 与 huhutalk_phone_* 动画用的是同一个客户端窗口缓存，
         // 因此手机的出现/消失天然与 raise/hold/lower 同步，不需要额外同步协议。
         String stableId = (maid instanceof StableIdProvider provider) ? provider.getStableId() : null;
-        if (!PhoneChatSourceCache.isActive(stableId)) {
+        if (!PhoneChatSourceCache.isUsingPhone(stableId)) {
             diag("skip: chat window inactive, stableId=" + stableId);
             return;
         }
@@ -130,12 +133,16 @@ public class PhoneInHandLayer<T extends Mob, R extends IGeoEntityRenderer<T>> ex
             return;
         }
 
+        PoseStack headStack = new PoseStack();
+        headStack.last().pose().set(poseStack.last().pose());
         poseStack.pushPose();
         boolean scaleIsZero = RenderUtils.prepMatrixForLocator(poseStack, geoModel.rightHandBones());
         if (!scaleIsZero) {
-            poseStack.translate(0, BASE_TRANSLATE_Y, BASE_TRANSLATE_Z);
-            poseStack.mulPose(Axis.XP.rotationDegrees(BASE_ROTATE_X));
-            poseStack.scale(SCALE, SCALE, SCALE);
+            if (!alignVideoPhone(maid, geoModel, poseStack, headStack)) {
+                poseStack.translate(0, BASE_TRANSLATE_Y, BASE_TRANSLATE_Z);
+                poseStack.mulPose(Axis.XP.rotationDegrees(BASE_ROTATE_X));
+                poseStack.scale(SCALE, SCALE, SCALE);
+            }
             this.itemInHandRenderer.renderItem(maid, phone, ItemDisplayContext.THIRD_PERSON_RIGHT_HAND,
                     false, poseStack, bufferSource, packedLight);
             diag("RENDERED " + phone.getItem() + " bones=" + geoModel.rightHandBones().size() + " SCALE=" + SCALE);
@@ -160,10 +167,25 @@ public class PhoneInHandLayer<T extends Mob, R extends IGeoEntityRenderer<T>> ex
             return false;
         }
         String stableId = (maid instanceof StableIdProvider provider) ? provider.getStableId() : null;
-        return PhoneChatSourceCache.isActive(stableId) && PhoneHelper.getPhoneTier(maid) != null;
+        return PhoneChatSourceCache.isUsingPhone(stableId) && PhoneHelper.getPhoneTier(maid) != null;
     }
 
     /** 女仆实际佩戴的手机物品（Pro 优先）；没戴手机则不渲染。 */
+    private static boolean alignVideoPhone(EntityMaid maid, ILocationModel model, PoseStack hand, PoseStack head) {
+        return MaidVideoCalibration.usesSharedWineFoxPose(maid.getModelId())
+                && (SelfieCameraTarget.usesCallSubject(maid) || usesVideoPhone(maid))
+                && model instanceof AnimatedGeoModel animated && !animated.headBones().isEmpty()
+                && !RenderUtils.prepMatrixForLocator(head, animated.headBones())
+                && MaidVideoPhoneRig.align(hand, head.last().pose());
+    }
+
+    static boolean usesVideoPhone(EntityMaid maid) {
+        String id = maid instanceof StableIdProvider provider ? provider.getStableId() : null;
+        if (!PhoneChatSourceCache.isUsingPhone(id) || phoneOf(maid).isEmpty()) return false;
+        return MaidCallVideoView.isPrivateVideoMaid(id) || GroupVideoClient.maidCameras().stream()
+                .anyMatch(camera -> camera.entity() == maid.getId() && camera.entityId().equals(maid.getUUID()));
+    }
+
     private static ItemStack phoneOf(EntityMaid maid) {
         MaidPhoneTier tier = PhoneHelper.getPhoneTier(maid);
         if (tier == MaidPhoneTier.SMART) {

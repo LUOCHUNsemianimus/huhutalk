@@ -12,6 +12,8 @@ public interface IPhonePage {
     /** 页面被弹出栈时调用 */
     default void onClose() {}
 
+    default void onPhoneHidden() {}
+
     /** 每帧渲染，baseX/baseY 为手机在屏幕上的左上角坐标 */
     void render(GuiGraphics graphics, int baseX, int baseY, float partialTick);
 

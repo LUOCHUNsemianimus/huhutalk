@@ -1,5 +1,6 @@
 package com.huhutalk.phone.pages;
 
+import com.huhutalk.integration.maid.MaidModPresence;
 import com.huhutalk.api.phone.ui.PhonePage;
 import com.huhutalk.api.phone.ui.PhoneShapes;
 import com.huhutalk.api.phone.ui.PhoneText;
@@ -82,7 +83,12 @@ public class SettingsAppPage extends PhonePage {
             new Section("gui.huhutalk.settings.section.ai", List.of(
                     new Entry("gui.huhutalk.settings.vision_model",
                             SettingsAppPage::visionSummary,
-                            () -> PhoneOverlay.pushPage(new VisionModelSettingsPage())))),
+                            () -> PhoneOverlay.pushPage(new VisionModelSettingsPage())),
+                    new Entry("gui.huhutalk.settings.voice_platform",
+                            () -> PhoneText.tr("gui.huhutalk.settings.voice_platform.summary"),
+                            () -> PhoneOverlay.pushPage(new VoicePlatformSettingsPage())),
+                    new Entry("gui.huhutalk.group_payment.personal", () -> "",
+                            () -> GroupDialoguePaymentPage.open(null)))),
             new Section("gui.huhutalk.settings.section.display_render", List.of(
                     new Entry("gui.huhutalk.settings.display_render",
                             HuhuTalkClientSettings::getPhoneAspect,
@@ -90,8 +96,23 @@ public class SettingsAppPage extends PhonePage {
             new Section("gui.huhutalk.settings.section.desktop", List.of(
                     new Entry("gui.huhutalk.settings.desktop_icons",
                             SettingsAppPage::desktopSummary,
-                            () -> PhoneOverlay.pushPage(new DesktopIconPage()))))
-    );
+                            () -> PhoneOverlay.pushPage(new DesktopIconPage())))),
+            new Section(SocialSettingsPage.TITLE_KEY, socialEntries())
+    ).stream().filter(section -> MaidModPresence.isLoaded()
+            || !section.titleKey().equals("gui.huhutalk.settings.section.ai")).toList();
+
+    private static List<Entry> socialEntries() {
+        var entries = new ArrayList<Entry>();
+        entries.add(new Entry(SocialSettingsPage.WORLD_TITLE, () -> "",
+                () -> PhoneOverlay.pushPage(new SocialSettingsPage(SocialSettingsPage.Scope.WORLD))));
+        entries.add(new Entry(SocialSettingsPage.OWNER_TITLE, () -> "",
+                () -> PhoneOverlay.pushPage(new SocialSettingsPage(SocialSettingsPage.Scope.OWNER))));
+        if (MaidModPresence.isLoaded()) {
+            entries.add(new Entry(MaidSocialSettingsPickerPage.TITLE_KEY, () -> "",
+                    () -> PhoneOverlay.pushPage(new MaidSocialSettingsPickerPage())));
+        }
+        return entries;
+    }
 
     public SettingsAppPage() {
     }

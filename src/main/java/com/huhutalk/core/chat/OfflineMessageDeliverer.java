@@ -4,6 +4,9 @@ import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
 import com.huhutalk.common.MaidStatus;
 import com.huhutalk.common.PhoneHelper;
 import com.huhutalk.common.StableIdProvider;
+import com.huhutalk.core.archive.ArchiveException;
+import com.huhutalk.core.archive.ArchiveRecord;
+import com.huhutalk.integration.maid.MaidConversationArchive;
 import com.huhutalk.network.S2CMaidDeliveredPacket;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
@@ -15,6 +18,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
 
 /**
  * 离线消息播报器：女仆"回来"时，把攒下的消息一次讲给她听（会发起一次 LLM 调用）。
@@ -128,7 +132,8 @@ public class OfflineMessageDeliverer {
         if (!maid.isAlive() || !PhoneHelper.hasPhone(maid)) {
             return;
         }
-        if (!(maid.getOwner() instanceof ServerPlayer master) || !master.isAlive()) {
+        if (!(maid.getOwner() instanceof ServerPlayer master) || !master.isAlive()
+                || !master.connection.connection.isConnected() || !maid.isOwnedBy(master)) {
             return; // 主人不在线：留着欠账，等他上线后的扫描再发
         }
         if (!PendingSystemMessageBus.hasBroadcastable(stableId)
@@ -144,7 +149,13 @@ public class OfflineMessageDeliverer {
             if (!queued.isEmpty()) {
                 pending = new ArrayList<>();
                 for (OfflineMessageQueue.QueuedMessage msg : queued) {
-                    pending.add(String.format("%s: %s", msg.playerName(), msg.message()));
+                    String text = deliveryText(msg, master.getUUID().toString(),
+                            id -> MaidConversationArchive.quote(master, stableId, id));
+                    if (text != null) {
+                        pending.add(text);
+                    } else if (master.getUUID().toString().equals(msg.playerUuid())) {
+                        MaidChatHandler.sendQuoteUnavailable(master, stableId);
+                    }
                 }
                 LOGGER.info("[OfflineDeliverer] 从离线队列取出女仆 {} 的消息 {} 条", stableId, pending.size());
             }
@@ -160,6 +171,18 @@ public class OfflineMessageDeliverer {
         // 消息已交给女仆 → 通知主人客户端清除未送达"!"（不等女仆回复）
         PacketDistributor.sendToPlayer(master, new S2CMaidDeliveredPacket(stableId));
         MaidChatHandler.handleSystemInjection(master, stableId, buildSystemText(pending, due.kind()));
+    }
+
+    static String deliveryText(OfflineMessageQueue.QueuedMessage message, String currentOwner,
+                               Function<String, ArchiveRecord> resolveQuote) {
+        String text = String.format("%s: %s", message.playerName(), message.message());
+        if (message.quoteId() == null) return text;
+        if (!currentOwner.equals(message.playerUuid())) return null;
+        try {
+            return text + "\n" + MaidChatHandler.archivedQuoteContext(resolveQuote.apply(message.quoteId()));
+        } catch (ArchiveException | IllegalArgumentException | SecurityException unavailable) {
+            return null;
+        }
     }
 
     /**

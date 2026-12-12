@@ -171,6 +171,21 @@ public interface PhoneCameraHost extends IPhonePage {
         return false;
     }
 
+    default boolean isRearLandscapeMode() {
+        return false;
+    }
+
+    default PhotoOrientation cameraOrientation() {
+        return PhotoOrientation.PORTRAIT;
+    }
+
+    default boolean supportsCameraOrientation() {
+        return false;
+    }
+
+    default void cameraToggleOrientation() {
+    }
+
     /**
      * 本相机是否支持「前摄 / 后摄」切换（决定 V 键与页内切换按钮是否生效）。
      * <p>

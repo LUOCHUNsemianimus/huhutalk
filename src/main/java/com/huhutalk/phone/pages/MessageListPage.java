@@ -1,5 +1,6 @@
 package com.huhutalk.phone.pages;
 
+import com.huhutalk.integration.maid.MaidModPresence;
 import com.huhutalk.api.phone.ui.PhoneImages;
 import com.huhutalk.api.phone.ui.PhoneList;
 import com.huhutalk.api.phone.ui.PhonePage;
@@ -58,6 +59,9 @@ import java.util.Map;
  * </ul>
  */
 public class MessageListPage extends PhonePage {
+    private DemoSpacePages demo;
+    private com.huhutalk.client.space.DemoConversationSource demoConversations;
+    private Map<String, com.huhutalk.api.phone.demo.DemoPhoneHost.Conversation> demoEntries = Map.of();
 
     /** 未读红点背景 / 未送达红"!" */
     private static final int UNREAD_BG = 0xFFE53935;
@@ -110,6 +114,11 @@ public class MessageListPage extends PhonePage {
 
         @Override
         protected void onItemClick(int index, String stableId) {
+            if (demo != null) {
+                var entry = demoEntries.get(stableId);
+                if (entry != null) demo.openConversation(entry);
+                return;
+            }
             // 点击会话条目：清未读 → 直接进入与该女仆的聊天界面
             NotificationManager.clear(stableId);
             PhoneOverlay.pushPage(new ChatPage(stableId, nameMap.getOrDefault(stableId, stableId)));
@@ -118,16 +127,22 @@ public class MessageListPage extends PhonePage {
 
     public MessageListPage() {
         // 进入消息页即向服务端请求最新女仆列表（用于名字映射、检测新增会话）
-        PacketDistributor.sendToServer(new C2SRequestMaidListPacket());
+        if (MaidModPresence.isLoaded()) PacketDistributor.sendToServer(new C2SRequestMaidListPacket());
         // 打开时对已加载且未缓存头像的女仆触发拍照（先验证离屏渲染）
         for (String stableId : ChatHistoryStorage.getConversationIds()) {
             triggerCaptureIfNeeded(stableId);
         }
     }
 
+    MessageListPage(DemoSpacePages demo, com.huhutalk.client.space.DemoConversationSource conversations) {
+        this.demo = demo;
+        this.demoConversations = conversations;
+    }
+
     @Override
     public void onOpen() {
         refreshConversations();
+        if (demo != null) return;
         for (String stableId : conversationIds) {
             triggerCaptureIfNeeded(stableId);
         }
@@ -137,6 +152,13 @@ public class MessageListPage extends PhonePage {
 
     /** 重新读取会话列表与名字表（渲染每帧一次；点击前再一次）。 */
     private void refreshConversations() {
+        if (demo != null) {
+            var entries = new java.util.LinkedHashMap<String, com.huhutalk.api.phone.demo.DemoPhoneHost.Conversation>();
+            for (var entry : demoConversations.conversations()) entries.put(entry.id().toString(), entry);
+            demoEntries = entries;
+            conversationIds = List.copyOf(entries.keySet());
+            return;
+        }
         conversationIds = ChatHistoryStorage.getConversationIds();
         Map<String, String> map = new HashMap<>();
         for (S2CMaidListPacket.MaidDisplayInfo info : MaidListCache.getList()) {
@@ -185,7 +207,7 @@ public class MessageListPage extends PhonePage {
     /** 顶层 tab 页没有「返回上一页」这回事（切 tab 由底部导航负责）。 */
     @Override
     protected boolean showBackButton() {
-        return false;
+        return demo != null;
     }
 
     /** 顶栏显式锁成品牌色，与聊天 / 联系人 / 设置是同一台手机。 */
@@ -197,14 +219,14 @@ public class MessageListPage extends PhonePage {
     /** 底部导航是悬浮层，内容滚到底时最后一行会被盖住 —— 留一段可滚动余量。 */
     @Override
     protected int bottomInset() {
-        return PhoneOverlay.getBottomNavHeight() + PhoneText.px(SCROLL_PAD_PX);
+        return demo == null ? PhoneOverlay.getBottomNavHeight() + PhoneText.px(SCROLL_PAD_PX) : 0;
     }
 
     // ==================== 顶栏：玩家头颅 + ID ====================
 
     @Override
     protected void renderTopBarExtras(GuiGraphics g, int baseX, int baseY, int w, int barH, int textY) {
-        PlayerHeader.render(g, baseX, baseY, barH, textY, colors().topBarText());
+        if (demo == null) PlayerHeader.render(g, baseX, baseY, barH, textY, colors().topBarText());
     }
 
     // ==================== 列表 ====================
@@ -247,6 +269,24 @@ public class MessageListPage extends PhonePage {
         int avatar = avatarSize(font);
         int avatarX = x + PhoneText.px(6);
         int top = y + (entryH - avatar) / 2;
+
+        if (demo != null) {
+            var entry = demoEntries.get(stableId);
+            if (entry == null) return;
+            var peer = demo.source.subject(entry.peerActorId());
+            demo.avatar(g, peer, avatarX, top, avatar, AVATAR_PLACEHOLDER);
+            int textX = avatarX + avatar + PhoneText.px(6);
+            int textMaxW = Math.max(1, w - avatar - PhoneText.px(14));
+            int nameH = PhoneText.height(font, PhoneText.scale(NAME_SCALE));
+            PhoneText.drawLeftIn(g, font, demo.name(peer), textX, top, textMaxW, nameH, 0,
+                    scheme.textPrimary(), PhoneText.scale(NAME_SCALE));
+            var history = entry.messages();
+            String last = history.isEmpty() ? PhoneText.tr("gui.huhutalk.messages.no_content")
+                    : java.util.Objects.toString(history.get(history.size() - 1).content(), "");
+            PhoneText.draw(g, font, PhoneText.truncate(font, last, textMaxW, PhoneText.scale(SUMMARY_SCALE)),
+                    textX, top + nameH, scheme.textSecondary(), PhoneText.scale(SUMMARY_SCALE));
+            return;
+        }
 
         // 头像：使用缓存的头像纹理，否则占位色块
         S2CMaidListPacket.MaidDisplayInfo info = getMaidInfo(stableId);

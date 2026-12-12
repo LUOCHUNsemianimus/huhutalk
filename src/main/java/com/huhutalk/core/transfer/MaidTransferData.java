@@ -6,6 +6,8 @@ import net.minecraft.nbt.Tag;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.saveddata.SavedData;
+import net.minecraft.world.level.storage.LevelResource;
+import java.io.IOException;
 import org.jetbrains.annotations.NotNull;
 
 import java.util.ArrayList;
@@ -35,11 +37,29 @@ public class MaidTransferData extends SavedData {
     /** 会话 stableId -> (transferId -> 该批待领取物品列表) */
     private final Map<String, Map<String, List<ItemStack>>> inbox = new LinkedHashMap<>();
 
+    private IronReturnTransferLedger ironReturns;
+
     @NotNull
     public static MaidTransferData get(MinecraftServer server) {
-        return server.overworld().getDataStorage().computeIfAbsent(
-                MaidTransferData::load, MaidTransferData::new, DATA_NAME
+        MaidTransferData data = server.overworld().getDataStorage().computeIfAbsent(
+                MaidTransferData::load, MaidTransferData::new,
+                DATA_NAME
         );
+        if (data.ironReturns == null) {
+            data.ironReturns = new IronReturnTransferLedger(server.getWorldPath(LevelResource.ROOT)
+                    .resolve("data/huhutalk_iron_return_transfers.nbt"));
+        }
+        return data;
+    }
+
+    IronReturnTransferLedger ironReturns() {
+        return ironReturns;
+    }
+
+    boolean hasIronReturnSpace(String stableId) throws IOException {
+        var batches = inbox.get(stableId);
+        int ordinary = batches == null ? 0 : batches.size();
+        return ordinary + ironReturns.reserved(stableId) < MAX_BATCH_PER_MAID;
     }
 
     // ==================== 查询 ====================

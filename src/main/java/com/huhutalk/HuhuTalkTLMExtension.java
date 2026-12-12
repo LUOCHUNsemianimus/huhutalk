@@ -3,13 +3,21 @@ package com.huhutalk;
 import com.github.tartaricacid.touhoulittlemaid.ai.agent.context.GameContextRegister;
 import com.github.tartaricacid.touhoulittlemaid.ai.agent.tool.ToolRegister;
 import com.github.tartaricacid.touhoulittlemaid.api.ILittleMaid;
+import com.github.tartaricacid.touhoulittlemaid.api.bauble.IMaidBauble;
+import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
 import com.github.tartaricacid.touhoulittlemaid.api.LittleMaidExtension;
 import com.github.tartaricacid.touhoulittlemaid.client.renderer.entity.GeckoEntityMaidRenderer;
 import com.github.tartaricacid.touhoulittlemaid.entity.task.TaskManager;
 import com.github.tartaricacid.touhoulittlemaid.item.bauble.BaubleManager;
 import com.huhutalk.client.render.PhoneInHandLayer;
+import com.huhutalk.core.agent.AgentGoalBeginTool;
+import com.huhutalk.core.agent.AgentGoalCancelTool;
+import com.huhutalk.core.agent.AgentGoalObserveTool;
 import com.huhutalk.core.archive.GetPhoneMessageTool;
 import com.huhutalk.core.archive.SearchPhoneHistoryTool;
+import com.huhutalk.core.chat.CommentMaidSpaceTool;
+import com.huhutalk.core.chat.ReplyMaidSpaceTool;
+import com.huhutalk.core.chat.ListMaidSpacePostsTool;
 import com.huhutalk.core.chat.MaidPhoneContexts;
 import com.huhutalk.core.chat.SendEmoteTool;
 import com.huhutalk.core.move.MoveToTool;
@@ -19,6 +27,7 @@ import com.huhutalk.core.transfer.SendItemTool;
 import com.huhutalk.init.HuhuTalkItems;
 import net.minecraft.client.renderer.entity.EntityRendererProvider;
 import net.minecraft.world.entity.Mob;
+import net.minecraft.world.item.ItemStack;
 import net.minecraftforge.api.distmarker.Dist;
 import net.minecraftforge.api.distmarker.OnlyIn;
 
@@ -34,9 +43,20 @@ public class HuhuTalkTLMExtension implements ILittleMaid {
 
     @Override
     public void bindMaidBauble(BaubleManager manager) {
-        // 手机物品本体即 IMaidBauble 实现，直接绑定
-        manager.bind(HuhuTalkItems.PHONE_WATCH.get(), HuhuTalkItems.PHONE_WATCH.get());
-        manager.bind(HuhuTalkItems.PHONE_SMART.get(), HuhuTalkItems.PHONE_SMART.get());
+        manager.bind(HuhuTalkItems.PHONE_WATCH.get(), new PhoneBauble());
+        manager.bind(HuhuTalkItems.PHONE_SMART.get(), new PhoneBauble());
+    }
+
+    private static final class PhoneBauble implements IMaidBauble {
+        @Override
+        public boolean syncClient(EntityMaid maid, ItemStack baubleItem) {
+            return true;
+        }
+
+        @Override
+        public void onTick(EntityMaid maid, ItemStack baubleItem) {
+            // The phone ticket manager owns the per-tick behavior.
+        }
     }
 
     @Override
@@ -44,17 +64,33 @@ public class HuhuTalkTLMExtension implements ILittleMaid {
         manager.add(TaskMoveTo.INSTANCE);
         // 远程补给：主人血量/饱食度低时自动从她背包里出东西（需求 2.1，图标金苹果）
         manager.add(TaskRemoteSupply.INSTANCE);
+        manager.add(com.huhutalk.integration.maid.MaidPicnicMovement.TASK);
     }
 
     @Override
     public void registerAITool(ToolRegister register) {
         register.register(new MoveToTool());
         register.register(new SendEmoteTool());
+        if (com.huhutalk.integration.gazette.PublicGazetteIssues.isAvailable()) {
+            register.register(new com.huhutalk.core.news.WorldNewsTool());
+        }
+        register.register(new ListMaidSpacePostsTool());
+        register.register(new ReplyMaidSpaceTool());
+        register.register(new CommentMaidSpaceTool());
+        register.register(new com.huhutalk.core.chat.SetMaidSpaceVisibilityTool());
+        register.register(new com.huhutalk.core.chat.PublishMaidPhotoTool());
+        register.register(new com.huhutalk.core.chat.MaidAgreementTool());
+        register.register(new com.huhutalk.core.chat.TakeMaidSelfieTool());
+        register.register(new com.huhutalk.core.voice.SendVoiceTool());
+        register.register(new com.huhutalk.core.voice.AdjustVideoCameraTool());
         // 传文件（M→P）：女仆把自己身上/隙间里的物品发给主人，主人聊天里点气泡领取
         register.register(new SendItemTool());
         // 手机归档检索/按 ID 读取；只允许 HuhuTalk 手机会话，quote=true 才挂引用
         register.register(new SearchPhoneHistoryTool());
         register.register(new GetPhoneMessageTool());
+        register.register(new AgentGoalBeginTool());
+        register.register(new AgentGoalObserveTool());
+        register.register(new AgentGoalCancelTool());
     }
 
     /**

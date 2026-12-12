@@ -4,6 +4,7 @@ import com.huhutalk.network.transport.PacketFragments.Fragment;
 import com.huhutalk.network.transport.PacketFragments.Reassembler;
 import com.huhutalk.network.transport.PacketFragments.Result;
 import io.netty.buffer.Unpooled;
+import net.minecraft.network.Connection;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerPlayer;
@@ -38,7 +39,7 @@ import java.util.function.Supplier;
  */
 public final class PacketTransport {
     public static final ResourceLocation CHANNEL_NAME = new ResourceLocation("huhutalk", "main");
-    public static final String PROTOCOL_VERSION = "forge1201-phone-quote-v2";
+    public static final String PROTOCOL_VERSION = "forge1201-huhutalk-1.2.0";
 
     private static final Logger LOGGER = LoggerFactory.getLogger("huhutalk-network");
     private static final Object CLIENT_KEY = new Object();
@@ -107,6 +108,10 @@ public final class PacketTransport {
     /** 仅客户端注册时调用，设置当前客户端的玩家来源。 */
     public static void setClientPlayerSupplier(Supplier<Player> supplier) {
         clientPlayerSupplier = supplier;
+    }
+
+    public static boolean supports(Connection connection) {
+        return channel != null && channel.isRemotePresent(connection);
     }
 
     public static void sendToServer(CustomPacketPayload payload) {

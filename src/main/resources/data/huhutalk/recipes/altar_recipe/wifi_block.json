@@ -1,4 +1,5 @@
 {
+  "conditions": [{"type": "forge:mod_loaded", "modid": "touhou_little_maid"}],
   "type": "touhou_little_maid:altar_crafting",
   "output": {
     "type": "minecraft:item",

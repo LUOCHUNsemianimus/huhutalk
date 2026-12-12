@@ -1,5 +1,6 @@
 package com.huhutalk.phone.pages;
 
+import com.huhutalk.client.render.DesktopIconTexture;
 import com.huhutalk.api.phone.ui.PhoneGrid;
 import com.huhutalk.api.phone.ui.PhonePage;
 import com.huhutalk.api.phone.ui.PhoneShapes;
@@ -373,7 +374,7 @@ public class DesktopIconPage extends PhonePage {
             int box = Math.max(1, Math.round(w * f));
             int dx = x + (w - box) / 2;
             int dy = y + (h - box) / 2;
-            g.blit(s.iconTexture, dx, dy, box, box, 0f, 0f, s.iconTexWidth, s.iconTexHeight,
+            DesktopIconTexture.draw(g, s.iconTexture, dx, dy, box, box,
                     s.iconTexWidth, s.iconTexHeight);
         } else if (!s.center.isEmpty()) {
             PhoneText.drawCenteredIn(g, font(), s.center, x, y, w, h, s.centerColor,

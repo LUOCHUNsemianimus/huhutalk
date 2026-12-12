@@ -1,5 +1,6 @@
 package com.huhutalk.phone.pages;
 
+import com.huhutalk.integration.maid.MaidModPresence;
 import com.huhutalk.api.phone.ui.PhoneImages;
 import com.huhutalk.api.phone.ui.PhoneList;
 import com.huhutalk.api.phone.ui.PhonePage;
@@ -153,12 +154,12 @@ public class ContactListPage extends PhonePage {
     };
 
     public ContactListPage() {
-        PacketDistributor.sendToServer(new C2SRequestMaidListPacket());
+        if (MaidModPresence.isLoaded()) PacketDistributor.sendToServer(new C2SRequestMaidListPacket());
     }
 
     @Override
     public void onOpen() {
-        PacketDistributor.sendToServer(new C2SRequestMaidListPacket());
+        if (MaidModPresence.isLoaded()) PacketDistributor.sendToServer(new C2SRequestMaidListPacket());
         // 为未加载头像的女仆触发拍照，保证条目头像能显示（与消息列表页一致）
         for (S2CMaidListPacket.MaidDisplayInfo info : MaidListCache.getList()) {
             triggerCaptureIfNeeded(info.stableId());
@@ -206,6 +207,25 @@ public class ContactListPage extends PhonePage {
         int x = PlayerHeader.render(g, baseX, baseY, barH, textY, color);
         PhoneText.draw(g, font(), PhoneText.tr("gui.huhutalk.contacts.title"),
                 x + PhoneText.px(6), textY, color, PhoneText.scale(1.0f));
+        String players = PhoneText.tr("gui.huhutalk.forge_players.title");
+        String groups = PhoneText.tr("gui.huhutalk.forge_groups.title");
+        float scale = PhoneText.scale(0.9f);
+        float playersLeft = w - PhoneText.px(6) - font().width(players) * scale;
+        PhoneText.draw(g, font(), players, baseX + playersLeft, textY, color, scale);
+        PhoneText.draw(g, font(), groups, baseX + playersLeft - PhoneText.px(8) - font().width(groups) * scale,
+                textY, color, scale);
+    }
+
+    @Override
+    protected boolean onTopBarClick(double x, double y, int button, int action) {
+        if (button != GLFW.GLFW_MOUSE_BUTTON_LEFT || action != GLFW.GLFW_PRESS) return false;
+        float scale = PhoneText.scale(0.9f);
+        float playersLeft = width() - PhoneText.px(6) - font().width(PhoneText.tr("gui.huhutalk.forge_players.title")) * scale;
+        float groupsLeft = playersLeft - PhoneText.px(8)
+                - font().width(PhoneText.tr("gui.huhutalk.forge_groups.title")) * scale;
+        if (x < groupsLeft) return false;
+        PhoneOverlay.pushPage(x < playersLeft - PhoneText.px(4) ? GroupChatPage.inbox() : new PlayerContactsPage());
+        return true;
     }
 
     // ==================== 列表 ====================

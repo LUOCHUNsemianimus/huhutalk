@@ -82,6 +82,12 @@ public final class ArchiveHistoryProtocol {
                                                     String serverWorldId,
                                                     ArchiveSnapshot snapshot,
                                                     ArchiveHistoryRequest request) {
+        return buildPage(requestId, stableId, serverWorldId, snapshot, request, false);
+    }
+
+    public static ArchiveHistoryResponse buildPage(String requestId, String stableId, String serverWorldId,
+                                                    ArchiveSnapshot snapshot, ArchiveHistoryRequest request,
+                                                    boolean maidSpaceReady) {
         if (request == null) {
             throw new ArchiveException(ArchiveException.Code.VALIDATION,
                     "archive history request must not be null");
@@ -116,6 +122,14 @@ public final class ArchiveHistoryProtocol {
             boolean conversation = record.role() == ArchiveRole.PLAYER
                     || record.role() == ArchiveRole.MAID;
             if (!conversation && record.event() == null) {
+                continue;
+            }
+            if (!maidSpaceReady && record.source() == ArchiveSource.ONLINE_PHONE_SPACE_FORWARD) {
+                var text = record.event() != null && record.event().kind() == ArchiveEventKind.SPACE_POST_FORWARDED
+                        ? com.huhutalk.common.chat.GroupChat.SPACE_POST_PLACEHOLDER : record.text();
+                eligible.add(new ArchiveHistoryRecord(record.messageId(), record.role().name(),
+                        text, record.sequence(), ArchiveSource.ONLINE_PHONE_TEXT, record.turnId(),
+                        record.relatedMessageId(), record.attachmentRefs(), null));
                 continue;
             }
             eligible.add(new ArchiveHistoryRecord(record.messageId(), record.role().name(),

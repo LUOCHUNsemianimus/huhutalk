@@ -142,6 +142,7 @@ public final class PhoneScreenTarget {
     /** 当前这轮离屏靶使用的画布逻辑尺寸（GUI 单位），随窗口 GUI 逻辑高变化 */
     private static int usedCanvasW = 1;
     private static int usedCanvasH = 1;
+    private static boolean landscape;
     private static boolean unavailable = false;
 
     private static boolean dirty = true;
@@ -273,6 +274,17 @@ public final class PhoneScreenTarget {
                 Math.max(MIN_CANVAS_H, Math.round(guiScaledHeight * CANVAS_HEIGHT_RATIO)));
         canvasH = Math.max(1, canvasH);
         int canvasW = Math.max(1, Math.round(canvasH * SCREEN_ASPECT));
+        boolean wide = PhoneOverlay.isLandscapeCameraPreview();
+        if (wide) {
+            int portraitWidth = canvasW;
+            canvasW = canvasH;
+            canvasH = portraitWidth;
+        }
+        if (wide != landscape || usedCanvasW != canvasW || usedCanvasH != canvasH) {
+            landscape = wide;
+            dirty = true;
+            pending = false;
+        }
         int pixelWidth = canvasW * guiScale;
         if (pixelWidth <= 0 || pixelHeight <= 0) {
             return false;
@@ -547,16 +559,14 @@ public final class PhoneScreenTarget {
     /** 排入一组四边形顶点（{@code frontCcw=true} = 按「从 +Z 看逆时针」的绕序） */
     private static void emitQuad(VertexConsumer consumer, Matrix4f matrix, int light,
                                  float u0, float u1, float vTop, float vBot, boolean frontCcw) {
-        if (frontCcw) {
-            consumer.vertex(matrix, SCREEN_X0, SCREEN_Y0, SCREEN_Z).color(255, 255, 255, 255).uv(u0, vBot).uv2(light).endVertex();
-            consumer.vertex(matrix, SCREEN_X1, SCREEN_Y0, SCREEN_Z).color(255, 255, 255, 255).uv(u1, vBot).uv2(light).endVertex();
-            consumer.vertex(matrix, SCREEN_X1, SCREEN_Y1, SCREEN_Z).color(255, 255, 255, 255).uv(u1, vTop).uv2(light).endVertex();
-            consumer.vertex(matrix, SCREEN_X0, SCREEN_Y1, SCREEN_Z).color(255, 255, 255, 255).uv(u0, vTop).uv2(light).endVertex();
-        } else {
-            consumer.vertex(matrix, SCREEN_X0, SCREEN_Y1, SCREEN_Z).color(255, 255, 255, 255).uv(u0, vTop).uv2(light).endVertex();
-            consumer.vertex(matrix, SCREEN_X1, SCREEN_Y1, SCREEN_Z).color(255, 255, 255, 255).uv(u1, vTop).uv2(light).endVertex();
-            consumer.vertex(matrix, SCREEN_X1, SCREEN_Y0, SCREEN_Z).color(255, 255, 255, 255).uv(u1, vBot).uv2(light).endVertex();
-            consumer.vertex(matrix, SCREEN_X0, SCREEN_Y0, SCREEN_Z).color(255, 255, 255, 255).uv(u0, vBot).uv2(light).endVertex();
+        for (int i = 0; i < 4; i++) {
+            int corner = frontCcw ? i : 3 - i;
+            boolean right = corner == 1 || corner == 2;
+            boolean top = corner >= 2;
+            float u = (landscape ? !top : right) ? u1 : u0;
+            float v = (landscape ? right : top) ? vTop : vBot;
+            consumer.vertex(matrix, right ? SCREEN_X1 : SCREEN_X0, top ? SCREEN_Y1 : SCREEN_Y0, SCREEN_Z)
+                    .color(255, 255, 255, 255).uv(u, v).uv2(light).endVertex();
         }
     }
 

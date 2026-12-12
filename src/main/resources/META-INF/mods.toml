@@ -41,10 +41,10 @@ description='''
     ordering="NONE"
     side="BOTH"
 
-# 前置依赖：车万女仆（本模组为其附属）
+# 可选依赖：车万女仆（提供女仆相关功能）
 [[dependencies.${mod_id}]]
     modId="touhou_little_maid"
-    mandatory=true
+    mandatory=false
     versionRange="[1.5.3,)"
     ordering="AFTER"
     side="BOTH"

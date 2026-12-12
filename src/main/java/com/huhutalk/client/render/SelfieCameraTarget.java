@@ -114,6 +114,31 @@ public final class SelfieCameraTarget {
     public static final int IMAGE_HEIGHT = 600;
     /** 竖屏 aspect（= 2:3），投影矩阵与预览都用它 */
     private static final float ASPECT = (float) IMAGE_WIDTH / (float) IMAGE_HEIGHT;
+    private static com.huhutalk.api.phone.camera.PhotoOrientation orientation =
+            com.huhutalk.api.phone.camera.PhotoOrientation.PORTRAIT;
+    private static boolean rearPhoto;
+    private static boolean rearPhotoPass;
+    private static float renderAspect = ASPECT;
+
+    public static void setOrientation(com.huhutalk.api.phone.camera.PhotoOrientation value) {
+        if (orientation != value) {
+            orientation = value;
+            hasRendered = false;
+            lastRenderAt = 0L;
+        }
+    }
+
+    public static void setRearPhoto(boolean value) {
+        if (rearPhoto != value) {
+            rearPhoto = value;
+            hasRendered = false;
+            lastRenderAt = 0L;
+        }
+    }
+
+    public static boolean isRearViewPass() {
+        return rendering && (rearPhotoPass || rearCallPass);
+    }
 
     /** 自拍固定 FOV（度） */
     private static final double SELFIE_FOV = 70.0D;
@@ -300,7 +325,12 @@ public final class SelfieCameraTarget {
 
         byte[] png = null;
         try {
-            renderSelfie(mc, partialTick);
+            rearPhotoPass = rearPhoto;
+            try {
+                renderSelfie(mc, partialTick, fbo);
+            } finally {
+                rearPhotoPass = false;
+            }
             hasRendered = true;
             if (capturing) {
                 png = capturePng();
@@ -349,7 +379,8 @@ public final class SelfieCameraTarget {
         }
         int tw = fbo.width;
         int th = fbo.height;
-        graphics.blit(textureLocation, x, y, w, h, (float) tw, (float) th, -tw, -th, tw, th);
+        graphics.blit(textureLocation, x, y, w, h,
+                rearPhoto ? 0.0F : (float) tw, (float) th, rearPhoto ? tw : -tw, -th, tw, th);
     }
 
     /**
@@ -363,12 +394,13 @@ public final class SelfieCameraTarget {
         float rectAspect = (float) w / (float) h;
         int drawW;
         int drawH;
-        if (rectAspect > ASPECT) {
+        float imageAspect = (float) orientation.width / orientation.height;
+        if (rectAspect > imageAspect) {
             drawH = h;
-            drawW = Math.max(1, Math.round(h * ASPECT));
+            drawW = Math.max(1, Math.round(h * imageAspect));
         } else {
             drawW = w;
-            drawH = Math.max(1, Math.round(w / ASPECT));
+            drawH = Math.max(1, Math.round(w / imageAspect));
         }
         renderPreview(graphics, x + (w - drawW) / 2, y + (h - drawH) / 2, drawW, drawH);
     }
@@ -396,7 +428,7 @@ public final class SelfieCameraTarget {
     @SubscribeEvent
     public static void onComputeFov(ViewportEvent.ComputeFov event) {
         if (rendering) {
-            event.setFOV(SELFIE_FOV);
+            event.setFOV(framedFov > 0 ? framedFov : SELFIE_FOV);
         }
     }
 
@@ -419,8 +451,9 @@ public final class SelfieCameraTarget {
      * 不做裁切放大，回退既有 400x600 独立渲染路径以保证画质。
      */
     private static void ensureTarget(Minecraft mc) {
-        if (fbo == null) {
-            TextureTarget target = new TextureTarget(IMAGE_WIDTH, IMAGE_HEIGHT, true, Minecraft.ON_OSX);
+        if (fbo == null || fbo.width != orientation.width || fbo.height != orientation.height) {
+            if (fbo != null) fbo.destroyBuffers();
+            TextureTarget target = new TextureTarget(orientation.width, orientation.height, true, Minecraft.ON_OSX);
             target.setClearColor(0.0F, 0.0F, 0.0F, 0.0F);
             fbo = target;
         }
@@ -430,11 +463,86 @@ public final class SelfieCameraTarget {
             textureLocation = path;
         }
 
+        configureShaderPath(mc, fbo);
+    }
+
+    private static Entity cameraSubject;
+    private static double framedFov;
+    private static MaidGroupSelfieCamera.Pose groupPose;
+
+    public static MaidGroupSelfieCamera.Actor groupActor(Entity entity) {
+        return rendering && groupPose != null ? groupPose.actors().get(entity) : null;
+    }
+
+    public static void recordGroupActor(Entity entity) {
+        if (rendering && groupPose != null) groupPose.rendered().add(entity);
+    }
+    private static MaidVideoCamera.View maidVideoView;
+    private static boolean privateMaidAngles;
+
+    public static MaidVideoCamera.View maidVideoView() {
+        return rendering ? maidVideoView : null;
+    }
+
+    static boolean hasPrivateMaidAngles() {
+        return privateMaidAngles;
+    }
+
+    static boolean renderMaidCallFrame(TextureTarget output, float partialTick, Entity subject, boolean rear,
+            com.huhutalk.common.voice.VideoCameraAngles angles, boolean privateCall) {
+        if (rendering) return false;
+        try {
+            maidVideoView = MaidVideoCamera.sample(Minecraft.getInstance(), subject, partialTick, rear, angles);
+            privateMaidAngles = privateCall;
+            return renderCallFrame(output, partialTick, subject, rear);
+        } finally {
+            maidVideoView = null;
+            privateMaidAngles = false;
+        }
+    }
+    private static boolean rearCallPass;
+
+    public static boolean isRearCallPass() { return rendering && rearCallPass; }
+
+    public static boolean usesCallSubject(Entity entity) {
+        return (rendering && cameraSubject == entity) || VideoCallPortrait.isSubject(entity);
+    }
+
+    public static Entity cameraSubject(Entity normalSubject) {
+        return rendering && cameraSubject != null ? cameraSubject : normalSubject;
+    }
+
+    static boolean renderCallFrame(TextureTarget output, float partialTick) {
+        return renderCallFrame(output, partialTick, null);
+    }
+
+    static boolean renderCallFrame(TextureTarget output, float partialTick, Entity subject) {
+        return renderCallFrame(output, partialTick, subject, false);
+    }
+
+    static boolean renderCallFrame(TextureTarget output, float partialTick, Entity subject, boolean rear) {
+        Minecraft mc = Minecraft.getInstance();
+        if (rendering || mc.level == null || mc.player == null || mc.getCameraEntity() != mc.player || mc.noRender) {
+            return false;
+        }
+        configureShaderPath(mc, output);
+        cameraSubject = subject;
+        rearCallPass = rear;
+        try {
+            renderSelfie(mc, partialTick, output);
+            return true;
+        } finally {
+            cameraSubject = null;
+            rearCallPass = false;
+        }
+    }
+
+    private static void configureShaderPath(Minecraft mc, TextureTarget output) {
         final RenderTarget main = mc.getMainRenderTarget();
         // 极小窗口保画质回退：宽或高低于照片像素数时不走裁切放大，仍用 400x600 独立渲染；
         // 这不是全场景性能保证。先做便宜的尺寸判断，再查询 Iris API。
         final boolean enoughPixels = main != null
-                && main.width >= IMAGE_WIDTH && main.height >= IMAGE_HEIGHT;
+                && main.width >= output.width && main.height >= output.height;
         final boolean irisActive = enoughPixels && IrisShaderCompat.isShaderPackInUse();
         if (!irisActive) {
             shaderPathActive = false;
@@ -443,7 +551,9 @@ public final class SelfieCameraTarget {
             return;
         }
 
-        updateShaderCrop(main.width, main.height);
+        int cropWidth = output == fbo ? output.width : IMAGE_WIDTH;
+        int cropHeight = output == fbo ? output.height : IMAGE_HEIGHT;
+        updateShaderCrop(main.width, main.height, cropWidth, cropHeight);
         shaderPathActive = true;
     }
 
@@ -453,17 +563,18 @@ public final class SelfieCameraTarget {
      * 宽屏保留全高、横向取约 2:3；窄屏保留全宽、纵向取约 2:3。宽高取整后仍近似 2:3，
      * 由 {@code glBlitFramebuffer} 的 LINEAR 缩放补齐到 400x600。
      */
-    private static void updateShaderCrop(int fullWidth, int fullHeight) {
+    private static void updateShaderCrop(int fullWidth, int fullHeight, int outputWidth, int outputHeight) {
         final int cropWidth;
         final int cropHeight;
-        if ((long) fullWidth * IMAGE_HEIGHT >= (long) fullHeight * IMAGE_WIDTH) {
+        float aspect = (float) outputWidth / outputHeight;
+        if ((long) fullWidth * outputHeight >= (long) fullHeight * outputWidth) {
             // 宽屏 / 等比：cropH = fullH，cropW ≈ fullH * 2/3
             cropHeight = fullHeight;
-            cropWidth = Math.min(fullWidth, Math.max(1, Math.round((float) fullHeight * ASPECT)));
+            cropWidth = Math.min(fullWidth, Math.max(1, Math.round(fullHeight * aspect)));
         } else {
             // 窄屏：cropW = fullW，cropH ≈ fullW / (2/3)
             cropWidth = fullWidth;
-            cropHeight = Math.min(fullHeight, Math.max(1, Math.round((float) fullWidth / ASPECT)));
+            cropHeight = Math.min(fullHeight, Math.max(1, Math.round(fullWidth / aspect)));
         }
         shaderCropWidth = cropWidth;
         shaderCropHeight = cropHeight;
@@ -504,7 +615,7 @@ public final class SelfieCameraTarget {
      */
     public static Matrix4f buildProjection(float fovDegrees, float depthFar) {
         Matrix4f matrix = new Matrix4f().perspective(
-                (float) Math.toRadians(fovDegrees), ASPECT, 0.05F, depthFar);
+                (float) Math.toRadians(fovDegrees), renderAspect, maidVideoView() == null ? 0.05F : 0.03F, depthFar);
         if (shaderPathActive) {
             matrix.m00(matrix.m00() * shaderProjectionScaleX);
             matrix.m11(matrix.m11() * shaderProjectionScaleY);
@@ -512,10 +623,9 @@ public final class SelfieCameraTarget {
         return matrix;
     }
 
-    private static void renderSelfie(Minecraft mc, float partialTick) {
+    private static void renderSelfie(Minecraft mc, float partialTick, TextureTarget output) {
         final GameRenderer gameRenderer = mc.gameRenderer;
         final LevelRenderer levelRenderer = mc.levelRenderer;
-        final TextureTarget output = fbo;
         final RenderTarget oldMain = mc.getMainRenderTarget();
         // 光影生效时直接借用真实主靶（不替换其身份、不 resize），否则仍渲染到 400x600 输出靶
         final boolean cropped = shaderPathActive;
@@ -545,6 +655,7 @@ public final class SelfieCameraTarget {
         GL11.glGetIntegerv(GL11.GL_VIEWPORT, oldViewport);
         final float restorePartialTick = partialTick;
 
+        renderAspect = output == fbo ? (float) output.width / output.height : ASPECT;
         rendering = true;
         boolean pushedModelView = false;
         try {
@@ -596,6 +707,7 @@ public final class SelfieCameraTarget {
                 RenderSystem.applyModelViewMatrix();
             }
             rendering = false;
+            renderAspect = ASPECT;
 
             // ① 先恢复主靶：任何可能触发 PostChain 加载/绑定的操作都必须发生在主靶恢复之后，
             //    否则新建的后处理会以自拍 FBO 为目标。本方法此后不再调用 setCameraEntity（见 update 守卫）。
@@ -673,7 +785,7 @@ public final class SelfieCameraTarget {
     }
 
     /** 只清 alpha 通道。仅设置靶的初始清屏色无效：世界渲染中的 FogRenderer 会再次覆盖清屏色。 */
-    private static void makeColorOpaque(TextureTarget target) {
+    static void makeColorOpaque(TextureTarget target) {
         final float[] oldClearColor = new float[4];
         GL11.glGetFloatv(GL11.GL_COLOR_CLEAR_VALUE, oldClearColor);
         try {
@@ -691,14 +803,112 @@ public final class SelfieCameraTarget {
     /**
      * 从自拍靶读回一张未镜像、正常方向的 PNG（必须在离屏靶已解绑后调用）
      */
+    public static byte[] captureSubjectNow(Entity subject, float partialTick) {
+        return captureSubjectNow(subject, partialTick, null, 0);
+    }
+
+    public static byte[] captureFramedNow(Entity subject, float partialTick,
+            com.huhutalk.common.voice.MaidSelfieFraming framing, int roll) {
+        return captureSubjectNow(subject, partialTick, framing, roll);
+    }
+
+    private static byte[] captureSubjectNow(Entity subject, float partialTick,
+            com.huhutalk.common.voice.MaidSelfieFraming framing, int roll) {
+        Minecraft mc = Minecraft.getInstance();
+        if (rendering || active || pendingCapture != null || mc.noRender || mc.level == null
+                || mc.player == null || mc.getCameraEntity() != mc.player
+                || mc.getWindow().getWidth() <= 0 || mc.getWindow().getHeight() <= 0) return null;
+
+        double yaw = Math.toRadians(subject.getViewYRot(partialTick));
+        var focus = new net.minecraft.world.phys.Vec3(
+                net.minecraft.util.Mth.lerp(partialTick, subject.xo, subject.getX()),
+                net.minecraft.util.Mth.lerp(partialTick, subject.yo, subject.getY()) + subject.getBbHeight() * 0.58,
+                net.minecraft.util.Mth.lerp(partialTick, subject.zo, subject.getZ()));
+        var position = focus.add(-Math.sin(yaw) * 3.6, 0.35, Math.cos(yaw) * 3.6);
+        var hit = mc.level.clip(new net.minecraft.world.level.ClipContext(focus, position,
+                net.minecraft.world.level.ClipContext.Block.VISUAL,
+                net.minecraft.world.level.ClipContext.Fluid.NONE, subject));
+        if (hit.getType() != HitResult.Type.MISS) {
+            position = hit.getLocation().subtract(position.subtract(focus).normalize().scale(0.15));
+        }
+        var direction = focus.subtract(position);
+        if (framing == null && direction.lengthSqr() < 2.25) return null;
+        float lensYaw = (float) Math.toDegrees(Math.atan2(-direction.x, direction.z));
+        float lensPitch = (float) -Math.toDegrees(Math.atan2(direction.y, direction.horizontalDistance()));
+
+        MaidVideoCamera.View lens = new MaidVideoCamera.View(position, lensYaw, lensPitch, 0);
+        Entity anchor = mc.player;
+        double fov = 0;
+        MaidGroupSelfieCamera.Pose pose = null;
+        if (framing != null) {
+            var angles = framing.angles(roll);
+            if (framing.isGroupPhoto()) {
+                pose = MaidGroupSelfieCamera.find(mc, subject, partialTick, framing, angles.roll());
+                if (pose == null) return null;
+                lens = pose.lens();
+                fov = MaidGroupSelfieCamera.FOV;
+            } else if (framing.isScenic()) {
+                anchor = subject;
+                lens = MaidVideoCamera.sample(mc, subject, partialTick, false, angles);
+                if (lens == null) {
+                    lens = MaidGroupSelfieCamera.solo(mc, subject, focus, yaw, framing, angles);
+                }
+                fov = framing.fov();
+            } else {
+                lens = new MaidVideoCamera.View(position, lensYaw, lensPitch, angles.roll());
+            }
+            if (lens == null) return null;
+        }
+
+        TextureTarget output = null;
+        boolean oldShaderPath = shaderPathActive;
+        float oldProjectionScaleX = shaderProjectionScaleX;
+        float oldProjectionScaleY = shaderProjectionScaleY;
+        int oldCropX = shaderCropX;
+        int oldCropY = shaderCropY;
+        int oldCropWidth = shaderCropWidth;
+        int oldCropHeight = shaderCropHeight;
+        try {
+            output = new TextureTarget(IMAGE_WIDTH, IMAGE_HEIGHT, true, Minecraft.ON_OSX);
+            // Use the scoped lens override without selecting the maid's video pose.
+            maidVideoView = lens;
+            framedFov = fov;
+            groupPose = pose;
+            boolean hideOwner = framing == com.huhutalk.common.voice.MaidSelfieFraming.MAIDS;
+            if (!renderCallFrame(output, partialTick, anchor, hideOwner)) return null;
+            if (pose != null && !pose.rendered().containsAll(pose.actors().keySet())) return null;
+            return capturePng(output);
+        } catch (RuntimeException failure) {
+            LOGGER.warn("[HuhuTalk/Selfie] Scene capture failed", failure);
+            return null;
+        } finally {
+            maidVideoView = null;
+            framedFov = 0;
+            groupPose = null;
+            shaderPathActive = oldShaderPath;
+            shaderProjectionScaleX = oldProjectionScaleX;
+            shaderProjectionScaleY = oldProjectionScaleY;
+            shaderCropX = oldCropX;
+            shaderCropY = oldCropY;
+            shaderCropWidth = oldCropWidth;
+            shaderCropHeight = oldCropHeight;
+            if (output != null) output.destroyBuffers();
+            mc.getMainRenderTarget().bindWrite(false);
+        }
+    }
+
     private static byte[] capturePng() {
-        if (fbo == null) {
+        return capturePng(fbo);
+    }
+
+    private static byte[] capturePng(RenderTarget target) {
+        if (target == null) {
             return null;
         }
         NativeImage image = null;
         Path tmp = null;
         try {
-            image = Screenshot.takeScreenshot(fbo);
+            image = Screenshot.takeScreenshot(target);
             tmp = Files.createTempFile("huhutalk_selfie", ".png");
             image.writeToFile(tmp);
             return Files.readAllBytes(tmp);

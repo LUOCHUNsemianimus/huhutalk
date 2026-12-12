@@ -1,5 +1,7 @@
 package com.huhutalk.api.phone.camera;
 
+import com.huhutalk.client.render.LandscapePhoneViewfinder;
+
 import com.huhutalk.api.phone.ui.PhoneImages;
 import com.huhutalk.api.phone.ui.PhoneShapes;
 import com.huhutalk.api.phone.ui.PhoneText;
@@ -81,6 +83,7 @@ public class PhoneCameraPage implements PhoneCameraHost {
 
     /** 当前是否使用前摄（自拍）。默认 false = 后摄。 */
     private boolean frontCamera = false;
+    private PhotoOrientation orientation = PhotoOrientation.PORTRAIT;
     /** 前摄抓图请求是否在途（防重复按快门）。 */
     private boolean selfieShotPending = false;
     /** 前摄抓图请求序号：切后摄 / 离开页面 / 重新按下都会自增，旧回调据此作废。 */
@@ -106,13 +109,36 @@ public class PhoneCameraPage implements PhoneCameraHost {
         return frontCamera;
     }
 
+    @Override
+    public boolean isRearLandscapeMode() {
+        return !frontCamera && orientation == PhotoOrientation.LANDSCAPE;
+    }
+
+    @Override
+    public boolean supportsCameraOrientation() {
+        return true;
+    }
+
+    @Override
+    public PhotoOrientation cameraOrientation() {
+        return orientation;
+    }
+
+    @Override
+    public void cameraToggleOrientation() {
+        orientation = orientation.toggle();
+        selfieRequestSeq++;
+        selfieShotPending = false;
+        PhoneOverlay.requestRedraw();
+    }
+
     /**
      * 只有<b>后摄取景中</b>才透明（游戏画面透出）。前摄取景由核心镜像画面覆盖，机身要实心、
      * 机壳用正常纹理。
      */
     @Override
     public boolean cameraScreenTransparent() {
-        return !frontCamera;
+        return !frontCamera && orientation == PhotoOrientation.PORTRAIT;
     }
 
     /** 本相机支持前/后摄切换（V 键与页内按钮据此生效）。 */
@@ -142,7 +168,7 @@ public class PhoneCameraPage implements PhoneCameraHost {
      */
     @Override
     public void cameraPrimaryAction() {
-        if (frontCamera) {
+        if (frontCamera || isRearLandscapeMode()) {
             takeSelfiePhoto();
         } else {
             takePhoto();
@@ -237,7 +263,7 @@ public class PhoneCameraPage implements PhoneCameraHost {
         selfieShotPending = true;
         long request = ++selfieRequestSeq;
         SelfieCameraTarget.requestCapture(png -> {
-            if (request != selfieRequestSeq || !frontCamera) {
+            if (request != selfieRequestSeq || (!frontCamera && !isRearLandscapeMode())) {
                 return;
             }
             selfieShotPending = false;
@@ -265,6 +291,10 @@ public class PhoneCameraPage implements PhoneCameraHost {
         Font font = Minecraft.getInstance().font;
         int w = PhoneOverlay.getPhoneWidth();
         int h = PhoneOverlay.getPhoneHeight();
+        if (PhoneOverlay.isModelScreen() && PhoneOverlay.isLandscapeCameraPreview()) {
+            LandscapePhoneViewfinder.render(graphics, font, baseX, baseY, w, h, frontCamera, lastShotKey);
+            return;
+        }
         int navH = navH();
 
         // ---- 顶栏：与聊天内相机同款，左「< 返回 <返回键名>」、右「拍照」----
@@ -368,7 +398,7 @@ public class PhoneCameraPage implements PhoneCameraHost {
      * 而是给一句短状态（{@link SelfieCameraTarget#isReady()} / {@link SelfieCameraTarget#isFailed()} 区分）。
      */
     private void drawSelfiePreviewIfFront(GuiGraphics g, Font font, int x, int y, int w, int h) {
-        if (!frontCamera || w <= 0 || h <= 0) {
+        if ((!frontCamera && !isRearLandscapeMode()) || w <= 0 || h <= 0) {
             return;
         }
         g.fill(x, y, x + w, y + h, 0xFF000000);
@@ -377,8 +407,8 @@ public class PhoneCameraPage implements PhoneCameraHost {
             return;
         }
         String hint = PhoneText.tr(SelfieCameraTarget.isFailed()
-                ? "gui.huhutalk.camera.front_unavailable"
-                : "gui.huhutalk.camera.front_preparing");
+                ? (frontCamera ? "gui.huhutalk.camera.front_unavailable" : "gui.huhutalk.camera.rear_unavailable")
+                : (frontCamera ? "gui.huhutalk.camera.front_preparing" : "gui.huhutalk.camera.rear_preparing"));
         float ts = Math.min(PhoneText.scale(0.8f), (w - PhoneText.px(8)) / Math.max(1f, (float) font.width(hint)));
         ts = Math.max(0.25f, ts);
         PhoneText.draw(g, font, hint, x + (w - font.width(hint) * ts) / 2f,
@@ -399,6 +429,9 @@ public class PhoneCameraPage implements PhoneCameraHost {
         // 简短状态 + 切换键名，单行自适应：极窄 GUI 下缩小，不换行、不溢出、不撞中央快门
         String label = PhoneText.tr(frontCamera ? "gui.huhutalk.camera.front" : "gui.huhutalk.camera.back",
                 facingKeyHint());
+        label += "  " + PhoneText.tr(orientation == PhotoOrientation.PORTRAIT
+                ? "gui.huhutalk.camera.portrait" : "gui.huhutalk.camera.landscape",
+                ClientModEvents.PHONE_CAMERA_ORIENTATION.getTranslatedKeyMessage().getString());
         float ts = Math.min(PhoneText.scale(0.8f),
                 (tw - PhoneText.px(6)) / Math.max(1f, (float) font.width(label)));
         ts = Math.max(0.20f, ts);

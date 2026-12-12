@@ -1,10 +1,14 @@
 package com.huhutalk.phone.pages;
 
+import com.huhutalk.integration.maid.MaidModPresence;
 import com.huhutalk.api.phone.ui.PhonePage;
 import com.huhutalk.api.phone.ui.PhoneRow;
 import com.huhutalk.api.phone.ui.PhoneShapes;
 import com.huhutalk.api.phone.ui.PhoneStepper;
 import com.huhutalk.api.phone.ui.PhoneSwitch;
+import com.huhutalk.api.phone.ui.PhoneSlider;
+import com.huhutalk.client.voice.GroupVideoClient;
+import com.huhutalk.event.ClientModEvents;
 import com.huhutalk.api.phone.ui.PhoneText;
 import com.huhutalk.api.phone.ui.PhoneWidget;
 import com.huhutalk.client.settings.HuhuTalkClientSettings;
@@ -213,7 +217,27 @@ public class SettingsPage extends PhonePage {
 
     // ==================== 控件与分组构建 ====================
 
+    private static final String MIC = "gui.huhutalk.call.microphone.";
+    private final PhoneSwitch microphoneAuto = new PhoneSwitch();
+    private final PhoneSlider microphoneThreshold = new PhoneSlider();
+    private final PhoneSlider microphoneSilence = new PhoneSlider();
+
     private void buildWidgets() {
+        microphoneAuto.on(HuhuTalkClientSettings.groupMicrophone().automatic()).onChange(auto -> {
+            var mic = HuhuTalkClientSettings.groupMicrophone();
+            HuhuTalkClientSettings.setGroupMicrophone(new HuhuTalkClientSettings.GroupMicrophone(
+                    auto, mic.thresholdDbfs(), mic.silenceMillis()));
+        });
+        microphoneThreshold.onCommit(value -> {
+            var mic = HuhuTalkClientSettings.groupMicrophone();
+            HuhuTalkClientSettings.setGroupMicrophone(new HuhuTalkClientSettings.GroupMicrophone(
+                    mic.automatic(), thresholdValue(), mic.silenceMillis()));
+        });
+        microphoneSilence.onCommit(value -> {
+            var mic = HuhuTalkClientSettings.groupMicrophone();
+            HuhuTalkClientSettings.setGroupMicrophone(new HuhuTalkClientSettings.GroupMicrophone(
+                    mic.automatic(), mic.thresholdDbfs(), silenceValue()));
+        });
         dndSwitch.on(HuhuTalkClientSettings.isDndEnabled())
                 .onChange(HuhuTalkClientSettings::setDndEnabled);
         whisperSwitch.on(HuhuTalkClientSettings.isMaidWhisperEnabled())
@@ -250,14 +274,19 @@ public class SettingsPage extends PhonePage {
     private List<Section> buildSections() {
         List<Section> out = new ArrayList<>();
 
-        out.add(new Section("gui.huhutalk.phone_settings.section.message", List.of(
-                row("gui.huhutalk.phone_settings.row.dnd", dndSwitch),
-                row("gui.huhutalk.phone_settings.row.whisper", whisperSwitch),
-                row("gui.huhutalk.phone_settings.row.immersive", immersiveSwitch))));
+        var messageRows = new ArrayList<PhoneRow>();
+        messageRows.add(row("gui.huhutalk.phone_settings.row.dnd", dndSwitch));
+        if (MaidModPresence.isLoaded()) {
+            messageRows.add(row("gui.huhutalk.phone_settings.row.whisper", whisperSwitch));
+            messageRows.add(row("gui.huhutalk.phone_settings.row.immersive", immersiveSwitch));
+        }
+        out.add(new Section("gui.huhutalk.phone_settings.section.message", messageRows));
 
-        out.add(new Section("gui.huhutalk.phone_settings.section.rescue", List.of(
-                row("gui.huhutalk.phone_settings.row.potion_rescue", potionRescueSwitch),
-                row("gui.huhutalk.phone_settings.row.supply_reply", supplyReplySwitch))));
+        if (MaidModPresence.isLoaded()) {
+            out.add(new Section("gui.huhutalk.phone_settings.section.rescue", List.of(
+                    row("gui.huhutalk.phone_settings.row.potion_rescue", potionRescueSwitch),
+                    row("gui.huhutalk.phone_settings.row.supply_reply", supplyReplySwitch))));
+        }
 
         out.add(new Section("gui.huhutalk.phone_settings.section.animation", List.of(
                 row("gui.huhutalk.phone_settings.row.message_anim", messageAnimSwitch),
@@ -285,6 +314,20 @@ public class SettingsPage extends PhonePage {
                 row(() -> PhoneText.tr("gui.huhutalk.phone_settings.row.icon_style", iconStyleLabel()),
                         new CapsuleButton("gui.huhutalk.phone_settings.button.switch", this::cycleIconStyle)))));
 
+        if (MaidModPresence.isLoaded()) {
+            out.add(new Section(MIC + "section", List.of(
+                    row(() -> PhoneText.tr(MIC + "mode", PhoneText.tr(MIC + (microphoneAuto.value()
+                            ? "automatic" : "manual"))), microphoneAuto),
+                    PhoneRow.of(() -> PhoneText.tr(MIC + "help",
+                            ClientModEvents.QUICK_VOICE.getTranslatedKeyMessage().getString())).pad(ROW_PAD).labelScale(0.8f),
+                    row(() -> PhoneText.tr(MIC + "threshold", thresholdValue()), microphoneThreshold),
+                    row(() -> PhoneText.tr(MIC + "silence", silenceValue()), microphoneSilence),
+                    PhoneRow.of(() -> GroupVideoClient.callId() == null ? PhoneText.tr(MIC + "level_idle")
+                            : PhoneText.tr(MIC + "level", GroupVideoClient.microphoneLevel())).pad(ROW_PAD).labelScale(0.8f),
+                    row(() -> PhoneText.tr(MIC + (GroupVideoClient.recognitionConfigured() ? "configured" : "configure")),
+                            new CapsuleButton(MIC + "open", () -> com.github.tartaricacid.touhoulittlemaid
+                                    .network.message.ai.OpenAIConfigMessage.sendToServer())))));
+        }
         return List.copyOf(out);
     }
 
@@ -346,7 +389,7 @@ public class SettingsPage extends PhonePage {
 
         Layout out = new Layout();
         // 逻辑游标（未滚动），只在算高度用；写进 PhoneRow 的 y 要换算成内容坐标
-        int y = sosY() + sosH() + PhoneText.px(SECTION_GAP);
+        int y = MaidModPresence.isLoaded() ? sosY() + sosH() + PhoneText.px(SECTION_GAP) : sosY();
 
         for (Section section : sections) {
             out.titleYs.add(scrollY(y));
@@ -399,12 +442,14 @@ public class SettingsPage extends PhonePage {
         ColorScheme c = colors();
         Font font = font();
 
-        // SOS 紧急呼叫胶囊（页面顶部首位）
-        PhoneShapes.fillRoundedRect(g, originX + sosX(), originY + scrollY(sosY()),
-                sosW(), sosH(), sosH() / 2, c.sosBg());
-        PhoneText.drawLeftIn(g, font, PhoneText.tr("gui.huhutalk.phone_settings.sos"),
-                originX + sosX(), originY + scrollY(sosY()), sosW(), sosH(),
-                PhoneText.px(ROW_PAD), c.sosText(), PhoneText.scale(1.0f));
+        if (MaidModPresence.isLoaded()) {
+            // SOS 紧急呼叫胶囊（页面顶部首位）
+            PhoneShapes.fillRoundedRect(g, originX + sosX(), originY + scrollY(sosY()),
+                    sosW(), sosH(), sosH() / 2, c.sosBg());
+            PhoneText.drawLeftIn(g, font, PhoneText.tr("gui.huhutalk.phone_settings.sos"),
+                    originX + sosX(), originY + scrollY(sosY()), sosW(), sosH(),
+                    PhoneText.px(ROW_PAD), c.sosText(), PhoneText.scale(1.0f));
+        }
 
         for (int i = 0; i < sections.size(); i++) {
             Section section = sections.get(i);
@@ -440,7 +485,19 @@ public class SettingsPage extends PhonePage {
      * ⚠ 拖动中的滑块<b>不同步</b>：拖动值先写进配置再读回来会有取整往返，
      * 会造成把手抖动。松手（{@code onCommit}）之后下一帧自然对上。
      */
+    private int thresholdValue() {
+        return (int) Math.round(-60 + 45 * microphoneThreshold.value());
+    }
+
+    private int silenceValue() {
+        return (int) Math.round((200 + 2300 * microphoneSilence.value()) / 20) * 20;
+    }
+
     private void syncFromSettings() {
+        var mic = HuhuTalkClientSettings.groupMicrophone();
+        microphoneAuto.setValue(mic.automatic());
+        if (!microphoneThreshold.dragging()) microphoneThreshold.setValue((mic.thresholdDbfs() + 60) / 45d);
+        if (!microphoneSilence.dragging()) microphoneSilence.setValue((mic.silenceMillis() - 200) / 2300d);
         dndSwitch.setValue(HuhuTalkClientSettings.isDndEnabled());
         whisperSwitch.setValue(HuhuTalkClientSettings.isMaidWhisperEnabled());
         immersiveSwitch.setValue(HuhuTalkClientSettings.isImmersiveChatEnabled());
@@ -459,7 +516,7 @@ public class SettingsPage extends PhonePage {
     protected boolean onContentClick(double localX, double localY, int button, int action) {
         layout(); // 命中前重新摆一遍，保证与刚才那次渲染用的是同一份布局
 
-        if (action == GLFW.GLFW_PRESS
+        if (MaidModPresence.isLoaded() && action == GLFW.GLFW_PRESS
                 && hit(sosX(), scrollY(sosY()), sosW(), sosH(), localX, localY)) {
             PacketDistributor.sendToServer(new C2SSOSPacket());
             return true;
@@ -507,17 +564,19 @@ public class SettingsPage extends PhonePage {
         return switch (HuhuTalkClientSettings.getHuhutalkIconStyle()) {
             case "symbol" -> PhoneText.tr("gui.huhutalk.phone_settings.icon_style.legacy");
             case "fox" -> PhoneText.tr("gui.huhutalk.phone_settings.icon_style.fox");
-            default -> PhoneText.tr("gui.huhutalk.phone_settings.icon_style.hd");
+            case "classic_hd" -> PhoneText.tr("gui.huhutalk.phone_settings.icon_style.hd");
+            default -> PhoneText.tr("gui.huhutalk.phone_settings.icon_style.illustrated");
         };
     }
 
-    /** 在 高清图标 / 低清图标 / 狐狸emoji 三档间循环 */
+    /** 在四种 HuhuTalk 图标风格间循环 */
     private void cycleIconStyle() {
         String cur = HuhuTalkClientSettings.getHuhutalkIconStyle();
         String next = switch (cur) {
             case "symbol" -> "fox";
             case "fox" -> "symbol2";
-            default -> "symbol";
+            case "classic_hd" -> "symbol";
+            default -> "classic_hd";
         };
         HuhuTalkClientSettings.setHuhutalkIconStyle(next);
     }

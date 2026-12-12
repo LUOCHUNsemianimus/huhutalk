@@ -153,7 +153,7 @@ public final class PhoneAnimation {
         }
         String stableId = (maid instanceof StableIdProvider provider) ? provider.getStableId() : null;
         String key = stableId == null ? "?" : stableId;
-        boolean active = PhoneChatSourceCache.isActive(stableId);
+        boolean active = PhoneChatSourceCache.isUsingPhone(stableId);
         double nowTick = event.getAnimationTick();
 
         // ---- 诊断 A：窗口状态边沿。与服务端 [PhoneChatSource] 开关窗日志对时间 ----

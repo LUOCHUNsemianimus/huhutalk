@@ -45,11 +45,15 @@ public class PhoneTextCaptureScreen extends Screen {
         this.target = target;
     }
 
+    protected EditBox createEditBox() {
+        return new EditBox(font, 0, 0, 1, 1, Component.empty());
+    }
+
     @Override
     protected void init() {
         // 用 addWidget（而不是 addRenderableWidget）：只进 children 收事件，不进 renderables，
         // 于是它一个像素都不会被画出来。
-        this.box = new EditBox(this.font, 0, 0, 1, 1, Component.empty());
+        this.box = createEditBox();
         this.box.setMaxLength(target.maxLengthValue());
         this.box.setBordered(false);
         this.box.setValue(target.value() == null ? "" : target.value());

@@ -74,7 +74,43 @@ public final class HuhuTalkClientSettings {
     private static long maxTypingMs = 2400;
     /** 手机 UI 全局字体倍率（可选 0.5/0.75/1.0/1.5/2.0）。1.0 = 默认，不缩放 */
     private static float uiFontScale = 1.0f;
-    /** 主界面 HuhuTalk 图标风格："symbol2"（高清）/ "symbol"（低清）/ "fox"（狐狸emoji） */
+    private static final int DEFAULT_VIDEO_CALL_FPS = 15;
+    public record GroupMicrophone(boolean automatic, int thresholdDbfs, int silenceMillis) {
+        public GroupMicrophone {
+            thresholdDbfs = Math.max(-60, Math.min(-15, thresholdDbfs));
+            silenceMillis = Math.max(200, Math.min(2500, silenceMillis));
+        }
+    }
+
+    private static GroupMicrophone groupMicrophone = new GroupMicrophone(true, -38, 600);
+
+    public static GroupMicrophone groupMicrophone() { return groupMicrophone; }
+
+    public static void setGroupMicrophone(GroupMicrophone settings) {
+        groupMicrophone = settings;
+        save();
+    }
+
+    private static int videoCallFps = DEFAULT_VIDEO_CALL_FPS;
+    public enum VideoCallQuality {
+        PERFORMANCE("performance"), REALISTIC("realistic"), ULTRA_PERFORMANCE("ultra_performance");
+
+        private final String id;
+
+        VideoCallQuality(String id) { this.id = id; }
+
+        public String id() { return id; }
+    }
+
+    private static VideoCallQuality videoCallQuality = VideoCallQuality.PERFORMANCE;
+    private static boolean privatePlayerVideoShaders = true;
+    private static boolean privateMaidVideoShaders = true;
+    private static boolean groupPlayerVideoShaders = true;
+    private static boolean groupMaidVideoShaders = true;
+    private static boolean groupVideoBestPerformance;
+    private static int groupVideoCallFps = DEFAULT_VIDEO_CALL_FPS;
+    private static boolean groupVideoDefaultRear;
+    /** 主界面 HuhuTalk 图标风格："symbol2"（插图）/ "classic_hd"（旧高清）/ "symbol"（低清）/ "fox"（狐狸emoji） */
     private static String huhutalkIconStyle = "symbol2";
     /** 屏幕亮度（0~1，1=满亮度不调；往低调则变暗，最低叠 70% 黑色滤镜） */
     private static float screenBrightness = 1f;
@@ -191,6 +227,61 @@ public final class HuhuTalkClientSettings {
     public static long getCharTypingMs() { return charTypingMs; }
     public static long getMaxTypingMs() { return maxTypingMs; }
     public static float getUiFontScale() { return uiFontScale; }
+
+    public static int getVideoCallFps() { return videoCallFps; }
+
+    public static void setVideoCallFps(int value) {
+        videoCallFps = normalizeVideoCallFps(value);
+        save();
+    }
+
+    public static VideoCallQuality getVideoCallQuality() { return videoCallQuality; }
+
+    public static void setVideoCallQuality(VideoCallQuality quality) {
+        videoCallQuality = quality;
+        save();
+    }
+
+    public static boolean isVideoShadersEnabled(boolean group, boolean maid) {
+        if (group) return maid ? groupMaidVideoShaders : groupPlayerVideoShaders;
+        return maid ? privateMaidVideoShaders : privatePlayerVideoShaders;
+    }
+
+    public static void setVideoShadersEnabled(boolean group, boolean maid, boolean enabled) {
+        if (group && maid) groupMaidVideoShaders = enabled;
+        else if (group) groupPlayerVideoShaders = enabled;
+        else if (maid) privateMaidVideoShaders = enabled;
+        else privatePlayerVideoShaders = enabled;
+        save();
+    }
+
+    public static boolean isGroupVideoBestPerformance() { return groupVideoBestPerformance; }
+
+    public static void setGroupVideoBestPerformance(boolean enabled) {
+        groupVideoBestPerformance = enabled;
+        save();
+    }
+
+    public static int getGroupVideoCallFps() { return groupVideoCallFps; }
+
+    public static void setGroupVideoCallFps(int value) {
+        groupVideoCallFps = normalizeVideoCallFps(value);
+        save();
+    }
+
+    public static boolean isGroupVideoDefaultRear() { return groupVideoDefaultRear; }
+
+    public static void setGroupVideoDefaultRear(boolean enabled) {
+        groupVideoDefaultRear = enabled;
+        save();
+    }
+
+    private static int normalizeVideoCallFps(int value) {
+        return switch (value) {
+            case 0, 15, 30, 60 -> value;
+            default -> DEFAULT_VIDEO_CALL_FPS;
+        };
+    }
     public static float getScreenBrightness() { return screenBrightness; }
     /** 「墨水屏」开关：默认关闭（关闭 = 光影下沿用 Iris 晚绘） */
     public static boolean isInkScreenEnabled() { return inkScreenEnabled; }
@@ -526,9 +617,9 @@ public final class HuhuTalkClientSettings {
         save();
     }
 
-    /** 设置主界面 HuhuTalk 图标风格：symbol2 / symbol / fox（非法值回退 symbol2） */
+    /** 设置主界面 HuhuTalk 图标风格：symbol2 / classic_hd / symbol / fox（非法值回退 symbol2） */
     public static void setHuhutalkIconStyle(String style) {
-        if ("symbol".equals(style) || "fox".equals(style) || "symbol2".equals(style)) {
+        if ("symbol".equals(style) || "fox".equals(style) || "classic_hd".equals(style) || "symbol2".equals(style)) {
             huhutalkIconStyle = style;
         } else {
             huhutalkIconStyle = "symbol2";
@@ -703,6 +794,22 @@ public final class HuhuTalkClientSettings {
             if (data.charTypingMs > 0) charTypingMs = data.charTypingMs;
             if (data.maxTypingMs > 0) maxTypingMs = data.maxTypingMs;
             if (data.uiFontScale > 0f) uiFontScale = Math.max(0.5f, Math.min(2.0f, data.uiFontScale));
+            groupMicrophone = new GroupMicrophone(data.groupMicAutomatic == null || data.groupMicAutomatic,
+                    data.groupMicThreshold == null ? -38 : data.groupMicThreshold,
+                    data.groupMicSilence == null ? 600 : data.groupMicSilence);
+            videoCallFps = data.videoCallFps == null ? DEFAULT_VIDEO_CALL_FPS : normalizeVideoCallFps(data.videoCallFps);
+            videoCallQuality = Boolean.TRUE.equals(data.realisticVideoCall)
+                    ? VideoCallQuality.REALISTIC : VideoCallQuality.PERFORMANCE;
+            for (VideoCallQuality quality : VideoCallQuality.values()) {
+                if (quality.id().equals(data.videoCallQuality)) videoCallQuality = quality;
+            }
+            privatePlayerVideoShaders = !Boolean.FALSE.equals(data.privatePlayerVideoShaders);
+            privateMaidVideoShaders = !Boolean.FALSE.equals(data.privateMaidVideoShaders);
+            groupPlayerVideoShaders = !Boolean.FALSE.equals(data.groupPlayerVideoShaders);
+            groupMaidVideoShaders = !Boolean.FALSE.equals(data.groupMaidVideoShaders);
+            groupVideoBestPerformance = Boolean.TRUE.equals(data.groupVideoBestPerformance);
+            groupVideoCallFps = data.groupVideoCallFps == null ? videoCallFps : normalizeVideoCallFps(data.groupVideoCallFps);
+            groupVideoDefaultRear = Boolean.TRUE.equals(data.groupVideoDefaultRear);
             screenBrightness = data.screenBrightness == null
                     ? 1f : Math.max(0f, Math.min(1f, data.screenBrightness));
             // 可空 Boolean + 缺失时按 false：老配置没有该字段时保持默认关闭
@@ -825,6 +932,19 @@ public final class HuhuTalkClientSettings {
             data.charTypingMs = charTypingMs;
             data.maxTypingMs = maxTypingMs;
             data.uiFontScale = uiFontScale;
+            data.groupMicAutomatic = groupMicrophone.automatic();
+            data.groupMicThreshold = groupMicrophone.thresholdDbfs();
+            data.groupMicSilence = groupMicrophone.silenceMillis();
+            data.videoCallFps = videoCallFps;
+            data.videoCallQuality = videoCallQuality.id();
+            data.realisticVideoCall = videoCallQuality == VideoCallQuality.REALISTIC;
+            data.privatePlayerVideoShaders = privatePlayerVideoShaders;
+            data.privateMaidVideoShaders = privateMaidVideoShaders;
+            data.groupPlayerVideoShaders = groupPlayerVideoShaders;
+            data.groupMaidVideoShaders = groupMaidVideoShaders;
+            data.groupVideoBestPerformance = groupVideoBestPerformance;
+            data.groupVideoCallFps = groupVideoCallFps;
+            data.groupVideoDefaultRear = groupVideoDefaultRear;
             data.screenBrightness = screenBrightness;
             data.inkScreenEnabled = inkScreenEnabled;
             data.phoneCursorSensitivity = phoneCursorSensitivity;
@@ -874,6 +994,19 @@ public final class HuhuTalkClientSettings {
         long charTypingMs;
         long maxTypingMs;
         float uiFontScale;
+        Boolean groupMicAutomatic;
+        Integer groupMicThreshold;
+        Integer groupMicSilence;
+        Integer videoCallFps;
+        String videoCallQuality;
+        Boolean realisticVideoCall;
+        Boolean privatePlayerVideoShaders;
+        Boolean privateMaidVideoShaders;
+        Boolean groupPlayerVideoShaders;
+        Boolean groupMaidVideoShaders;
+        Boolean groupVideoBestPerformance;
+        Integer groupVideoCallFps;
+        Boolean groupVideoDefaultRear;
         Float screenBrightness; // 可空：缺失时默认满亮度 1.0
         /** 可空：缺失/空时默认关闭（老配置文件没有该字段） */
         Boolean inkScreenEnabled;

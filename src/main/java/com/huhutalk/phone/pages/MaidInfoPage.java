@@ -356,7 +356,7 @@ public class MaidInfoPage extends PhonePage {
         int nameX, nameTop, statusTop;
         int manageTitleY;
         /** 管理组各行：发消息 / 删除记录 / 删除联系人 / 更新头像 / 聊天档案 / 女仆的样貌 */
-        int[] cardY = new int[6];
+        int[] cardY = new int[9];
         int manageRectY, manageRectH;
         /** 展开的「女仆的样貌」输入框（逻辑坐标；{@code -1} = 未展开，不渲染也不命中） */
         int appearanceBoxY = -1, appearanceBoxH = 0;
@@ -537,10 +537,13 @@ public class MaidInfoPage extends PhonePage {
                 PhoneText.tr("gui.huhutalk.maid_info.action.delete_contact"),
                 PhoneText.tr("gui.huhutalk.maid_info.action.update_avatar"),
                 PhoneText.tr("gui.huhutalk.maid_info.action.archive"),
+                PhoneText.tr("gui.huhutalk.voice_settings.maid.action"),
+                PhoneText.tr(SocialSettingsPage.TITLE_KEY),
+                PhoneText.tr("gui.huhutalk.app.ask_ai"),
                 PhoneText.tr("gui.huhutalk.maid_info.action.appearance"),
         };
         int[] labelColors = {c.textPrimary(), c.textPrimary(), c.dangerBg(), 0xFF2E7D32,
-                c.textPrimary(), c.textPrimary()};
+                c.textPrimary(), c.textPrimary(), c.textPrimary(), c.textPrimary(), c.textPrimary()};
         for (int i = 0; i < labels.length; i++) {
             int y = originY + scrollY(L.cardY[i]);
             int textY = y + (cardH() - lineH) / 2 + 1;
@@ -1000,11 +1003,29 @@ public class MaidInfoPage extends PhonePage {
         }
         // 第 5 行「聊天档案」：打开独立只读的服务端长期档案页（不走进实时聊天页）。
         if (PhoneLayout.hit(localX, logical, cardX, L.cardY[4], cardW, cardH())) {
-            PhoneOverlay.pushPage(new ArchiveHistoryPage(stableId, maidName));
+            if (ConversationArchivePage.available()) {
+                var scope = new com.huhutalk.common.chat.ConversationArchive.Scope(
+                        com.huhutalk.common.chat.ConversationArchive.Kind.MAID, stableId);
+                PhoneOverlay.pushPage(new ConversationArchivePage(scope, maidName, null));
+            } else {
+                PhoneOverlay.pushPage(new ArchiveHistoryPage(stableId, maidName));
+            }
             return true;
         }
-        // 第 6 行「女仆的样貌」：点一下展开 / 收起下方的多行输入框
         if (PhoneLayout.hit(localX, logical, cardX, L.cardY[5], cardW, cardH())) {
+            PhoneOverlay.pushPage(new MaidVoiceSettingsPage(stableId, maidName));
+            return true;
+        }
+        // 样貌输入框接在最后一行下面。
+        if (PhoneLayout.hit(localX, logical, cardX, L.cardY[6], cardW, cardH())) {
+            PhoneOverlay.pushPage(new SocialSettingsPage(stableId, maidName));
+            return true;
+        }
+        if (PhoneLayout.hit(localX, logical, cardX, L.cardY[7], cardW, cardH())) {
+            PhoneOverlay.pushPage(AskAiPage.forMaid(stableId, maidName, ""));
+            return true;
+        }
+        if (PhoneLayout.hit(localX, logical, cardX, L.cardY[8], cardW, cardH())) {
             maidAppearanceOpen = !maidAppearanceOpen;
             return true;
         }

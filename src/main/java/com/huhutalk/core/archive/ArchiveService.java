@@ -1,6 +1,10 @@
 package com.huhutalk.core.archive;
 
+import com.huhutalk.core.social.MaidLifeProfile.Kind;
+import com.huhutalk.core.space.SpaceService;
+
 import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
+import com.huhutalk.common.PhoneHelper;
 import com.huhutalk.common.StableIdProvider;
 import com.huhutalk.core.chat.PhoneMessageQuote;
 import net.minecraft.server.MinecraftServer;
@@ -30,7 +34,6 @@ import java.util.logging.Logger;
  */
 public final class ArchiveService {
     private static final Logger LOG = Logger.getLogger("huhutalk.archive");
-    private static final String ARCHIVE_DIR = "huhutalk_archive";
     private static final String ORIGIN_WORLD_ID_FILE = "origin_world_id.txt";
     private static final int MAX_CAPTION_LENGTH = 2_000;
     private static final int MAX_OBSERVATION_LENGTH = 8_000;
@@ -42,7 +45,7 @@ public final class ArchiveService {
 
     public static ArchiveStore store(MinecraftServer server) {
         requireServerThread(server);
-        return new ArchiveStore(server.getWorldPath(LevelResource.ROOT).resolve(ARCHIVE_DIR));
+        return new ArchiveStore(server.getWorldPath(LevelResource.ROOT).resolve(ArchiveStore.WORLD_DIRECTORY));
     }
 
     /** 与快照同根的内容寻址 PNG 存储；附件目录为 {@code assets/}。 */
@@ -68,6 +71,60 @@ public final class ArchiveService {
             throw new ArchiveException(ArchiveException.Code.OWNERSHIP,
                     what + " does not belong to the target server");
         }
+    }
+
+    public static boolean recordMaidLifeMessage(MinecraftServer server, ServerPlayer owner, EntityMaid maid,
+                                                String maidStableId, UUID message, String text) {
+        requireServerThread(server);
+        requirePlayerMaidScope(server, owner, maid, maidStableId);
+        return recordMaidInitiated(server, owner.getUUID(), maidStableId, message, text,
+                ArchiveSource.MAID_INITIATED_LIFE, "maid_initiated_life");
+    }
+
+    // Adapted from HuhuTalk 57cad05 (Apache-2.0, see NOTICE).
+    public static boolean recordGroupPrivateReply(ServerPlayer owner, EntityMaid maid, String maidStableId,
+                                                  UUID request, String text) {
+        var server = owner.getServer();
+        requireServerThread(server);
+        requirePlayerMaidScope(server, owner, maid, maidStableId);
+        if (server.getPlayerList().getPlayer(owner.getUUID()) != owner || !PhoneHelper.hasPhone(maid)) {
+            throw new ArchiveException(ArchiveException.Code.OWNERSHIP, "Private group reply contact unavailable");
+        }
+        return recordMaidInitiated(server, owner.getUUID(), maidStableId, request, text,
+                ArchiveSource.GROUP_PRIVATE_REPLY, "group_private_reply");
+    }
+
+    public static void recordMaidPicnic(MinecraftServer server, ServerPlayer owner,
+                                        com.huhutalk.core.social.SocialPolicyStore.Scope scope, UUID receipt, String text) {
+        requireServerThread(server);
+        if (!scope.owner().equals(owner.getUUID()) || server.getPlayerList().getPlayer(scope.owner()) != owner) {
+            throw new ArchiveException(ArchiveException.Code.OWNERSHIP, "Expected the online picnic archive owner");
+        }
+        recordMaidInitiated(server, scope.owner(), scope.maidId(), receipt, text,
+                ArchiveSource.MAID_INITIATED_LIFE, "maid_initiated_life");
+    }
+
+    private static boolean recordMaidInitiated(MinecraftServer server, UUID owner, String maidStableId,
+                                               UUID message, String text, ArchiveSource source, String coverage) {
+        var archive = store(server);
+        String id = message.toString();
+        if (archive.findByMessageId(owner, maidStableId, id).isPresent()) return false;
+        String worldId = originWorldId(server);
+        var draft = new ArchiveRecord(id, id, null, source, ArchiveRole.MAID,
+                text, System.currentTimeMillis(), worldId, server.overworld().getGameTime(),
+                0L, List.of(), null);
+        archive.appendOrCreate(owner, maidStableId, worldId,
+                new ArchiveCoverage(true, List.of(coverage)), draft);
+        return true;
+    }
+
+    public static boolean hasMaidLifeMessage(MinecraftServer server, ServerPlayer owner, EntityMaid maid,
+                                             String maidStableId, UUID message) {
+        requireServerThread(server);
+        requirePlayerMaidScope(server, owner, maid, maidStableId);
+        return store(server).findByMessageId(owner.getUUID(), maidStableId, message.toString())
+                .filter(record -> record.source() == ArchiveSource.MAID_INITIATED_LIFE
+                        && record.role() == ArchiveRole.MAID).isPresent();
     }
 
     private static void requirePlayerMaidScope(MinecraftServer server, ServerPlayer player,
@@ -150,6 +207,158 @@ public final class ArchiveService {
      */
     public static ArchiveTurnContext recordPlayerText(MinecraftServer server, ServerPlayer player,
                                                        EntityMaid maid, String maidStableId, String text) {
+        return recordText(server, player, maid, maidStableId, text,
+                ArchiveSource.ONLINE_PHONE_TEXT, ArchiveCoverage.ONLINE_PHONE_TEXT_PARTIAL);
+    }
+
+    public static Optional<ArchiveTurnContext> recordPrivatePhoneText(MinecraftServer server, ServerPlayer player,
+            EntityMaid maid, String stableId, String text, UUID requestId, String quoteId) {
+        requireServerThread(server);
+        requirePlayerMaidScope(server, player, maid, stableId);
+        var archive = store(server);
+        UUID episode = SpaceService.pendingOutingReply(player, maid, stableId).orElse(null);
+        var receipt = recordPhoneText(archive, player.getUUID(), stableId, text, requestId,
+                originWorldId(server), player.serverLevel().getGameTime(), quoteId, true, episode);
+        if (!receipt.created()) return Optional.empty();
+        if (receipt.original().relatedMessageId() != null) {
+            SpaceService.onOwnerOutingReply(player, maid, stableId, episode);
+        }
+        SpaceService.recordMaidLifeEvent(server, maid, player.getUUID(), stableId,
+                Kind.OWNER_MESSAGE, receipt.turn().playerMessageId());
+        return Optional.of(receipt.turn());
+    }
+
+    public static VideoCallTextReceipt recordQueuedPlayerText(MinecraftServer server, ServerPlayer player,
+            String stableId, String text, UUID requestId, String quoteId) {
+        requireServerThread(server);
+        if (!ArchiveAccess.mayRead(server, player, stableId)) {
+            throw new ArchiveException(ArchiveException.Code.OWNERSHIP, "Expected the archive owner");
+        }
+        return recordPhoneText(store(server), player.getUUID(), stableId, text, requestId,
+                originWorldId(server), player.serverLevel().getGameTime(), quoteId, true, null);
+    }
+
+    private static final ArchiveCoverage VIDEO_CALL_COVERAGE = new ArchiveCoverage(true, List.of("video_call"));
+
+    public static ArchiveTurnContext recordVideoCallTranscript(MinecraftServer server, ServerPlayer player,
+            EntityMaid maid, String maidStableId, String text) {
+        return recordText(server, player, maid, maidStableId, text, ArchiveSource.VIDEO_CALL_TRANSCRIPT,
+                VIDEO_CALL_COVERAGE);
+    }
+
+    public static ArchiveRecord recordVideoCallSummary(MinecraftServer server, UUID owner, String maidStableId,
+            UUID callId, long durationSeconds, boolean maidInitiated) {
+        requireServerThread(server);
+        String id = com.huhutalk.common.chat.ConversationArchive.VIDEO_CALL_SUMMARY_PREFIX + callId;
+        String duration = String.format(java.util.Locale.ROOT, "%d:%02d", durationSeconds / 60, durationSeconds % 60);
+        String worldId = originWorldId(server);
+        ArchiveRole initiator = maidInitiated ? ArchiveRole.MAID : ArchiveRole.PLAYER;
+        var draft = new ArchiveRecord(id, id, null, ArchiveSource.VIDEO_CALL_SUMMARY, initiator,
+                duration, System.currentTimeMillis(), worldId, server.overworld().getGameTime(), 0L, List.of(), null);
+        return store(server).appendOrCreate(owner, maidStableId, worldId, VIDEO_CALL_COVERAGE, draft);
+    }
+
+    public record VideoCallTextReceipt(ArchiveTurnContext turn, boolean created, ArchiveRecord original, PhoneMessageQuote quote) {}
+
+    public static VideoCallTextReceipt recordVideoCallText(MinecraftServer server, ServerPlayer player,
+            EntityMaid maid, String maidId, String text, UUID requestId, String quoteId, boolean allowCreate) {
+        requireServerThread(server);
+        requirePlayerMaidScope(server, player, maid, maidId);
+        var receipt = recordVideoCallText(store(server), player.getUUID(), maidId, text, requestId,
+                originWorldId(server), player.serverLevel().getGameTime(), quoteId, allowCreate);
+        if (receipt != null && receipt.created()) {
+            SpaceService.recordMaidLifeEvent(server, maid, player.getUUID(), maidId,
+                    Kind.OWNER_MESSAGE, receipt.turn().playerMessageId());
+        }
+        return receipt;
+    }
+
+    static VideoCallTextReceipt recordVideoCallText(ArchiveStore archive, UUID owner, String maidId,
+            String text, UUID requestId, String worldId, long gameTime) {
+        return recordVideoCallText(archive, owner, maidId, text, requestId, worldId, gameTime, null, true);
+    }
+
+    static VideoCallTextReceipt recordVideoCallText(ArchiveStore archive, UUID owner, String maidId,
+            String text, UUID requestId, String worldId, long gameTime, String quoteId, boolean allowCreate) {
+        return recordPhoneText(archive, owner, maidId, text, requestId, worldId, gameTime, quoteId, allowCreate, null);
+    }
+
+    private static VideoCallTextReceipt recordPhoneText(ArchiveStore archive, UUID owner, String maidId,
+            String text, UUID requestId, String worldId, long gameTime, String quoteId, boolean allowCreate,
+            UUID outingEpisode) {
+        // The same phone request can be replayed across a call boundary.
+        String messageId = com.huhutalk.common.chat.ConversationArchive.VIDEO_CALL_TEXT_PREFIX
+                + (requestId == null ? UUID.randomUUID() : requestId);
+        if (requestId != null) {
+            var prior = archive.findByMessageId(owner, maidId, messageId);
+            if (prior.isPresent()) {
+                ArchiveRecord saved = prior.get();
+                if (saved.role() != ArchiveRole.PLAYER || saved.source() != ArchiveSource.ONLINE_PHONE_TEXT
+                        || !saved.text().equals(text) || !java.util.Objects.equals(saved.quotedMessageId(), quoteId)) {
+                    throw new ArchiveException(ArchiveException.Code.CONFLICT, "Video text request differs from archive");
+                }
+                return new VideoCallTextReceipt(new ArchiveTurnContext(owner, maidId,
+                        saved.turnId(), messageId, saved.originWorldId(), saved.source()), false, saved, null);
+            }
+        }
+        if (!allowCreate) return null;
+        PhoneMessageQuote quote = null;
+        if (quoteId != null) {
+            ArchiveRecord target = archive.findByMessageId(owner, maidId, ArchiveIds.requireToken(quoteId, "quoteId"))
+                    .filter(record -> record.source() != ArchiveSource.VIDEO_CALL_SUMMARY)
+                    .filter(record -> !record.text().isBlank() || !record.attachmentRefs().isEmpty()
+                            || record.event() != null)
+                    .filter(record -> record.event() == null || !record.event().kind().isItemEvent()
+                            || record.event().kind() == ArchiveEventKind.ITEMS_SENT)
+                    .orElseThrow(() -> new ArchiveException(ArchiveException.Code.VALIDATION, "Unknown private quote"));
+            quote = PhoneMessageQuote.fromRecord(target);
+        }
+        String turnId = UUID.randomUUID().toString();
+        var source = ArchiveSource.ONLINE_PHONE_TEXT;
+        String invitation = outingEpisode == null ? null
+                : archive.findByMessageId(owner, maidId, outingEpisode.toString())
+                        .filter(row -> row.source() == ArchiveSource.MAID_INITIATED_OUTING
+                                && row.role() == ArchiveRole.MAID)
+                        .map(ArchiveRecord::messageId).orElse(null);
+        var record = new ArchiveRecord(messageId, turnId, invitation, source, ArchiveRole.PLAYER, text,
+                System.currentTimeMillis(), worldId, gameTime, 0L, List.of(), null, null, quoteId);
+        archive.appendOrCreate(owner, maidId, worldId, ArchiveCoverage.ONLINE_PHONE_TEXT_PARTIAL, record);
+        return new VideoCallTextReceipt(new ArchiveTurnContext(owner, maidId, turnId, messageId, worldId, source), true, record, quote);
+    }
+
+    public static Optional<ArchiveTurnContext> recordForwardedPost(MinecraftServer server, ServerPlayer player,
+            EntityMaid maid, String stableId, UUID requestId, UUID postId) {
+        requireServerThread(server);
+        requirePlayerMaidScope(server, player, maid, stableId);
+        var receipt = recordForwardedPost(store(server), player.getUUID(), stableId, requestId, postId,
+                originWorldId(server), player.serverLevel().getGameTime());
+        receipt.ifPresent(turn -> SpaceService.recordMaidLifeEvent(server, maid, player.getUUID(),
+                stableId, Kind.SPACE_FORWARD, turn.playerMessageId()));
+        return receipt;
+    }
+
+    static Optional<ArchiveTurnContext> recordForwardedPost(ArchiveStore archive, UUID owner, String stableId,
+            UUID requestId, UUID postId, String worldId, long gameTime) {
+        String id = requestId.toString();
+        var source = ArchiveSource.ONLINE_PHONE_SPACE_FORWARD;
+        var saved = archive.findByMessageId(owner, stableId, id);
+        if (saved.isPresent()) {
+            var row = saved.get();
+            if (row.role() != ArchiveRole.PLAYER || row.source() != source || row.event() == null
+                    || !postId.equals(row.event().postId())) {
+                throw new IllegalStateException("Request ID conflicts with an existing archive message");
+            }
+            return Optional.empty();
+        }
+        var draft = new ArchiveRecord(id, id, null, source, ArchiveRole.PLAYER, "", System.currentTimeMillis(),
+                worldId, gameTime, 0L, List.of(), null, ArchiveEvent.spacePostForwarded(postId));
+        archive.appendOrCreate(owner, stableId, worldId,
+                new ArchiveCoverage(true, List.of("online_phone_space_forward")), draft);
+        return Optional.of(new ArchiveTurnContext(owner, stableId, id, id, worldId, source));
+    }
+
+    private static ArchiveTurnContext recordText(MinecraftServer server, ServerPlayer player, EntityMaid maid,
+            String maidStableId, String text, ArchiveSource source, ArchiveCoverage coverage) {
         requireServerThread(server);
         requirePlayerMaidScope(server, player, maid, maidStableId);
 
@@ -157,13 +366,17 @@ public final class ArchiveService {
         String turnId = UUID.randomUUID().toString();
         String playerMessageId = UUID.randomUUID().toString();
         ArchiveRecord draft = new ArchiveRecord(playerMessageId, turnId, null,
-                ArchiveSource.ONLINE_PHONE_TEXT, ArchiveRole.PLAYER, text,
+                source, ArchiveRole.PLAYER, text,
                 System.currentTimeMillis(), worldId, player.serverLevel().getGameTime(),
                 0L, List.of(), null);
         store(server).appendOrCreate(player.getUUID(), maidStableId, worldId,
-                ArchiveCoverage.ONLINE_PHONE_TEXT_PARTIAL, draft);
+                coverage, draft);
+        if (source == ArchiveSource.ONLINE_PHONE_TEXT) {
+            SpaceService.recordMaidLifeEvent(server, maid, player.getUUID(), maidStableId,
+                    Kind.OWNER_MESSAGE, playerMessageId);
+        }
         return new ArchiveTurnContext(player.getUUID(), maidStableId, turnId, playerMessageId,
-                worldId, ArchiveSource.ONLINE_PHONE_TEXT);
+                worldId, source);
     }
 
     /**
@@ -192,6 +405,8 @@ public final class ArchiveService {
                 0L, List.of(hash), null, ArchiveEvent.imageSent());
         store(server).appendOrCreate(player.getUUID(), maidStableId, worldId,
                 ONLINE_PHONE_IMAGE_PARTIAL, draft);
+        SpaceService.recordMaidLifeEvent(server, maid, player.getUUID(), maidStableId, Kind.OWNER_MESSAGE, playerMessageId);
+        SpaceService.recordMaidArchiveImage(server, maid, player.getUUID(), maidStableId, playerMessageId, hash);
         return new ArchiveTurnContext(player.getUUID(), maidStableId, turnId, playerMessageId,
                 worldId, ArchiveSource.ONLINE_PHONE_IMAGE);
     }
@@ -249,6 +464,7 @@ public final class ArchiveService {
                 System.currentTimeMillis(), worldId, gameTime, 0L, List.of(), null, event);
         store(server).appendOrCreate(player.getUUID(), maidStableId, worldId,
                 ArchiveCoverage.ONLINE_PHONE_ITEMS_PARTIAL, draft);
+        SpaceService.recordMaidLifeEvent(server, maid, player.getUUID(), maidStableId, Kind.OWNER_MESSAGE, playerMessageId);
 
         if (!failureItems.isEmpty()) {
             ArchiveEvent failureEvent = ArchiveEvent.itemEvent(ArchiveEventKind.ITEMS_SENT,

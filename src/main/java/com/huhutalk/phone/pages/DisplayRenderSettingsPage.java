@@ -58,14 +58,25 @@ public class DisplayRenderSettingsPage extends PhonePage {
 
     /** 控件持有状态，必须每页只建一次（字段级），不能每帧新建 */
     private final PhoneSwitch inkScreenSwitch = new PhoneSwitch();
+    private final PhoneSwitch groupBestPerformanceSwitch = new PhoneSwitch();
+    private final PhoneSwitch groupDefaultRearSwitch = new PhoneSwitch();
     private final PhoneStepper fontScaleStepper = new PhoneStepper();
     private final PhoneSlider phoneSizeSlider = new PhoneSlider();
     private final PhoneSlider brightnessSlider = new PhoneSlider();
 
     /** 屏幕比例切换按钮（无内部状态，但仍只建一次） */
     private final PhoneWidget aspectButton;
+    private final PhoneWidget videoFpsButton = new SettingsPage.CapsuleButton(
+            "gui.huhutalk.phone_settings.button.switch", DisplayRenderSettingsPage::cycleVideoFps);
 
-    /** 单组五行；构造时建好，之后每帧只重新 layout */
+    private final PhoneWidget groupVideoFpsButton = new SettingsPage.CapsuleButton(
+            "gui.huhutalk.phone_settings.button.switch",
+            () -> HuhuTalkClientSettings.setGroupVideoCallFps(nextVideoFps(HuhuTalkClientSettings.getGroupVideoCallFps())));
+
+    private final PhoneWidget videoQualityButton = new SettingsPage.CapsuleButton(
+            "gui.huhutalk.phone_settings.button.switch", DisplayRenderSettingsPage::cycleVideoQuality);
+
+    /** 构造时建好，之后每帧只重新 layout */
     private final List<PhoneRow> rows;
 
     public DisplayRenderSettingsPage() {
@@ -99,6 +110,12 @@ public class DisplayRenderSettingsPage extends PhonePage {
         inkScreenSwitch.on(HuhuTalkClientSettings.isInkScreenEnabled())
                 .onChange(HuhuTalkClientSettings::setInkScreenEnabled);
 
+        groupBestPerformanceSwitch.on(HuhuTalkClientSettings.isGroupVideoBestPerformance())
+                .onChange(HuhuTalkClientSettings::setGroupVideoBestPerformance);
+
+        groupDefaultRearSwitch.on(HuhuTalkClientSettings.isGroupVideoDefaultRear())
+                .onChange(HuhuTalkClientSettings::setGroupVideoDefaultRear);
+
         fontScaleStepper.steps(FONT_SCALE_STEPS)
                 .setValue(HuhuTalkClientSettings.getUiFontScale())
                 .onChange(v -> HuhuTalkClientSettings.setUiFontScale(v.floatValue()));
@@ -130,7 +147,55 @@ public class DisplayRenderSettingsPage extends PhonePage {
                 row(() -> PhoneText.tr("gui.huhutalk.phone_settings.row.font_scale",
                         fontScaleStepper.display()), fontScaleStepper),
                 row(() -> PhoneText.tr("gui.huhutalk.phone_settings.row.brightness",
-                        Math.round(HuhuTalkClientSettings.getScreenBrightness() * 100) + "%"), brightnessSlider));
+                        Math.round(HuhuTalkClientSettings.getScreenBrightness() * 100) + "%"), brightnessSlider),
+                row(() -> videoFpsLabel("gui.huhutalk.player_call.fps",
+                        HuhuTalkClientSettings.getVideoCallFps()), videoFpsButton),
+                row(() -> videoFpsLabel("gui.huhutalk.call.video.fps.group",
+                        HuhuTalkClientSettings.getGroupVideoCallFps()), groupVideoFpsButton),
+                row(() -> PhoneText.tr("gui.huhutalk.call.video.setting", PhoneText.tr(
+                        "gui.huhutalk.call.video.quality." + HuhuTalkClientSettings.getVideoCallQuality().id())),
+                        videoQualityButton),
+                shaderRow("private_player", false, false),
+                shaderRow("private_maid", false, true),
+                shaderRow("group_player", true, false),
+                shaderRow("group_maid", true, true),
+                row("gui.huhutalk.call.video.group_best_performance", groupBestPerformanceSwitch),
+                PhoneRow.of(() -> PhoneText.tr("gui.huhutalk.call.video.group_best_performance_note"))
+                        .pad(ROW_PAD).labelScale(0.8f),
+                row("gui.huhutalk.phone_settings.row.group_default_rear", groupDefaultRearSwitch));
+    }
+
+    private PhoneRow shaderRow(String route, boolean group, boolean maid) {
+        return row("gui.huhutalk.call.video.shaders." + route,
+                new PhoneSwitch().on(HuhuTalkClientSettings.isVideoShadersEnabled(group, maid))
+                        .onChange(enabled -> HuhuTalkClientSettings.setVideoShadersEnabled(group, maid, enabled)));
+    }
+
+    private static void cycleVideoQuality() {
+        var current = HuhuTalkClientSettings.getVideoCallQuality();
+        HuhuTalkClientSettings.setVideoCallQuality(switch (current) {
+            case PERFORMANCE -> HuhuTalkClientSettings.VideoCallQuality.REALISTIC;
+            case REALISTIC -> HuhuTalkClientSettings.VideoCallQuality.ULTRA_PERFORMANCE;
+            case ULTRA_PERFORMANCE -> HuhuTalkClientSettings.VideoCallQuality.PERFORMANCE;
+        });
+    }
+
+    private static String videoFpsLabel(String key, int fps) {
+        String value = fps == 0 ? PhoneText.tr("gui.huhutalk.player_call.fps.unlimited") : fps + " FPS";
+        return PhoneText.tr(key, value);
+    }
+
+    private static void cycleVideoFps() {
+        HuhuTalkClientSettings.setVideoCallFps(nextVideoFps(HuhuTalkClientSettings.getVideoCallFps()));
+    }
+
+    private static int nextVideoFps(int fps) {
+        return switch (fps) {
+            case 15 -> 30;
+            case 30 -> 60;
+            case 60 -> 0;
+            default -> 15;
+        };
     }
 
     /** 静态标签行：语言键在渲染时解析。 */

@@ -169,6 +169,17 @@ public final class PhotoLibrary {
         return key;
     }
 
+    public static void discardCaptured(String key) {
+        if (CAPTURED.remove(key) != null) {
+            release(key);
+        }
+    }
+
+    /** Release a transient capture and its texture. */
+    public static void releaseCaptured(String key) {
+        discardCaptured(key);
+    }
+
     // ==================== 读取 / 纹理 ====================
 
     /** 读某张图的 PNG 字节（key 可为图库文件名 / 聊天图片文件名 / captured id）；失败返回 null */

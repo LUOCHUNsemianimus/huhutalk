@@ -1,15 +1,17 @@
 package com.huhutalk.core.chat;
 
+import com.huhutalk.common.chat.ConversationArchive.Quote;
 import com.huhutalk.network.S2CMaidChatResponsePacket;
+import com.huhutalk.network.S2CMaidTimelineReplyPacket;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.Level;
-import com.huhutalk.network.transport.PacketDistributor;
 
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
+import java.util.function.BooleanSupplier;
 
 /**
  * 信号延迟调度器（服务端）。
@@ -46,6 +48,10 @@ public final class SignalDelayManager {
      *   <li>其余维度 → 0.75 秒（中等信号）。</li>
      * </ul>
      */
+    public static boolean hasPendingReply(ServerPlayer player, String maidId) {
+        return QUEUE.stream().anyMatch(send -> send.player() == player && maidId.equals(send.packet().stableId()));
+    }
+
     public static int delayTicksFor(ServerPlayer player) {
         ResourceKey<Level> dim = player.level().dimension();
         if (dim.equals(Level.OVERWORLD)) {
@@ -72,15 +78,29 @@ public final class SignalDelayManager {
      */
     public static void sendDelayedReply(ServerPlayer player, String stableId, String text, String emote,
                                         PhoneMessageQuote quote) {
+        sendDelayedReply(player, new S2CMaidChatResponsePacket(stableId, text, emote, quote), () -> true);
+    }
+
+    static void sendDelayedReply(ServerPlayer player, S2CMaidChatResponsePacket packet, BooleanSupplier allowed) {
+        sendDelayedReply(player, packet, allowed, null);
+    }
+
+    static void sendDelayedReply(ServerPlayer player, S2CMaidChatResponsePacket packet, BooleanSupplier allowed,
+                                 Runnable afterSend) {
+        sendDelayedReply(player, packet, null, allowed, afterSend);
+    }
+
+    static void sendDelayedReply(ServerPlayer player, S2CMaidChatResponsePacket packet, Quote original,
+                                 BooleanSupplier allowed, Runnable afterSend) {
+        if (!allowed.getAsBoolean()) return;
         int delayTicks = delayTicksFor(player);
-        S2CMaidChatResponsePacket packet = new S2CMaidChatResponsePacket(stableId, text, emote, quote);
         if (delayTicks <= 0) {
-            PacketDistributor.sendToPlayer(player, packet);
+            dispatch(() -> S2CMaidTimelineReplyPacket.send(player, packet, original), afterSend);
             return;
         }
         MinecraftServer server = player.server;
         long dispatchTick = server.getTickCount() + delayTicks;
-        QUEUE.add(new DelayedSend(dispatchTick, player, packet));
+        QUEUE.add(new DelayedSend(dispatchTick, player, packet, original, allowed, afterSend));
     }
 
     /** 服务端每 tick 处理到点的延迟消息（注册于 ServerTickEvent.Post） */
@@ -97,13 +117,19 @@ public final class SignalDelayManager {
             }
             it.remove();
             // 玩家已离线则不发送
-            if (send.player.isAlive()) {
-                PacketDistributor.sendToPlayer(send.player, send.packet);
+            if (send.player.isAlive() && send.allowed.getAsBoolean()) {
+                dispatch(() -> S2CMaidTimelineReplyPacket.send(send.player, send.packet, send.original), send.afterSend);
             }
         }
     }
 
+    static void dispatch(Runnable transport, Runnable afterSend) {
+        transport.run();
+        if (afterSend != null) afterSend.run();
+    }
+
     /** 一条待投递的延迟消息 */
-    private record DelayedSend(long dispatchTick, ServerPlayer player, S2CMaidChatResponsePacket packet) {
+    private record DelayedSend(long dispatchTick, ServerPlayer player, S2CMaidChatResponsePacket packet,
+                               Quote original, BooleanSupplier allowed, Runnable afterSend) {
     }
 }

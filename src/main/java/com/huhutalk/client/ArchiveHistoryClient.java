@@ -30,6 +30,7 @@ public final class ArchiveHistoryClient {
     }
 
     public static void open(String stableId) {
+        com.huhutalk.client.network.ServerFeatureClient.maidSpaceForward();
         SESSION.open(stableId).ifPresent(ArchiveHistoryClient::send);
         PhoneOverlay.requestRedraw();
     }

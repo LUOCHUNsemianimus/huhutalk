@@ -1,10 +1,13 @@
 package com.huhutalk.client;
 
+import com.huhutalk.common.chat.ChatReplyUnits;
+
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonParseException;
 import com.huhutalk.api.phone.ui.PhoneText;
 import com.huhutalk.core.chat.PhoneMessageQuote;
+import com.huhutalk.common.voice.VoiceMessageRef;
 import com.mojang.logging.LogUtils;
 import net.minecraft.client.Minecraft;
 import org.slf4j.Logger;
@@ -76,11 +79,156 @@ public class ChatHistoryStorage {
      */
     public static void appendMessage(String stableId, String text, String emote, String image,
                                      boolean isPlayer, boolean isError, PhoneMessageQuote quote) {
+        appendMessage(stableId, text, emote, image, isPlayer, isError, quote, null);
+    }
+
+    public static void appendMessage(String stableId, String text, String emote, String image,
+                                     boolean isPlayer, boolean isError, PhoneMessageQuote quote, String originalId) {
         currentHistory()
                 .computeIfAbsent(stableId, k -> new ArrayList<>())
                 .add(new ChatMessageEntry(text, isPlayer, isError, false, currentGameTime(), emote, image,
-                        null, quote));
+                        null, quote, null, false, null, originalId));
         saveToDisk(currentWorldKey); // 写入即落盘
+    }
+
+    public static void appendMaidText(String stableId, String text, UUID requestId, PhoneMessageQuote quote) {
+        currentHistory().computeIfAbsent(stableId, key -> new ArrayList<>())
+                .add(new ChatMessageEntry(text, true, false, false, currentGameTime(),
+                        null, null, null, quote, null, false, requestId, null));
+        saveToDisk(currentWorldKey);
+    }
+
+    public static void appendForwardedPost(String stableId, UUID requestId, UUID postId) {
+        var entries = currentHistory().computeIfAbsent(stableId, key -> new ArrayList<>());
+        if (entries.stream().anyMatch(entry -> requestId.equals(entry.requestId()))) return;
+        entries.add(new ChatMessageEntry("", true, false, false, currentGameTime(),
+                null, null, null, null, null, false, requestId, requestId.toString(), null, null, postId));
+        saveToDisk(currentWorldKey);
+    }
+
+    public static boolean acknowledgeMaidText(String stableId, UUID requestId, String messageId, String text) {
+        var entries = currentHistory().get(stableId);
+        if (entries == null) return false;
+        for (int i = 0; i < entries.size(); i++) {
+            var entry = entries.get(i);
+            if (!requestId.equals(entry.requestId()) || !entry.text().equals(text)) continue;
+            if (entry.archiveMessageId() == null) {
+                entries.set(i, new ChatMessageEntry(text, true, false, false, entry.gameTime(),
+                        null, null, null, entry.quote(), null, false, requestId, messageId));
+                saveToDisk(currentWorldKey);
+            }
+            return messageId.equals(entries.get(i).archiveMessageId());
+        }
+        return false;
+    }
+
+    public static String taskSelfieImage(String stableId, UUID event) {
+        var entries = currentHistory().get(stableId);
+        if (entries != null) {
+            for (var entry : entries) {
+                if (event.equals(entry.taskSelfieEventId())) return entry.image();
+            }
+        }
+        return null;
+    }
+
+    public static boolean appendFramedSelfie(String stableId, String image) {
+        var entries = currentHistory().computeIfAbsent(stableId, key -> new ArrayList<>());
+        entries.add(new ChatMessageEntry("", false, false, false, currentGameTime(),
+                null, image, null, null, null, false, null, null, null));
+        if (saveToDisk(currentWorldKey)) return true;
+        entries.remove(entries.size() - 1);
+        return false;
+    }
+
+    public static boolean appendTaskSelfie(String stableId, UUID event, String image) {
+        var entries = currentHistory().computeIfAbsent(stableId, key -> new ArrayList<>());
+        var entry = new ChatMessageEntry("", false, false, false, currentGameTime(),
+                null, image, null, null, null, false, null, null, null, event);
+        for (int i = 0; i < entries.size(); i++) {
+            var previous = entries.get(i);
+            if (!event.equals(previous.taskSelfieEventId())) continue;
+            entries.set(i, entry);
+            if (saveToDisk(currentWorldKey)) return true;
+            entries.set(i, previous);
+            return false;
+        }
+        entries.add(entry);
+        if (saveToDisk(currentWorldKey)) return true;
+        entries.remove(entries.size() - 1);
+        return false;
+    }
+
+    public static boolean appendMaidOuting(String stableId, UUID messageId, String body) {
+        var entries = currentHistory().computeIfAbsent(stableId, key -> new ArrayList<>());
+        if (entries.stream().anyMatch(entry -> messageId.equals(entry.outingId()))) return false;
+        entries.add(new ChatMessageEntry(body, false, false, false, currentGameTime(),
+                null, null, null, null, null, false, null, null, messageId));
+        saveToDisk(currentWorldKey);
+        return true;
+    }
+
+    public static void appendReply(String stableId, List<ChatReplyUnits.Unit> units, PhoneMessageQuote quote) {
+        appendReply(stableId, units, quote, null);
+    }
+
+    public static void appendReply(String stableId, List<ChatReplyUnits.Unit> units, PhoneMessageQuote quote,
+                                   String originalId) {
+        var history = currentHistory().computeIfAbsent(stableId, key -> new ArrayList<>());
+        long time = currentGameTime();
+        boolean hasText = units.stream().anyMatch(ChatReplyUnits.Unit::isText);
+        for (var unit : units) {
+            boolean acceptsIdentity = unit.isText() || !hasText;
+            PhoneMessageQuote bubbleQuote = acceptsIdentity ? quote : null;
+            history.add(new ChatMessageEntry(unit.isText() ? unit.value() : "", false, false, false, time,
+                    unit.isText() ? null : unit.value(), null, null, bubbleQuote, null, true,
+                    null, originalId));
+            if (acceptsIdentity) {
+                quote = null;
+            }
+        }
+        saveToDisk(currentWorldKey);
+    }
+
+    /**
+     * 追加一条女仆语音消息（正文 + 只读音频引用）。同一 messageId 只落一次，
+     * 返回 {@code true} 表示真的写入了新记录；引用里没有字节/URL/key/进度。
+     */
+    public static boolean appendVoice(String stableId, String text, VoiceMessageRef voice) {
+        return appendVoice(stableId, text, false, voice);
+    }
+
+    /**
+     * 两个方向共用：{@code isPlayer=true} 是主人自己发送/录制的原声，false 是女仆语音。
+     * 旧签名保持女仆侧（false）行为不变；同一 messageId 仍只落一次。
+     */
+    public static boolean appendVoice(String stableId, String text, boolean isPlayer,
+                                      VoiceMessageRef voice) {
+        if (stableId == null || voice == null) {
+            return false;
+        }
+        List<ChatMessageEntry> list =
+                currentHistory().computeIfAbsent(stableId, k -> new ArrayList<>());
+        if (hasVoiceMessage(list, voice.messageId())) {
+            return false;
+        }
+        list.add(new ChatMessageEntry(text == null ? "" : text, isPlayer, false, false,
+                currentGameTime(), null, null, null, null, voice));
+        saveToDisk(currentWorldKey);
+        return true;
+    }
+
+    /** 纯逻辑查询：列表中是否已有该 messageId 的语音引用（appendVoice 去重用）。 */
+    public static boolean hasVoiceMessage(List<ChatMessageEntry> entries, String messageId) {
+        if (entries == null || messageId == null) {
+            return false;
+        }
+        for (ChatMessageEntry entry : entries) {
+            if (entry.voice() != null && messageId.equals(entry.voice().messageId())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** 新增一条"物品气泡/文件"消息（M→P 女仆发来的物品），玩家侧=false。 */
@@ -178,6 +326,8 @@ public class ChatHistoryStorage {
             return "";
         }
         ChatMessageEntry last = list.get(list.size() - 1);
+        if (last.forwardedPostId() != null) return PhoneText.tr("gui.huhutalk.space.forwarded_post");
+        if (last.outingId() != null) return MaidOutingClient.display(last.text());
         if (last.item() != null) {
             // 玩家发出去的：没有"领取"概念，只有"已发送"
             if (last.isPlayer()) {
@@ -325,8 +475,8 @@ public class ChatHistoryStorage {
         Map<String, String> drafts = new HashMap<>();
     }
 
-    private static void saveToDisk(String key) {
-        if ("default".equals(key)) return; // 初始占位 key 不落盘
+    private static boolean saveToDisk(String key) {
+        if ("default".equals(key)) return false; // 初始占位 key 不落盘
         try {
             WorldSaveData data = new WorldSaveData();
             Map<String, List<ChatMessageEntry>> hist = WORLD_HISTORY.get(key);
@@ -358,7 +508,9 @@ public class ChatHistoryStorage {
             }
         } catch (IOException e) {
             LOGGER.error("[HuhuTalk] 保存聊天历史失败: {}", key, e);
+            return false;
         }
+        return true;
     }
 
     private static void loadFromDisk(String key) {
@@ -395,7 +547,52 @@ public class ChatHistoryStorage {
     public record ChatMessageEntry(String text, boolean isPlayer, boolean isError, boolean pending, long gameTime,
                                    String emote, String image,
                                    com.huhutalk.phone.ItemTransfer.Payload item,
-                                   PhoneMessageQuote quote) {
+                                   PhoneMessageQuote quote,
+                                   VoiceMessageRef voice, boolean replyUnit,
+                                   UUID requestId, String archiveMessageId, UUID outingId,
+                                   UUID taskSelfieEventId, UUID forwardedPostId) {
+        public ChatMessageEntry(String text, boolean isPlayer, boolean isError, boolean pending, long gameTime,
+                                String emote, String image, com.huhutalk.phone.ItemTransfer.Payload item,
+                                PhoneMessageQuote quote, VoiceMessageRef voice, boolean replyUnit,
+                                UUID requestId, String archiveMessageId, UUID outingId, UUID taskSelfieEventId) {
+            this(text, isPlayer, isError, pending, gameTime, emote, image, item, quote, voice, replyUnit,
+                    requestId, archiveMessageId, outingId, taskSelfieEventId, null);
+        }
+
+        public ChatMessageEntry(String text, boolean isPlayer, boolean isError, boolean pending, long gameTime,
+                                String emote, String image, com.huhutalk.phone.ItemTransfer.Payload item,
+                                PhoneMessageQuote quote, VoiceMessageRef voice, boolean replyUnit,
+                                UUID requestId, String archiveMessageId, UUID outingId) {
+            this(text, isPlayer, isError, pending, gameTime, emote, image, item, quote, voice, replyUnit,
+                    requestId, archiveMessageId, outingId, null);
+        }
+
+        public ChatMessageEntry(String text, boolean isPlayer, boolean isError, boolean pending, long gameTime,
+                                String emote, String image, com.huhutalk.phone.ItemTransfer.Payload item,
+                                PhoneMessageQuote quote, VoiceMessageRef voice, boolean replyUnit,
+                                UUID requestId, String archiveMessageId) {
+            this(text, isPlayer, isError, pending, gameTime, emote, image, item, quote, voice, replyUnit,
+                    requestId, archiveMessageId, null);
+        }
+
+        public ChatMessageEntry(String text, boolean isPlayer, boolean isError, boolean pending, long gameTime,
+                                String emote, String image, com.huhutalk.phone.ItemTransfer.Payload item,
+                                PhoneMessageQuote quote, VoiceMessageRef voice, boolean replyUnit) {
+            this(text, isPlayer, isError, pending, gameTime, emote, image, item, quote, voice, replyUnit, null, null);
+        }
+
+        public ChatMessageEntry(String text, boolean isPlayer, boolean isError, boolean pending, long gameTime,
+                                String emote, String image, com.huhutalk.phone.ItemTransfer.Payload item,
+                                PhoneMessageQuote quote, VoiceMessageRef voice) {
+            this(text, isPlayer, isError, pending, gameTime, emote, image, item, quote, voice, false);
+        }
+
+        public ChatMessageEntry(String text, boolean isPlayer, boolean isError, boolean pending, long gameTime,
+                                String emote, String image, com.huhutalk.phone.ItemTransfer.Payload item,
+                                PhoneMessageQuote quote) {
+            this(text, isPlayer, isError, pending, gameTime, emote, image, item, quote, null);
+        }
+
         /** 兼容旧的无 quote 字段的 8 参构造（quote 默认 null）。 */
         public ChatMessageEntry(String text, boolean isPlayer, boolean isError, boolean pending, long gameTime,
                                 String emote, String image,

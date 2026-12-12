@@ -1,6 +1,7 @@
 package com.huhutalk.client.render;
 
 import com.huhutalk.init.HuhuTalkItems;
+import com.huhutalk.mixin.ItemInHandRendererAccessor;
 import com.huhutalk.phone.PhoneOverlay;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
@@ -76,6 +77,7 @@ public final class ProPhoneHandRenderer {
 
     /** 手机整体缩放（0~1 空间；1.0 = 原尺寸，约 0.175 宽） */
     private static final float PHONE_SCALE = 3.0F;
+    private static final float OFFHAND_SCALE = 0.84F;
     /**
      * 手机在双手之间的基础垂直偏移（手机局部高度，向上为正）。
      * 机身与离屏屏幕共享这一变换；静止参考姿态也使用同一常量，最终 HUD 对齐由投影补偿完成。
@@ -181,16 +183,11 @@ public final class ProPhoneHandRenderer {
 
     @SubscribeEvent
     public static void onRenderHand(RenderHandEvent event) {
-        if (event.getHand() != InteractionHand.MAIN_HAND) {
-            return;
-        }
         Minecraft mc = Minecraft.getInstance();
         AbstractClientPlayer player = mc.player;
-        if (player == null) {
-            return;
-        }
+        InteractionHand hand = heldPhoneHand(player);
         ItemStack stack = event.getItemStack();
-        if (!shouldRender(mc, player, stack)) {
+        if (hand != event.getHand() || !canRender(mc) || !stack.is(HuhuTalkItems.PHONE_SMART.get())) {
             return;
         }
 
@@ -199,12 +196,49 @@ public final class ProPhoneHandRenderer {
         int packedLight = event.getPackedLight();
 
         poseStack.pushPose();
-        renderTwoHandedPhone(mc, player, poseStack, buffer, packedLight,
-                event.getInterpolatedPitch(), event.getEquipProgress(), event.getSwingProgress(), stack);
-        poseStack.popPose();
+        try {
+            if (hand == InteractionHand.OFF_HAND) {
+                renderOffhandPhone(mc, player, poseStack, buffer, packedLight,
+                        event.getEquipProgress(), event.getSwingProgress(), stack);
+            } else {
+                renderTwoHandedPhone(mc, player, poseStack, buffer, packedLight,
+                        event.getInterpolatedPitch(), event.getEquipProgress(), event.getSwingProgress(), stack);
+            }
+        } finally {
+            poseStack.popPose();
+        }
 
         // 让原版 renderArmWithItem 整段让位（否则会再画一遍单手物品）
         event.setCanceled(true);
+    }
+
+    private static void renderOffhandPhone(Minecraft mc, AbstractClientPlayer player, PoseStack poseStack,
+                                           MultiBufferSource buffer, int light, float equip, float swing,
+                                           ItemStack stack) {
+        HumanoidArm arm = player.getMainArm().getOpposite();
+        float side = arm == HumanoidArm.RIGHT ? 1.0F : -1.0F;
+        poseStack.translate(side * 0.125F, -0.125F, 0.0F);
+        if (!player.isInvisible()) {
+            poseStack.pushPose();
+            try {
+                poseStack.mulPose(Axis.ZP.rotationDegrees(side * 10.0F));
+                ItemInHandRendererAccessor renderer =
+                        (ItemInHandRendererAccessor) mc.getEntityRenderDispatcher().getItemInHandRenderer();
+                renderer.huhutalk$renderPlayerArm(poseStack, buffer, light, equip, swing, arm);
+            } finally {
+                poseStack.popPose();
+            }
+        }
+
+        float rootSwing = Mth.sqrt(swing);
+        float swingArc = Mth.sin(rootSwing * (float) Math.PI);
+        poseStack.translate(side * (0.41F - 0.5F * swingArc),
+                0.04F - 1.2F * equip + 0.4F * Mth.sin(rootSwing * (float) (2 * Math.PI)) - 0.3F * swingArc,
+                -0.75F - 0.3F * Mth.sin(swing * (float) Math.PI));
+        poseStack.mulPose(Axis.XP.rotationDegrees(-45.0F * swingArc));
+        poseStack.mulPose(Axis.YP.rotationDegrees(-30.0F * side * swingArc));
+        poseStack.scale(OFFHAND_SCALE, OFFHAND_SCALE, OFFHAND_SCALE);
+        renderPhoneBody(mc, player, poseStack, null, buffer, light, stack, 0.0F);
     }
 
     // ==================== 姿势（照抄 ItemInHandRenderer.renderTwoHandedMap） ====================
@@ -371,17 +405,20 @@ public final class ProPhoneHandRenderer {
                                         PoseStack referencePose, MultiBufferSource buffer, int packedLight,
                                         ItemStack stack, float alignWeight) {
         poseStack.pushPose();
-        applyPhoneBodyTransform(poseStack);
+        boolean landscape = PhoneOverlay.isLandscapeCameraPreview();
+        applyPhoneBodyTransform(poseStack, landscape);
 
         // 参考姿态施加同一 body transform，但不含实际 equip/swing 运动：
         // 用它求屏幕底边中心对齐到原版生命/饱食度首行上沿所需的局部 Y 位移。
-        applyPhoneBodyTransform(referencePose);
-        float alignDelta = PhoneScreenTarget.localYCompensation(referencePose);
-        // 补偿加在机身与 renderScreen 共同绘制之前，两者共享同一位移。
-        poseStack.translate(0.0F, alignDelta * alignWeight, 0.0F);
+        if (!landscape && referencePose != null) {
+            applyPhoneBodyTransform(referencePose, false);
+            float alignDelta = PhoneScreenTarget.localYCompensation(referencePose);
+            // 补偿加在机身与 renderScreen 共同绘制之前，两者共享同一位移。
+            poseStack.translate(0.0F, alignDelta * alignWeight, 0.0F);
+        }
 
         ItemRenderer itemRenderer = mc.getItemRenderer();
-        BakedModel model = itemRenderer.getModel(stackForMode(mc, stack), mc.level, player, 0);
+        BakedModel model = itemRenderer.getModel(referencePose == null ? stack : stackForMode(mc, stack), mc.level, player, 0);
         boolean foil = stack.hasFoil();
         for (BakedModel pass : model.getRenderPasses(stack, true)) {
             for (RenderType renderType : pass.getRenderTypes(stack, true)) {
@@ -407,11 +444,11 @@ public final class ProPhoneHandRenderer {
      * 机身与离屏屏幕共享的最终局部变换（基础 offset、出厂旋转、缩放、居中）。
      * 正常绘制与静止参考姿态必须调用本方法，避免两套变换漂移。
      */
-    private static void applyPhoneBodyTransform(PoseStack poseStack) {
+    private static void applyPhoneBodyTransform(PoseStack poseStack, boolean landscape) {
         poseStack.translate(0.0F, PHONE_OFFSET_Y, PHONE_OFFSET_Z);
         poseStack.mulPose(Axis.XP.rotationDegrees(PHONE_ROT_X));
         poseStack.mulPose(Axis.YP.rotationDegrees(PHONE_ROT_Y));
-        poseStack.mulPose(Axis.ZP.rotationDegrees(PHONE_ROT_Z));
+        poseStack.mulPose(Axis.ZP.rotationDegrees(PHONE_ROT_Z + (landscape ? 90.0F : 0.0F)));
         poseStack.scale(PHONE_SCALE, PHONE_SCALE, PHONE_SCALE);
         // 0~1 空间 → 以模型中心为原点（与 ItemRenderer.render 的 "-0.5" 同理）
         poseStack.translate(-0.5F, -0.5F, -0.5F);
@@ -446,20 +483,28 @@ public final class ProPhoneHandRenderer {
     /**
      * 本帧是否由本渲染器接管玩家第一人称手持。
      * <p>
-     * 与 {@link #onRenderHand} 共用同一个判据（{@link #shouldRender}），因此离屏出图
+     * 与 {@link #onRenderHand} 共用同一个判据（{@link #heldPhoneHand}），因此离屏出图
      * （{@link PhoneScreenTarget#update}）与真正的接管**永远同步**：
      * 判据为真就一定画得出来，为假就完全不跑离屏渲染（关屏零开销）。
      */
     public static boolean isActive() {
-        if (!ENABLED) {
-            return false;
-        }
         Minecraft mc = Minecraft.getInstance();
-        AbstractClientPlayer player = mc.player;
+        return canRender(mc) && heldPhoneHand(mc.player) != null;
+    }
+
+    public static boolean isMainHandActive() {
+        Minecraft mc = Minecraft.getInstance();
+        return canRender(mc) && heldPhoneHand(mc.player) == InteractionHand.MAIN_HAND;
+    }
+
+    public static InteractionHand heldPhoneHand(AbstractClientPlayer player) {
         if (player == null) {
-            return false;
+            return null;
         }
-        return shouldRender(mc, player, mc.player.getMainHandItem());
+        if (player.getMainHandItem().is(HuhuTalkItems.PHONE_SMART.get())) {
+            return InteractionHand.MAIN_HAND;
+        }
+        return player.getOffhandItem().is(HuhuTalkItems.PHONE_SMART.get()) ? InteractionHand.OFF_HAND : null;
     }
 
     /**
@@ -484,16 +529,7 @@ public final class ProPhoneHandRenderer {
      * 只在 {@code isMouseGrabbed()} 时才调 {@code turnPlayer}，而 {@code setScreen} 会释放鼠标。
      * 这也是对的 —— 输入屏期间玩家的鼠标属于真实 GUI 光标，手机上那只应当停住。
      */
-    private static boolean shouldRender(Minecraft mc, AbstractClientPlayer player, ItemStack stack) {
-        // ⚠ 两个调用点必须严格同步：这里若比 onRenderHand 更宽松，就会出现
-        // 「离屏靶每帧都在出图，却没有任何模型去采样它」的纯浪费。
-        if (player != mc.player) {
-            return false;
-        }
-        // 只做第一人称：第三人称由原版手持层负责（模型本体照常显示）
-        if (!mc.options.getCameraType().isFirstPerson()) {
-            return false;
-        }
-        return stack.is(HuhuTalkItems.PHONE_SMART.get());
+    private static boolean canRender(Minecraft mc) {
+        return ENABLED && mc.options.getCameraType().isFirstPerson();
     }
 }

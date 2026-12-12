@@ -148,14 +148,23 @@ public final class ArchiveHistoryPage extends PhonePage {
     private record ImageButton(String hash, int y, int h) {
     }
 
+    private record OriginalRow(String id, long sequence, int y, int h) {}
+
+    private record PostRow(java.util.UUID postId, int y, int h) {}
+
     private static final class Layout {
         final List<Block> blocks;
         final List<ImageButton> imageButtons;
+        final List<PostRow> postRows;
         final int contentH;
 
-        Layout(List<Block> blocks, List<ImageButton> imageButtons, int contentH) {
+        final List<OriginalRow> originals;
+
+        Layout(List<Block> blocks, List<ImageButton> imageButtons, List<PostRow> postRows, List<OriginalRow> originals, int contentH) {
             this.blocks = blocks;
             this.imageButtons = imageButtons;
+            this.postRows = postRows;
+            this.originals = originals;
             this.contentH = contentH;
         }
     }
@@ -181,6 +190,7 @@ public final class ArchiveHistoryPage extends PhonePage {
         int y = PhoneText.px(6);
         List<Block> blocks = new ArrayList<>();
         List<ImageButton> imageButtons = new ArrayList<>();
+        List<PostRow> postRows = new ArrayList<>();
 
         y = addWrapped(blocks, y, null, 0,
                 font.split(Component.literal(PhoneText.tr("gui.huhutalk.archive.note.coverage")), wrapPx),
@@ -197,6 +207,7 @@ public final class ArchiveHistoryPage extends PhonePage {
                     statusColor, false, lineH);
         }
 
+        var originals = new ArrayList<OriginalRow>();
         if (status == ArchiveHistoryStatus.OK && !loading) {
             for (ArchiveHistoryRecord record : records) {
                 String label = roleLabel(record.role());
@@ -215,6 +226,12 @@ public final class ArchiveHistoryPage extends PhonePage {
                 y = addWrapped(blocks, y, label, labelColor, lines, colors().textPrimary(),
                         true, lineH, imageHash != null);
                 Block block = blocks.get(before);
+                if (record.sequence() > 0 && ("PLAYER".equals(record.role()) || "MAID".equals(record.role()))) {
+                    originals.add(new OriginalRow(record.messageId(), record.sequence(), block.y, block.h));
+                }
+                if (record.event() != null && record.event().kind() == ArchiveEventKind.SPACE_POST_FORWARDED) {
+                    postRows.add(new PostRow(record.event().postId(), block.y, block.h));
+                }
                 if (imageHash != null) {
                     // 图片按钮放在卡片底部，渲染与命中共用同一逻辑 y。
                     int buttonH = PhoneText.px(IMAGE_BUTTON_H);
@@ -225,7 +242,7 @@ public final class ArchiveHistoryPage extends PhonePage {
         }
 
         int contentH = y + footerH() + PhoneText.px(8);
-        Layout layout = new Layout(List.copyOf(blocks), List.copyOf(imageButtons), contentH);
+        Layout layout = new Layout(List.copyOf(blocks), List.copyOf(imageButtons), List.copyOf(postRows), List.copyOf(originals), contentH);
         cachedLayout = layout;
         cachedWidth = w;
         cachedRecords = records;
@@ -287,7 +304,9 @@ public final class ArchiveHistoryPage extends PhonePage {
         }
         List<String> lines = new ArrayList<>();
         ArchiveEventKind kind = event.kind();
-        if (kind == ArchiveEventKind.IMAGE_SENT) {
+        if (kind == ArchiveEventKind.SPACE_POST_FORWARDED) {
+            lines.add(PhoneText.tr("gui.huhutalk.space.forwarded_post"));
+        } else if (kind == ArchiveEventKind.IMAGE_SENT) {
             lines.add(PhoneText.tr("gui.huhutalk.archive.event.image_sent"));
         } else if (kind == ArchiveEventKind.VISION_OBSERVATION) {
             lines.add(PhoneText.tr("gui.huhutalk.archive.event.observation",
@@ -553,10 +572,26 @@ public final class ArchiveHistoryPage extends PhonePage {
         int logicalY = logicalY(localY);
         int bw = width() - PhoneText.px((PAGE_PAD + CARD_PAD) * 2);
         int bx = PhoneText.px(PAGE_PAD + CARD_PAD);
+        for (PostRow row : layout().postRows) {
+            if (hit(bx, row.y, bw, row.h, localX, logicalY)) {
+                com.huhutalk.phone.PhoneOverlay.pushPage(new SpacePostPage(row.postId, null));
+                return true;
+            }
+        }
         for (ImageButton imageButton : layout().imageButtons) {
             if (hit(bx, imageButton.y, bw, imageButton.h, localX, logicalY)) {
                 openViewer(imageButton.hash);
                 return true;
+            }
+        }
+        if (ConversationTimeline.available()) {
+            for (var row : layout().originals) {
+                if (hit(bx, row.y, bw, row.h, localX, logicalY)) {
+                    var chat = new ChatPage(stableId, maidName);
+                    chat.openAt(row.id, row.sequence);
+                    com.huhutalk.phone.PhoneOverlay.pushPage(chat);
+                    return true;
+                }
             }
         }
         return false;

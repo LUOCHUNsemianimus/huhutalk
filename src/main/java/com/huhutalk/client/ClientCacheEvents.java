@@ -1,5 +1,27 @@
 package com.huhutalk.client;
 
+import com.huhutalk.client.assist.AskAiMaidDirectory;
+
+import com.huhutalk.client.contact.PlayerContactClient;
+import com.huhutalk.client.render.PlayerCallVideoCapture;
+import com.huhutalk.client.chat.GroupMediaClient;
+import com.huhutalk.client.space.SpaceClient;
+import com.huhutalk.client.voice.VoiceCallClient;
+import com.huhutalk.client.voice.VoiceMessageClient;
+import com.huhutalk.client.voice.VoiceSettingsClient;
+import com.huhutalk.client.chat.GroupDialoguePaymentClient;
+import com.huhutalk.integration.maid.MaidModPresence;
+import com.huhutalk.phone.pages.MaidCallPage;
+import com.huhutalk.client.voice.PlayerCallClient;
+import com.huhutalk.client.voice.GroupVideoClient;
+import com.huhutalk.client.voice.PlayerVoiceMessageClient;
+import com.huhutalk.client.chat.PlayerImageMessageClient;
+import com.huhutalk.client.chat.PlayerItemTransferClient;
+import com.huhutalk.client.chat.GroupInboxClient;
+import com.huhutalk.client.voice.PhoneVoicePlayer;
+import com.huhutalk.client.voice.PlayerCallMediaClient;
+import com.huhutalk.client.chat.PlayerTextMessageClient;
+
 import com.huhutalk.HuhuTalk;
 import com.huhutalk.client.settings.HuhuTalkClientSettings;
 import com.huhutalk.client.animation.PhoneAnimation;
@@ -8,6 +30,8 @@ import com.huhutalk.event.ClientModEvents;
 import com.huhutalk.network.transport.PacketTransport;
 import com.huhutalk.phone.PhoneOverlay;
 import com.huhutalk.phone.pages.ChatPage;
+import com.huhutalk.phone.pages.GroupCallPage;
+import com.huhutalk.phone.pages.PlayerCallPage;
 import net.minecraft.network.chat.Component;
 import net.minecraftforge.api.distmarker.Dist;
 import net.minecraftforge.event.TickEvent;
@@ -25,6 +49,20 @@ public class ClientCacheEvents {
 
     @SubscribeEvent
     public static void onPlayerLogin(ClientPlayerNetworkEvent.LoggingIn event) {
+        resetMaidClientState();
+        PlayerContactClient.onConnectionReset();
+        PlayerVoiceMessageClient.onConnectionReset();
+        VoiceMessageClient.onConnectionReset();
+        VoiceSettingsClient.onConnectionReset();
+        GroupDialoguePaymentClient.onConnectionReset();
+        PlayerImageMessageClient.reset();
+        PlayerItemTransferClient.onConnectionReset();
+        GroupInboxClient.reset();
+        PhoneVoicePlayer.resetAll();
+        PlayerCallClient.onConnectionReset();
+        GroupVideoClient.reset();
+        PlayerCallPage.resetIncoming();
+        PlayerTextMessageClient.onConnectionReset();
         // 全局设置/主题（本地，跨世界共享）
         HuhuTalkClientSettings.load();
         ThemeManager.loadFromSettings();
@@ -41,7 +79,6 @@ public class ClientCacheEvents {
         SosBindCache.clear();
         SosTaskCache.clear();
         PhoneChatSourceCache.clear();
-        PhoneAnimation.reset();
         PhoneOverlay.resetForNewWorld();
         // 重置路径点同步签名 + 同步 JourneyMap 路径点给服务端（可选软依赖，未装时自动跳过）
         WaypointSync.reset();
@@ -64,7 +101,14 @@ public class ClientCacheEvents {
                                 keyComponent(ClientModEvents.PHONE_BACK))), false);
     }
 
-    /** 取某个键位当前绑定的显示名（玩家可能改过；取不到就退化成占位符）。 */
+    private static void resetMaidClientState() {
+        if (MaidModPresence.isLoaded()) {
+            VoiceCallClient.onConnectionReset();
+            MaidCallPage.resetIncoming();
+            PhoneAnimation.reset();
+        }
+    }
+
     private static String keyName(net.minecraft.client.KeyMapping mapping) {
         try {
             return mapping.getTranslatedKeyMessage().getString();
@@ -85,6 +129,25 @@ public class ClientCacheEvents {
             return;
         }
         PacketTransport.tick();
+        AskAiMaidDirectory.tick();
+        PlayerCallClient.tick();
+        if (MaidModPresence.isLoaded()) {
+            VoiceCallClient.tick();
+            MaidCallPage.tick();
+        }
+        PlayerCallMediaClient.tick();
+        GroupVideoClient.tick();
+        GroupCallPage.tick();
+        PlayerVoiceMessageClient.tick();
+        VoiceMessageClient.tick();
+        VoiceSettingsClient.tick();
+        GroupInboxClient.tick();
+        PlayerImageMessageClient.tick();
+        PhoneVoicePlayer.tickActive();
+        PlayerCallVideoCapture.tick();
+        GroupMediaClient.tick();
+        SpaceClient.tick();
+        PlayerCallPage.tick();
         WaypointSync.tickSync();
         // 逐条打字显示按真实时间推进。⚠ 这里【不能】再判 `getCurrentPage() instanceof ChatPage`：
         // 玩家在等回复时切到别的页面（或收起手机），推进就会停 —— 短句不落屏、"正在输入…"不解除、
@@ -97,13 +160,28 @@ public class ClientCacheEvents {
     /** ✅ 退出世界/退出游戏前，把当前世界聊天历史落盘 */
     @SubscribeEvent
     public static void onPlayerLogout(ClientPlayerNetworkEvent.LoggingOut event) {
+        AskAiMaidDirectory.cancelPending();
+        resetMaidClientState();
+        SpaceClient.onLogout();
+        PlayerVoiceMessageClient.onConnectionReset();
+        VoiceMessageClient.onConnectionReset();
+        VoiceSettingsClient.onConnectionReset();
+        GroupDialoguePaymentClient.onConnectionReset();
+        PlayerImageMessageClient.reset();
+        PlayerItemTransferClient.onConnectionReset();
+        GroupInboxClient.reset();
+        PhoneVoicePlayer.resetAll();
+        PlayerContactClient.onConnectionReset();
+        PlayerCallClient.onConnectionReset();
+        GroupVideoClient.reset();
+        PlayerCallPage.resetIncoming();
+        PlayerTextMessageClient.onConnectionReset();
         ChatHistoryStorage.saveCurrentWorld();
         // 登出后旧连接的档案响应不得再落到任何页面。
         ArchiveHistoryClient.onConnectionReset();
         ArchiveAssetClient.onConnectionReset();
         PacketTransport.resetClient();
         PhoneChatSourceCache.clear();
-        PhoneAnimation.reset();
         PhoneOverlay.resetForNewWorld();
         // 页面实例随世界作废，断句登记表一并清空
         ChatPage.clearPendingSplits();

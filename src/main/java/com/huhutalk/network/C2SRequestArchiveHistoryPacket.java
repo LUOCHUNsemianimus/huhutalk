@@ -140,7 +140,7 @@ public record C2SRequestArchiveHistoryPacket(
                         request.maidStableId()).orElse(null);
                 ArchiveHistoryResponse response = ArchiveHistoryProtocol.buildPage(
                         request.requestId(), request.maidStableId(), serverWorldId,
-                        snapshot, request);
+                        snapshot, request, MaidSpaceForwardPayloads.ready(player));
                 reply(context, response);
             } catch (ArchiveException exception) {
                 HuhuTalk.LOGGER.error("[HuhuTalk] archive history read failed for {} / {}: {}",
@@ -156,7 +156,7 @@ public record C2SRequestArchiveHistoryPacket(
         });
     }
 
-    private static boolean tryAcquire(UUID playerId, long now) {
+    static boolean tryAcquire(UUID playerId, long now) {
         Long previous = LAST_REQUEST_TICK.get(playerId);
         if (previous != null && now - previous < MIN_TICKS_BETWEEN_REQUESTS) {
             return false;

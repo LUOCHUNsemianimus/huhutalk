@@ -26,9 +26,40 @@ public final class ArchiveStoreBehaviorCheck {
     private static final String WORLD_ID = "33333333-3333-3333-3333-333333333333";
     private static final long RECORDED_AT = 1_700_000_000_000L;
 
+    @org.junit.Test
+    public void videoTextQuoteScopeAndRetry() throws IOException {
+        Path root = Files.createTempDirectory("huhutalk-video-text-check-");
+        try {
+            var store = new ArchiveStore(root);
+            var seed = ArchiveService.recordVideoCallText(store, OWNER_A, MAID_A, "original", null, WORLD_ID, 1);
+            var quoteId = seed.turn().playerMessageId();
+            var request = UUID.randomUUID();
+            var first = ArchiveService.recordVideoCallText(store, OWNER_A, MAID_A, "reply", request,
+                    WORLD_ID, 2, quoteId, true);
+            var retry = ArchiveService.recordVideoCallText(new ArchiveStore(root), OWNER_A, MAID_A, "reply",
+                    request, WORLD_ID, 3, quoteId, false);
+            org.junit.Assert.assertEquals(first.turn(), retry.turn());
+            org.junit.Assert.assertFalse(retry.created());
+            org.junit.Assert.assertEquals(quoteId, retry.original().quotedMessageId());
+            org.junit.Assert.assertEquals("original", first.quote().preview());
+            org.junit.Assert.assertThrows(ArchiveException.class, () -> ArchiveService.recordVideoCallText(
+                    store, OWNER_A, MAID_A, "reply", request, WORLD_ID, 3, null, true));
+            org.junit.Assert.assertThrows(ArchiveException.class, () -> ArchiveService.recordVideoCallText(
+                    store, OWNER_A, MAID_B, "reply", request, WORLD_ID, 3, quoteId, true));
+            var hidden = store.appendOrCreate(OWNER_A, MAID_A, WORLD_ID,
+                    ArchiveCoverage.ONLINE_PHONE_TEXT_PARTIAL, new ArchiveRecord("hidden", "hidden-turn", null,
+                            ArchiveSource.VIDEO_CALL_SUMMARY, ArchiveRole.MAID, "summary",
+                            RECORDED_AT, WORLD_ID, 3, 0L, List.of(), null));
+            org.junit.Assert.assertThrows(ArchiveException.class, () -> ArchiveService.recordVideoCallText(
+                    store, OWNER_A, MAID_A, "reply", UUID.randomUUID(), WORLD_ID, 4, hidden.messageId(), true));
+        } finally {
+            deleteRecursively(root);
+        }
+    }
+
     private static int passed;
 
-    private ArchiveStoreBehaviorCheck() {
+    public ArchiveStoreBehaviorCheck() {
     }
 
     public static void main(String[] args) throws Exception {

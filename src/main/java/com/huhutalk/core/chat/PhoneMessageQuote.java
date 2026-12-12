@@ -138,6 +138,10 @@ public record PhoneMessageQuote(
                 record.recordedAtEpochMillis());
     }
 
+    public static PhoneMessageQuote playerText(String messageId, String text) {
+        return new PhoneMessageQuote(messageId, ArchiveRole.PLAYER, Kind.TEXT, oneLine(text), 0L);
+    }
+
     /** 真实物品转移事实可能由玩家/女仆原记录或 TOOL/SYSTEM 生产记录承载。 */
     private static boolean isTransferRecordRole(ArchiveRole role) {
         return role == ArchiveRole.PLAYER || role == ArchiveRole.MAID

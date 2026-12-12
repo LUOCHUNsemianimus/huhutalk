@@ -1,5 +1,69 @@
 package com.huhutalk.client.network;
 
+import com.huhutalk.client.assist.AskAiMaidDirectory;
+
+import com.huhutalk.network.AgentTaskSelfiePayloads;
+import com.huhutalk.common.chat.ChatReplyUnits;
+import java.util.List;
+
+import com.huhutalk.client.contact.PlayerContactClient;
+import com.huhutalk.client.voice.PlayerCallClient;
+import com.huhutalk.client.voice.GroupVideoClient;
+import com.huhutalk.client.chat.GroupMediaClient;
+import com.huhutalk.client.space.SpaceClient;
+import com.huhutalk.network.MaidCallHistoryPayloads;
+import com.huhutalk.network.GroupAutonomyPayloads;
+import com.huhutalk.network.GroupMediaOutletPayloads;
+import com.huhutalk.phone.pages.GroupMediaOutletPage;
+import com.huhutalk.network.GroupQuickSetupPayloads;
+import com.huhutalk.network.GroupTextSchedulingPayloads;
+import com.huhutalk.phone.pages.AskAiPage;
+import com.huhutalk.network.GroupOrdinaryParticipationPayloads;
+import com.huhutalk.phone.pages.GroupSchedulingPage;
+import com.huhutalk.network.GroupDialoguePaymentPayloads;
+import com.huhutalk.client.chat.GroupDialoguePaymentClient;
+import com.huhutalk.network.S2CSpacePacket;
+import com.huhutalk.network.SpaceParticipationOutcomePayloads;
+import com.huhutalk.network.SpaceLikeSettingsPayloads;
+import com.huhutalk.network.SpaceInteractionTimingPayloads;
+import com.huhutalk.network.SpaceParticipationPayloads;
+import com.huhutalk.client.voice.VoiceCallClient;
+import com.huhutalk.integration.maid.MaidModPresence;
+import com.huhutalk.common.voice.VoiceCallProtocol;
+import com.huhutalk.phone.pages.MaidCallPage;
+import com.huhutalk.network.S2CVoiceCallPacket;
+import com.huhutalk.network.S2CVoiceMessagePacket;
+import com.huhutalk.network.S2CVoiceSettingsPacket;
+import com.huhutalk.common.voice.VoiceSettingsProtocol;
+import com.huhutalk.client.voice.VoiceSettingsClient;
+import com.huhutalk.network.S2CPhoneVoiceMessagePacket;
+import com.huhutalk.common.voice.VoiceProtocol;
+import com.huhutalk.client.voice.VoiceMessageClient;
+import com.huhutalk.network.S2CMaidCallInvitationPacket;
+import com.huhutalk.network.S2CVoiceCallCuesPacket;
+import com.huhutalk.network.S2CVideoCameraAnglesPacket;
+import com.huhutalk.network.S2CMaidVideoCameraFacingPacket;
+import com.huhutalk.network.GroupMediaPayloads;
+import com.huhutalk.network.GroupItemPayloads;
+import com.huhutalk.phone.pages.GroupItemPage;
+import com.huhutalk.network.GroupVideoPayloads;
+import com.huhutalk.client.voice.PlayerVoiceMessageClient;
+import com.huhutalk.client.chat.PlayerImageMessageClient;
+import com.huhutalk.client.chat.PlayerItemTransferClient;
+import com.huhutalk.client.chat.GroupInboxClient;
+import com.huhutalk.network.GroupChatPayloads;
+import com.huhutalk.phone.pages.GroupChatPage;
+import com.huhutalk.network.S2CPlayerItemTransferPacket;
+import com.huhutalk.network.S2CPlayerImageMessagePacket;
+import com.huhutalk.network.S2CPlayerVoiceMessagePacket;
+import com.huhutalk.client.voice.PlayerCallMediaClient;
+import com.huhutalk.network.S2CPlayerCallMediaPacket;
+import com.huhutalk.network.S2CPlayerCallPacket;
+import com.huhutalk.client.chat.PlayerTextMessageClient;
+import com.huhutalk.network.S2CPlayerContactPacket;
+import com.huhutalk.network.S2CPlayerConversationListPacket;
+import com.huhutalk.network.S2CPlayerTextPacket;
+
 import com.huhutalk.HuhuTalk;
 import com.huhutalk.api.phone.ui.PhoneText;
 import com.huhutalk.client.ChatHistoryStorage;
@@ -22,6 +86,9 @@ import com.huhutalk.network.S2CPhoneChatSourcePacket;
 import com.huhutalk.network.S2CMaidChatErrorPacket;
 import com.huhutalk.network.S2CMaidChatInfoPacket;
 import com.huhutalk.network.S2CMaidChatResponsePacket;
+import com.huhutalk.network.S2CMaidTimelineReplyPacket;
+import com.huhutalk.network.ServerFeaturePayloads;
+import com.huhutalk.network.S2CMaidChatSentPacket;
 import com.huhutalk.network.S2CMaidDeliveredPacket;
 import com.huhutalk.network.S2CMaidItemClaimResultPacket;
 import com.huhutalk.network.S2CMaidItemTransferPacket;
@@ -47,6 +114,18 @@ import net.minecraftforge.fml.event.lifecycle.FMLClientSetupEvent;
 
 @Mod.EventBusSubscriber(modid = HuhuTalk.MOD_ID, value = Dist.CLIENT, bus = Mod.EventBusSubscriber.Bus.MOD)
 public class ClientPayloadSetup {
+    private static java.util.UUID outingSession;
+    private static java.util.UUID idleRosterSession;
+
+    public static boolean hasIdleRoster() {
+        var session = ServerFeatureClient.maidDirectorySession();
+        return session != null && session.equals(idleRosterSession);
+    }
+
+    public static boolean supportsGroupOuting() {
+        var session = ServerFeatureClient.maidDirectorySession();
+        return session != null && session.equals(outingSession);
+    }
     /** 两条固定到达通知的精确编码；只有 info 与之完全相等才按到达通知处理（参数化/普通 info 不受影响）。 */
     private static final String ARRIVED_GUARD = SystemText.of("message.huhutalk.move.arrived_guard");
     private static final String ARRIVED_WAIT = SystemText.of("message.huhutalk.move.arrived_wait");
@@ -64,6 +143,252 @@ public class ClientPayloadSetup {
     public static void registerHandlers() {
         PacketTransport.setClientPlayerSupplier(() -> Minecraft.getInstance().player);
         PayloadRegistrar registrar = PacketTransport.registrar();
+        registrar.playToClient(AgentTaskSelfiePayloads.Request.TYPE, AgentTaskSelfiePayloads.Request.CODEC,
+                (packet, context) -> context.enqueueWork(() -> com.huhutalk.client.MaidSelfieClient.receive(packet)));
+        registrar.playToClient(com.huhutalk.network.S2CMaidOutingPacket.TYPE,
+                com.huhutalk.network.S2CMaidOutingPacket.STREAM_CODEC,
+                (packet, context) -> context.enqueueWork(() -> com.huhutalk.client.MaidOutingClient.receive(packet)));
+        registrar.playToClient(com.huhutalk.network.GoalControlPayloads.Response.TYPE,
+                com.huhutalk.network.GoalControlPayloads.Response.CODEC,
+                (packet, context) -> context.enqueueWork(() -> com.huhutalk.phone.pages.PhoneGoalControls.receive(packet)));
+        registrar.playToClient(S2CPlayerContactPacket.TYPE, S2CPlayerContactPacket.STREAM_CODEC,
+                (packet, context) -> context.enqueueWork(() -> PlayerContactClient.receive(packet)));
+        registrar.playToClient(S2CPlayerConversationListPacket.TYPE, S2CPlayerConversationListPacket.STREAM_CODEC,
+                (packet, context) -> context.enqueueWork(() -> PlayerTextMessageClient.receive(packet)));
+        registrar.playToClient(GroupChatPayloads.Response.TYPE, GroupChatPayloads.Response.CODEC,
+                (packet, context) -> {
+                    var player = context.player();
+                    context.enqueueWork(() -> {
+                        GroupChatPage.receive(packet, player);
+                        GroupInboxClient.receive(packet, player);
+                        AskAiPage.receiveDirectory(packet, player);
+                    });
+                });
+        registrar.playToClient(GroupChatPayloads.InboxResponse.TYPE, GroupChatPayloads.InboxResponse.CODEC,
+                (packet, context) -> {
+                    var player = context.player();
+                    context.enqueueWork(() -> {
+                        GroupInboxClient.receive(packet, player);
+                    });
+                });
+        registrar.playToClient(GroupChatPayloads.OptionsUpdate.TYPE, GroupChatPayloads.OptionsUpdate.CODEC,
+                (packet, context) -> {
+                    var player = context.player();
+                    context.enqueueWork(() -> {
+                        GroupInboxClient.receive(packet, player);
+                        GroupChatPage.receive(packet, player);
+                    });
+                });
+        registrar.playToClient(GroupChatPayloads.Reminder.TYPE, GroupChatPayloads.Reminder.CODEC,
+                (packet, context) -> GroupInboxClient.receive(packet, context.player()));
+        registrar.playToClient(GroupChatPayloads.ReadReceipt.TYPE, GroupChatPayloads.ReadReceipt.CODEC,
+                (packet, context) -> {
+                    var player = context.player();
+                    context.enqueueWork(() -> {
+                        GroupInboxClient.receive(packet, player);
+                    });
+                });
+        registrar.playToClient(S2CPlayerItemTransferPacket.TYPE, S2CPlayerItemTransferPacket.STREAM_CODEC,
+                (packet, context) -> {
+                    var player = context.player();
+                    context.enqueueWork(() -> PlayerItemTransferClient.receive(packet, player));
+                });
+        registrar.playToClient(S2CPlayerImageMessagePacket.TYPE, S2CPlayerImageMessagePacket.STREAM_CODEC,
+                (packet, context) -> {
+                    var player = context.player();
+                    context.enqueueWork(() -> PlayerImageMessageClient.receive(packet, player));
+                });
+        registrar.playToClient(S2CPlayerVoiceMessagePacket.TYPE, S2CPlayerVoiceMessagePacket.STREAM_CODEC,
+                (packet, context) -> {
+                    var player = context.player();
+                    context.enqueueWork(() -> PlayerVoiceMessageClient.receive(packet, player));
+                });
+        registrar.playToClient(S2CPlayerCallPacket.TYPE, S2CPlayerCallPacket.STREAM_CODEC,
+                (packet, context) -> context.enqueueWork(() -> PlayerCallClient.receive(packet)));
+        registrar.playToClient(GroupVideoPayloads.VoiceMode.TYPE, GroupVideoPayloads.VoiceMode.CODEC,
+                (packet, context) -> context.enqueueWork(() -> GroupVideoClient.receiveVoiceMode(packet)));
+        registrar.playToClient(GroupDialoguePaymentPayloads.Receipt.TYPE, GroupDialoguePaymentPayloads.Receipt.CODEC,
+                (packet, context) -> context.enqueueWork(() -> GroupDialoguePaymentClient.receive(packet, context.player())));
+        registrar.playToClient(GroupDialoguePaymentPayloads.BudgetReceipt.TYPE, GroupDialoguePaymentPayloads.BudgetReceipt.CODEC,
+                (packet, context) -> context.enqueueWork(() -> GroupDialoguePaymentClient.receiveBudget(packet.receipt(), context.player())));
+        registrar.playToClient(GroupDialoguePaymentPayloads.PersonalReceipt.TYPE, GroupDialoguePaymentPayloads.PersonalReceipt.CODEC,
+                (packet, context) -> context.enqueueWork(() -> GroupDialoguePaymentClient.receive(packet.receipt(), context.player())));
+        registrar.playToClient(GroupTextSchedulingPayloads.Result.TYPE, GroupTextSchedulingPayloads.Result.CODEC,
+                (packet, context) -> {
+                    var player = context.player();
+                    context.enqueueWork(() -> {
+                        AskAiPage.receiveGroupSettings(packet, player);
+                        if (player == net.minecraft.client.Minecraft.getInstance().player) GroupSchedulingPage.receive(packet);
+                    });
+                });
+        registrar.playToClient(GroupQuickSetupPayloads.Reply.TYPE, GroupQuickSetupPayloads.Reply.CODEC,
+                (packet, context) -> {
+                    var player = context.player();
+                    context.enqueueWork(() -> AskAiPage.receiveQuickSetup(packet, player));
+                });
+        registrar.playToClient(GroupAutonomyPayloads.IdleRosterResult.TYPE, GroupAutonomyPayloads.IdleRosterResult.CODEC,
+                (packet, context) -> {
+                    var player = context.player();
+                    context.enqueueWork(() -> {
+                        if (player != null && player == net.minecraft.client.Minecraft.getInstance().player) {
+                            GroupSchedulingPage.receiveIdleRoster(packet.result());
+                        }
+                    });
+                });
+        registrar.playToClient(GroupOrdinaryParticipationPayloads.Result.TYPE, GroupOrdinaryParticipationPayloads.Result.CODEC,
+                (packet, context) -> context.enqueueWork(() -> GroupSchedulingPage.receive(packet)));
+        registrar.playToClient(GroupAutonomyPayloads.IdleResult.TYPE, GroupAutonomyPayloads.IdleResult.CODEC,
+                (packet, context) -> {
+                    var player = context.player();
+                    context.enqueueWork(() -> {
+                        if (player == net.minecraft.client.Minecraft.getInstance().player) GroupSchedulingPage.receive(packet);
+                    });
+                });
+        registrar.playToClient(GroupAutonomyPayloads.Result.TYPE, GroupAutonomyPayloads.Result.CODEC,
+                (packet, context) -> {
+                    var player = context.player();
+                    context.enqueueWork(() -> {
+                        if (player == net.minecraft.client.Minecraft.getInstance().player) GroupSchedulingPage.receive(packet);
+                    });
+                });
+        registrar.playToClient(GroupAutonomyPayloads.HighResult.TYPE, GroupAutonomyPayloads.HighResult.CODEC,
+                (packet, context) -> context.enqueueWork(() -> GroupSchedulingPage.receive(packet)));
+        registrar.playToClient(GroupAutonomyPayloads.WaitPolicyResult.TYPE, GroupAutonomyPayloads.WaitPolicyResult.CODEC,
+                (packet, context) -> context.enqueueWork(() -> GroupSchedulingPage.receive(packet)));
+        registrar.playToClient(GroupAutonomyPayloads.CadenceResult.TYPE, GroupAutonomyPayloads.CadenceResult.CODEC,
+                (packet, context) -> context.enqueueWork(() -> GroupSchedulingPage.receive(packet)));
+        registrar.playToClient(GroupAutonomyPayloads.HistoryResult.TYPE, GroupAutonomyPayloads.HistoryResult.CODEC,
+                (packet, context) -> context.enqueueWork(() -> GroupSchedulingPage.receive(packet)));
+        registrar.playToClient(com.huhutalk.network.GroupOutingPayloads.Result.TYPE,
+                com.huhutalk.network.GroupOutingPayloads.Result.CODEC,
+                (packet, context) -> context.enqueueWork(() ->
+                        com.huhutalk.phone.pages.GroupOutingPage.receive(packet, context.player())));
+        registrar.playToClient(GroupMediaOutletPayloads.Result.TYPE, GroupMediaOutletPayloads.Result.CODEC,
+                (packet, context) -> context.enqueueWork(() -> GroupMediaOutletPage.receive(packet)));
+        registrar.playToClient(MaidCallHistoryPayloads.Result.TYPE, MaidCallHistoryPayloads.Result.CODEC,
+                (packet, context) -> context.enqueueWork(() -> ChatPage.receiveMaidCallHistory(packet)));
+        registrar.playToClient(S2CVoiceSettingsPacket.TYPE, S2CVoiceSettingsPacket.STREAM_CODEC,
+                (packet, context) -> context.enqueueWork(() -> VoiceSettingsClient.onResponse(
+                        VoiceSettingsProtocol.Response.decodeJson(packet.metadataJson(), packet.data()))));
+        registrar.playToClient(S2CVoiceMessagePacket.TYPE, S2CVoiceMessagePacket.STREAM_CODEC,
+                (packet, context) -> context.enqueueWork(() ->
+                        VoiceMessageClient.onResponse(VoiceProtocol.Response.decodeJson(packet.metadataJson(), packet.data()))));
+        registrar.playToClient(S2CPhoneVoiceMessagePacket.TYPE, S2CPhoneVoiceMessagePacket.STREAM_CODEC,
+                (packet, context) -> context.enqueueWork(() ->
+                        VoiceMessageClient.onDelivered(VoiceProtocol.Response.decodeJson(packet.metadataJson()), packet.isPlayer())));
+        registrar.playToClient(S2CVoiceCallPacket.TYPE, S2CVoiceCallPacket.STREAM_CODEC,
+                (packet, context) -> context.enqueueWork(() -> {
+                    if (MaidModPresence.isLoaded()) {
+                        ServerFeatureClient.queryVideoCameraSupport();
+                        VoiceCallClient.onResponse(VoiceCallProtocol.Response.decodeJson(packet.metadataJson(), packet.data()));
+                    }
+                }));
+        registrar.playToClient(S2CMaidCallInvitationPacket.TYPE, S2CMaidCallInvitationPacket.STREAM_CODEC,
+                (packet, context) -> context.enqueueWork(() -> {
+                    if (MaidModPresence.isLoaded()) MaidCallPage.receive(packet);
+                }));
+        registrar.playToClient(S2CVoiceCallCuesPacket.TYPE, S2CVoiceCallCuesPacket.STREAM_CODEC,
+                (packet, context) -> context.enqueueWork(() -> {
+                    if (MaidModPresence.isLoaded()) VoiceCallClient.onCues(packet);
+                }));
+        registrar.playToClient(S2CVideoCameraAnglesPacket.TYPE, S2CVideoCameraAnglesPacket.STREAM_CODEC,
+                (packet, context) -> context.enqueueWork(() -> {
+                    if (MaidModPresence.isLoaded()) VoiceCallClient.onVideoCameraAngles(packet);
+                }));
+        registrar.playToClient(S2CMaidVideoCameraFacingPacket.TYPE, S2CMaidVideoCameraFacingPacket.STREAM_CODEC,
+                (packet, context) -> context.enqueueWork(() -> {
+                    if (MaidModPresence.isLoaded()) VoiceCallClient.onMaidVideoCameraFacing(packet);
+                }));
+        registrar.playToClient(SpaceLikeSettingsPayloads.Result.TYPE, SpaceLikeSettingsPayloads.Result.CODEC,
+                (packet, context) -> context.enqueueWork(() ->
+                        SpaceClient.receiveSettings(packet, packet.exchange(), packet.owner(), context.player())));
+        registrar.playToClient(SpaceInteractionTimingPayloads.Result.TYPE, SpaceInteractionTimingPayloads.Result.CODEC,
+                (packet, context) -> context.enqueueWork(() ->
+                        SpaceClient.receiveSettings(packet, packet.exchange(), packet.owner(), context.player())));
+        registrar.playToClient(SpaceParticipationPayloads.Result.TYPE, SpaceParticipationPayloads.Result.CODEC,
+                (packet, context) -> context.enqueueWork(() ->
+                        SpaceClient.receiveSettings(packet, packet.exchange(), packet.owner(), context.player())));
+        registrar.playToClient(SpaceParticipationOutcomePayloads.Result.TYPE,
+                SpaceParticipationOutcomePayloads.Result.CODEC, (packet, context) -> context.enqueueWork(() ->
+                        SpaceClient.receiveSettings(packet, packet.exchange(), packet.owner(), context.player())));
+        registrar.playToClient(S2CSpacePacket.TYPE, S2CSpacePacket.STREAM_CODEC,
+                (packet, context) -> context.enqueueWork(() -> SpaceClient.receive(packet, context.player())));
+        registrar.playToClient(GroupItemPayloads.TransferResult.TYPE, GroupItemPayloads.TransferResult.CODEC,
+                (packet, context) -> context.enqueueWork(() -> GroupItemPage.receive(packet, context.player())));
+        registrar.playToClient(com.huhutalk.network.GroupSpaceForwardPayloads.Result.TYPE,
+                com.huhutalk.network.GroupSpaceForwardPayloads.Result.CODEC,
+                (packet, context) -> com.huhutalk.client.space.GroupSpaceForwardClient.receive(packet, context.player()));
+        registrar.playToClient(com.huhutalk.network.ServerFeaturePayloads.FeatureReply.TYPE,
+                com.huhutalk.network.ServerFeaturePayloads.FeatureReply.CODEC,
+                (reply, context) -> {
+                    ServerFeatureClient.receive(reply);
+                    if (reply.nonce().equals(ServerFeatureClient.maidDirectorySession())
+                            && (reply.features() & ServerFeaturePayloads.MAID_TIMELINE_REPLY) != 0) {
+                        PacketTransport.sendToServer(new ServerFeaturePayloads.MaidTimelineReady());
+                    }
+                    com.huhutalk.client.ConversationTimelineClient.receiveFeatures(
+                            reply, ServerFeatureClient.maidDirectorySession());
+                    if (reply.nonce().equals(ServerFeatureClient.maidDirectorySession())) {
+                        idleRosterSession = (reply.features() & com.huhutalk.network.ServerFeaturePayloads.GROUP_IDLE_ROSTER) != 0
+                                ? reply.nonce() : null;
+                        com.huhutalk.phone.PhoneOverlay.requestRedraw();
+                    }
+                    if (reply.nonce().equals(ServerFeatureClient.maidDirectorySession())
+                            && (reply.features() & com.huhutalk.network.ServerFeaturePayloads.GROUP_OUTING) != 0) {
+                        outingSession = reply.nonce();
+                        com.huhutalk.phone.PhoneOverlay.requestRedraw();
+                    }
+                });
+        com.huhutalk.client.ConversationTimelineClient.register(registrar);
+        registrar.playToClient(com.huhutalk.network.S2CMaidFramedSelfiePacket.TYPE,
+                com.huhutalk.network.S2CMaidFramedSelfiePacket.CODEC,
+                (packet, context) -> context.enqueueWork(() -> com.huhutalk.client.MaidSelfieClient.receive(packet)));
+        registrar.playToClient(com.huhutalk.network.AskAiMaidDirectoryPayloads.Reply.TYPE,
+                com.huhutalk.network.AskAiMaidDirectoryPayloads.Reply.CODEC,
+                (reply, context) -> AskAiMaidDirectory.receive(reply));
+        registrar.playToClient(GroupMediaPayloads.Result.TYPE, GroupMediaPayloads.Result.CODEC,
+                (packet, context) -> {
+                    var player = context.player();
+                    context.enqueueWork(() -> GroupMediaClient.receive(player, packet.packet()));
+                });
+        registrar.playToClient(GroupMediaPayloads.AvatarChanged.TYPE, GroupMediaPayloads.AvatarChanged.CODEC,
+                (packet, context) -> {
+                    var player = context.player();
+                    context.enqueueWork(() -> {
+                        if (player != null && player == net.minecraft.client.Minecraft.getInstance().player) {
+                            GroupMediaClient.avatarChanged(packet.group());
+                        }
+                    });
+                });
+        registrar.playToClient(GroupVideoPayloads.MaidFrameResult.TYPE, GroupVideoPayloads.MaidFrameResult.CODEC,
+                (packet, context) -> context.enqueueWork(() -> GroupVideoClient.receiveMaidVideo(packet.frame())));
+        registrar.playToClient(GroupVideoPayloads.TrackedSpeech.TYPE, GroupVideoPayloads.TrackedSpeech.CODEC,
+                (packet, context) -> context.enqueueWork(() -> GroupVideoClient.receiveTracked(packet)));
+        registrar.playToClient(GroupVideoPayloads.TrackedCaption.TYPE, GroupVideoPayloads.TrackedCaption.CODEC,
+                (packet, context) -> context.enqueueWork(() -> GroupVideoClient.receiveCaption(packet)));
+        registrar.playToClient(GroupVideoPayloads.FloorState.TYPE, GroupVideoPayloads.FloorState.CODEC,
+                (packet, context) -> context.enqueueWork(() -> GroupVideoClient.receiveFloor(packet)));
+        registrar.playToClient(GroupVideoPayloads.Progress.TYPE, GroupVideoPayloads.Progress.CODEC,
+                (packet, context) -> context.enqueueWork(() -> GroupVideoClient.receiveProgress(packet)));
+        registrar.playToClient(GroupVideoPayloads.TranscriptReceipt.TYPE, GroupVideoPayloads.TranscriptReceipt.CODEC,
+                (packet, context) -> context.enqueueWork(() -> GroupVideoClient.receiveTranscriptReceipt(packet)));
+        registrar.playToClient(GroupVideoPayloads.VisibleLine.TYPE, GroupVideoPayloads.VisibleLine.CODEC,
+                (packet, context) -> context.enqueueWork(() -> GroupVideoClient.receiveLine(packet)));
+        registrar.playToClient(GroupVideoPayloads.Snapshot.TYPE, GroupVideoPayloads.Snapshot.CODEC,
+                (packet, context) -> context.enqueueWork(() -> GroupVideoClient.receive(packet)));
+        registrar.playToClient(S2CPlayerCallMediaPacket.TYPE, S2CPlayerCallMediaPacket.STREAM_CODEC,
+                (packet, context) -> context.enqueueWork(() -> {
+                    if (!GroupVideoClient.receiveMedia(packet.frame())) PlayerCallMediaClient.receive(packet);
+                }));
+        registrar.playToClient(S2CPlayerTextPacket.TYPE, S2CPlayerTextPacket.STREAM_CODEC,
+                (packet, context) -> context.enqueueWork(() -> PlayerTextMessageClient.receive(packet)));
+        registrar.playToClient(S2CMaidChatSentPacket.TYPE, S2CMaidChatSentPacket.STREAM_CODEC, (packet, context) -> context.enqueueWork(() -> ChatPage.receiveMaidSent(packet)));
+        registrar.playToClient(S2CMaidTimelineReplyPacket.TYPE, S2CMaidTimelineReplyPacket.CODEC,
+                (packet, context) -> context.enqueueWork(() -> {
+                    var reply = packet.reply();
+                    deliverResponse(reply.stableId(), reply.responseText(), reply.emote(), reply.quote(),
+                            reply.units(), packet.original().id());
+                }));
         registrar.playToClient(S2CMaidChatResponsePacket.TYPE, S2CMaidChatResponsePacket.STREAM_CODEC, ClientPayloadSetup::handleResponse);
         registrar.playToClient(S2CMaidChatErrorPacket.TYPE, S2CMaidChatErrorPacket.STREAM_CODEC, ClientPayloadSetup::handleError);
         registrar.playToClient(S2CMaidChatInfoPacket.TYPE, S2CMaidChatInfoPacket.STREAM_CODEC, ClientPayloadSetup::handleInfo);
@@ -135,7 +460,7 @@ public class ClientPayloadSetup {
     private static void handleResponse(S2CMaidChatResponsePacket packet, IPayloadContext context) {
         // AI 回复原文原样投递：绝不经过 SystemText，即使正文看起来像系统文案编码
         context.enqueueWork(() -> deliverResponse(packet.stableId(), packet.responseText(), packet.emote(),
-                packet.quote()));
+                packet.quote(), packet.units(), null));
     }
 
     /**
@@ -152,15 +477,26 @@ public class ClientPayloadSetup {
      * 带可选引用的女仆回复投递。只有正文那一条历史携带 quote；尾部表情是独立记录且不带引用。
      */
     private static void deliverResponse(String stableId, String text, String emote, PhoneMessageQuote quote) {
+        deliverResponse(stableId, text, emote, quote, List.of(), null);
+    }
+
+    private static void deliverResponse(String stableId, String text, String emote, PhoneMessageQuote quote,
+                                        List<ChatReplyUnits.Unit> units, String originalId) {
+        if (originalId != null && ChatHistoryStorage.getMessages(stableId).stream()
+                .anyMatch(entry -> originalId.equals(entry.archiveMessageId()))) return;
+        boolean structured = !units.isEmpty();
         boolean hasEmote = emote != null && !emote.isEmpty();
         // 文本与附件表情分别落盘（同一 tick 写入 → 同 gameTime → 重进后仍同组）
-        ChatHistoryStorage.appendMessage(stableId, text, null, null, false, false, quote);
-        if (hasEmote) {
-            ChatHistoryStorage.appendMessage(stableId, "", emote, false, false);
+        if (structured) {
+            ChatHistoryStorage.appendReply(stableId, units, quote, originalId);
+        } else {
+            ChatHistoryStorage.appendMessage(stableId, text, null, null, false, false, quote, originalId);
+            if (hasEmote) ChatHistoryStorage.appendMessage(stableId, "", emote, null, false, false, null, originalId);
         }
         IPhonePage current = PhoneOverlay.getCurrentPage();
         if (current instanceof ChatPage chatPage && chatPage.getStableId().equals(stableId)) {
-            chatPage.onReceiveMessage(text, false, hasEmote ? emote : null, quote);
+            if (structured) chatPage.onReceiveUnits(units, quote, originalId);
+            else chatPage.onReceiveMessage(text, false, hasEmote ? emote : null, quote, originalId);
             // 特殊：玩家在该女仆聊天页但已收起手机 → 手机不可见、不产生红点，
             // 此时补响一声界面外通知音（较响 + 限频），提示"有消息来了"。
             if (!PhoneOverlay.isVisible()) {
@@ -169,7 +505,7 @@ public class ClientPayloadSetup {
         } else {
             // 未读按断句分段数累加，与聊天页逐条气泡显示保持一致；有附件表情再 +1
             NotificationManager.addUnread(stableId,
-                    MessageSplitter.split(text).size() + (hasEmote ? 1 : 0));
+                    structured ? units.size() : MessageSplitter.split(text).size() + (hasEmote ? 1 : 0));
         }
     }
 

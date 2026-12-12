@@ -1,5 +1,11 @@
 package com.huhutalk.event;
 
+import com.huhutalk.integration.maid.MaidModPresence;
+import com.huhutalk.client.render.PlayerCallRemoteVideoTexture;
+import com.huhutalk.client.render.PlayerCallVideoCapture;
+import com.huhutalk.client.render.GroupMaidVideoCapture;
+import com.huhutalk.client.render.MaidCallVideoView;
+
 import com.huhutalk.HuhuTalk;
 import com.huhutalk.client.render.PhoneScreenTarget;
 import com.huhutalk.client.render.ProPhoneHandRenderer;
@@ -53,6 +59,8 @@ public class ClientModEvents {
      */
     public static final KeyMapping PHONE_CAMERA_FACING = new KeyMapping(
             "key.huhutalk.camera_facing", GLFW.GLFW_KEY_V, "key.category.huhutalk");
+    public static final KeyMapping PHONE_CAMERA_ORIENTATION = new KeyMapping(
+            "key.huhutalk.camera_orientation", GLFW.GLFW_KEY_K, "key.category.huhutalk");
 
     /** 正在按住 H 说话的聊天页（用于松手时停止录音） */
     private static ChatPage quickVoicePage = null;
@@ -63,6 +71,7 @@ public class ClientModEvents {
         event.register(PHONE_CLICK);
         event.register(PHONE_BACK);
         event.register(PHONE_CAMERA_FACING);
+        event.register(PHONE_CAMERA_ORIENTATION);
     }
 
     /**
@@ -97,6 +106,7 @@ public class ClientModEvents {
      * 每次在设置里改动都要推一次。
      */
     public static void pushVisionSelection() {
+        if (!MaidModPresence.isLoaded()) return;
         String siteId = HuhuTalkClientSettings.getVisionSiteId();
         PacketDistributor.sendToServer(
                 new C2SVisionSelectionPacket(siteId, HuhuTalkClientSettings.getVisionModel(siteId),
@@ -105,12 +115,14 @@ public class ClientModEvents {
 
     /** 把本机的「药水复活」偏好推给服务端（幂等，可重复调用）。 */
     public static void pushPotionRescueSetting() {
+        if (!MaidModPresence.isLoaded()) return;
         PacketDistributor.sendToServer(
                 new C2SPotionRescueSettingPacket(HuhuTalkClientSettings.isPotionRescueEnabled()));
     }
 
     /** 把本机的「远程补给触发女仆回复」偏好推给服务端（幂等，可重复调用）。 */
     public static void pushRemoteSupplyReplySetting() {
+        if (!MaidModPresence.isLoaded()) return;
         PacketDistributor.sendToServer(
                 new C2SRemoteSupplyReplySettingPacket(HuhuTalkClientSettings.isRemoteSupplyReplyEnabled()));
     }
@@ -152,10 +164,7 @@ public class ClientModEvents {
      * 想让转动变成 k 倍，需要 {@code d2' = d2 · k^(1/3)}，反解得 {@code sens' = (d2'−0.2)/0.6}。
      */
     public static double adjustMouseSensitivity(double sensitivity) {
-        // FLOATING：O 显式召唤的屏幕空间窗口，光标/侧键照用，但视角不因它降速
-        if (PhoneOverlay.isFloatingScreen()
-                || !PhoneOverlay.isScreenControl()
-                || PhoneOverlay.isCursorInTopBar()) {
+        if (!PhoneOverlay.shouldSlowCameraTurn()) {
             return sensitivity;
         }
         double d2 = sensitivity * 0.6 + 0.2;
@@ -178,8 +187,12 @@ public class ClientModEvents {
         while (PHONE_CAMERA_FACING.consumeClick()) {
             PhoneOverlay.toggleCameraFacing();
         }
+        while (PHONE_CAMERA_ORIENTATION.consumeClick()) {
+            PhoneOverlay.toggleCameraOrientation();
+        }
         // 掏出即渲染：主手开始举着 Pro 手机的那一刻自动打开手机 UI
         PhoneOverlay.onHolderTick();
+        com.huhutalk.phone.pages.PhoneGoalControls.tickCurrentPage();
         // 相机模式长按侧键 4 = 存相册（需在按住期间逐 tick 检查是否到达阈值）
         PhoneOverlay.tickCameraHold();
         handleQuickVoice(mc);
@@ -190,7 +203,7 @@ public class ClientModEvents {
      * 按住 → 开始录音；松开 → 停止并发送。是否打开扩展面板均可用。
      */
     private static void handleQuickVoice(Minecraft mc) {
-        boolean down = QUICK_VOICE.isDown();
+        boolean down = QUICK_VOICE.isDown() && !com.huhutalk.client.voice.GroupVideoClient.ownsSpeechKey();
         if (down && quickVoicePage == null) {
             if (PhoneOverlay.isVisible()) {
                 IPhonePage cur = PhoneOverlay.getCurrentPage();
@@ -211,6 +224,11 @@ public class ClientModEvents {
      * <p>
      * 主手没拿 Pro 手机（或第三人称 / 开着界面）时完全不跑离屏渲染，做到关屏零开销。
      */
+    @SubscribeEvent
+    public static void onMaidCameraAngles(net.minecraftforge.client.event.ViewportEvent.ComputeCameraAngles event) {
+        if (MaidModPresence.isLoaded()) MaidCallVideoView.cameraAngles(event);
+    }
+
     @SubscribeEvent
     public static void onRenderTickStart(TickEvent.RenderTickEvent event) {
         if (event.phase != TickEvent.Phase.START) {
@@ -235,8 +253,11 @@ public class ClientModEvents {
         // 界面遮挡（真实 Screen 打开）也暂停：透明的手机输入屏不算遮挡（那时世界/手持照常渲染）。
         Minecraft mc = Minecraft.getInstance();
         boolean occluded = mc.screen != null && !(mc.screen instanceof PhoneInputScreen);
-        boolean selfie = !occluded && PhoneOverlay.isSelfieMode() && ProPhoneHandRenderer.isActive()
+        boolean rearLandscape = PhoneOverlay.isRearLandscapeMode();
+        boolean selfie = !occluded && (PhoneOverlay.isSelfieMode() || rearLandscape) && ProPhoneHandRenderer.isActive()
                 && PhoneOverlay.isModelScreen();
+        SelfieCameraTarget.setRearPhoto(rearLandscape);
+        SelfieCameraTarget.setOrientation(PhoneOverlay.selfieOrientation());
         SelfieCameraTarget.setActive(selfie);
         if (selfie) {
             SelfieCameraTarget.update(partialTick);
@@ -244,6 +265,14 @@ public class ClientModEvents {
             // 让稍后 PhoneScreenTarget.update 把最新一帧镜像预览复制进手机屏纹理。
             PhoneScreenTarget.markDirty();
         }
+
+        com.huhutalk.client.MaidSelfieClient.onRenderFramePre(partialTick);
+        PlayerCallVideoCapture.captureFront(partialTick);
+        if (MaidModPresence.isLoaded()) {
+            GroupMaidVideoCapture.update(mc, partialTick);
+            MaidCallVideoView.update(mc, partialTick);
+        }
+        PlayerCallRemoteVideoTexture.update();
 
         if (ProPhoneHandRenderer.isActive()) {
             PhoneScreenTarget.update(partialTick);
@@ -296,6 +325,7 @@ public class ClientModEvents {
         // 先兑现拍照抓图：抓到的必须是「不含手机 UI」的干净世界；
         // 再补画本帧 Iris 世界 pass 中暂存的手机屏幕（机身/手仍已由 Iris 世界 pass 绘制）。
         PhoneOverlay.consumeWorldCapture();
+        PlayerCallVideoCapture.captureRear();
         PhoneScreenTarget.renderAfterLevel();
     }
 
