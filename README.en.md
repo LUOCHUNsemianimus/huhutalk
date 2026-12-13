@@ -1,67 +1,40 @@
-# HuhuTalk
+# HuhuTalk 1.2.2 · Forge 1.20.1
 
-> **Forge 1.20.1 branch:** the pending manual-acceptance release is **1.1.1-forge1.20.1**, requiring
-> Minecraft 1.20.1, Java 17, Forge 47.4.16 and Touhou Little Maid 1.5.3+ for Forge. Status:
-> [docs/forge-port-status.md](docs/forge-port-status.md); acceptance checklist:
-> [docs/forge-port-acceptance.md](docs/forge-port-acceptance.md); worklog:
-> [docs/worklogs/2026-10-29-forge-111-backport.md](docs/worklogs/2026-10-29-forge-111-backport.md).
-> Version 1.1.1 has not yet passed the user's normal-gameplay acceptance, has not been committed or
-> pushed as a release, and has no new GitHub Release; the 2026-10-27 acceptance belongs to 1.1.0 only.
-> Forge release notes: [docs/releases/1.1.1-forge1.20.1.md](docs/releases/1.1.1-forge1.20.1.md). The jar is
-> `build/libs/huhutalk-1.1.1-forge1.20.1.jar`.
->
-> **The text below is the original NeoForge 1.21.1 overview kept as historical reference; it does not
-> describe this Forge branch's platform, dependencies or runtime results.**
+[简体中文](README.md) · [Changelog](CHANGELOG.md) · [All releases](https://github.com/LUOCHUNsemianimus/huhutalk/releases)
 
-[简体中文](README.md) · [Changelog](CHANGELOG.md) · [1.1.0 release notes](docs/releases/1.1.0.md)
+HuhuTalk adds private and group messaging, voice and video calls, and a phone camera to Minecraft. **Player chat and calls work without Touhou Little Maid.**
 
-A phone-style remote chat and photography add-on for **Touhou Little Maid** on **Minecraft 1.21.1 / NeoForge**. Current version: **1.1.0**.
+## Download and install
+
+Choose one JAR for your Minecraft version and loader. This branch builds the **Forge 1.20.1** edition.
+
+| Minecraft | Loader | Java | Download JAR | Details |
+| --- | --- | --- | --- | --- |
+| 1.20.1 | Forge 47.4.16+ (47.x) | 17 | [huhutalk-1.2.2-forge1.20.1.jar](https://github.com/LUOCHUNsemianimus/huhutalk/releases/download/v1.2.2-forge1.20.1/huhutalk-1.2.2-forge1.20.1.jar) | [Release notes](https://github.com/LUOCHUNsemianimus/huhutalk/releases/tag/v1.2.2-forge1.20.1) |
+| 1.21.1 | NeoForge 21.1.243+ (21.1.x) | 21 | [huhutalk-1.2.2.jar](https://github.com/LUOCHUNsemianimus/huhutalk/releases/download/v1.2.2/huhutalk-1.2.2.jar) | [Release notes](https://github.com/LUOCHUNsemianimus/huhutalk/releases/tag/v1.2.2) |
+
+1. Back up your world and configuration before upgrading.
+2. Place the matching HuhuTalk JAR in the instance’s `mods` folder. Remove older copies of HuhuTalk. For multiplayer, use the same build on the server and all clients.
+3. For maid interactions on **Forge 1.20.1**, install [Touhou Little Maid](https://github.com/TartaricAcid/TouhouLittleMaid) 1.5.3 or a newer compatible Forge build for Minecraft 1.20.1 on both sides. Configure its chat model for maid conversations.
+
+For details specific to this port, see the [Forge 1.2.2 notes](docs/releases/1.2.2-forge1.20.1.md).
+
+Install JourneyMap if you want waypoint integration. Open the in-game Manual for controls and setup.
 
 ## Features
 
-- A handheld phone item and dedicated interface, with refreshed phone, smartwatch and Wi-Fi block models.
-- Private chat, stickers, voice input, image messages, contact management and natural-language commands.
-- Rear camera and selfies: mirrored live selfie previews and normally oriented saved photos. The desktop camera saves immediately; the chat camera keeps its confirmation, send and retake flow.
-- Selectable vision providers and models, with player and maid appearance descriptions to provide identity context. Recognition depends on the chosen model and configuration.
-- Refreshed app icons and desktop layout management. The Settings app icon can be moved but cannot be deleted.
-- Press O to open a standalone floating screen without holding a phone. Keep camera control and use the phone cursor plus the bound confirm key to drag its status bar.
-- Settings app → Display & Rendering groups aspect ratio, phone size, font scale, brightness and E-ink Screen. Icon style and other app-specific options remain in HuhuTalk's internal settings.
-- Chinese and English interface/manual selected by Minecraft language. AI response language still follows the model and conversation configuration.
-
-## Installation and requirements
-
-| Component | Requirement |
-| --- | --- |
-| Minecraft | 1.21.1 |
-| Java | 21 |
-| NeoForge | 21.1.243 or a newer build for 1.21.1 |
-| Touhou Little Maid | Required; metadata minimum 1.5.0, development verification uses 1.5.3 for NeoForge 1.21.1 |
-| JourneyMap | Optional, for waypoint-related features |
-| Iris / shader packs | Optional; distributed separately |
-
-Install the required components and place `huhutalk-1.1.0.jar` in your instance's `mods` folder. Use matching mod versions on the client and multiplayer server. Back up existing worlds and configuration before upgrading. Touhou Little Maid is required to use this add-on.
-
-Configure Touhou Little Maid's chat model service first, then configure vision in the desktop Settings app if needed. Editing provider credentials follows Touhou Little Maid's server-side permissions. The first-entry starter kit for each world contains a Pro phone, smartwatch and Wi-Fi block. See the in-game Manual app for controls; key bindings can be changed in Minecraft settings.
-
-## Shaders and E-ink Screen
-
-E-ink Screen is **off by default**: the held phone's screen is drawn after shader postprocessing, preserving interface colors and stable brightness. When enabled, the screen is drawn before shader processing and participates in the pack's effects, which may include bloom or ghosting. This changes render order only; it does not simulate grayscale, a low refresh rate or separate environmental brightness. The standalone floating screen is unaffected.
-
-Development checks covered Iris 1.8.14-beta.1, Complementary Reimagined r5.9.3 and BSL 10.1.8 during this development phase. Other loaders, versions and settings need their own testing; compatibility with every combination is not guaranteed. See [shader compatibility notes](docs/phone-screen-shader-compat.md).
+- Find player contacts, send photos and voice clips, search chat history and quote messages.
+- Share pictures in groups, make calls and review call history.
+- Take photos in portrait or landscape orientation and browse the social feed.
+- With Touhou Little Maid installed, chat with maids, share items and review task reports.
 
 ## Model services and data
 
-Chat, vision and speech features use configured external services and may incur charges. Sending an image for recognition sends that image and related prompts to the selected model service. Choose providers appropriate for your data requirements. English UI/manual support does not force English AI replies.
+AI maid chat, image recognition and speech synthesis use configured external services and may incur charges. Sending an image for recognition sends that image and related prompts to the selected model service. Choose providers appropriate for your data requirements. English UI/manual support does not force English AI replies.
 
 ## Building
 
-With Java 21, run from the repository root:
-
-```bat
-gradlew.bat build
-```
-
-The output is `build/libs/huhutalk-1.1.0.jar`. Add `--offline --console=plain` when dependencies are cached. The repository's `gradle.properties` contains local developer proxy settings; adjust them for your network. Shader development dependencies are opt-in with `-PshaderDev=true` and are not bundled in the mod. See [shader development](docs/shader-dev.md).
+With Java 17, run `gradlew.bat build` from the repository root. The Forge JAR is written to `build/libs/`.
 
 ## Feedback and license
 
