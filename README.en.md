@@ -1,8 +1,25 @@
-# HuhuTalk
+# HuhuTalk 1.2.2 · NeoForge 1.21.1
 
-[简体中文](README.md) · [Changelog](CHANGELOG.md) · [1.1.1 release notes](docs/releases/1.1.1.md)
+[简体中文](README.md) · [Changelog](CHANGELOG.md) · [All releases](https://github.com/LUOCHUNsemianimus/huhutalk/releases)
 
-A phone-style remote chat and photography add-on for **Touhou Little Maid** on **Minecraft 1.21.1 / NeoForge**. Current version: **1.1.1**.
+HuhuTalk adds private and group messaging, voice and video calls, and a phone camera to Minecraft. **Player chat and calls work without Touhou Little Maid.**
+
+## Download and install
+
+Choose one JAR for your Minecraft version and loader. This branch builds the **NeoForge 1.21.1** edition.
+
+| Minecraft | Loader | Java | Download JAR | Details |
+| --- | --- | --- | --- | --- |
+| 1.21.1 | NeoForge 21.1.243+ (21.1.x) | 21 | [huhutalk-1.2.2.jar](https://github.com/LUOCHUNsemianimus/huhutalk/releases/download/v1.2.2/huhutalk-1.2.2.jar) | [Release notes](https://github.com/LUOCHUNsemianimus/huhutalk/releases/tag/v1.2.2) |
+| 1.20.1 | Forge 47.4.16+ (47.x) | 17 | [huhutalk-1.2.2-forge1.20.1.jar](https://github.com/LUOCHUNsemianimus/huhutalk/releases/download/v1.2.2-forge1.20.1/huhutalk-1.2.2-forge1.20.1.jar) | [Release notes](https://github.com/LUOCHUNsemianimus/huhutalk/releases/tag/v1.2.2-forge1.20.1) |
+
+1. Back up your world and configuration before upgrading.
+2. Place the matching HuhuTalk JAR in the instance’s `mods` folder. Remove older copies of HuhuTalk. For multiplayer, use the same build on the server and all clients.
+3. For maid interactions on **NeoForge 1.21.1**, install [Touhou Little Maid 1.5.3 for NeoForge 1.21.1](https://modrinth.com/mod/touhou-little-maid/version/tXG1TkGx) on both sides. Configure its chat model for maid conversations.
+
+**NeoForge 1.2.2 and Touhou Little Maid 1.5.2** ([#2](https://github.com/LUOCHUNsemianimus/huhutalk/issues/2#issuecomment-7655072185)) — The 1.2.2 JAR declares 1.5.0 as the minimum, but 1.5.2 can crash the game when a maid entity is created, even in the creative inventory. If you use maid features, upgrade Touhou Little Maid to [1.5.3 for NeoForge 1.21.1](https://modrinth.com/mod/touhou-little-maid/version/tXG1TkGx) on both client and server. HuhuTalk 1.2.2 does not include the compatibility fix.
+
+Install JourneyMap if you want waypoint integration. Open the in-game Manual for controls and setup. The starter kit includes a Pro phone, a smartwatch and a Wi-Fi block. Configure vision in Settings. Provider keys follow Touhou Little Maid’s server permissions.
 
 ## Features
 
@@ -17,21 +34,6 @@ A phone-style remote chat and photography add-on for **Touhou Little Maid** on *
 - Open a read-only chat archive from the maid profile and page through text, images and item-transfer events stored on the server, including messages that have left the current conversation context. See [phone history search and quotes](docs/phone-memory.md).
 - Ask the maid to search archived history for the current owner and maid and quote a found message, image or item event in her reply. Search depends on model tool-calling support and is not used automatically in every conversation. See [phone history search and quotes](docs/phone-memory.md).
 
-## Installation and requirements
-
-| Component | Requirement |
-| --- | --- |
-| Minecraft | 1.21.1 |
-| Java | 21 |
-| NeoForge | 21.1.243 or a newer build for 1.21.1 |
-| Touhou Little Maid | Required; metadata minimum 1.5.0, development verification uses 1.5.3 for NeoForge 1.21.1 |
-| JourneyMap | Optional, for waypoint-related features |
-| Iris / shader packs | Optional; distributed separately |
-
-Install the required components and place `huhutalk-1.1.1.jar` in your instance's `mods` folder. Use matching mod versions on the client and multiplayer server. Back up existing worlds and configuration before upgrading. Touhou Little Maid is required to use this add-on.
-
-Configure Touhou Little Maid's chat model service first, then configure vision in the desktop Settings app if needed. Editing provider credentials follows Touhou Little Maid's server-side permissions. The first-entry starter kit for each world contains a Pro phone, smartwatch and Wi-Fi block. See the in-game Manual app for controls; key bindings can be changed in Minecraft settings.
-
 ## Shaders and E-ink Screen
 
 E-ink Screen is **off by default**: the held phone's screen is drawn after shader postprocessing, preserving interface colors and stable brightness. When enabled, the screen is drawn before shader processing and participates in the pack's effects, which may include bloom or ghosting. This changes render order only; it does not simulate grayscale, a low refresh rate or separate environmental brightness. The standalone floating screen is unaffected.
@@ -40,7 +42,7 @@ Development checks covered Iris 1.8.14-beta.1, Complementary Reimagined r5.9.3 a
 
 ## Model services and data
 
-Chat, vision and speech features use configured external services and may incur charges. Sending an image for recognition sends that image and related prompts to the selected model service. Choose providers appropriate for your data requirements. English UI/manual support does not force English AI replies.
+AI maid chat, image recognition and speech synthesis use configured external services and may incur charges. Sending an image for recognition sends that image and related prompts to the selected model service. Choose providers appropriate for your data requirements. English UI/manual support does not force English AI replies.
 
 ## Building
 
@@ -50,7 +52,7 @@ With Java 21, run from the repository root:
 gradlew.bat build
 ```
 
-The output is `build/libs/huhutalk-1.1.1.jar`. Add `--offline --console=plain` when dependencies are cached. The repository's `gradle.properties` contains local developer proxy settings; adjust them for your network. Shader development dependencies are opt-in with `-PshaderDev=true` and are not bundled in the mod. See [shader development](docs/shader-dev.md).
+The output is `build/libs/`. Add `--offline --console=plain` when dependencies are cached. The repository's `gradle.properties` contains local developer proxy settings; adjust them for your network. Shader development dependencies are opt-in with `-PshaderDev=true` and are not bundled in the mod. See [shader development](docs/shader-dev.md).
 
 ## Feedback and license
 
