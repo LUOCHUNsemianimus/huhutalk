@@ -72,8 +72,8 @@ configurations {
 }
 
 dependencies {
-    // 车万女仆 编译期依赖（不打包进最终产物，玩家需自行安装）
-    compileOnly("maven.modrinth:R0bDWFAW:1.5.3-neoforge+mc1.21.1")
+    // 车万女仆为可选依赖，按声明的最低版本编译。
+    compileOnly("maven.modrinth:R0bDWFAW:${tlm_min_version}-neoforge+mc${minecraft_version}")
 
     // JourneyMap 编译期依赖（可选软依赖，用于读取玩家路径点。不打包，玩家无需强制安装）。
     // 版本 ID 3AZpZoxN = 1.21.1-6.0.0-beta.53+neoforge（Modrinth）。仅用于本侧查看/编译其 API。
@@ -313,6 +313,7 @@ var generateModMetadata = tasks.register("generateModMetadata", ProcessResources
             minecraft_version      : minecraft_version,
             minecraft_version_range: minecraft_version_range,
             neo_version            : neo_version,
+            tlm_min_version        : tlm_min_version,
             loader_version_range   : loader_version_range,
             mod_id                 : mod_id,
             mod_name               : mod_name,

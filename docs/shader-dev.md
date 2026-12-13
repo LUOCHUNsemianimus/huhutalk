@@ -41,7 +41,7 @@ gradlew.bat -PshaderDev=true prepareShaderDev
 - 把光影 ZIP 复制为
   `run-shader-dev/shaderpacks/ComplementaryReimagined-dev.zip`。
 
-### 投递必需的车万女仆前置
+### 测试女仆渲染时安装车万女仆
 
 `run-shader-dev/mods/` 是新的独立目录，不会自动继承普通 `run/mods/`。本项目把车万女仆
 1.5.3 作为 compileOnly 开发前置，正常开发运行目录中已有
@@ -52,9 +52,8 @@ gradlew.bat -PshaderDev=true prepareShaderDev
 copy /Y "run\mods\touhoulittlemaid-1.5.3-neoforge+mc1.21.1.jar" "run-shader-dev\mods\"
 ```
 
-这是现有必需的开发前置，不是 Iris 的依赖。若原目录中没有该文件，需先安装与当前工程匹配的
-车万女仆；`prepareShaderDev` 不会自动下载全部模组，不能把新目录启动失败当成光影准备任务
-应解决的缺模组问题。
+仅测试玩家功能时可以跳过此步。测试女仆渲染时，请手动安装车万女仆 1.5.3 或更高的兼容版本。
+`prepareShaderDev` 不会自动下载车万女仆。
 
 同一 mod 只保留一份，不需要改文件名再复制。若自定义了 client `gameDirectory`，请把该前置
 复制到那个目录的 `mods/`，而不是固定复制到 `run-shader-dev/`。重复执行准备任务只会覆盖

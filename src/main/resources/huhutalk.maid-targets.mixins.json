@@ -3,7 +3,6 @@
   "minVersion": "0.8",
   "package": "com.huhutalk.integration.maid.mixin.targets",
   "compatibilityLevel": "JAVA_17",
-  "refmap": "huhutalk.refmap.json",
   "mixins": [
     "EntityMaidMixin",
     "MaidFeedAnimalTaskMixin",

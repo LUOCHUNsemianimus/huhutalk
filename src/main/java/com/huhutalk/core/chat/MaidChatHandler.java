@@ -2,6 +2,7 @@ package com.huhutalk.core.chat;
 
 import com.huhutalk.common.chat.ChatReplyUnits;
 import com.github.tartaricacid.touhoulittlemaid.ai.manager.entity.MaidAIChatManager;
+import com.github.tartaricacid.touhoulittlemaid.ai.manager.entity.summary.HistorySummaryManager;
 import com.github.tartaricacid.touhoulittlemaid.ai.manager.setting.papi.PapiReplacer;
 import com.github.tartaricacid.touhoulittlemaid.ai.service.llm.LLMMessage;
 import com.huhutalk.common.space.SpaceSubject;
@@ -388,7 +389,7 @@ public class MaidChatHandler {
         };
 
         try {
-            if (!privateOwnerText && manager.getHistorySummaryManager().tryCompressBeforeChat(chatAction)) {
+            if (!privateOwnerText && SummaryCompat.tryCompress(manager, chatAction)) {
                 return;
             }
             chatAction.run();
@@ -502,11 +503,29 @@ public class MaidChatHandler {
                     player, stableId, archiveTurnIn, token);
             site.client().chat(callback);
         };
-        if (manager.getHistorySummaryManager().tryCompressBeforeChat(chatAction)) {
+        if (SummaryCompat.tryCompress(manager, chatAction)) {
             return true;
         }
         chatAction.run();
         return true;
+    }
+
+    // Resolve the optional TLM 1.5.3 hook only when a maid actually chats.
+    private static final class SummaryCompat {
+        private static final boolean AVAILABLE = hasCompressionHook();
+
+        private static boolean hasCompressionHook() {
+            try {
+                return HistorySummaryManager.class.getMethod("tryCompressBeforeChat", Runnable.class)
+                        .getReturnType() == boolean.class;
+            } catch (NoSuchMethodException absent) {
+                return false;
+            }
+        }
+
+        static boolean tryCompress(MaidAIChatManager manager, Runnable action) {
+            return AVAILABLE && manager.getHistorySummaryManager().tryCompressBeforeChat(action);
+        }
     }
 
     private static void rejectWhileInVoiceCall(ServerPlayer player, String stableId) {

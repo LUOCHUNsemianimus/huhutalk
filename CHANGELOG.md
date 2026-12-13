@@ -1,5 +1,12 @@
 # 更新日志 / Changelog
 
+## 1.2.3 — 2026-12-13
+
+- [#2](https://github.com/LUOCHUNsemianimus/huhutalk/issues/2) 车万女仆仍为可选依赖。若已安装，客户端和服务端均要求 1.5.3 或更高的兼容版本。1.5.2 缺少聊天历史压缩接口，旧版组合可能在创建女仆实体时崩溃。玩家互聊无需安装车万女仆。
+- Touhou Little Maid remains optional for player messaging. If installed, both clients and servers now require a compatible version starting at 1.5.3. Version 1.5.2 lacks the chat history compression hook, which could cause a crash when creating a maid entity with earlier HuhuTalk builds.
+- 为聊天前的历史压缩增加兼容检查，移除四份 Mixin 配置中指向缺失 refmap 的声明。
+- Added a guard for chat history compression and removed references to a missing refmap from four Mixin configurations.
+
 ## 1.2.2 — 2026-12-11
 
 ### English

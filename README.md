@@ -1,4 +1,4 @@
-# 狐狐 Talk 1.2.2 · NeoForge 1.21.1
+# 狐狐 Talk 1.2.3 · NeoForge 1.21.1
 
 [English](README.en.md) · [更新日志](CHANGELOG.md) · [全部发行版](https://github.com/LUOCHUNsemianimus/huhutalk/releases)
 
@@ -10,14 +10,14 @@
 
 | Minecraft | 加载器 | Java | 直接下载 JAR | 详情 |
 | --- | --- | --- | --- | --- |
-| 1.21.1 | NeoForge 21.1.243+ (21.1.x) | 21 | [huhutalk-1.2.2.jar](https://github.com/LUOCHUNsemianimus/huhutalk/releases/download/v1.2.2/huhutalk-1.2.2.jar) | [发布说明](https://github.com/LUOCHUNsemianimus/huhutalk/releases/tag/v1.2.2) |
+| 1.21.1 | NeoForge 21.1.243+ (21.1.x) | 21 | [huhutalk-1.2.3.jar](https://github.com/LUOCHUNsemianimus/huhutalk/releases/download/v1.2.3/huhutalk-1.2.3.jar) | [发布说明](https://github.com/LUOCHUNsemianimus/huhutalk/releases/tag/v1.2.3) |
 | 1.20.1 | Forge 47.4.16+ (47.x) | 17 | [huhutalk-1.2.2-forge1.20.1.jar](https://github.com/LUOCHUNsemianimus/huhutalk/releases/download/v1.2.2-forge1.20.1/huhutalk-1.2.2-forge1.20.1.jar) | [发布说明](https://github.com/LUOCHUNsemianimus/huhutalk/releases/tag/v1.2.2-forge1.20.1) |
 
 1. 升级前请备份存档和配置。
 2. 将对应的 HuhuTalk JAR 放入实例的 `mods` 文件夹，移除旧版 HuhuTalk。联机时，服务端和所有客户端请使用同一版本。
-3. 在 **NeoForge 1.21.1** 上使用女仆联动时，请在客户端和服务端安装[车万女仆 1.5.3（NeoForge 1.21.1）](https://modrinth.com/mod/touhou-little-maid/version/tXG1TkGx)。与女仆聊天前，请先配置车万女仆的聊天模型。
+3. 在 **NeoForge 1.21.1** 上使用女仆联动时，请在客户端和服务端安装[车万女仆 1.5.3（NeoForge 1.21.1）](https://modrinth.com/mod/touhou-little-maid/version/tXG1TkGx) 或更高的兼容版本。与女仆聊天前，请先配置车万女仆的聊天模型。
 
-**NeoForge 1.2.2 兼容提醒**（[#2](https://github.com/LUOCHUNsemianimus/huhutalk/issues/2#issuecomment-7655072185)）。发行包声明的车万女仆最低版本为 1.5.0，但搭配 1.5.2 时，浏览创造栏或放置女仆都可能因创建女仆实体而崩溃。使用女仆联动时，请将客户端和服务端的车万女仆升级到 [NeoForge 1.21.1 版 1.5.3](https://modrinth.com/mod/touhou-little-maid/version/tXG1TkGx)。HuhuTalk 1.2.2 尚未包含此兼容修复。
+**从 1.2.2 升级**（[#2](https://github.com/LUOCHUNsemianimus/huhutalk/issues/2)）　如果已安装车万女仆 1.5.2，请先将它升级到 1.5.3 或更高的兼容版本。狐狐 Talk 1.2.3 已修正最低版本声明，NeoForge 可在启动时提示版本不匹配，避免进入游戏后在浏览创造栏或放置女仆时才触发崩溃。
 
 路径点功能可选装 JourneyMap。初始礼包包含 Pro 版手机、电话手表和 Wi-Fi 方块。识图可在手机「设置」中配置，平台密钥的配置权限沿用车万女仆的服务端规则。更多操作见手机「手册」。
 

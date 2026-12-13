@@ -1,4 +1,4 @@
-# HuhuTalk 1.2.2 · NeoForge 1.21.1
+# HuhuTalk 1.2.3 · NeoForge 1.21.1
 
 [简体中文](README.md) · [Changelog](CHANGELOG.md) · [All releases](https://github.com/LUOCHUNsemianimus/huhutalk/releases)
 
@@ -10,14 +10,14 @@ Choose one JAR for your Minecraft version and loader. This branch builds the **N
 
 | Minecraft | Loader | Java | Download JAR | Details |
 | --- | --- | --- | --- | --- |
-| 1.21.1 | NeoForge 21.1.243+ (21.1.x) | 21 | [huhutalk-1.2.2.jar](https://github.com/LUOCHUNsemianimus/huhutalk/releases/download/v1.2.2/huhutalk-1.2.2.jar) | [Release notes](https://github.com/LUOCHUNsemianimus/huhutalk/releases/tag/v1.2.2) |
+| 1.21.1 | NeoForge 21.1.243+ (21.1.x) | 21 | [huhutalk-1.2.3.jar](https://github.com/LUOCHUNsemianimus/huhutalk/releases/download/v1.2.3/huhutalk-1.2.3.jar) | [Release notes](https://github.com/LUOCHUNsemianimus/huhutalk/releases/tag/v1.2.3) |
 | 1.20.1 | Forge 47.4.16+ (47.x) | 17 | [huhutalk-1.2.2-forge1.20.1.jar](https://github.com/LUOCHUNsemianimus/huhutalk/releases/download/v1.2.2-forge1.20.1/huhutalk-1.2.2-forge1.20.1.jar) | [Release notes](https://github.com/LUOCHUNsemianimus/huhutalk/releases/tag/v1.2.2-forge1.20.1) |
 
 1. Back up your world and configuration before upgrading.
 2. Place the matching HuhuTalk JAR in the instance’s `mods` folder. Remove older copies of HuhuTalk. For multiplayer, use the same build on the server and all clients.
-3. For maid interactions on **NeoForge 1.21.1**, install [Touhou Little Maid 1.5.3 for NeoForge 1.21.1](https://modrinth.com/mod/touhou-little-maid/version/tXG1TkGx) on both sides. Configure its chat model for maid conversations.
+3. For maid interactions on **NeoForge 1.21.1**, install [Touhou Little Maid 1.5.3 for NeoForge 1.21.1](https://modrinth.com/mod/touhou-little-maid/version/tXG1TkGx) or a newer compatible build on both the client and server. Configure its chat model for maid conversations.
 
-**NeoForge 1.2.2 and Touhou Little Maid 1.5.2** ([#2](https://github.com/LUOCHUNsemianimus/huhutalk/issues/2#issuecomment-7655072185)) — The 1.2.2 JAR declares 1.5.0 as the minimum, but 1.5.2 can crash the game when a maid entity is created, even in the creative inventory. If you use maid features, upgrade Touhou Little Maid to [1.5.3 for NeoForge 1.21.1](https://modrinth.com/mod/touhou-little-maid/version/tXG1TkGx) on both client and server. HuhuTalk 1.2.2 does not include the compatibility fix.
+**Upgrading from 1.2.2** ([#2](https://github.com/LUOCHUNsemianimus/huhutalk/issues/2)) — If you have Touhou Little Maid 1.5.2, update it before launching. HuhuTalk 1.2.3 requires at least 1.5.3 when the mod is installed. NeoForge can now flag an incompatible version at startup, before a maid entity is created.
 
 Install JourneyMap if you want waypoint integration. Open the in-game Manual for controls and setup. The starter kit includes a Pro phone, a smartwatch and a Wi-Fi block. Configure vision in Settings. Provider keys follow Touhou Little Maid’s server permissions.
 
