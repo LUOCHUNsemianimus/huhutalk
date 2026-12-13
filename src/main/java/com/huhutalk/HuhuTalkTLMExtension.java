@@ -13,6 +13,13 @@ import com.huhutalk.client.render.PhoneInHandLayer;
 import com.huhutalk.core.agent.AgentGoalBeginTool;
 import com.huhutalk.core.agent.AgentGoalCancelTool;
 import com.huhutalk.core.agent.AgentGoalObserveTool;
+import com.huhutalk.core.agent.AgentNavigateTool;
+import com.huhutalk.core.agent.AgentReturnToOwnerTool;
+import com.huhutalk.core.agent.AgentMineTool;
+import com.huhutalk.core.agent.AgentReachInteractTool;
+import com.huhutalk.core.agent.AgentProspectStairsTool;
+import com.huhutalk.core.agent.AgentGatherStoneTool;
+import com.huhutalk.core.agent.AgentGatherLogTool;
 import com.huhutalk.core.agent.AgentAutonomousWork;
 import com.huhutalk.core.agent.AgentNativeFishing;
 import com.huhutalk.core.agent.TaskAutonomousWork;
@@ -102,6 +109,13 @@ public class HuhuTalkTLMExtension implements ILittleMaid {
         register.register(new AgentGoalBeginTool());
         register.register(new AgentGoalObserveTool());
         register.register(new AgentGoalCancelTool());
+        register.register(new AgentNavigateTool());
+        register.register(new AgentReturnToOwnerTool());
+        register.register(new AgentMineTool());
+        register.register(new AgentReachInteractTool());
+        register.register(new AgentProspectStairsTool());
+        register.register(new AgentGatherStoneTool());
+        register.register(new AgentGatherLogTool());
     }
 
     /**
