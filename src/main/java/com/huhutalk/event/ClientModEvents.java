@@ -161,15 +161,13 @@ public class ClientModEvents {
      * 拉下来就重新进入降速。
      * <p>
      * 原版曲线：{@code d2 = sens*0.6+0.2}、{@code d3 = d2³}、{@code d4 = d3*8}，最终转动量 ∝ d4。
-     * 想让转动变成 k 倍，需要 {@code d2' = d2 · k^(1/3)}，反解得 {@code sens' = (d2'−0.2)/0.6}。
+     * 想让转动变成 k 倍，需要 {@code d2' = d2 · k^(1/3)}。
      */
-    public static double adjustMouseSensitivity(double sensitivity) {
+    public static double adjustMouseSensitivity(double base) {
         if (!PhoneOverlay.shouldSlowCameraTurn()) {
-            return sensitivity;
+            return base;
         }
-        double d2 = sensitivity * 0.6 + 0.2;
-        double scaled = d2 * Math.cbrt(CAMERA_TURN_SCALE);
-        return Math.max(0.0, (scaled - 0.2) / 0.6);
+        return Math.max(0.2F, base * Math.cbrt(CAMERA_TURN_SCALE));
     }
 
     @SubscribeEvent

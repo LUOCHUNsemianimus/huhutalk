@@ -4,12 +4,12 @@ import com.huhutalk.event.ClientModEvents;
 import com.huhutalk.phone.PhoneOverlay;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.MouseHandler;
-import net.minecraft.client.OptionInstance;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.Redirect;
+import org.spongepowered.asm.mixin.injection.ModifyVariable;
+import org.spongepowered.asm.mixin.injection.Slice;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
@@ -54,21 +54,16 @@ public abstract class MouseHandlerMixin {
     }
 
     /**
-     * 只拦截 {@code turnPlayer} 内第一个 {@code OptionInstance.get()}（即 sensitivity），
-     * 不碰随后的 {@code invertYMouse().get()}，也不写回全局 Options。
+     * 调整已计算的灵敏度基数，不拦截选项读取或写回全局 Options。
      */
-    @Redirect(
+    @ModifyVariable(
             method = "turnPlayer",
-            at = @At(
-                    value = "INVOKE",
-                    target = "Lnet/minecraft/client/OptionInstance;get()Ljava/lang/Object;",
-                    ordinal = 0))
-    private Object huhutalk$adjustSensitivity(OptionInstance<?> option) {
-        Object value = option.get();
-        if (value instanceof Double sensitivity) {
-            return ClientModEvents.adjustMouseSensitivity(sensitivity);
-        }
-        return value;
+            at = @At("STORE"), index = 5,
+            slice = @Slice(
+                    from = @At(value = "INVOKE", target = "Ljava/lang/Double;doubleValue()D", remap = false),
+                    to = @At(value = "FIELD", target = "Lnet/minecraft/client/Options;smoothCamera:Z")))
+    private double huhutalk$adjustSensitivity(double base) {
+        return ClientModEvents.adjustMouseSensitivity(base);
     }
 
     /**

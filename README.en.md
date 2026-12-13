@@ -11,11 +11,13 @@ Choose one JAR for your Minecraft version and loader. This branch builds the **F
 | Minecraft | Loader | Java | Download JAR | Details |
 | --- | --- | --- | --- | --- |
 | 1.20.1 | Forge 47.4.16+ (47.x) | 17 | [huhutalk-1.2.2-forge1.20.1.jar](https://github.com/LUOCHUNsemianimus/huhutalk/releases/download/v1.2.2-forge1.20.1/huhutalk-1.2.2-forge1.20.1.jar) | [Release notes](https://github.com/LUOCHUNsemianimus/huhutalk/releases/tag/v1.2.2-forge1.20.1) |
-| 1.21.1 | NeoForge 21.1.243+ (21.1.x) | 21 | [huhutalk-1.2.2.jar](https://github.com/LUOCHUNsemianimus/huhutalk/releases/download/v1.2.2/huhutalk-1.2.2.jar) | [Release notes](https://github.com/LUOCHUNsemianimus/huhutalk/releases/tag/v1.2.2) |
+| 1.21.1 | NeoForge 21.1.243+ (21.1.x) | 21 | [huhutalk-1.2.3.jar](https://github.com/LUOCHUNsemianimus/huhutalk/releases/download/v1.2.3/huhutalk-1.2.3.jar) | [Release notes](https://github.com/LUOCHUNsemianimus/huhutalk/releases/tag/v1.2.3) |
 
 1. Back up your world and configuration before upgrading.
 2. Place the matching HuhuTalk JAR in the instance’s `mods` folder. Remove older copies of HuhuTalk. For multiplayer, use the same build on the server and all clients.
-3. For maid interactions on **Forge 1.20.1**, install [Touhou Little Maid](https://github.com/TartaricAcid/TouhouLittleMaid) 1.5.3 or a newer compatible Forge build for Minecraft 1.20.1 on both sides. Configure its chat model for maid conversations.
+3. **Touhou Little Maid is optional.** For maid interactions, install [Touhou Little Maid](https://github.com/TartaricAcid/TouhouLittleMaid) **1.5.3 or a newer compatible Forge build** for Minecraft 1.20.1 on both the client and server. Configure its chat model for maid conversations.
+
+If Touhou Little Maid 1.5.2 or earlier is installed, update it before starting Minecraft. Forge checks the installed version, and maid chat uses the history compression API from 1.5.3.
 
 For details specific to this port, see the [Forge 1.2.2 notes](docs/releases/1.2.2-forge1.20.1.md).
 

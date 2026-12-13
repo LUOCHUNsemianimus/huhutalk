@@ -27,6 +27,8 @@ import com.huhutalk.common.space.SpaceModels;
 import com.huhutalk.common.space.SpaceModels.*;
 import com.huhutalk.common.space.SpaceSubject;
 import com.huhutalk.core.archive.ArchiveException;
+import com.huhutalk.core.archive.ArchiveSource;
+import com.huhutalk.core.archive.ArchiveTurnContext;
 import com.huhutalk.core.chat.PlayerTextMessageStore;
 import com.huhutalk.core.contact.MaidContactBook;
 import com.huhutalk.core.contact.PlayerContactBook;
@@ -455,6 +457,37 @@ public final class SpaceService {
                     if (smart) queueAutomatic(server, state, owner.getUUID(), created.id(), null, null, owner.getUUID());
                 }).map(saved -> "Space post saved with ID " + saved.id() + ".")
                 .orElse("The requested content or photo is unavailable.");
+    }
+
+    public static String filePhotoFromMaidChat(ServerPlayer owner, TamableAnimal maid, String stableId,
+                                               UUID receipt, ArchiveTurnContext turn,
+                                               com.huhutalk.common.space.ProfileAlbum.PostPhoto source)
+            throws IOException {
+        var server = authenticatedServer(owner);
+        var subject = requestedMaid(owner, maid, stableId);
+        if (!owner.getUUID().equals(turn.ownerUuid()) || !stableId.equals(turn.maidStableId())
+                || turn.source() != ArchiveSource.ONLINE_PHONE_TEXT && turn.source() != ArchiveSource.ONLINE_PHONE_IMAGE) {
+            return "The current owner and photo could not be verified.";
+        }
+        var album = store(server, state(server));
+        if (!album.canPublishMaidPhoto(SpaceSubject.player(owner.getUUID()), subject, true)) {
+            return "The owner has not enabled maid album publishing.";
+        }
+        if (source == null && turn.source() == ArchiveSource.ONLINE_PHONE_IMAGE) {
+            if (!album.maidFileChatPhoto(subject, receipt, turn)) {
+                return "No available photo was filed from this private chat message.";
+            }
+            notifyChange(server, false);
+            return "The photo was filed in your album for the owner only.";
+        }
+        if (source == null) {
+            source = album.latestMaidPhoto(subject, owner.getUUID()).orElse(null);
+        }
+        if (source == null || !album.maidFilePhoto(subject, owner.getUUID(), receipt, source)) {
+            return "There is no available photo from your own Space to file in the album.";
+        }
+        notifyChange(server, false);
+        return "The photo was filed in your album with its original Space permissions.";
     }
 
     public static boolean mayPublishGroupNote(MinecraftServer server, Entity maid, UUID owner, String maidId) throws IOException {

@@ -11,11 +11,13 @@
 | Minecraft | 加载器 | Java | 直接下载 JAR | 详情 |
 | --- | --- | --- | --- | --- |
 | 1.20.1 | Forge 47.4.16+ (47.x) | 17 | [huhutalk-1.2.2-forge1.20.1.jar](https://github.com/LUOCHUNsemianimus/huhutalk/releases/download/v1.2.2-forge1.20.1/huhutalk-1.2.2-forge1.20.1.jar) | [发布说明](https://github.com/LUOCHUNsemianimus/huhutalk/releases/tag/v1.2.2-forge1.20.1) |
-| 1.21.1 | NeoForge 21.1.243+ (21.1.x) | 21 | [huhutalk-1.2.2.jar](https://github.com/LUOCHUNsemianimus/huhutalk/releases/download/v1.2.2/huhutalk-1.2.2.jar) | [发布说明](https://github.com/LUOCHUNsemianimus/huhutalk/releases/tag/v1.2.2) |
+| 1.21.1 | NeoForge 21.1.243+ (21.1.x) | 21 | [huhutalk-1.2.3.jar](https://github.com/LUOCHUNsemianimus/huhutalk/releases/download/v1.2.3/huhutalk-1.2.3.jar) | [发布说明](https://github.com/LUOCHUNsemianimus/huhutalk/releases/tag/v1.2.3) |
 
 1. 升级前请备份存档和配置。
 2. 将对应的 HuhuTalk JAR 放入实例的 `mods` 文件夹，移除旧版 HuhuTalk。联机时，服务端和所有客户端请使用同一版本。
-3. 在 **Forge 1.20.1** 上使用女仆联动时，请在客户端和服务端安装适用于 Minecraft 1.20.1 的 [车万女仆](https://github.com/TartaricAcid/TouhouLittleMaid) Forge 版 1.5.3 或更高的兼容版本。与女仆聊天前，请先配置车万女仆的聊天模型。
+3. **车万女仆为可选前置。** 使用女仆联动时，请在客户端和服务端安装适用于 Minecraft 1.20.1 的 [车万女仆](https://github.com/TartaricAcid/TouhouLittleMaid) Forge 版 **1.5.3 或更高的兼容版本**。与女仆聊天前，请先配置车万女仆的聊天模型。
+
+如果实例已装车万女仆 1.5.2 或更早版本，请先升级再启动。Forge 会检查已安装版本，女仆聊天使用了 1.5.3 的聊天历史压缩接口。
 
 移植版详情见 [Forge 1.2.2 发布说明](docs/releases/1.2.2-forge1.20.1.md)。
 

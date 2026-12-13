@@ -1435,7 +1435,7 @@
   "gui.huhutalk.manual.sec.calls": "语音和视频通话",
   "gui.huhutalk.manual.sec.maid_social": "女仆社交与任务",
   "gui.huhutalk.manual.server.setup.title": "在服务器上使用",
-  "gui.huhutalk.manual.server.setup.body": "服主和每位要使用手机功能的玩家，请在 Minecraft 1.20.1、Forge 47.4.16 和 Java 17 上安装同一版狐狐 Talk。\n\n只想让玩家互聊，可以只装狐狐 Talk。想加入女仆功能，再给服务端和客户端安装车万女仆 1.5.3 Forge 版。给自己的女仆装备手机、在联系人打开她的聊天，并确认车万女仆的聊天模型可用。\n\n升级前，服主可以先备份世界和配置，开测试服请两位玩家验证能入服、互发和互收消息。",
+  "gui.huhutalk.manual.server.setup.body": "服主和每位要使用手机功能的玩家，请在 Minecraft 1.20.1、Forge 47.4.16 和 Java 17 上安装同一版狐狐 Talk。\n\n只想让玩家互聊，可以只装狐狐 Talk。想加入女仆功能，再给服务端和客户端安装适用于 Minecraft 1.20.1 的车万女仆 Forge 版 1.5.3 或更高的兼容版本。给自己的女仆装备手机、在联系人打开她的聊天，并确认车万女仆的聊天模型可用。\n\n升级前，服主可以先备份世界和配置，开测试服请两位玩家验证能入服、互发和互收消息。",
   "gui.huhutalk.manual.social.players.title": "找玩家和发消息",
   "gui.huhutalk.manual.social.players.body": "打开狐狐 Talk 的联系人，搜索同服玩家，然后打开私聊。文字直接输入，语音、表情、图片和物品在底部工具栏。录语音时，按住说话按钮，松开发送。和女仆私聊也可以用设置里绑定的快捷语音键。",
   "gui.huhutalk.manual.social.groups.title": "建群、邀请和群通话",

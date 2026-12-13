@@ -97,6 +97,7 @@ public class HuhuTalkTLMExtension implements ILittleMaid {
         register.register(new CommentMaidSpaceTool());
         register.register(new com.huhutalk.core.chat.SetMaidSpaceVisibilityTool());
         register.register(new com.huhutalk.core.chat.PublishMaidPhotoTool());
+        register.register(new com.huhutalk.core.chat.FileMaidAlbumPhotoTool());
         register.register(new com.huhutalk.core.chat.MaidAgreementTool());
         register.register(new com.huhutalk.core.chat.TakeMaidSelfieTool());
         register.register(new com.huhutalk.core.voice.SendVoiceTool());

@@ -329,6 +329,17 @@ public class HuhuTalkChatCallback extends LLMCallback {
         return Optional.of(operation.get());
     }
 
+    synchronized <T> Optional<T> runWithActiveAlbumSession(Supplier<T> operation) {
+        if (sender == null || archiveTurn == null || agentSessionClosed || isVoiceCall()
+                || activity == null || !activity.isActive(System.nanoTime())) {
+            return Optional.empty();
+        }
+        if (archiveTurn.source() != ArchiveSource.ONLINE_PHONE_IMAGE && !isAuthenticatedOwnerText()) {
+            return Optional.empty();
+        }
+        return Optional.of(operation.get());
+    }
+
     /** 结束本回调的 Agent 能力；只有登记仍指向本回调令牌时才移除，旧回调不会撤销新回调。 */
     private synchronized void revokeAgentSession() {
         if (!agentSessionActive) {
@@ -409,6 +420,11 @@ public class HuhuTalkChatCallback extends LLMCallback {
             return entries.values().stream().anyMatch(entry -> entry.maidId().equals(maidId));
         }
 
+        private synchronized boolean isActive(PendingReservation reservation, long now) {
+            purgeExpired(now);
+            return entries.containsKey(reservation);
+        }
+
         private void purgeExpired(long now) {
             entries.values().removeIf(entry -> now - entry.deadline() >= 0);
         }
@@ -425,6 +441,10 @@ public class HuhuTalkChatCallback extends LLMCallback {
 
         private PendingReservation(Occupancy occupancy) {
             this.occupancy = occupancy;
+        }
+
+        private boolean isActive(long now) {
+            return occupancy.isActive(this, now);
         }
 
         @Override

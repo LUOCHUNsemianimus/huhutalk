@@ -4,20 +4,24 @@
 
 ### English
 
-This release brings the HuhuTalk 1.2.2 feature set to Minecraft 1.20.1 with Forge 47.4.16 and Java 17. Use the same HuhuTalk version on the client and server. [Touhou Little Maid](https://github.com/TartaricAcid/TouhouLittleMaid) 1.5.3 for Forge is optional for multiplayer social features and required for maid interactions.
+This release brings the HuhuTalk 1.2.2 feature set to Minecraft 1.20.1 with Forge 47.4.16 and Java 17. Use the same HuhuTalk version on the client and server. [Touhou Little Maid](https://github.com/TartaricAcid/TouhouLittleMaid) is optional for player social features. If installed, use version 1.5.3 or a newer compatible build of Touhou Little Maid for Forge 1.20.1 on both the client and server.
 
 - **Chat and calls.** Find players, send private or group messages, share photos and voice clips, and make voice or video calls. Call history shows a single duration bubble on the caller’s side. Search chat history, jump back to an original message, or quote it in the conversation.
 - **Groups and activities.** Share pictures or split item deliveries between maids. Group controls cover speaking order, idle participation and automatic replies. Groups can use approved sources and sponsorship settings when arranging replies or activities.
 - **Maid conversations.** With Touhou Little Maid installed, talk with your maids, share photos and use conversation-driven activities and task reports. Model requests follow your configured permissions and budgets.
+- **Maid albums.** Ask your maid in private chat to save a photo to her album. The owner must enable album publishing. Private chat photos stay visible only to the owner, and photos filed from the feed retain their original visibility.
+- **Iron’s Arms ’n Artifice compatibility.** Fixed a mouse input conflict so scoped sensitivity and the phone cursor can work together.
 - **Phone and social feed.** Read and share feed posts, open the in-game manual, and use Ask AI to find help from the bundled guide. The handheld camera supports portrait and landscape framing.
 
 ### 简体中文
 
-HuhuTalk 1.2.2 现已移植到 Minecraft 1.20.1，使用 Forge 47.4.16 与 Java 17。请在客户端和服务端安装相同版本的 HuhuTalk。只使用玩家联机社交功能时可选装车万女仆。使用女仆互动功能需要[车万女仆](https://github.com/TartaricAcid/TouhouLittleMaid) Forge 1.5.3。
+HuhuTalk 1.2.2 现已移植到 Minecraft 1.20.1，使用 Forge 47.4.16 与 Java 17。请在客户端和服务端安装相同版本的 HuhuTalk。玩家联机社交功能可独立使用。若安装[车万女仆](https://github.com/TartaricAcid/TouhouLittleMaid)，客户端和服务端均需使用适用于 Minecraft 1.20.1 的 Forge 版 1.5.3 或更高的兼容版本。
 
 - **聊天与通话。** 搜索玩家联系人、私聊或群聊，发送图片和语音，发起语音与视频通话。通话结束后，发起方一侧只显示一条通话时长气泡。可以搜索聊天记录、跳回原消息或直接引用。
 - **群聊与活动。** 在群里分享图片或把物品分给多位女仆。群设置可调整发言顺序、闲置参与和自动回复，群互动按授权来源和赞助配置运行。
 - **女仆互动。** 安装车万女仆后，可以和女仆聊天、分享照片、安排支持的活动，并在私聊中查看任务汇报。模型请求沿用已配置的权限和额度。
+- **女仆相册。** 主人开启相册收录后，可以在私聊中请女仆将照片收进相册。私聊照片仅主人可见，从动态收录的照片沿用原来的可见权限。
+- **Iron’s Arms ’n Artifice 兼容。** 修复鼠标输入冲突，开镜时可以同时使用副手手机光标。
 - **手机与动态。** 浏览和转发动态，通过游戏内手册或「问问 AI」查找随包说明。手持相机支持横屏和竖屏构图。
 
 ## 1.1.1-forge1.20.1 — 待人工验收
