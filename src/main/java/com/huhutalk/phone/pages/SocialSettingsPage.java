@@ -52,24 +52,120 @@ final class SocialSettingsPage extends PhonePage {
     private CompletableFuture<EventBudgetReceipt> pendingEvents;
     private EventBudgetReceipt events;
     private String eventStatus = "";
-    private final PhoneDropdown activityMenu = menu(Field.ACTIVITY, 0);
     private final PhoneDropdown interactionMenu = menu(Field.WORLD_SPACE_INTERACTION, 0);
     private final PhoneDropdown budgetMenu = new PhoneDropdown().onChange(choice -> {
         if (choice == 0) saveLimit();
-        else send(Field.WORLD_UNLIMITED, 0);
+        else reviewLegacy(Field.WORLD_UNLIMITED, 0, false);
     });
     private final PhoneDropdown sharing = menu(Field.SHARING, -1);
     private final PhoneDropdown outlet = menu(Field.OUTLET, -1);
-    private final List<PhoneDropdown> menus = List.of(activityMenu, interactionMenu, budgetMenu, sharing, outlet);
+    private final List<PhoneDropdown> menus = List.of(interactionMenu, budgetMenu, sharing, outlet);
     private Session session;
     private Session openedIn;
     private CompletableFuture<Receipt> pending;
+    private boolean activityPending;
     private Snapshot snapshot;
     private CompletableFuture<AutomaticSource> pendingSource;
     private AutomaticSource automaticSource;
     private boolean confirmingFriendlyResources;
     private int settingsScroll;
+    private boolean quotaDetails;
+    private int activityTop = -1;
+    private int quotaTop = -1;
+    private int inlineTop = -1;
+    private GroupBudgetPage inlineBudget;
+    private int inlineScroll;
+
+    boolean ownsInline(GroupBudgetPage panel) { return inlineBudget == panel && current(); }
+    GroupBudgetPage activeInline() { return current() ? inlineBudget : null; }
+    void inlineSaved(GroupBudgetPage panel) {
+        if (!ownsInline(panel)) return;
+        inlineBudget = null;
+        panel.onClose();
+        snapshot = null;
+        events = null;
+        send(Field.READ, 0);
+    }
+    boolean inlineAuthorized() { return current() && snapshot != null && snapshot.canEditWorld() && worldBudget(); }
+    boolean inlineBusy() { return pending != null || pendingEvents != null; }
+    boolean inlineCanEdit() { return inlineAuthorized() && !inlineBusy(); }
+    void inlineCancel(GroupBudgetPage panel) {
+        if (ownsInline(panel)) collapseInline();
+    }
+    void inlineForbidden(GroupBudgetPage panel) {
+        if (ownsInline(panel)) {
+            snapshot = null;
+            events = null;
+            send(Field.READ, 0);
+        }
+    }
+    private void collapseInline() {
+        if (inlineBudget == null || inlineBudget.inlineWriting() || activityPending) return;
+        boolean refresh = !inlineAuthorized() || !inlineBudget.inlineMatches(snapshot, events);
+        closeInline();
+        setScrollOffset(inlineScroll);
+        if (refresh) {
+            snapshot = null;
+            events = null;
+            if (pending == null) send(Field.READ, 0);
+        }
+        PhoneScreenTarget.markDirty();
+    }
+    private void closeInline() {
+        if (inlineBudget != null) inlineBudget.onClose();
+        inlineBudget = null;
+    }
+    private void openInline(BudgetPreset choice) {
+        if (!current() || snapshot == null || pending != null || pendingEvents != null) return;
+        if (inlineBudget != null) {
+            if (inlineBudget.inlineWriting()) return;
+            if (choice != null) inlineBudget.inlinePick(choice);
+            else collapseInline();
+        } else {
+            inlineScroll = scrollOffset();
+            inlineBudget = GroupBudgetPage.inline(this, choice);
+            inlineBudget.onOpen();
+        }
+        PhoneScreenTarget.markDirty();
+    }
+
     private String status = "";
+    private Field legacyField;
+    private int legacyValue;
+    private boolean legacyEvent;
+    private Snapshot legacySnapshot;
+    private EventBudgetReceipt legacyEvents;
+
+    private boolean worldBudget() { return GroupBudgetPage.worldSupported(session); }
+    private void reviewLegacy(Field field, int value, boolean event) {
+        if (!current() || snapshot == null || !snapshot.canEditWorld() || pending != null || pendingEvents != null) return;
+        if (worldBudget()) return;
+        legacyField = field;
+        legacyValue = value;
+        legacyEvent = event;
+        legacySnapshot = snapshot;
+        legacyEvents = events;
+        settingsScroll = scrollOffset();
+        setScrollOffset(0);
+        PhoneScreenTarget.markDirty();
+    }
+    private void cancelLegacy() {
+        legacyField = null;
+        snapshot = null;
+        events = null;
+        setScrollOffset(settingsScroll);
+        send(Field.READ, 0);
+    }
+    private void confirmLegacy() {
+        if (!current() || session.connection() == null || !session.connection().getConnection().isConnected()
+                || snapshot != legacySnapshot || events != legacyEvents || snapshot == null || !snapshot.canEditWorld()
+                || pending != null || pendingEvents != null) { cancelLegacy(); return; }
+        var field = legacyField;
+        int value = legacyValue;
+        boolean event = legacyEvent;
+        legacyField = null;
+        if (event) requestEvents(true, value); else send(field, value);
+    }
 
     SocialSettingsPage() {
         this(Scope.WORLD);
@@ -97,18 +193,23 @@ final class SocialSettingsPage extends PhonePage {
         };
     }
 
-    @Override protected int pageBackground() { return colors().pageBgList(); }
+
+    @Override protected int pageBackground() { return ChatPage.modern() ? ModernProfile.background() : colors().pageBgList(); }
     @Override protected int topBarBackground() { return BRAND_TOPBAR_BG; }
 
     @Override public void onOpen() {
         if (openedIn == null) openedIn = Session.current();
         session = openedIn;
+        snapshot = null;
+        events = null;
         send(Field.READ, 0);
     }
 
     @Override public void onClose() {
+        closeInline();
         var closing = pending;
         pending = null;
+        activityPending = false;
         if (closing != null) closing.cancel(false);
         clearSource();
         var closingEvents = pendingEvents;
@@ -118,6 +219,7 @@ final class SocialSettingsPage extends PhonePage {
         eventStatus = "";
         snapshot = null;
         confirmingFriendlyResources = false;
+        legacyField = null;
         menus.forEach(menu -> menu.setExpanded(false).finishExpansion());
         status = "";
         session = null;
@@ -130,13 +232,19 @@ final class SocialSettingsPage extends PhonePage {
 
     private void send(Field field, int value) {
         if (!current() || pending != null) return;
+        if (inlineBudget != null && inlineBudget.inlineWriting()) return;
+        if (inlineBudget != null && field != Field.READ) {
+            if (field != Field.ACTIVITY || !activityEditable()) return;
+        }
         status = "";
         if (field == Field.READ) clearSource();
+        activityPending = field == Field.ACTIVITY;
         var response = SocialSettingsClient.request(session, maidId, field, value);
         pending = response;
         response.whenComplete((receipt, error) -> {
             if (pending != response) return;
             pending = null;
+            activityPending = false;
             if (!current()) return;
             if (error == null && receipt.status() == Status.OK) {
                 snapshot = receipt.snapshot();
@@ -150,6 +258,10 @@ final class SocialSettingsPage extends PhonePage {
             } else {
                 snapshot = null;
                 status = error != null ? "no_receipt" : receipt.status().name().toLowerCase(Locale.ROOT);
+                if (field == Field.ACTIVITY && inlineBudget != null) {
+                    closeInline();
+                    setScrollOffset(inlineScroll);
+                }
             }
             PhoneScreenTarget.markDirty();
         });
@@ -158,6 +270,7 @@ final class SocialSettingsPage extends PhonePage {
 
     private void requestEvents(boolean write, int value) {
         if (!current() || pendingEvents != null) return;
+        if (inlineBudget != null && inlineBudget.inlineWriting()) return;
         eventStatus = "";
         var response = SocialSettingsClient.requestEventBudget(session, write, value);
         pendingEvents = response;
@@ -184,7 +297,7 @@ final class SocialSettingsPage extends PhonePage {
             int value = Integer.parseInt(eventLimit.value().strip());
             if (value >= 0) {
                 if (value != events.limit()) {
-                    requestEvents(true, value);
+                    reviewLegacy(Field.READ, value, true);
                 } else {
                     eventLimit.value(Integer.toString(value));
                     eventStatus = "";
@@ -247,12 +360,24 @@ final class SocialSettingsPage extends PhonePage {
         rows.add(new Row(List.of(), nextTop(rows), height, null, null, dropdown, null));
     }
 
+    private void addInlineMenu(List<Row> rows, String label, PhoneDropdown dropdown,
+                               int selected, boolean editable, String... options) {
+        dropdown.options(options).selected(selected);
+        dropdown.setEnabled(editable);
+        if (!editable && dropdown.expanded()) dropdown.setExpanded(false).finishExpansion();
+        int labelWidth = width() - inlineMenuWidth(dropdown) - 4 * pad();
+        var lines = font().split(Component.literal(label), Math.max(1, (int) (labelWidth / topBarTextScale())));
+        int height = Math.max(lines.size() * topBarLineHeight(), dropdown.preferredHeight(font()))
+                + dropdown.expandedHeight() + 2 * pad();
+        rows.add(new Row(lines, nextTop(rows), height, null, null, dropdown, null));
+    }
+
     private void saveLimit() {
         String value = limit.value().strip();
         if (value.matches("[0-9]{1,10}")) {
             long parsed = Long.parseLong(value);
             if (parsed <= Integer.MAX_VALUE) {
-                send(Field.DAILY_LIMIT, Math.toIntExact(parsed));
+                reviewLegacy(Field.DAILY_LIMIT, Math.toIntExact(parsed), false);
                 return;
             }
         }
@@ -271,15 +396,50 @@ final class SocialSettingsPage extends PhonePage {
         PhoneScreenTarget.markDirty();
     }
 
+    @Override public boolean onBackPressed() {
+        if (activityPending) return true;
+        if (inlineBudget == null) return false;
+        if (!inlineBusy() && !inlineBudget.inlineWriting() && !inlineBudget.inlineBack()) collapseInline();
+        return true;
+    }
+
     @Override protected void onBack() {
-        if (confirmingFriendlyResources) closeFriendlyResourcesConfirmation();
+        if (activityPending) return;
+        if (inlineBudget != null) {
+            if (!inlineBusy() && !inlineBudget.inlineWriting() && !inlineBudget.inlineBack()) collapseInline();
+        }
+        else if (legacyField != null) cancelLegacy();
+        else if (confirmingFriendlyResources) closeFriendlyResourcesConfirmation();
         else super.onBack();
     }
 
     private List<Row> layout() {
         var rows = new ArrayList<Row>();
+        activityTop = -1;
+        quotaTop = -1;
+        inlineTop = -1;
         if (!current()) {
             add(rows, tr("unavailable"), null, null);
+            return rows;
+        }
+        if (legacyField != null) {
+            String before = legacyEvent ? Integer.toString(legacyEvents.limit())
+                    : legacyField == Field.WORLD_BUDGET_PAUSED ? GroupBudgetPage.tr(snapshot.world().budgetPaused() ? "paused" : "running")
+                    : snapshot.world().unlimited() ? GroupBudgetPage.tr("unlimited") : Integer.toString(snapshot.world().dailyLimit());
+            String after = legacyField == Field.WORLD_UNLIMITED ? GroupBudgetPage.tr("unlimited")
+                    : legacyField == Field.WORLD_BUDGET_PAUSED ? GroupBudgetPage.tr(legacyValue == 0 ? "running" : "paused") : Integer.toString(legacyValue);
+            add(rows, GroupBudgetPage.tr("review"), null, null);
+            add(rows, GroupBudgetPage.tr("was", legacyEvent ? GroupBudgetPage.tr("EVENTS") : GroupBudgetPage.tr(legacyField == Field.WORLD_BUDGET_PAUSED ? "PAUSE" : "CALLS"), before), null, null);
+            add(rows, GroupBudgetPage.tr("next", after), null, null);
+            add(rows, GroupBudgetPage.tr("all"), null, null);
+            add(rows, GroupBudgetPage.tr("price"), null, null);
+            if (legacyEvent ? legacyValue > legacyEvents.limit()
+                    : legacyField == Field.WORLD_BUDGET_PAUSED ? legacyValue == 0 && snapshot.world().budgetPaused()
+                    : legacyField == Field.WORLD_UNLIMITED ? !snapshot.world().unlimited()
+                    : !snapshot.world().unlimited() && legacyValue > snapshot.world().dailyLimit())
+                add(rows, GroupBudgetPage.tr("risk"), null, null);
+            add(rows, GroupBudgetPage.tr("save"), null, this::confirmLegacy);
+            add(rows, GroupBudgetPage.tr("cancel"), null, this::cancelLegacy);
             return rows;
         }
         if (confirmingFriendlyResources) {
@@ -293,104 +453,138 @@ final class SocialSettingsPage extends PhonePage {
         }
         if (snapshot != null) {
             var activity = snapshot.world().activity();
-            boolean editable = snapshot.canEditWorld() && pending == null;
+            boolean editable = snapshot.canEditWorld() && pending == null && inlineBudget == null;
             if (scope == Scope.WORLD) {
-                addMenu(rows, tr("activity_label"), activityMenu, activity.ordinal(), editable,
-                        Arrays.stream(Activity.values()).map(SocialSettingsPage::activityLabel).toArray(String[]::new));
-                add(rows, tr("activity_hint_" + activity.name().toLowerCase(Locale.ROOT)), null, null);
-                if (session.supportsEventBudget()) {
-                    if (events != null) {
-                        if (snapshot.canEditWorld()) {
-                            boolean canEditLimit = editable && pendingEvents == null;
-                            var lines = font().split(Component.literal(tr("event_budget_limit")),
-                                    Math.max(1, (int) (eventLimitLabelWidth() / topBarTextScale())));
-                            int height = Math.max(lines.size() * topBarLineHeight(),
-                                    eventLimit.preferredHeight(font())) + 2 * pad();
-                            rows.add(new Row(lines, nextTop(rows), height, null,
-                                    canEditLimit ? eventLimit::startEditing : null, null, eventLimit));
-                        }
-                        add(rows, tr("event_budget", events.remaining(), events.limit()), null, null);
-                    } else if (pendingEvents == null && !eventStatus.isEmpty()) {
-                        add(rows, tr("event_budget_retry"), null, () -> requestEvents(false, 0));
-                    }
-                    if (!eventStatus.isEmpty()) add(rows, tr(eventStatus), null, null);
-                }
+                if (!snapshot.canEditWorld()) add(rows, tr("read_only"), null, null);
+                activityTop = nextTop(rows);
+                rows.add(new Row(List.of(), activityTop, PhoneText.px(26), null, null));
                 var world = snapshot.world();
-                boolean budget = session.supportsBudget();
-                add(rows, tr("quota", snapshot.usedToday(), world.dailyLimit()), null, null);
-                add(rows, tr("quota_unit"), null, null);
-                if (budget) {
-                    addMenu(rows, tr("budget_mode"), budgetMenu, world.unlimited() ? 1 : 0, editable,
-                            tr("budget_limited"), tr("budget_unlimited"));
-                    addChannel(rows, tr("budget_enabled"), world.budgetPaused(), Field.WORLD_BUDGET_PAUSED, editable);
+                if (worldBudget()) {
+                    quotaTop = nextTop(rows);
+                    rows.add(new Row(List.of(), quotaTop, PhoneText.px(26), null, null));
+                    if (inlineBudget != null) {
+                        inlineTop = nextTop(rows);
+                        rows.add(new Row(List.of(), inlineTop, inlineBudget.inlineHeight(), null, null));
+                    }
+                    add(rows, tr(inlineBudget == null ? "quota_open" : "quota_collapse"), null,
+                            pending == null && pendingEvents == null && (inlineBudget == null || !inlineBudget.inlineWriting())
+                                    ? () -> openInline(null) : null);
                 }
-                addChannel(rows, tr("free_world", effective(world.freeWorldActive())),
-                        !world.freeWorld(), Field.FREE_WORLD, editable);
-                addChannel(rows, tr("team_recruitment", effective(world.teamRecruitment() && world.freeWorldActive())),
-                        !world.teamRecruitment(), Field.WORLD_TEAM_RECRUITMENT, editable);
+                if (pending != null) add(rows, tr("saving"), null, null);
+                boolean budget = session.supportsBudget();
+                if (session.supportsEventBudget() && events == null && pendingEvents == null && !eventStatus.isEmpty())
+                    add(rows, tr("event_budget_retry"), null, () -> requestEvents(false, 0));
+                if (!eventStatus.isEmpty()) add(rows, tr(eventStatus), null, null);
+                if (!worldBudget()) {
+                add(rows, tr("quota_legacy"), null, null);
+                quotaTop = nextTop(rows);
+                rows.add(new Row(List.of(), quotaTop, PhoneText.px(26), null, null));
+                if (quotaDetails) {
+                    boolean editing = snapshot.canEditWorld();
+                    String eventLabel = events == null ? tr("quota_event_unavailable")
+                            : tr("quota_event_used", Math.max(0, events.limit() - events.remaining()), events.limit());
+                    String requestLabel = tr("quota_requests_used", snapshot.usedToday(), world.unlimited() ? "∞" : Integer.toString(world.dailyLimit()));
+                    if (editing && session.supportsEventBudget() && events != null) {
+                        addLimitRow(rows, tr("quota_event_count", Math.max(0, events.limit() - events.remaining())), eventLimit, editable && pendingEvents == null);
+                    } else add(rows, eventLabel, null, null);
+                    if (editing) {
+                        addLimitRow(rows, tr("quota_requests_count", snapshot.usedToday()), limit, editable);
+                        if (budget) {
+                            addInlineMenu(rows, tr("budget_mode"), budgetMenu, world.unlimited() ? 1 : 0, editable,
+                                    tr("budget_limited"), tr("budget_unlimited"));
+                        }
+                        add(rows, tr(budget ? "budget_save_limited" : "save_limit"), null, editable ? this::saveLimit : null);
+                    } else add(rows, requestLabel, null, null);
+                    add(rows, tr(world.budgetPaused() ? "quota_paused" : world.unlimited() ? "quota_unlimited" : "quota_shared"), null, null);
+                }
+                }
+                if (budget) add(rows, tr("budget_enabled"), !world.budgetPaused(), editable ? () -> {
+                    if (world.budgetPaused()) {
+                        if (worldBudget()) {
+                            openInline(BudgetPreset.CUSTOM);
+                            if (inlineBudget != null) inlineBudget.inlineResume();
+                        }
+                        else reviewLegacy(Field.WORLD_BUDGET_PAUSED, 0, false);
+                    } else send(Field.WORLD_BUDGET_PAUSED, 1);
+                } : null);
+                addChannel(rows, tr("free_world"), !world.freeWorld(), Field.FREE_WORLD, editable);
+                if (world.activity() != Activity.ACTIVE) add(rows, tr("need_active"), null, null);
+                if (world.freeWorldActive()) {
+                    addChannel(rows, tr("world_autonomous_outing"), !world.activities().autonomousOuting(),
+                            Field.WORLD_AUTONOMOUS_OUTING, editable);
+                    addRestrictedChannel(rows, "world_pause_work", !world.activities().pauseWork(), Field.WORLD_PAUSE_WORK,
+                            editable, world.activities().autonomousOuting() ? "" : "need_world_outing");
+                    addChannel(rows, tr("team_recruitment"), !world.teamRecruitment(), Field.WORLD_TEAM_RECRUITMENT, editable);
+                }
                 boolean friendlyResources = world.friendlyResources();
                 add(rows, tr("friendly_resources"), friendlyResources, editable
                         ? friendlyResources ? this::beginFriendlyResourcesConfirmation
                                 : () -> send(Field.WORLD_FRIENDLY_RESOURCES, 1)
                         : null);
                 add(rows, tr("friendly_resources_hint"), null, null);
-                addChannel(rows, tr("world_autonomous_outing"), !world.activities().autonomousOuting(),
-                        Field.WORLD_AUTONOMOUS_OUTING, editable && world.freeWorldActive());
-                addChannel(rows, tr("world_pause_work"), !world.activities().pauseWork(),
-                        Field.WORLD_PAUSE_WORK, editable && world.freeWorldActive());
                 addChannel(rows, tr("world_private_chat"), world.blockPrivateChat(), Field.WORLD_PRIVATE_CHAT, editable);
                 addChannel(rows, tr("world_space_post"), world.blockSpacePost(), Field.WORLD_SPACE_POST, editable);
                 var interaction = world.interaction();
-                addMenu(rows, tr("world_interaction_label"), interactionMenu, interaction.ordinal(), editable,
-                        Arrays.stream(Interaction.values()).map(SocialSettingsPage::interactionLabel).toArray(String[]::new));
-                if (snapshot.canEditWorld()) {
-                    add(rows, tr("daily_limit"), null, null);
-                    rows.add(new Row(List.of(), nextTop(rows), limit.preferredHeight(font()), null,
-                            editable ? limit::startEditing : null, null, limit));
-                    add(rows, tr(budget ? "budget_save_limited" : "save_limit"), null,
-                            editable ? this::saveLimit : null);
-                } else {
-                    add(rows, tr("read_only"), null, null);
-                }
+                addInlineMenu(rows, tr("world_interaction_label"), interactionMenu, interaction.ordinal(), editable,
+                        Arrays.stream(Interaction.values()).map(SocialSettingsPage::worldInteractionLabel).toArray(String[]::new));
+
+
             }
             if (scope != Scope.WORLD) {
                 var rules = snapshot.restrictions();
                 var effective = snapshot.effective();
-                add(rows, tr(scope == Scope.OWNER ? "owner_social" : "maid_social", effective(effective.social())),
-                        !rules.blockSocial(), pending == null ? () -> send(Field.SOCIAL, rules.blockSocial() ? 1 : 0) : null);
-                addChannel(rows, tr("private_chat", effective(effective.privateChat())),
-                        rules.blockPrivateChat(), Field.PRIVATE_CHAT, pending == null);
+                var world = snapshot.world();
+                String socialReason = world.activity() == Activity.OFF ? "need_activity"
+                        : scope == Scope.MAID && !rules.blockSocial() && !effective.social() ? "owner_social_blocked" : "";
+                addRestrictedChannel(rows, scope == Scope.OWNER ? "owner_social" : "maid_social",
+                        rules.blockSocial(), Field.SOCIAL, pending == null, socialReason);
+                String dependentSocial = !socialReason.isEmpty() ? socialReason
+                        : rules.blockSocial() ? "need_social" : "";
+                String privateReason = !dependentSocial.isEmpty() ? dependentSocial
+                        : world.blockPrivateChat() ? "world_private_blocked"
+                        : !rules.blockPrivateChat() && !effective.privateChat() ? "owner_private_blocked" : "";
+                addRestrictedChannel(rows, "private_chat", rules.blockPrivateChat(), Field.PRIVATE_CHAT, pending == null, privateReason);
                 if (scope == Scope.OWNER) {
-                    var world = snapshot.world();
                     boolean budgetAvailable = !world.budgetPaused()
                             && (world.unlimited() || snapshot.usedToday() < world.dailyLimit());
-                    boolean contact = effective.social() && rules.worldGreeting() && budgetAvailable;
-                    addChannel(rows, tr("group_reminder", effective(rules.groupReminder()
-                                    && effective.social() && budgetAvailable)), !rules.groupReminder(), Field.GROUP_REMINDER, pending == null);
-                    addChannel(rows, tr("world_greeting", effective(contact && effective.privateChat())), !rules.worldGreeting(), Field.WORLD_GREETING, pending == null);
-                    addChannel(rows, tr("world_voice", effective(contact && rules.worldVoice())), !rules.worldVoice(), Field.WORLD_VOICE,
-                            pending == null && rules.worldGreeting());
-                    addChannel(rows, tr("world_video", effective(contact && rules.worldVideo())), !rules.worldVideo(), Field.WORLD_VIDEO,
-                            pending == null && rules.worldGreeting());
+                    String contactReason = dependentSocial;
+                    if (!budgetAvailable) add(rows, tr("need_budget"), null, null);
+                    addRestrictedChannel(rows, "group_reminder", !rules.groupReminder(), Field.GROUP_REMINDER, pending == null, contactReason);
+                    addRestrictedChannel(rows, "world_greeting", !rules.worldGreeting(), Field.WORLD_GREETING, pending == null,
+                            contactReason);
+                    String callReason = !contactReason.isEmpty() ? contactReason
+                            : !rules.worldGreeting() ? "need_greeting" : "";
+                    addRestrictedChannel(rows, "world_voice", !rules.worldVoice(), Field.WORLD_VOICE, pending == null, callReason);
+                    addRestrictedChannel(rows, "world_video", !rules.worldVideo(), Field.WORLD_VIDEO, pending == null, callReason);
                     add(rows, tr("owner_contact_hint"), null, null);
                 }
-                addChannel(rows, tr("space_post", effective(effective.spacePost())),
-                        rules.blockSpacePost(), Field.SPACE_POST, pending == null);
-                var interaction = effective.spaceReply() ? Interaction.COMMENT_AND_REPLY
-                        : effective.spaceComment() ? Interaction.COMMENT : Interaction.OFF;
-                addChannel(rows, tr("space_interaction", interactionLabel(interaction)),
-                        rules.blockSpaceInteraction(), Field.SPACE_INTERACTION, pending == null);
+                String postReason = !dependentSocial.isEmpty() ? dependentSocial
+                        : world.blockSpacePost() ? "world_post_blocked"
+                        : !rules.blockSpacePost() && !effective.spacePost() ? "owner_post_blocked" : "";
+                addRestrictedChannel(rows, "space_post", rules.blockSpacePost(), Field.SPACE_POST, pending == null, postReason);
+                String interactionReason = !dependentSocial.isEmpty() ? dependentSocial
+                        : world.interaction() == Interaction.OFF ? "world_interaction_blocked"
+                        : !rules.blockSpaceInteraction() && !effective.spaceComment() ? "owner_interaction_blocked" : "";
+                addRestrictedChannel(rows, "space_interaction", rules.blockSpaceInteraction(), Field.SPACE_INTERACTION, pending == null, interactionReason);
                 if (scope == Scope.MAID) {
                     if (session.supportsSource() && (pending != null || automaticSource != null || status.isEmpty())) {
                         add(rows, pending != null && pendingSource == null && automaticSource == null
                                 ? tr("source_waiting") : sourceLabel(), null, null);
                         add(rows, tr("source_hint"), null, null);
                     }
-                    var permissions = snapshot.activityPermissions();
-                    addChannel(rows, tr("maid_autonomous_outing", effective(permissions.autonomousOuting())),
-                            !rules.activities().autonomousOuting(), Field.MAID_AUTONOMOUS_OUTING, pending == null);
-                    addChannel(rows, tr("maid_pause_work", effective(permissions.pauseWork())),
-                            !rules.activities().pauseWork(), Field.MAID_PAUSE_WORK, pending == null);
+                    String outingReason = !world.freeWorldActive() ? (world.activity() != Activity.ACTIVE
+                            ? (world.freeWorld() ? "need_outing_active" : "need_outing_active_and_free")
+                            : "need_outing_free")
+                            : !world.activities().autonomousOuting() ? "need_world_outing"
+                            : !dependentSocial.isEmpty() ? dependentSocial : "";
+                    addRestrictedChannel(rows, "maid_autonomous_outing", !rules.activities().autonomousOuting(),
+                            Field.MAID_AUTONOMOUS_OUTING, pending == null, outingReason);
+                    String pauseReason = !outingReason.isEmpty() ? outingReason
+                            : !world.activities().pauseWork() ? "need_world_pause"
+                            : !rules.activities().autonomousOuting() ? "need_maid_outing" : "";
+                    addChannel(rows, tr("maid_pause_work"), !rules.activities().pauseWork(),
+                            Field.MAID_PAUSE_WORK, pending == null && pauseReason.isEmpty());
+                    if (!pauseReason.isEmpty() && !pauseReason.equals(outingReason)) add(rows, tr(pauseReason), null, null);
                     addMenu(rows, tr("sharing_label"), sharing, snapshot.preferences().sharing() + 1, pending == null,
                             tr("sharing_-1"), tr("sharing_0"), tr("sharing_1"));
                     addMenu(rows, tr("outlet_label"), outlet, snapshot.preferences().outlet() + 1, pending == null,
@@ -398,6 +592,11 @@ final class SocialSettingsPage extends PhonePage {
                 }
                 add(rows, tr(scope == Scope.OWNER ? "owner_hint" : "maid_hint"), null, null);
             }
+        }
+        if (snapshot == null && inlineBudget != null) {
+            inlineTop = nextTop(rows);
+            rows.add(new Row(List.of(), inlineTop, inlineBudget.inlineHeight(), null, null));
+            add(rows, tr("quota_collapse"), null, inlineBudget.inlineWriting() ? null : this::collapseInline);
         }
         if (scope == Scope.MAID && snapshot != null) {
             add(rows, tr("ask_about_maid"), null, () -> PhoneOverlay.pushPage(new AskAiPage(maidId)));
@@ -411,8 +610,20 @@ final class SocialSettingsPage extends PhonePage {
         return rows;
     }
 
+    private void addLimitRow(List<Row> rows, String label, PhoneTextInput input, boolean editable) {
+        var lines = font().split(Component.literal(label), Math.max(1, (int) (eventLimitLabelWidth() / topBarTextScale())));
+        int height = Math.max(lines.size() * topBarLineHeight(), input.preferredHeight(font())) + 2 * pad();
+        rows.add(new Row(lines, nextTop(rows), height, null, editable ? input::startEditing : null, null, input));
+    }
+
     private void addChannel(List<Row> rows, String label, boolean blocked, Field field, boolean editable) {
         add(rows, label, !blocked, editable ? () -> send(field, blocked ? 1 : 0) : null);
+    }
+
+    private void addRestrictedChannel(List<Row> rows, String key, boolean blocked, Field field,
+                                      boolean editable, String reason) {
+        addChannel(rows, tr(key), blocked, field, editable && reason.isEmpty());
+        if (!reason.isEmpty()) add(rows, tr(reason), null, null);
     }
 
     static String activityLabel(Activity activity) {
@@ -423,12 +634,12 @@ final class SocialSettingsPage extends PhonePage {
         return tr("interaction_" + interaction.name().toLowerCase(Locale.ROOT));
     }
 
-    private static String tr(String key, Object... args) {
-        return PhoneText.tr("gui.huhutalk.social." + key, args);
+    private static String worldInteractionLabel(Interaction interaction) {
+        return tr("world_interaction_" + interaction.name().toLowerCase(Locale.ROOT));
     }
 
-    private static String effective(boolean allowed) {
-        return tr(allowed ? "effective_allowed" : "effective_blocked");
+    private static String tr(String key, Object... args) {
+        return PhoneText.tr("gui.huhutalk.social." + key, args);
     }
 
     private int pad() { return PhoneText.px(6); }
@@ -440,6 +651,7 @@ final class SocialSettingsPage extends PhonePage {
     private void add(List<Row> rows, String text, Boolean checked, Runnable action) {
         int available = width() - 4 * pad();
         if (checked != null) available -= toggle.preferredWidth(font()) + pad();
+        else if (ChatPage.modern() && action != null) available -= PhoneText.px(12);
         var lines = font().split(Component.literal(text), Math.max(1, (int) (available / topBarTextScale())));
         int height = Math.max(lines.size() * topBarLineHeight(),
                 checked == null ? 0 : toggle.preferredHeight(font())) + 2 * pad();
@@ -451,20 +663,66 @@ final class SocialSettingsPage extends PhonePage {
     }
 
     @Override protected void renderContent(GuiGraphics g, int x, int y, int w, int h, float partialTick) {
+        if (inlineBudget != null) {
+            inlineBudget.tick();
+            if (!current()) closeInline();
+        }
         for (Row row : layout()) {
             int top = scrollY(row.top());
             if (top + row.height() <= 0 || top >= h) continue;
+            if (row.top() == inlineTop && inlineBudget != null) {
+                inlineBudget.inlineRender(g, x, y + top);
+                continue;
+            }
+            if (row.top() == activityTop) {
+                PlanBar.text(g, tr("activity_label"), x + pad(), y + top, activityLabelWidth(), row.height(), colors().textPrimary(), .75f, false);
+                drawActivity(g, x + pad() + activityLabelWidth(), y + top, w - 2 * pad() - activityLabelWidth());
+                continue;
+            }
+            if (row.top() == quotaTop && worldBudget()) {
+                var world = snapshot.world();
+                int inset = PhoneText.px(12), labelWidth = Math.min(PhoneText.px(64), w / 3);
+                PlanBar.text(g, GroupBudgetPage.tr("worldQuota"), x + inset, y + top, labelWidth,
+                        row.height(), colors().textPrimary(), .75f, false);
+                WorldQuotaBar.draw(g, x + inset + labelWidth, y + top, w - 2 * inset - labelWidth, colors(),
+                        inlineBudget != null && inlineBudget.inlineHasSnapshot() ? inlineBudget.inlineEvents() : events == null ? -1 : events.limit(),
+                        inlineBudget != null && inlineBudget.inlineHasSnapshot() ? inlineBudget.inlineCalls() : world.unlimited() ? -1 : world.dailyLimit(),
+                        inlineBudget == null ? null : inlineBudget.inlinePreview(),
+                        snapshot.canEditWorld() && pending == null && pendingEvents == null && (inlineBudget == null ? events != null : inlineBudget.inlineReady()),
+                        GroupBudgetPage.recommendedAvailable(session, true));
+                continue;
+            }
+            if (row.top() == quotaTop) {
+                var world = snapshot.world();
+                String label = tr("quota_heading");
+                if (!quotaDetails && (world.budgetPaused() || world.unlimited()))
+                    label += " · " + tr(world.budgetPaused() ? "quota_short_paused" : "quota_short_unlimited");
+                int buttonWidth = quotaButtonWidth();
+                PlanBar.text(g, label, x + 2 * pad(), y + top, w - buttonWidth - 4 * pad(), row.height(), colors().textPrimary(), .75f, false);
+                int bx = x + w - pad() - buttonWidth;
+                PlanBar.box(g, bx, y + top, buttonWidth, row.height(), colors().accentSoft());
+                PlanBar.text(g, tr(quotaDetails ? "quota_collapse" : snapshot.canEditWorld() ? "quota_adjust" : "quota_view"),
+                        bx, y + top, buttonWidth, row.height(), colors().textPrimary(), .75f, true);
+                continue;
+            }
             if (row.dropdown() != null) {
                 placeMenu(row.dropdown(), top);
+                if (row.dropdown() == budgetMenu || row.dropdown() == interactionMenu) {
+                    int textY = y + top + (row.height() - row.dropdown().expandedHeight() - row.lines().size() * topBarLineHeight()) / 2;
+                    for (var line : row.lines()) {
+                        PhoneText.draw(g, font(), line, x + 2 * pad(), textY, colors().textPrimary(), topBarTextScale());
+                        textY += topBarLineHeight();
+                    }
+                }
                 row.dropdown().render(g, x, y);
                 continue;
             }
             if (row.input() != null) {
                 row.input().setEnabled(row.action() != null);
-                if (row.input() == eventLimit) {
+                if (row.input() == eventLimit || row.input() == limit) {
                     int editWidth = eventLimitWidth();
-                    int editHeight = eventLimit.preferredHeight(font());
-                    eventLimit.bounds(w - pad() - editWidth, top + (row.height() - editHeight) / 2, editWidth, editHeight);
+                    int editHeight = row.input().preferredHeight(font());
+                    row.input().bounds(w - pad() - editWidth, top + (row.height() - editHeight) / 2, editWidth, editHeight);
                     int textY = y + top + (row.height() - row.lines().size() * topBarLineHeight()) / 2;
                     for (var line : row.lines()) {
                         PhoneText.draw(g, font(), line, x + 2 * pad(), textY,
@@ -478,7 +736,8 @@ final class SocialSettingsPage extends PhonePage {
                 continue;
             }
             if (row.action() != null || row.checked() != null) {
-                PhoneShapes.fillRoundedRect(g, x + pad(), y + top, w - 2 * pad(), row.height(), pad(),
+                if (ChatPage.modern()) ModernProfile.card(g, x + pad(), y + top, w - 2 * pad(), row.height());
+                else PhoneShapes.fillRoundedRect(g, x + pad(), y + top, w - 2 * pad(), row.height(), pad(),
                         row.checked() == null ? colors().accentSoft() : colors().cardBg());
             }
             if (row.checked() != null) {
@@ -486,12 +745,36 @@ final class SocialSettingsPage extends PhonePage {
                 toggle.colors(row.action() == null ? colors().textMuted() : colors().accent(), colors().neutralBg());
                 toggle.render(g, x, y);
             }
+            if (ChatPage.modern() && row.action() != null && row.checked() == null)
+                PhoneText.draw(g, font(), "›", x + w - 2 * pad() - PhoneText.px(4),
+                        y + top + (row.height() - topBarLineHeight()) / 2, ModernInbox.rose(), topBarTextScale());
             int lineY = y + top + (row.height() - row.lines().size() * topBarLineHeight()) / 2;
-            int color = row.action() == null ? colors().textSecondary() : colors().textPrimary();
+            int color = row.action() == null ? (row.checked() != null ? colors().textMuted() : colors().textSecondary()) : colors().textPrimary();
             for (var line : row.lines()) {
                 PhoneText.draw(g, font(), line, x + 2 * pad(), lineY, color, topBarTextScale());
                 lineY += topBarLineHeight();
             }
+        }
+    }
+
+    private int activityLabelWidth() { return Math.min(PhoneText.px(64), width() / 3); }
+
+    private boolean activityEditable() {
+        return current() && snapshot != null && snapshot.canEditWorld() && pending == null && pendingEvents == null
+                && (inlineBudget == null || inlineBudget.inlineReady());
+    }
+
+    private void drawActivity(GuiGraphics g, int x, int y, int w) {
+        boolean enabled = activityEditable();
+        int bg = enabled ? (ChatPage.modern() ? com.huhutalk.client.theme.ThemeManager.modern(0xFFF8EAF0) : colors().accentSoft()) : 0xFFAAAAAA;
+        int active = enabled ? (ChatPage.modern() ? ModernInbox.rose() : colors().topBarBg()) : 0xFF777777;
+        PlanBar.box(g, x, y, w, PhoneText.px(26), bg);
+        int selected = snapshot.world().activity().ordinal();
+        for (var option : Activity.values()) {
+            int i = option.ordinal(), left = x + w * i / 4, right = x + w * (i + 1) / 4;
+            if (i == selected) PlanBar.box(g, left + 1, y + 1, Math.max(1, right - left - 2), PhoneText.px(24), active);
+            PlanBar.text(g, activityLabel(option), left, y, right - left, PhoneText.px(26),
+                    i == selected ? -1 : enabled ? colors().textPrimary() : 0xFF555555, .85f, true);
         }
     }
 
@@ -503,8 +786,23 @@ final class SocialSettingsPage extends PhonePage {
         return width() - eventLimitWidth() - 4 * pad();
     }
 
+    private int quotaButtonWidth() { return Math.min(PhoneText.px(48), width() / 3); }
+
+    private int inlineMenuWidth(PhoneDropdown menu) {
+        String[] options = menu == budgetMenu
+                ? new String[] { tr("budget_limited"), tr("budget_unlimited") }
+                : Arrays.stream(Interaction.values()).map(SocialSettingsPage::worldInteractionLabel).toArray(String[]::new);
+        int desired = Arrays.stream(options).mapToInt(font()::width).max().orElse(0);
+        return Math.min(width() - 4 * pad() - PhoneText.px(46),
+                Math.max(eventLimitWidth(), (int) Math.ceil(desired * PhoneText.scale(1.0f)) + PhoneText.px(22)));
+    }
+
     private void placeMenu(PhoneDropdown menu, int top) {
-        menu.bounds(pad(), top, width() - 2 * pad(), menu.preferredHeight(font()));
+        if (menu == budgetMenu || menu == interactionMenu) {
+            int menuWidth = inlineMenuWidth(menu);
+            menu.bounds(width() - pad() - menuWidth, top + pad(), menuWidth, menu.preferredHeight(font()));
+        }
+        else menu.bounds(pad(), top, width() - 2 * pad(), menu.preferredHeight(font()));
         menu.colors(colors().cardBg(), menu.enabled() ? colors().textPrimary() : colors().textMuted(),
                 colors().cardBg(), colors().accentSoft());
     }
@@ -525,6 +823,30 @@ final class SocialSettingsPage extends PhonePage {
         var rows = layout();
         for (Row row : rows) {
             int top = scrollY(row.top());
+            if (row.top() == inlineTop && inlineBudget != null && hit(0, top, width(), row.height(), x, y)) {
+                inlineBudget.inlineClick(x, y - top);
+                PhoneScreenTarget.markDirty();
+                return true;
+            }
+            if (row.top() == activityTop && hit(pad() + activityLabelWidth(), top, width() - 2 * pad() - activityLabelWidth(), row.height(), x, y)) {
+                if (activityEditable()) {
+                    int choice = PlanBar.index((int) x - pad() - activityLabelWidth(), width() - 2 * pad() - activityLabelWidth());
+                    if (choice != snapshot.world().activity().ordinal()) send(Field.ACTIVITY, choice);
+                }
+                return true;
+            }
+            int quotaInset = PhoneText.px(12), quotaLabelWidth = Math.min(PhoneText.px(64), width() / 3);
+            if (row.top() == quotaTop && worldBudget() && hit(quotaInset + quotaLabelWidth, top, width() - 2 * quotaInset - quotaLabelWidth, row.height(), x, y)) {
+                if (snapshot.canEditWorld() && pending == null && pendingEvents == null && (inlineBudget == null ? events != null : inlineBudget.inlineReady()))
+                    openInline(WorldQuotaBar.hit((int)x - quotaInset - quotaLabelWidth, width() - 2 * quotaInset - quotaLabelWidth));
+                return true;
+            }
+            if (row.top() == quotaTop && !worldBudget() && hit(width() - pad() - quotaButtonWidth(), top, quotaButtonWidth(), row.height(), x, y)) {
+                quotaDetails = !quotaDetails;
+                if (!quotaDetails) budgetMenu.setExpanded(false).finishExpansion();
+                PhoneScreenTarget.markDirty();
+                return true;
+            }
             if (row.dropdown() != null) {
                 placeMenu(row.dropdown(), top);
                 if (row.dropdown().mousePressed(x, y, button)) {
@@ -538,9 +860,9 @@ final class SocialSettingsPage extends PhonePage {
                     PhoneScreenTarget.markDirty();
                     return true;
                 }
-            } else if (row.input() == eventLimit && row.action() != null) {
+            } else if (row.input() != null && row.action() != null) {
                 int editWidth = eventLimitWidth();
-                int editHeight = eventLimit.preferredHeight(font());
+                int editHeight = row.input().preferredHeight(font());
                 if (hit(width() - pad() - editWidth, top + (row.height() - editHeight) / 2,
                         editWidth, editHeight, x, y)) {
                     row.action().run();

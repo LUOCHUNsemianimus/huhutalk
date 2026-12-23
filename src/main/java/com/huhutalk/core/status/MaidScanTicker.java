@@ -1,6 +1,6 @@
 package com.huhutalk.core.status;
 
-import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
+import com.huhutalk.core.load.LoadedMaidIndex;
 import com.huhutalk.common.MaidStableIdHelper;
 import com.huhutalk.common.MaidStatus;
 import com.huhutalk.common.PhoneHelper;
@@ -8,8 +8,6 @@ import com.huhutalk.core.chat.OfflineMessageDeliverer;
 import com.huhutalk.core.contact.MaidContactBook;
 import com.huhutalk.core.contact.MaidContactEntry;
 import net.minecraft.server.MinecraftServer;
-import net.minecraft.server.level.ServerLevel;
-import net.minecraft.world.entity.Entity;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.neoforge.event.server.ServerStoppingEvent;
 import net.neoforged.neoforge.event.tick.ServerTickEvent;
@@ -57,31 +55,27 @@ public class MaidScanTicker {
         boolean bootScan = firstScan;
         firstScan = false;
 
-        for (ServerLevel level : server.getAllLevels()) {
-            for (Entity entity : level.getAllEntities()) {
-                if (!(entity instanceof EntityMaid maid) || !maid.isAlive()) {
-                    continue; // 尸体不算"她在场"（见类注释）
-                }
-                String stableId = MaidStableIdHelper.getOrCreateStableId(maid);
-                seenStableIds.add(stableId);
+        for (var maid : LoadedMaidIndex.rescan(server)) {
+            if (!maid.isAlive()) continue;
+            String stableId = MaidStableIdHelper.getOrCreateStableId(maid);
+            seenStableIds.add(stableId);
 
-                // 在刷新状态之前取旧状态：这是判断"她是否刚回来"的唯一依据
-                MaidContactEntry oldEntry = book.getEntry(stableId);
-                MaidStatus previousStatus = oldEntry == null ? null : oldEntry.getStatus();
+            // 在刷新状态之前取旧状态：这是判断"她是否刚回来"的唯一依据
+            MaidContactEntry oldEntry = book.getEntry(stableId);
+            MaidStatus previousStatus = oldEntry == null ? null : oldEntry.getStatus();
 
-                String name = maid.getName().getString();
-                String dimension = level.dimension().location().toString();
-                // 无主女仆（/summon、刷怪蛋、无契约）getOwnerUUID() 为 null，null 安全处理
-                String ownerUuid = maid.getOwnerUUID() == null ? "" : maid.getOwnerUUID().toString();
+            String name = maid.getName().getString();
+            String dimension = maid.level().dimension().location().toString();
+            // 无主女仆（/summon、刷怪蛋、无契约）getOwnerUUID() 为 null，null 安全处理
+            String ownerUuid = maid.getOwnerUUID() == null ? "" : maid.getOwnerUUID().toString();
 
-                if (PhoneHelper.hasPhone(maid)) {
-                    book.markOnline(stableId, name, dimension, gameTime, ownerUuid);
-                    // 有手机才算"可达"：只有这时才谈得上补发离线消息
-                    OfflineMessageDeliverer.onMaidScanned(maid, previousStatus, bootScan);
-                } else {
-                    // 无手机（已关机）：只记状态，不投递（见类注释）
-                    book.markShutdown(stableId, name, dimension, gameTime, ownerUuid);
-                }
+            if (PhoneHelper.hasPhone(maid)) {
+                book.markOnline(stableId, name, dimension, gameTime, ownerUuid);
+                // 有手机才算"可达"：只有这时才谈得上补发离线消息
+                OfflineMessageDeliverer.onMaidScanned(maid, previousStatus, bootScan);
+            } else {
+                // 无手机（已关机）：只记状态，不投递（见类注释）
+                book.markShutdown(stableId, name, dimension, gameTime, ownerUuid);
             }
         }
 

@@ -4,6 +4,7 @@ import com.huhutalk.api.phone.ui.PhoneImages;
 import com.huhutalk.api.phone.ui.PhonePage;
 import com.huhutalk.api.phone.ui.PhoneText;
 import com.huhutalk.client.PhotoLibrary;
+import com.huhutalk.client.settings.HuhuTalkClientSettings;
 import com.huhutalk.phone.PhoneOverlay;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.resources.ResourceLocation;
@@ -72,8 +73,22 @@ public class GalleryViewerPage extends PhonePage {
         int pad = PhoneText.px(PAD);
         // drawFit（contain）：整张图完整可见、四周留白，不裁也不拉伸 ——
         // 阅览就是要"看全"，这与网格里用 cover 的取舍正好相反。
-        PhoneImages.drawFit(g, tex, ox + pad, oy + pad, w - pad * 2, h - pad * 2, d[0], d[1]);
+        boolean modern = HuhuTalkClientSettings.isModernChat();
+        int footer = modern ? PhoneText.px(18) : 0;
+        g.flush();
+        PhoneImages.drawFit(g, tex, ox + pad, oy + pad, w - pad * 2, h - pad * 2 - footer, d[0], d[1]);
+        if (modern) {
+            String dimensions = d[0] + " × " + d[1];
+            float scale = PhoneText.scale(.8f);
+            ModernInk.draw(g, font(), dimensions, ox + (w - PhoneText.width(font(), dimensions, scale)) / 2f, oy + h - footer, 0xFF999999, scale);
+        }
         renderedImageSize = d;
+    }
+
+    @Override
+    protected void renderTopBar(GuiGraphics g, int x, int y, int w) {
+        if (!HuhuTalkClientSettings.isModernChat()) { super.renderTopBar(g, x, y, w); return; }
+        ModernGalleryUi.nav(g, font(), x, y, w, topBarHeight(), title(), true, deletable);
     }
 
     @Override

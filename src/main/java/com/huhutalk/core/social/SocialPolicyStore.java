@@ -14,9 +14,11 @@ import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.EnumMap;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.UUID;
 
 /** World-local social policy and model request journal. Every accepted reservation costs one call. */
@@ -44,7 +46,8 @@ public final class SocialPolicyStore {
     public enum Stage {
         PERSONA, OUTING, LIFE_FACTS, STORAGE_NOTICE, AGREEMENT_PROGRESS, TASK_REPORT, SPACE_COMMENT, SPACE_REPLY,
         REQUESTED_SPACE_REPLY, GROUP_PLAYER, GROUP_OPENING, GROUP_AUTONOMOUS_REPLY, WORLD_EVENT, GROUP_REMINDER,
-        GROUP_JUDGMENT, GROUP_SUMMARY, GROUP_MINING, AUTONOMOUS_NARRATION, TEAM_PLANNER;
+        GROUP_JUDGMENT, GROUP_SUMMARY, GROUP_MINING, AUTONOMOUS_NARRATION, TEAM_PLANNER,
+        SPACE_SELECTION, SPACE_CREATION, PRIVATE_SELECTION;
 
         boolean groupOnly() {
             return this == GROUP_JUDGMENT || this == GROUP_SUMMARY;
@@ -143,7 +146,8 @@ public final class SocialPolicyStore {
             return activity == Activity.ACTIVE && freeWorld;
         }
 
-        public static final WorldPolicy DEFAULT = new WorldPolicy(Activity.DAILY, 12);
+        public static final WorldPolicy DEFAULT = new WorldPolicy(Activity.DAILY,
+                com.huhutalk.common.chat.WorldQuotaRecommendation.DAILY.calls(0));
 
         public WorldPolicy {
             Objects.requireNonNull(activity);
@@ -258,9 +262,10 @@ public final class SocialPolicyStore {
             return switch (stage) {
                 case PERSONA, LIFE_FACTS -> privateChat || spacePost;
                 case OUTING, STORAGE_NOTICE, AGREEMENT_PROGRESS, TASK_REPORT -> privateChat;
-                case AUTONOMOUS_NARRATION -> privateChat && social;
+                case AUTONOMOUS_NARRATION, PRIVATE_SELECTION -> privateChat && social;
                 case SPACE_COMMENT -> spaceComment;
                 case SPACE_REPLY -> spaceReply;
+                case SPACE_SELECTION, SPACE_CREATION -> spacePost;
                 case REQUESTED_SPACE_REPLY -> true;
                 case GROUP_PLAYER, GROUP_OPENING, GROUP_AUTONOMOUS_REPLY -> social;
                 case WORLD_EVENT, GROUP_REMINDER, GROUP_JUDGMENT, GROUP_SUMMARY, GROUP_MINING, TEAM_PLANNER -> social;
@@ -369,6 +374,7 @@ public final class SocialPolicyStore {
     private Snapshot state;
     private final Map<Channel, Long> worldRevisions = new EnumMap<>(Channel.class);
     private final Map<String, Map<Channel, Long>> restrictionRevisions = new HashMap<>();
+    private final Map<Scope, Long> preferenceRevisions = new HashMap<>();
 
     public record OutingPermission(long world, long owner, long maid) {}
 
@@ -402,7 +408,9 @@ public final class SocialPolicyStore {
         try {
             state = Objects.requireNonNull(GSON.fromJson(Files.readString(file), Snapshot.class));
         } catch (NoSuchFileException absent) {
-            state = new Snapshot(SCHEMA, WorldPolicy.DEFAULT, new HashMap<>(), new HashMap<>(), new HashMap<>(),
+            state = new Snapshot(SCHEMA, legacyDataExists(worldRoot)
+                    ? WorldPolicy.DEFAULT.withDailyLimit(com.huhutalk.common.chat.WorldBudgetPreset.DAILY.calls(0))
+                    : WorldPolicy.DEFAULT, new HashMap<>(), new HashMap<>(), new HashMap<>(),
                     new HashMap<>(), new HashMap<>(), new HashMap<>(), new HashMap<>(), new HashMap<>(), Long.MIN_VALUE, 0);
         } catch (JsonParseException | IllegalArgumentException | NullPointerException invalid) {
             throw new IOException("Unreadable social policy state", invalid);
@@ -419,6 +427,24 @@ public final class SocialPolicyStore {
         }
     }
 
+    // Existing regular files under root-level huhutalk* paths or data/huhutalk* mark a legacy world.
+    private static boolean legacyDataExists(Path root) throws IOException {
+        for (Path parent : new Path[]{root, root.resolve("data")}) {
+            if (!Files.isDirectory(parent)) continue;
+            try (var entries = Files.list(parent)) {
+                for (Path entry : entries.filter(p -> p.getFileName().toString().startsWith("huhutalk")).toList()) {
+                    if (Files.isRegularFile(entry)) return true;
+                    if (Files.isDirectory(entry)) {
+                        try (var descendants = Files.walk(entry)) {
+                            if (descendants.anyMatch(Files::isRegularFile)) return true;
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
     public synchronized WorldPolicy world() {
         return state.world();
     }
@@ -431,8 +457,132 @@ public final class SocialPolicyStore {
         return !state.world().budgetPaused() && state.world().hasBudget();
     }
 
+    // In-flight director decisions need a matching reply. Never persist or bill these holds.
+    private final java.util.Map<UUID, Long> pendingReplies = new java.util.HashMap<>();
+
+    private int pendingReplies(long now) {
+        pendingReplies.values().removeIf(expiry -> expiry <= now);
+        return pendingReplies.size();
+    }
+
+    synchronized boolean canJudge(long now, boolean opening) {
+        return budgetEnabled() && (world().unlimited() ||
+                com.huhutalk.common.chat.PaceProfile.canJudge((long)usedToday(now)+pendingReplies(now),
+                        world().dailyLimit(),opening));
+    }
+
+    synchronized void holdReply(UUID root, long now) {
+        pendingReplies.put(root, Math.min((Math.floorDiv(now,DAY)+1)*DAY, now+90_000L));
+    }
+
+    synchronized void releaseReply(UUID root) { pendingReplies.remove(root); }
+
     public synchronized boolean hasBudgetForNewRequest(long now) {
-        return budgetEnabled() && (state.world().unlimited() || usedToday(now) < state.world().dailyLimit());
+        return budgetEnabled() && (state.world().unlimited() || (long)usedToday(now)+pendingReplies(now) < state.world().dailyLimit());
+    }
+
+    public synchronized int remainingAutomatic(long now) {
+        if (!budgetEnabled()) return 0;
+        if (state.world().unlimited()) return Integer.MAX_VALUE;
+        return (int) Math.max(0L, (long) state.world().dailyLimit() - usedToday(now) - pendingReplies(now));
+    }
+
+    synchronized Reservation reservePrivateSelection(Scope scope, UUID event, long now) throws IOException {
+        Objects.requireNonNull(scope);
+        Objects.requireNonNull(event);
+        Stage stage = Stage.PRIVATE_SELECTION;
+        if (!effective(scope).allows(stage)) return new Reservation(Admission.DISABLED, null);
+        UUID id = requestId(stage, event.toString(), 1);
+        if (state.requests().containsKey(id)) return new Reservation(Admission.DUPLICATE, null);
+        if (remainingAutomatic(now) < 2) return new Reservation(Admission.LIMIT, null);
+        Reservation reservation = reserve(scope, stage, event.toString(), now, event.toString(), 1, null,
+                lifeDispatch(true), id);
+        if (reservation.admission() == Admission.RESERVED) holdReply(event, now);
+        return reservation;
+    }
+
+    synchronized boolean takePrivateHold(UUID event, long now) {
+        pendingReplies(now);
+        if (!pendingReplies.containsKey(event)) return false;
+        releaseReply(event);
+        return true;
+    }
+
+    synchronized List<Request> privateHistory(UUID owner, long since) {
+        Objects.requireNonNull(owner);
+        return state.requests().values().stream()
+                .filter(request -> request.scope() != null && request.scope().owner().equals(owner)
+                        && request.startedAt() >= since && !released(request))
+                .filter(request -> switch (request.stage()) {
+                    case LIFE_FACTS, PRIVATE_SELECTION, WORLD_EVENT, STORAGE_NOTICE, TASK_REPORT, AGREEMENT_PROGRESS -> true;
+                    default -> false;
+                }).sorted(java.util.Comparator.comparingLong(Request::startedAt)).toList();
+    }
+
+    public synchronized OptionalLong lastSpaceAttempt(UUID owner) {
+        Objects.requireNonNull(owner);
+        return state.requests().values().stream()
+                .filter(request -> isSpacePostStage(request.stage()) && request.scope().owner().equals(owner)
+                        && !released(request))
+                .mapToLong(Request::startedAt).max();
+    }
+
+    /** Selection scope is the first verified eligible candidate; callers verify all candidates share owner and source. */
+    public synchronized Reservation reserveSpacePost(Scope scope, Stage stage, UUID event, long now) throws IOException {
+        Objects.requireNonNull(scope);
+        Objects.requireNonNull(event);
+        if (!isSpacePostStage(stage) || !effective(scope).allows(stage)) return new Reservation(Admission.DISABLED, null);
+        UUID id = requestId(stage, event.toString(), 1);
+        if (state.requests().containsKey(id)) return new Reservation(Admission.DUPLICATE, null);
+        if (remainingAutomatic(now) < (stage == Stage.SPACE_SELECTION ? 2 : 1)) return new Reservation(Admission.LIMIT, null);
+        Reservation reservation = reserve(scope, stage, event.toString(), now, event.toString(), 1, null,
+                new Dispatch(DispatchState.NOT_ATTEMPTED, null, null, null), id);
+        if (stage == Stage.SPACE_SELECTION && reservation.admission() == Admission.RESERVED) holdReply(event, now);
+        return reservation;
+    }
+
+    /** Transfer the selection's temporary creation hold into a durable creation reservation. */
+    public synchronized Reservation reserveSpaceCreationAfterSelection(Scope scope, UUID event, long now) throws IOException {
+        pendingReplies(now);
+        if (!pendingReplies.containsKey(event)) return new Reservation(Admission.LIMIT, null);
+        releaseReply(event);
+        return reserveSpacePost(scope, Stage.SPACE_CREATION, event, now);
+    }
+
+    public synchronized void releaseSpaceSelectionHold(UUID event) { releaseReply(event); }
+
+    public synchronized boolean beginSpacePostDispatch(Request original, OutingPermission permission, long now,
+                                                        String provider, String model) throws IOException {
+        return isSpacePostStage(original.stage()) && unattempted(original) && currentLifeDay(original, now)
+                && canDeliverRequest(original, now) && canDeliver(original.scope(), Channel.SPACE_POST, permission)
+                && beginDispatch(original, dispatchLabel(provider), dispatchLabel(model));
+    }
+
+    public synchronized boolean canDeliverSpacePost(Request original, OutingPermission permission, long now) {
+        if (!isSpacePostStage(original.stage()) || !unattempted(original)) return false;
+        Request current = currentReceipt(original);
+        return current != null && current.dispatch() != null
+                && (current.dispatch().state() == DispatchState.UNKNOWN || current.dispatch().state() == DispatchState.RESPONDED)
+                && currentLifeDay(current, now) && canDeliverRequest(current, now)
+                && canDeliver(current.scope(), Channel.SPACE_POST, permission);
+    }
+
+    public synchronized void observeSpacePostResponse(Request original, int status, Usage usage) throws IOException {
+        if (!isSpacePostStage(original.stage()) || !unattempted(original)) return;
+        Request current = currentReceipt(original);
+        if (current != null) observeResponse(current, status, usage);
+    }
+
+    public synchronized boolean releaseKnownUnsentSpacePost(Request original) throws IOException {
+        if (!isSpacePostStage(original.stage()) || !unattempted(original) || original.status() != Status.RESERVED) return false;
+        Request current = currentReceipt(original);
+        if (current == null || current.status() != Status.RESERVED || !unattempted(current)) return false;
+        settle(current.id(), Status.UNKNOWN, "not_dispatched", null, null);
+        return true;
+    }
+
+    private static boolean isSpacePostStage(Stage stage) {
+        return stage == Stage.SPACE_SELECTION || stage == Stage.SPACE_CREATION;
     }
 
     /** Counts daily stage records. GROUP_REMINDER records are local claims, including interrupted claims. */
@@ -497,12 +647,17 @@ public final class SocialPolicyStore {
         return state.preferences().getOrDefault(scope.key(), Preferences.DEFAULT);
     }
 
+    public synchronized long preferenceRevision(Scope scope) {
+        return preferenceRevisions.getOrDefault(Objects.requireNonNull(scope), 0L);
+    }
+
     public synchronized void setPreferences(Scope scope, Preferences preferences) throws IOException {
         if (preferences(scope).equals(preferences)) return;
         Snapshot next = state.copy();
         if (preferences.equals(Preferences.DEFAULT)) next.preferences().remove(scope.key());
         else next.preferences().put(scope.key(), preferences);
         commit(next);
+        preferenceRevisions.merge(scope, 1L, Long::sum);
     }
 
     public synchronized Effective effective(Scope scope) {
@@ -585,13 +740,36 @@ public final class SocialPolicyStore {
     }
 
     synchronized Admission lifeFactsAdmission(Scope scope, UUID batch, long now) {
+        return lifeFactsAdmission(scope, batch, now, false);
+    }
+
+    synchronized Admission lifeFactsAdmission(Scope scope, UUID batch, long now, boolean spaceEligible) {
         String key = scope.key() + "/" + Objects.requireNonNull(batch);
         if (state.requests().containsKey(requestId(Stage.LIFE_FACTS, key, 1))) return Admission.DUPLICATE;
         if (!effective(scope).allows(Stage.LIFE_FACTS)) return Admission.DISABLED;
         if (!hasBudgetForNewRequest(now)) return Admission.LIMIT;
         Long previous = state.lastLifeFacts().get(scope.key());
-        if (previous != null && now - previous < state.world().activity().outingInterval) return Admission.COOLDOWN;
+        if (previous != null && now - previous < (spaceEligible && effective(scope).spacePost()
+                && (state.world().unlimited() || (long) usedToday(now) + pendingReplies(now)
+                < com.huhutalk.common.chat.PaceProfile.target(state.world().dailyLimit()))
+                ? LifeSharingSchedule.interval(state.world().activity(), scope, previous)
+                : privateLifeInterval(scope))) return Admission.COOLDOWN;
         return Admission.RESERVED;
+    }
+
+    private long privateLifeInterval(Scope scope) {
+        Preferences preference = preferences(scope);
+        Activity activity = state.world().activity();
+        if (!effective(scope).privateChat() || preference.outlet() != -1 || activity == Activity.OFF) {
+            return activity.outingInterval;
+        }
+        int minutes = switch (activity) {
+            case QUIET -> new int[]{240, 180, 140}[preference.sharing() + 1];
+            case DAILY -> new int[]{180, 110, 70}[preference.sharing() + 1];
+            case ACTIVE -> new int[]{120, 80, 45}[preference.sharing() + 1];
+            case OFF -> 0;
+        };
+        return Duration.ofMinutes(minutes).toMillis();
     }
 
     synchronized Reservation reserveLifeFacts(Scope scope, UUID batch, long now) throws IOException {
@@ -600,7 +778,12 @@ public final class SocialPolicyStore {
 
     synchronized Reservation reserveLifeFacts(Scope scope, UUID batch, long now, boolean tracked)
             throws IOException {
-        Admission admission = lifeFactsAdmission(scope, batch, now);
+        return reserveLifeFacts(scope, batch, now, tracked, false);
+    }
+
+    synchronized Reservation reserveLifeFacts(Scope scope, UUID batch, long now, boolean tracked,
+                                              boolean spaceEligible) throws IOException {
+        Admission admission = lifeFactsAdmission(scope, batch, now, spaceEligible);
         return admission == Admission.RESERVED
                 ? reserve(scope, Stage.LIFE_FACTS, batch.toString(), now, scope.key() + "/" + batch, 1, null, lifeDispatch(tracked))
                 : new Reservation(admission, null);
@@ -991,7 +1174,8 @@ public final class SocialPolicyStore {
             case LIFE_FACTS -> next.lastLifeFacts().put(scope.key(), now);
             case STORAGE_NOTICE -> next.lastStorageNotice().put(scope.key(), now);
             case SPACE_COMMENT, SPACE_REPLY, GROUP_OPENING, GROUP_AUTONOMOUS_REPLY, WORLD_EVENT, GROUP_REMINDER,
-                    TASK_REPORT, GROUP_JUDGMENT, GROUP_SUMMARY, GROUP_MINING, AUTONOMOUS_NARRATION, TEAM_PLANNER -> {}
+                    TASK_REPORT, GROUP_JUDGMENT, GROUP_SUMMARY, GROUP_MINING, AUTONOMOUS_NARRATION, TEAM_PLANNER,
+                    SPACE_SELECTION, SPACE_CREATION, PRIVATE_SELECTION -> {}
             case AGREEMENT_PROGRESS, REQUESTED_SPACE_REPLY, GROUP_PLAYER ->
                     throw new IllegalArgumentException("Use the dedicated reservation path");
         }
@@ -1071,7 +1255,7 @@ public final class SocialPolicyStore {
         Snapshot next = state.copy();
         Request completed = releasedIfUnattempted(new Request(id, request.scope(), request.stage(),
                 request.reference(), request.day(), request.startedAt(), status, outcome,
-                request.usage() != null || ((isSpaceInteraction(request.stage()) || isLifeDispatch(request.stage())
+                request.usage() != null || ((isSpaceInteraction(request.stage()) || isSpacePostStage(request.stage()) || isLifeDispatch(request.stage())
                         || request.stage().groupModel() || request.stage() == Stage.GROUP_MINING) && request.dispatch() != null)
                         ? request.usage() : usage, null, lifeResult, request.dispatch(), request.groupScope()));
         next.requests().put(id, completed);
@@ -1100,7 +1284,7 @@ public final class SocialPolicyStore {
     }
 
     private static boolean isLifeDispatch(Stage stage) {
-        return stage == Stage.PERSONA || stage == Stage.LIFE_FACTS || stage == Stage.STORAGE_NOTICE || stage == Stage.AGREEMENT_PROGRESS;
+        return stage == Stage.PERSONA || stage == Stage.LIFE_FACTS || stage == Stage.STORAGE_NOTICE || stage == Stage.AGREEMENT_PROGRESS || stage == Stage.PRIVATE_SELECTION;
     }
 
     synchronized boolean beginLifeDispatch(Request original, long now, String provider, String model)
@@ -1333,7 +1517,7 @@ public final class SocialPolicyStore {
                     request.day(), request.startedAt(), Status.UNKNOWN, "not_dispatched",
                     null, null, null, request.dispatch());
         } else if (request.stage() == Stage.TASK_REPORT || request.stage() == Stage.GROUP_MINING || request.stage() == Stage.GROUP_AUTONOMOUS_REPLY
-                || isSpaceInteraction(request.stage())) {
+                || isSpaceInteraction(request.stage()) || isSpacePostStage(request.stage())) {
             request = finished(request, Status.UNKNOWN, "not_dispatched", null);
         }
         return withDispatch(request, new Dispatch(DispatchState.RELEASED, null, null, null), request.usage());

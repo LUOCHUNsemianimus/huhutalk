@@ -1048,6 +1048,249 @@ public class GroupPaymentServiceTest {
         try (var output = exchange.getResponseBody()) { output.write(bytes); }
     }
 
+    @Test public void rejoiningSameAudienceCannotReviveReservedCharges() throws Exception {
+        privateSession = true;
+        try (var service = open(path())) {
+            configure(service, alice);
+            var reply = service.reserve(request(1, Trigger.CONTEXT, ALICE), Stage.REPLY, MAID).orElseThrow();
+            privateSession = false;
+            service.membershipChanged(GROUP);
+            assertSponsorTextState(service, TextState.SPONSOR_DISABLED);
+            assertTrue(service.reserve(request(2, Trigger.CONTEXT, ALICE), Stage.REPLY, MAID).isEmpty());
+            privateSession = true;
+            service.membershipChanged(GROUP);
+            assertFalse(service.send(reply, (provider, secret) -> fail("stale grant")));
+            assertEquals(0, service.sponsorStatus(alice, GROUP, true).used());
+            assertSponsorTextState(service, TextState.READY);
+        }
+    }
+
+    @Test public void onlyPersistedPlayersCountAndForeignMaidsRequireTheirOwner() {
+        var actor = com.huhutalk.common.chat.GroupChat.Actor.player(ALICE);
+        var aliceMember = new com.huhutalk.common.chat.GroupChat.Member(actor, "Alice", null);
+        var bobMember = new com.huhutalk.common.chat.GroupChat.Member(
+                com.huhutalk.common.chat.GroupChat.Actor.player(BOB), "Bob", null);
+        var maid = new com.huhutalk.common.chat.GroupChat.Member(
+                com.huhutalk.common.chat.GroupChat.Actor.maid(MAID), "Maid", ALICE);
+        var solo = new com.huhutalk.common.chat.GroupChat.Group(GROUP, "local", java.util.List.of(aliceMember, maid));
+        assertEquals(Optional.of(ALICE), solo.solePlayer());
+        var shared = new com.huhutalk.common.chat.GroupChat.Group(GROUP, "shared", java.util.List.of(aliceMember, maid, bobMember));
+        assertEquals(2, shared.playerCount());
+        assertTrue(shared.solePlayer().isEmpty());
+        assertThrows(IllegalArgumentException.class, () -> new com.huhutalk.common.chat.GroupChat.Group(
+                GROUP, "foreign", java.util.List.of(bobMember, maid)));
+    }
+
+    @Test public void soloCapSurvivesRestartWithoutCreatingASponsor() throws Exception {
+        var world = path();
+        privateSession = true;
+        try (var m = open(world)) {
+            configure(m, alice);
+            var key = m.inspectLimit(alice, GROUP, true).key();
+            assertEquals(50, key.limit());
+            assertThrows(SecurityException.class, () -> m.inspectLimit(alice, GROUP, false));
+            assertThrows(SecurityException.class, () -> m.updateLimit(bob, GROUP, true, key, 99));
+            assertTrue(m.updateLimit(alice, GROUP, true, key, 0));
+            assertFalse(m.updateLimit(alice, GROUP, true, key, 99));
+            assertSponsorTextState(m, TextState.DAILY_LIMIT);
+            assertTrue(m.reserve(request(1, Trigger.CONTEXT, ALICE), Stage.REPLY, MAID).isEmpty());
+        }
+        try (var m = open(world)) {
+            var key = m.inspectLimit(alice, GROUP, true).key();
+            assertEquals(0, key.limit());
+            privateSession = false;
+            assertNull(m.inspectLimit(alice, GROUP, true).key());
+            assertThrows(SecurityException.class, () -> m.updateLimit(alice, GROUP, true, key, -1));
+            assertTrue(m.ledger().isEmpty());
+        }
+    }
+
+    @Test public void limitEditDoesNotResumeOrTransferSponsorship() throws Exception {
+        try (var m = open(path())) {
+            configure(m, alice);
+            m.enableSponsor(alice, GROUP, 10);
+            m.disableSponsor(alice, GROUP);
+            var key = m.inspectLimit(alice, GROUP, true).key();
+            assertTrue(key.paused());
+            groupOwner = BOB;
+            assertThrows(SecurityException.class, () -> m.updateLimit(bob, GROUP, true, key, 20));
+            assertThrows(SecurityException.class, () -> m.updateLimit(alice, GROUP, true, key, 20));
+            groupOwner = ALICE;
+            assertTrue(m.updateLimit(alice, GROUP, true, key, -1));
+            var after = m.inspectLimit(alice, GROUP, true).key();
+            assertEquals(-1, after.limit());
+            assertTrue(after.paused());
+            assertEquals(ALICE, after.owner());
+            assertTrue(m.ledger().isEmpty());
+        }
+    }
+
+    private boolean privateSession;
+
+    @Test public void localAuthorizationIsTransientAndRecheckedAtSend() throws Exception {
+        var world = path();
+        privateSession = true;
+        try (var service = open(world)) {
+            assertSponsorTextState(service, TextState.MISSING_CREDENTIAL);
+            configure(service, alice);
+            assertSponsorTextState(service, TextState.READY);
+            assertEquals(50, service.sponsorStatus(alice, GROUP, true).dailyLimit());
+            assertEquals(StarterSponsor.READY, service.prepareStarterSponsor(alice, GROUP, 50));
+            var reply = service.reserve(request(1, Trigger.CONTEXT, ALICE), Stage.REPLY, MAID).orElseThrow();
+            privateSession = false;
+            assertSponsorTextState(service, TextState.SPONSOR_DISABLED);
+            assertFalse(service.send(reply, (provider, secret) -> fail("session changed")));
+        }
+        try (var service = open(world)) {
+            assertSponsorTextState(service, TextState.SPONSOR_DISABLED);
+        }
+    }
+
+    private static Request idle(long sequence) {
+        return new Request(new UUID(0,sequence),new Scope(GROUP,Optional.empty()),GROUP,
+                new Event(Source.IDLE_EPOCH,sequence),Trigger.IDLE,Optional.empty());
+    }
+
+    @Test public void exhaustedImplicitAllowanceDoesNotSilencePersonalText() throws Exception {
+        privateSession=true;
+        try(var service=open(path())) {
+            configure(service,alice);
+            assertTrue(service.updateLimit(alice,GROUP,true,service.inspectLimit(alice,GROUP,true).key(),1));
+            assertTrue(service.reserve(request(9,Trigger.CONTEXT,BOB),Stage.REPLY,MAID).isEmpty());
+            var auto=service.reserve(idle(1),Stage.JUDGMENT,null).orElseThrow();
+            assertTrue(service.send(auto,(provider,secret)->assertEquals(FAKE,secret)));
+            assertTrue(service.settle(auto.operationId(),Status.SUCCEEDED,null));
+            assertEquals(TextState.DAILY_LIMIT,service.sponsoredTextState(GROUP));
+            assertEquals(TextState.READY,service.ordinaryTextState(GROUP));
+            assertEquals(TextState.READY,service.playerDirectorState(GROUP));
+            for (int i=2;i<=3;i++) {
+                var op=service.reserveText(request(i,Trigger.CONTEXT,ALICE),i==2?Stage.JUDGMENT:Stage.REPLY,
+                        i==2?null:MAID,alice,state->fail(state.name())).orElseThrow();
+                assertTrue(service.send(op,(provider,secret)->assertEquals(FAKE,secret)));
+                assertTrue(service.settle(op.operationId(),Status.SUCCEEDED,null));
+            }
+            assertEquals(1,service.inspectLimit(alice,GROUP,true).used());
+            assertTrue(service.reserve(request(4,Trigger.CONTEXT,BOB),Stage.REPLY,MAID).isEmpty());
+            assertTrue(service.reserve(idle(5),Stage.REPLY,MAID).isEmpty());
+            var pending=service.reserve(request(6,Trigger.CONTEXT,ALICE),Stage.REPLY,MAID).orElseThrow();
+            assertTrue(service.updateLimit(alice,GROUP,true,service.inspectLimit(alice,GROUP,true).key(),0));
+            assertFalse(service.send(pending,(provider,secret)->fail("zero limit")));
+        }
+    }
+
+    @Test public void ordinaryMemberCanChatButCannotManageOrRedirectSponsor() throws Exception {
+        Object guest = new Object();
+        try (var service = open(path())) {
+            configure(service, alice);
+            configure(service, bob);
+            service.enableSponsor(alice, GROUP, 2);
+            assertThrows(IllegalStateException.class, () -> service.sponsorStatus(guest, GROUP, true));
+            assertThrows(IllegalStateException.class, () -> service.disableSponsor(guest, GROUP));
+            assertFalse(service.inspectLimit(bob, GROUP, true).editable());
+            assertEquals(TextState.READY, service.ordinaryTextState(GROUP));
+            assertTrue(service.ledger().isEmpty());
+            for (var stage : java.util.List.of(Stage.JUDGMENT, Stage.REPLY)) {
+                var op = service.reserveText(request(100 + stage.ordinal(), Trigger.CONTEXT, BOB),
+                        stage, stage == Stage.REPLY ? MAID : null, guest, state -> fail(state.name())).orElseThrow();
+                assertTrue(service.send(op, (provider, secret) -> assertEquals(FAKE, secret)));
+                assertTrue(service.settle(op.operationId(), Status.SUCCEEDED, null));
+            }
+            assertEquals(2, service.ledger().size());
+            assertTrue(service.ledger().stream().allMatch(e -> e.payer().equals(ALICE)
+                    && e.requester().equals(BOB) && e.units() == 1 && e.payerType() == PayerType.SPONSOR));
+            assertEquals(TextState.DAILY_LIMIT, service.ordinaryTextState(GROUP));
+            assertTrue(service.reserveText(request(103, Trigger.CONTEXT, BOB), Stage.JUDGMENT, null,
+                    guest, state -> assertEquals(TextState.DAILY_LIMIT, state)).isEmpty());
+            assertEquals(2, service.ledger().size());
+        }
+    }
+
+    @Test public void sponsorPauseOrLostPlatformAccessStopsPendingMemberChat() throws Exception {
+        for (boolean pause : new boolean[]{true,false}) {
+            inheritedLlm = FAKE;
+            try (var service = open(path())) {
+                configure(service, bob);
+                service.enableSponsor(alice, GROUP, 5);
+                var guest = new Object();
+                var op = service.reserveText(request(11, Trigger.CONTEXT, BOB), Stage.JUDGMENT,
+                        null, guest, state -> fail(state.name())).orElseThrow();
+                if (pause) service.disableSponsor(alice, GROUP);
+                else inheritedLlm = null; // integrated owner went offline, inherited key unavailable
+                assertFalse(service.send(op, (provider, secret) -> fail("authorization changed")));
+                assertEquals(pause ? TextState.SPONSOR_DISABLED : TextState.MISSING_CREDENTIAL,
+                        service.ordinaryTextState(GROUP));
+                assertTrue(service.reserveText(request(12, Trigger.CONTEXT, BOB), Stage.REPLY,
+                        MAID, guest, state -> assertNotEquals(TextState.READY, state)).isEmpty());
+                assertEquals(1, service.ledger().size());
+                assertTrue(service.ledger().stream().allMatch(e -> e.status() == Status.RELEASED
+                        && e.units() == 0 && e.submittedAt() == null));
+            }
+        }
+    }
+
+    @Test public void lastUnitIsForTheActorNotAnotherDirectorDecision() throws Exception {
+        try (var service = open(path())) {
+            configure(service, alice);
+            assertEquals(TextState.SPONSOR_DISABLED, service.playerDirectorState(GROUP));
+            service.enableSponsor(alice, GROUP, 2);
+            assertEquals(TextState.READY, service.playerDirectorState(GROUP));
+            Object member = new Object();
+            var op = service.reserveText(request(31, Trigger.CONTEXT, BOB), Stage.JUDGMENT,
+                    null, member, state -> fail(state.name())).orElseThrow();
+            assertEquals(TextState.DAILY_LIMIT, service.playerDirectorState(GROUP));
+            assertTrue(service.send(op, (provider, secret) -> assertEquals(FAKE, secret)));
+            assertTrue(service.settle(op.operationId(), Status.SUCCEEDED, null));
+            assertEquals(TextState.DAILY_LIMIT, service.playerDirectorState(GROUP));
+            assertEquals(TextState.READY, service.ordinaryTextState(GROUP));
+            assertEquals(1, service.ledger().size());
+            var reply = service.reserveText(request(32, Trigger.CONTEXT, BOB), Stage.REPLY,
+                    MAID, member, state -> fail(state.name())).orElseThrow();
+            assertTrue(service.send(reply, (provider, secret) -> assertEquals(FAKE, secret)));
+            assertTrue(service.settle(reply.operationId(), Status.SUCCEEDED, null));
+            assertEquals(2, service.inspectLimit(alice, GROUP, true).used());
+            assertEquals(TextState.DAILY_LIMIT, service.ordinaryTextState(GROUP));
+            assertEquals(TextState.DAILY_LIMIT, service.playerDirectorState(GROUP));
+            assertTrue(service.updateLimit(alice, GROUP, true, service.inspectLimit(alice, GROUP, true).key(), -1));
+            assertEquals(TextState.READY, service.playerDirectorState(GROUP));
+            service.disableSponsor(alice, GROUP);
+            assertEquals(TextState.SPONSOR_DISABLED, service.playerDirectorState(GROUP));
+        }
+    }
+
+    @Test public void sharedSponsorNeverBorrowsForPlayerText() throws Exception {
+        try(var service=open(path())) {
+            configure(service,alice);
+            service.enableSponsor(alice,GROUP,1);
+            assertFalse(service.canJudgeAutonomously(GROUP,true));
+            var op=service.reserve(request(1,Trigger.CONTEXT,BOB),Stage.REPLY,MAID).orElseThrow();
+            assertTrue(service.send(op,(provider,secret)->assertEquals(FAKE,secret)));
+            assertTrue(service.settle(op.operationId(),Status.SUCCEEDED,null));
+            assertEquals(1,service.inspectLimit(alice,GROUP,true).used());
+            assertEquals(TextState.DAILY_LIMIT,service.ordinaryTextState(GROUP));
+            assertTrue(service.reserve(request(2,Trigger.CONTEXT,ALICE),Stage.REPLY,MAID).isEmpty());
+        }
+    }
+
+    @Test public void localAuthorizationHonorsPauseAndExplicitLimits() throws Exception {
+        privateSession = true;
+        var world = path();
+        try (var service = open(world)) {
+            configure(service, alice);
+            assertTrue(service.changeSponsor(alice, GROUP, true, 0, 0));
+            assertSponsorTextState(service, TextState.SPONSOR_DISABLED);
+        }
+        try (var service = open(world)) {
+            assertTrue(service.sponsorStatus(alice, GROUP, true).paused());
+            assertTrue(service.configureSponsor(alice, GROUP, true, 1, 1));
+            assertSponsorTextState(service, TextState.SPONSOR_DISABLED);
+            assertTrue(service.resumeSponsor(alice, GROUP, true, 2));
+            var reply = service.reserve(request(1, Trigger.CONTEXT, ALICE), Stage.REPLY, MAID).orElseThrow();
+            assertTrue(service.send(reply, (provider, secret) -> assertEquals(FAKE, secret)));
+            assertTrue(service.settle(reply.operationId(), Status.SUCCEEDED, null));
+            assertSponsorTextState(service, TextState.DAILY_LIMIT);
+        }
+    }
+
     private Path path() throws IOException {
         return temporary.newFolder().toPath().toRealPath().resolve("payments");
     }
@@ -1061,6 +1304,10 @@ public class GroupPaymentServiceTest {
             @Override public Optional<UUID> credentialOwner(Object connection) {
                 if (connection == alice) return Optional.of(ALICE);
                 return connection == bob ? Optional.of(BOB) : Optional.empty();
+            }
+
+            @Override public Optional<UUID> soleGroupPayer(UUID group) {
+                return privateSession && GROUP.equals(group) ? Optional.of(ALICE) : Optional.empty();
             }
 
             @Override public boolean maySponsor(UUID group, UUID player) {

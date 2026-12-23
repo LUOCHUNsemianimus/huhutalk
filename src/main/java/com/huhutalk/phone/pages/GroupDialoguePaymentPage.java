@@ -88,9 +88,9 @@ final class GroupDialoguePaymentPage extends PhonePage {
         return PhoneText.tr(PREFIX + key, args);
     }
 
-    @Override protected String title() { return tr(group == null ? "personal" : "sponsor"); }
+    @Override protected String title() { return tr(group == null ? (ChatPage.modern() ? "services" : "personal") : "sponsor"); }
     @Override protected boolean showBackButton() { return true; }
-    @Override protected int pageBackground() { return colors().pageBgList(); }
+    @Override protected int pageBackground() { return ChatPage.modern() ? com.huhutalk.client.theme.ThemeManager.modern(0xFFF7F2F5) : colors().pageBgList(); }
     @Override protected int topBarBackground() { return BRAND_TOPBAR_BG; }
 
     @Override public void onOpen() {
@@ -259,8 +259,9 @@ final class GroupDialoguePaymentPage extends PhonePage {
         var groups = new ArrayList<SpaceSettingsLayout.Group>();
         boolean oldServer = currentConnection() && GroupDialoguePaymentClient.available(connection)
                 && !GroupDialoguePaymentClient.deepSeekAvailable(connection);
-        groups.add(SpaceSettingsLayout.group(tr("global_setup"), globalRows,
-                List.of(SpaceSettingsLayout.note(tr(oldServer ? "deepseek_unavailable" : "inherited_help")))));
+        var credentials = SpaceSettingsLayout.group(tr(ChatPage.modern() ? "mine" : "global_setup"), globalRows,
+                List.of(SpaceSettingsLayout.note(tr(oldServer ? "deepseek_unavailable" : "inherited_help"))));
+        if (!ChatPage.modern()) groups.add(credentials);
 
         Runnable authorize = sponsor == null ? null : sponsor.enabled() && sponsor.mayDisable() ? () -> showPanel(Panel.PAUSE)
                 : sponsor.paused() && sponsor.mayResume() ? () -> showPanel(Panel.RESUME)
@@ -272,6 +273,11 @@ final class GroupDialoguePaymentPage extends PhonePage {
                 ? tr(sponsor == null ? "not_read" : "unset")
                 : sponsor.unlimited() ? tr("unlimited") : tr("count", sponsor.dailyLimit());
         var local = new ArrayList<SpaceSettingsLayout.Row>();
+        if (ChatPage.modern() && sponsor != null && (sponsor.enabled() || sponsor.paused())) {
+            local.add(SpaceSettingsLayout.control(tr("occupied"), sponsor.used() + " / " + cap, null)
+                    .usage(sponsor.used(), sponsor.unlimited() ? -1 : sponsor.dailyLimit()));
+            local.add(SpaceSettingsLayout.note(tr("units")));
+        }
         local.add(setting(tr("this_group_sponsor"), status, canChange ? authorize : null));
         local.add(setting(tr("this_group_cap"), cap, canChange ? chooseLimit : null));
         if (panel != Panel.NONE && sponsor != null && canChange) addPanelRows(local, sponsor);
@@ -282,13 +288,19 @@ final class GroupDialoguePaymentPage extends PhonePage {
             boolean hasText = personalState != null && personalState.llm() != null && personalState.llm().present();
             notes.add(SpaceSettingsLayout.note(tr(hasText ? "group_permission_help" : "group_key_help")));
         }
-        if (sponsor != null && (sponsor.enabled() || sponsor.paused()))
+        if (!ChatPage.modern() && sponsor != null && (sponsor.enabled() || sponsor.paused()))
             notes.add(SpaceSettingsLayout.note(tr("used_short", sponsor.used())));
         if (currentConnection() && !notice.isEmpty()) {
             notes.add(SpaceSettingsLayout.note(notice));
             if (canChange) notes.add(SpaceSettingsLayout.action(tr("refresh"), this::refresh));
         }
-        groups.add(SpaceSettingsLayout.group(tr("this_group_setup"), local, notes));
+        String heading = ChatPage.modern() && sponsor != null && (sponsor.enabled() || sponsor.paused())
+                ? tr(sponsor.own() ? "own" : "shared") : tr("this_group_setup");
+        groups.add(SpaceSettingsLayout.group(heading, local, notes));
+        if (ChatPage.modern()) {
+            groups.add(credentials);
+            return SpaceSettingsLayout.groupLayout(font(), width(), scrollOffset(), groups);
+        }
         return SpaceSettingsLayout.layout(font(), width(), scrollOffset(), groups);
     }
 
@@ -354,6 +366,51 @@ final class GroupDialoguePaymentPage extends PhonePage {
         return tr("text_model", source.provider(), source.model());
     }
 
+    private SpaceSettingsLayout.Layout personalLayout() {
+        var groups = new ArrayList<SpaceSettingsLayout.Group>();
+        if (!currentConnection() || !notice.isEmpty()) {
+            groups.add(SpaceSettingsLayout.group("", List.of(SpaceSettingsLayout.note(
+                    currentConnection() ? notice : tr("untrusted"))), List.of()));
+        }
+        if (currentConnection() && pendingAction == null) {
+            if (personalState != null) {
+                addService(groups, "llm", personalState.llm(), Action.SET_LLM, Action.CLEAR_LLM);
+                addService(groups, "tts", personalState.tts(), Action.SET_TTS, Action.CLEAR_TTS);
+                var recognition = personalState.recognition();
+                if (recognition != null) {
+                    Runnable change = recognition.enabled()
+                            ? () -> send(Action.DISABLE_RECOGNITION, recognition.version(), 0, null)
+                            : recognition.mayEnable()
+                            ? () -> send(Action.ENABLE_RECOGNITION, recognition.version(), 0, null) : null;
+                    toggle.setEnabled(change != null);
+                    toggle.setValue(recognition.enabled());
+                    var info = new ArrayList<SpaceSettingsLayout.Row>();
+                    if (recognition.destination() != null)
+                        info.add(SpaceSettingsLayout.note(tr("stt_cost", recognition.destination())));
+                    if (change == null) info.add(SpaceSettingsLayout.note(tr("stt_locked")));
+                    groups.add(SpaceSettingsLayout.group(tr("stt"), List.of(
+                            SpaceSettingsLayout.control(tr("stt_label"), toggle, change).enabled(change != null)), info));
+                }
+            }
+            groups.add(SpaceSettingsLayout.group("", List.of(
+                    SpaceSettingsLayout.formButton(tr("refresh"), this::refresh, false)), List.of()));
+        }
+        return SpaceSettingsLayout.groupLayout(font(), width(), scrollOffset(), groups);
+    }
+
+    private void addService(List<SpaceSettingsLayout.Group> groups, String slot, CredentialStatus status,
+                            Action save, Action clear) {
+        if (status == null) return;
+        var actions = new ArrayList<SpaceSettingsLayout.Row>();
+        actions.add(credentialRow(slot, status, save));
+        if (save == Action.SET_LLM && !GroupDialoguePaymentClient.deepSeekAvailable(connection))
+            actions.add(SpaceSettingsLayout.note(tr("deepseek_unavailable")));
+        else if (status.present() && !status.inherited())
+            actions.add(SpaceSettingsLayout.formButton(tr(slot + "_clear"),
+                    () -> send(clear, status.version(), 0, null), false));
+        groups.add(SpaceSettingsLayout.group(tr(slot + "_service"), actions, List.of()));
+    }
+
     private void addCredential(List<Row> rows, String slot, CredentialStatus status, Action save, Action clear) {
         if (status == null) return;
         rows.add(new Row(tr(slot + "_label") + " · " + credentialValue(status), null));
@@ -413,12 +470,15 @@ final class GroupDialoguePaymentPage extends PhonePage {
 
     private static int rowHeight() { return PhoneText.px(30); }
 
-    @Override protected int contentHeight() { return group == null ? rows().size() * rowHeight() : sponsorLayout().totalHeight(); }
+    @Override protected int contentHeight() { return group != null ? sponsorLayout().totalHeight()
+            : ChatPage.modern() ? personalLayout().totalHeight() : rows().size() * rowHeight(); }
 
     @Override protected void renderContent(GuiGraphics graphics, int x, int y, int w, int h, float partialTick) {
         int pad = PhoneText.px(6);
         if (group != null) {
             SpaceSettingsLayout.render(graphics, font(), sponsorLayout(), x, y, colors());
+        } else if (ChatPage.modern()) {
+            SpaceSettingsLayout.render(graphics, font(), personalLayout(), x, y, colors());
         } else {
             renderPersonalRows(graphics, x, y, w, pad);
         }
@@ -474,8 +534,9 @@ final class GroupDialoguePaymentPage extends PhonePage {
         if (button != GLFW.GLFW_MOUSE_BUTTON_LEFT || action != GLFW.GLFW_PRESS || y < 0 || y >= contentViewHeight()) {
             return false;
         }
-        if (group != null) {
-            for (var row : sponsorLayout().rows()) {
+        if (group != null || ChatPage.modern()) {
+            var layout = group != null ? sponsorLayout() : personalLayout();
+            for (var row : layout.rows()) {
                 if (row.action() != null && row.hit(x, y)) {
                     row.action().run();
                     PhoneOverlay.requestRedraw();

@@ -35,6 +35,7 @@ import org.lwjgl.glfw.GLFW;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -116,6 +117,7 @@ final class ComposePostPage extends SpacePhonePage {
             var thumbnail = new SpaceImageGrid.Tile(inset + tile.x(), top + tile.y(), tile.width(), tile.height());
             thumbnails.add(thumbnail);
             int size = Math.min(control, Math.min(tile.width(), tile.height()));
+            if (ChatPage.modern()) size = Math.min(size, Math.max(1, tile.width() / 2));
             removals.add(new SpaceImageGrid.Tile(thumbnail.x() + tile.width() - size, thumbnail.y(), size, size));
         }
         var last = grid.tiles().getLast();
@@ -132,7 +134,7 @@ final class ComposePostPage extends SpacePhonePage {
         int actionGap = gridGap;
         int left = inset;
         for (String label : labels) {
-            int actionWidth = Math.min(innerWidth, PhoneText.width(font(), label, PhoneText.scale(0.9f)) + gap);
+            int actionWidth = Math.min(innerWidth, PhoneText.width(font(), label, PhoneText.scale(0.9f)) + (ChatPage.modern() ? 2 * gap : gap));
             if (left + actionWidth > inset + innerWidth) {
                 left = inset;
                 top += control + actionGap;
@@ -147,10 +149,12 @@ final class ComposePostPage extends SpacePhonePage {
         top += control + gap;
 
         var card = new SpaceImageGrid.Tile(gap, gap, width() - 2 * gap, top - gap);
-        var permission = new SpaceImageGrid.Tile(gap, top + gap, card.width(), control);
-        top = permission.y() + control + gap;
+        int permissionHeight = control;
+        var permission = new SpaceImageGrid.Tile(gap, top + gap, card.width(), permissionHeight);
+        top = permission.y() + permissionHeight + gap;
         var reminders = new SpaceImageGrid.Tile(gap, top, card.width(), control);
         top += control + gap;
+        if (privateReminderHint()) top += lineHeight() + gap;
         var statusRow = new SpaceImageGrid.Tile(0, top, width(), control);
         return new EditorLayout(card, text, reminderCount, attachmentPreview, add, thumbnails, removals, actions.get(0), actions.get(1),
                 actions.get(2), cancel, play, remove, permission, reminders, statusRow,
@@ -162,7 +166,31 @@ final class ComposePostPage extends SpacePhonePage {
     }
 
     private void editorButton(GuiGraphics g, int x, int y, SpaceImageGrid.Tile box, String label, boolean enabled) {
-        pill(g, label, x + box.x(), y + scrollY(box.y()), box.width(), box.height(), enabled);
+        if (ChatPage.modern()) {
+            modernButton(g, label, box, x, y + scrollY(0), enabled, false);
+        } else {
+            pill(g, label, x + box.x(), y + scrollY(box.y()), box.width(), box.height(), enabled);
+        }
+    }
+
+    private void modernButton(GuiGraphics g, String label, SpaceImageGrid.Tile box,
+                              int x, int y, boolean enabled, boolean emphasized) {
+        int left = x + box.x();
+        int top = y + box.y();
+        int fill = enabled && emphasized ? (com.huhutalk.client.settings.HuhuTalkClientSettings.getModernPaletteId().equals("pearl_pink") ? 0xFFA53664 : com.huhutalk.client.theme.ThemeManager.getActive().accent()) : enabled ? spacePreviewColor() : spaceCardColor();
+        PhoneShapes.fillRoundedRect(g, left, top, box.width(), box.height(), pad(), fill);
+        float scale = PhoneText.scale(0.9f);
+        String shown = PhoneText.truncate(font(), label, Math.max(0, box.width() - pad() / 2), scale);
+        int ink = enabled && emphasized ? 0xFFFFFFFF : enabled ? colors().textPrimary()
+                : emphasized ? colors().textMuted() : colors().textSecondary();
+        PhoneText.drawCenteredIn(g, font(), shown, left, top, box.width(), box.height(), ink, scale);
+    }
+
+    private SpaceImageGrid.Tile photoOrderButton(SpaceImageGrid.Tile photo, int direction) {
+        int half = photo.width() / 2;
+        int height = Math.min(controlHeight(), photo.height() / 2);
+        return new SpaceImageGrid.Tile(photo.x() + (direction < 0 ? 0 : half),
+                photo.y() + photo.height() - height, direction < 0 ? half : photo.width() - half, height);
     }
 
     private String recordLabel() {
@@ -191,8 +219,27 @@ final class ComposePostPage extends SpacePhonePage {
     }
 
     private void drawPermission(GuiGraphics g, int x, int y, SpaceImageGrid.Tile box) {
-        editorButton(g, x, y, box, "", !publishing);
         float scale = PhoneText.scale(0.9f);
+        if (ChatPage.modern()) {
+            var toggle = visibilityToggle(box);
+            int top = y + scrollY(box.y());
+            PhoneShapes.fillRoundedRect(g, x + box.x(), top, box.width(), box.height(), pad(), spaceCardColor());
+            int nameWidth = Math.max(0, toggle.x() - box.x() - 2 * pad());
+            String name = tr("visibility_label");
+            float nameScale = Math.min(scale, nameWidth / (font().width(name) + 2f));
+            PhoneText.drawLeftIn(g, font(), name, x + box.x() + pad(), top,
+                    nameWidth, box.height(), 0, colors().textSecondary(), nameScale);
+
+            String value = tr(visibility == PlayerVisibility.PUBLIC ? "visibility_public" : "visibility_private");
+            int valueRoom = Math.max(1, toggle.width() - 2 * pad());
+            float valueScale = Math.min(scale, valueRoom / (font().width(value) + 2f));
+            PhoneShapes.fillRoundedRect(g, x + toggle.x(), top, toggle.width(), toggle.height(), pad(),
+                    publishing ? spacePreviewColor() : (com.huhutalk.client.settings.HuhuTalkClientSettings.getModernPaletteId().equals("pearl_pink") ? 0xFFA53664 : com.huhutalk.client.theme.ThemeManager.getActive().accent()));
+            PhoneText.drawCenteredIn(g, font(), value, x + toggle.x(), top, toggle.width(), toggle.height(),
+                    publishing ? colors().textMuted() : 0xFFFFFFFF, valueScale);
+            return;
+        }
+        editorButton(g, x, y, box, "", !publishing);
         int available = Math.max(0, box.width() - 3 * pad());
         String value = tr(visibility == PlayerVisibility.PUBLIC ? "visibility_public" : "visibility_private");
         int valueWidth = Math.min(PhoneText.width(font(), value, scale), available / 2);
@@ -205,20 +252,69 @@ final class ComposePostPage extends SpacePhonePage {
                 x + box.x() + box.width() - pad() - PhoneText.width(font(), right, scale), top, color, scale);
     }
 
+    private SpaceImageGrid.Tile visibilityToggle(SpaceImageGrid.Tile box) {
+        float scale = PhoneText.scale(0.9f);
+        int valueWidth = Math.max(PhoneText.width(font(), tr("visibility_public"), scale),
+                PhoneText.width(font(), tr("visibility_private"), scale));
+        int size = Math.min(box.width() / 2, Math.max(box.height(), valueWidth + 2 * pad() + 3));
+        return new SpaceImageGrid.Tile(box.x() + box.width() - size, box.y(), size, box.height());
+    }
+
+    private boolean privateReminderHint() {
+        return ChatPage.modern() && visibility == PlayerVisibility.PRIVATE;
+    }
+
     private boolean selecting() { return gallery != null || stickers != null; }
     private boolean viewingReminders() { return choosingReminders || publishedPost != null; }
     private int selectionSize() { return gallery.size(); }
     private int tile() { return Math.max(1, (width() - 4 * pad()) / 3); }
 
     @Override protected String title() {
-        if (selecting()) return "";
+        if (selecting()) {
+            return ChatPage.modern() && gallery != null
+                    ? PhoneText.truncate(font(), PhoneText.tr("gui.huhutalk.app.gallery"), width() / 3, topBarTextScale()) : "";
+        }
         String key = publishedPost != null ? "reminder_results" : choosingReminders ? "remind_who" : "new_post";
-        return PhoneText.truncate(font(), tr(key), width() / (viewingReminders() ? 2 : 3), topBarTextScale());
+        return PhoneText.truncate(font(), tr(key), width() / (viewingReminders() && !ChatPage.modern() ? 2 : 3), topBarTextScale());
     }
 
     @Override protected boolean showBackButton() { return false; }
 
+    @Override protected void renderTopBar(GuiGraphics g, int x, int y, int w) {
+        if (!ChatPage.modern()) {
+            super.renderTopBar(g, x, y, w);
+            return;
+        }
+        int h = topBarHeight();
+        g.fill(x, y, x + w, y + h, spaceCardColor());
+        ModernProfile.center(g, title(), x + w / 3, y + h / 2, w / 3, 1.0f, colors().textPrimary());
+        renderTopBarExtras(g, x, y, w, h, y + (h - topBarLineHeight()) / 2);
+    }
+
+    private SpaceImageGrid.Tile navigationButton(int width, int height, boolean right) {
+        int margin = Math.max(1, pad() / 2);
+        int third = width / 3;
+        return new SpaceImageGrid.Tile(right ? width - third : margin, margin,
+                Math.max(1, third - margin), Math.max(1, height - 2 * margin));
+    }
+
     @Override protected void renderTopBarExtras(GuiGraphics g, int x, int y, int w, int h, int textY) {
+        if (ChatPage.modern()) {
+            String back = tr(publishedPost == null ? "reminder_back" : "reminder_done");
+            modernButton(g, back, navigationButton(w, h, false), x, y, !publishing, false);
+            if (gallery != null) {
+                var box = navigationButton(w, h, true);
+                float scale = PhoneText.scale(0.8f);
+                String count = PhoneText.truncate(font(), tr("image_position", photos.size(), SpaceModels.MAX_POST_IMAGES),
+                        box.width(), scale);
+                PhoneText.drawCenteredIn(g, font(), count, x + box.x(), y + box.y(),
+                        box.width(), box.height(), colors().textPrimary(), scale);
+            } else if (!selecting() && !viewingReminders()) {
+                modernButton(g, tr(publishing ? "publishing" : "publish"), navigationButton(w, h, true),
+                        x, y, canPublish(), true);
+            }
+            return;
+        }
         if (viewingReminders()) {
             topAction(g, tr(publishedPost == null ? "reminder_back" : "reminder_done"), x, textY, w / 2, false, true);
             return;
@@ -234,6 +330,12 @@ final class ComposePostPage extends SpacePhonePage {
 
     @Override protected boolean onTopBarClick(double x, double y, int button, int action) {
         if (!primary(button, action) || y < 0) return false;
+        if (ChatPage.modern()) {
+            if (navigationButton(width(), topBarHeight(), false).contains(x, y)) onBack();
+            else if (!selecting() && !viewingReminders() && canPublish()
+                    && navigationButton(width(), topBarHeight(), true).contains(x, y)) publish();
+            return true;
+        }
         if (viewingReminders()) {
             if (x < width() / 3) onBack();
         } else if (selecting()) {
@@ -293,12 +395,17 @@ final class ComposePostPage extends SpacePhonePage {
         }
         var layout = editorLayout();
         var card = layout.card();
-        int surface = spaceComposerColor();
+        int surface = ChatPage.modern() ? spaceCardColor() : spaceComposerColor();
         PhoneShapes.fillRoundedRect(g, x + card.x(), y + scrollY(card.y()),
                 card.width(), card.height(), pad(), surface);
         body.setEnabled(!publishing);
         placeBody(layout.body());
-        body.render(g, x, y, surface, 0);
+        if (ChatPage.modern()) {
+            var field = layout.body();
+            PhoneShapes.fillRoundedRect(g, x + field.x(), y + scrollY(field.y()),
+                    field.width(), field.height(), pad(), spacePreviewColor());
+        }
+        body.render(g, x, y, ChatPage.modern() ? spacePreviewColor() : surface, 0);
         var count = layout.reminderCount();
         float countScale = PhoneText.scale(0.9f);
         String countLabel = PhoneText.truncate(font(), tr("reminder_composer_count", remindedMaids.size()), count.width(), countScale);
@@ -314,7 +421,16 @@ final class ComposePostPage extends SpacePhonePage {
             int top = y + scrollY(tile.y());
             if (photos.size() == 1) texture.draw(g, left, top, tile.width(), tile.height());
             else texture.drawCover(g, left, top, tile.width(), tile.height());
-            editorButton(g, x, y, layout.removePhotos().get(i), "×", choose);
+            var removePhoto = layout.removePhotos().get(i);
+            editorButton(g, x, y, removePhoto, "×", choose);
+            if (ChatPage.modern() && layout.photos().size() > 1) {
+                var badge = new SpaceImageGrid.Tile(tile.x(), tile.y(), removePhoto.width(),
+                        Math.min(removePhoto.height(), tile.height() - photoOrderButton(tile, 1).height()));
+                modernButton(g, Integer.toString(i + 1), badge, x, y + scrollY(0), true, true);
+                modernButton(g, "←", photoOrderButton(tile, -1), x, y + scrollY(0), choose && i > 0, true);
+                modernButton(g, "→", photoOrderButton(tile, 1), x, y + scrollY(0),
+                        choose && i + 1 < photos.size(), true);
+            }
         }
         drawAddImage(g, x, y, layout.addImage(), choose);
         editorButton(g, x, y, layout.local(), tr("choose_local"), choose);
@@ -330,7 +446,15 @@ final class ComposePostPage extends SpacePhonePage {
             editorButton(g, x, y, layout.removeAttachment(), tr("remove_media"), choose);
         }
         drawPermission(g, x, y, layout.visibility());
-        editorButton(g, x, y, layout.reminders(), tr("remind_who"), choose && visibility == PlayerVisibility.PUBLIC);
+        editorButton(g, x, y, layout.reminders(), tr("remind_who") + (ChatPage.modern() ? " ›" : ""),
+                choose && visibility == PlayerVisibility.PUBLIC);
+        if (privateReminderHint()) {
+            var row = layout.reminders();
+            float scale = PhoneText.scale(0.8f);
+            String hint = PhoneText.truncate(font(), tr("reminder_private_hint"), row.width(), scale);
+            PhoneText.drawLeftIn(g, font(), hint, x + row.x(), y + scrollY(row.y() + row.height()),
+                    row.width(), lineHeight() + pad(), pad(), colors().textSecondary(), scale);
+        }
         if (!status.isEmpty()) {
             var row = layout.status();
             message(g, status, x + row.x(), y + scrollY(row.y()), row.width(), row.height());
@@ -357,8 +481,23 @@ final class ComposePostPage extends SpacePhonePage {
             } else {
                 key = "reminder_" + row.outcome().name().toLowerCase(Locale.ROOT);
             }
+            int inset = ChatPage.modern() ? pad() : 0;
+            int rowWidth = w - 2 * inset;
+            int indicatorWidth = ChatPage.modern() && choosingReminders ? controlHeight() : 0;
+            if (ChatPage.modern()) {
+                PhoneShapes.fillRoundedRect(g, x + inset, y + top, rowWidth,
+                        reminderRowHeight() - Math.max(1, pad() / 2), pad(), spaceCardColor());
+            }
+            if (indicatorWidth > 0) {
+                boolean selected = remindedMaids.contains(row.maid());
+                var indicator = new SpaceImageGrid.Tile(inset + rowWidth - indicatorWidth,
+                        top + (reminderRowHeight() - indicatorWidth) / 2, indicatorWidth - inset / 2, indicatorWidth);
+                modernButton(g, selected ? "✓" : "+", indicator, x, y,
+                        selected || remindedMaids.size() < Publish.MAX_REMINDERS, selected);
+            }
             SpaceMaidListPage.drawMaid(this, g, row.maid(), row.name().isEmpty() ? tr("reminder_maid", i + 1)
-                    : row.name(), tr(key), x, y + top, w, reminderRowHeight(), topBarTextScale());
+                    : row.name(), tr(key), x + inset, y + top, rowWidth - indicatorWidth,
+                    reminderRowHeight(), topBarTextScale());
         }
     }
 
@@ -428,7 +567,12 @@ final class ComposePostPage extends SpacePhonePage {
             int selected = albumIndex(key);
             if (selected >= 0) {
                 int badge = Math.min(tile, controlHeight());
-                pill(g, Integer.toString(selected + 1), x + left + tile - badge, y + top, badge, badge, true);
+                if (ChatPage.modern()) {
+                    modernButton(g, Integer.toString(selected + 1),
+                            new SpaceImageGrid.Tile(left + tile - badge, top, badge, badge), x, y, true, true);
+                } else {
+                    pill(g, Integer.toString(selected + 1), x + left + tile - badge, y + top, badge, badge, true);
+                }
             }
         }
     }
@@ -442,7 +586,8 @@ final class ComposePostPage extends SpacePhonePage {
         placeBody(layout.body());
         if (edit(body, x, y, button)) return true;
         int logical = logicalY(y);
-        if (layout.visibility().contains(x, logical)) {
+        var visibilityControl = ChatPage.modern() ? visibilityToggle(layout.visibility()) : layout.visibility();
+        if (visibilityControl.contains(x, logical)) {
             visibility = visibility == PlayerVisibility.PUBLIC ? PlayerVisibility.PRIVATE : PlayerVisibility.PUBLIC;
             if (visibility == PlayerVisibility.PRIVATE) remindedMaids.clear();
             edited();
@@ -475,6 +620,21 @@ final class ComposePostPage extends SpacePhonePage {
             if (layout.removePhotos().get(i).contains(x, logical)) {
                 removePhoto(i);
                 return true;
+            }
+        }
+        if (ChatPage.modern() && photos.size() > 1) {
+            for (int i = 0; i < photos.size(); i++) {
+                var photo = layout.photos().get(i);
+                for (int direction : new int[]{-1, 1}) {
+                    if (!photoOrderButton(photo, direction).contains(x, logical)) continue;
+                    int next = i + direction;
+                    if (next >= 0 && next < photos.size()) {
+                        Collections.swap(photos, i, next);
+                        edited();
+                        dirty();
+                    }
+                    return true;
+                }
             }
         }
         if (layout.local().contains(x, logical)) {

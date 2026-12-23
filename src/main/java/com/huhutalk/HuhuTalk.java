@@ -228,11 +228,13 @@ public class HuhuTalk {
             com.huhutalk.core.voice.PlayerCallMediaRelay.stop(e.getServer());
             com.huhutalk.core.social.GroupVideoService.stop(e.getServer());
         });
+        com.huhutalk.core.event.PhonePoseRelay.register(NeoForge.EVENT_BUS);
         modEventBus.addListener(RegisterPayloadHandlersEvent.class, this::setupPackets);
     }
 
     private void setupPackets(RegisterPayloadHandlersEvent event) {
         var registrar = event.registrar(NETWORK_VERSION);
+        com.huhutalk.network.PhonePosePayloads.register(registrar);
         com.huhutalk.network.PlayerVoiceMessagePayloadRegistration.register(registrar);
         com.huhutalk.network.PlayerImageMessagePayloadRegistration.register(registrar);
         SpacePayloadRegistration.register(registrar);
@@ -243,6 +245,11 @@ public class HuhuTalk {
         // 问问 AI 桌面：女仆名/稳定 ID 只读目录（可选只读频道，无 TLM 类型依赖）
         com.huhutalk.network.AskAiMaidDirectoryPayloads.register(registrar);
         com.huhutalk.network.GroupOrdinaryParticipationPayloads.register(registrar);
+        com.huhutalk.network.GroupDiagnosticPayloads.register(registrar);
+        com.huhutalk.network.GroupRepairPayloads.register(registrar);
+        com.huhutalk.network.GroupTracePayloads.register(registrar);
+        com.huhutalk.network.GroupBudgetPayloads.register(registrar);
+        com.huhutalk.network.GroupPlanPayloads.register(registrar);
         com.huhutalk.network.ConversationArchivePayloads.register(registrar);
         com.huhutalk.network.PlayerContactPayloadRegistration.register(registrar);
         com.huhutalk.network.PlayerCallPayloadRegistration.register(registrar);

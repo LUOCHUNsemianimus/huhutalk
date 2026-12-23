@@ -4,6 +4,7 @@ import com.huhutalk.client.render.PhoneMessageNotificationHud;
 import com.huhutalk.client.render.PhoneScreenTarget;
 import com.huhutalk.client.render.ProPhoneHandRenderer;
 import com.huhutalk.client.render.SelfieCameraTarget;
+import com.huhutalk.client.render.VideoCallMetrics;
 import com.huhutalk.client.render.PlayerCallVideoCapture;
 import com.huhutalk.client.render.PlayerCallRemoteVideoTexture;
 import com.huhutalk.integration.maid.MaidModPresence;
@@ -319,6 +320,7 @@ public class ClientModEvents {
      */
     @SubscribeEvent
     public static void onRenderLevelStage(RenderLevelStageEvent event) {
+        VideoCallMetrics.onWorldStage(event.getStage());
         if (event.getStage() != RenderLevelStageEvent.Stage.AFTER_LEVEL) {
             return;
         }

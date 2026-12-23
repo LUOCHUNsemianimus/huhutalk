@@ -93,6 +93,10 @@ public final class MaidSpacePublishing {
     }
 
     public static Sample observeLife(Entity entity, ServerPlayer owner) {
+        return observeLife(entity, owner, null);
+    }
+
+    public static Sample observeLife(Entity entity, ServerPlayer owner, Situation environment) {
         if (!(entity instanceof EntityMaid maid)) throw new IllegalArgumentException("Expected maid");
         var task = maid.getTask();
         boolean availableOwner = owner != null && owner.isAlive() && !owner.isSpectator() && maid.isOwnedBy(owner);
@@ -105,12 +109,17 @@ public final class MaidSpacePublishing {
                 && !MaidMoveData.hasTarget(maid) && (followingPath || (!agentActive && maid.getTarget() == null
                         && task != MaidPicnicMovement.TASK));
         var company = following ? Company.FOLLOWING_OWNER : nearby ? Company.OWNER_NEARBY : localCompany(maid);
-        var level = maid.level();
-        var biome = level.getBiome(maid.blockPosition()).unwrapKey()
-                .map(key -> key.location().toString()).orElse(null);
+        if (environment == null) environment = observeEnvironment(entity);
         return new Sample(maid.isHomeModeEnable(), observedHome(maid), following,
                 task == null ? null : task.getUid().toString(), maid.getScheduleDetail() == Activity.WORK,
-                agentActive, nearby, new Situation(company, nearbyTerrain(maid), biome));
+                agentActive, nearby, new Situation(company, environment.terrain(), environment.biome()));
+    }
+
+    public static Situation observeEnvironment(Entity entity) {
+        if (!(entity instanceof EntityMaid maid)) throw new IllegalArgumentException("Expected maid");
+        var biome = maid.level().getBiome(maid.blockPosition()).unwrapKey()
+                .map(key -> key.location().toString()).orElse(null);
+        return new Situation(Company.UNKNOWN, nearbyTerrain(maid), biome);
     }
 
     private static Company localCompany(EntityMaid maid) {

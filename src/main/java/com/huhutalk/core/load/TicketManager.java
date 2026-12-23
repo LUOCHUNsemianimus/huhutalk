@@ -13,10 +13,14 @@ import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.TicketType;
-import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.neoforged.bus.api.SubscribeEvent;
+import net.neoforged.bus.api.EventPriority;
+import net.neoforged.neoforge.event.entity.EntityEvent;
+import net.neoforged.neoforge.event.entity.EntityJoinLevelEvent;
+import net.neoforged.neoforge.event.entity.EntityLeaveLevelEvent;
+import net.neoforged.neoforge.event.server.ServerStoppedEvent;
 import net.neoforged.neoforge.event.server.ServerStoppingEvent;
 import net.neoforged.neoforge.event.tick.ServerTickEvent;
 import org.slf4j.Logger;
@@ -56,6 +60,9 @@ public class TicketManager {
     /** 活动 Agent 目标使用的票据半径：FULL(33) - 3 = 30，中心区块 ENTITY_TICKING，
      *  紧邻区块仍 <= 31 因而也参与实体 tick。 */
     private static final int AGENT_TICKET_DISTANCE = 3;
+    /** 只让女仆所在区块运算实体。跨区块时由原有移动事件交接。 */
+    private static final int WALK_TICKET_DISTANCE = 2;
+    private final MaidTickDemand demand = new MaidTickDemand();
 
     /** 对账周期（tick）。1×1 票据下女仆稍一走动就可能踏进相邻未加载区块而脱载；
      *  缩短到 5 tick（0.25s）以尽量缩小"脱载→票据跟上"的窗口，降低 Pro 女仆莫名离线的概率。 */
@@ -67,52 +74,93 @@ public class TicketManager {
     /** 已下发的票据：stableId → 票据（维度 + 区块） */
     private final Map<String, ActiveTicket> active = new HashMap<>();
 
+    @SubscribeEvent(priority = EventPriority.LOWEST)
+    public void onJoin(EntityJoinLevelEvent event) {
+        if (event.getEntity() instanceof EntityMaid maid && event.getLevel() instanceof ServerLevel level) {
+            LoadedMaidIndex.get(level.getServer()).changed(maid, false);
+        }
+    }
+
+    @SubscribeEvent
+    public void onMove(EntityEvent.EnteringSection event) {
+        if (event.getEntity() instanceof EntityMaid maid && maid.level() instanceof ServerLevel level
+                && event.didChunkChange()) {
+            LoadedMaidIndex.get(level.getServer()).changed(maid, true);
+        }
+    }
+
+    @SubscribeEvent
+    public void onLeave(EntityLeaveLevelEvent event) {
+        if (event.getEntity() instanceof EntityMaid maid && event.getLevel() instanceof ServerLevel level) {
+            LoadedMaidIndex.get(level.getServer()).left(maid);
+        }
+    }
+
+    @SubscribeEvent
+    public void onStopped(ServerStoppedEvent event) {
+        LoadedMaidIndex.clear(event.getServer());
+    }
+
     @SubscribeEvent
     public void onServerTick(ServerTickEvent.Post event) {
         MinecraftServer server = event.getServer();
         if (server == null) {
             return;
         }
-        if (server.getTickCount() % INTERVAL != 0) {
-            return;
+        var index = LoadedMaidIndex.get(server);
+        var changes = index.drainChanges(server);
+        if (server.getTickCount() % INTERVAL == 0) {
+            reconcile(server, index, changes);
+        } else if (!changes.isEmpty()) {
+            // 注册和区段回调内不操作区块。同 tick 多次移动只处理最后的位置。
+            var wifi = WifiBlockRegistry.get(server);
+            for (var maid : changes) {
+                String id = MaidStableIdHelper.getOrCreateStableId(maid);
+                var next = ticketFor(server, wifi, maid, id);
+                var old = active.get(id);
+                // 失去资格仍由原有对账路径确认，不因暂时卸下饰品提前撤票。
+                if (next == null || next.equals(old)) continue;
+                next.addTicket(server);
+                if (old != null) old.removeTicket(server);
+                active.put(id, next);
+            }
         }
-        reconcile(server);
     }
 
     /** 集成服在同一进程换存档时本实例会保留；清空跟踪表，避免把上个世界的票据当成已下发。 */
     @SubscribeEvent
     public void onServerStopping(ServerStoppingEvent event) {
         active.clear();
+        demand.clear();
     }
 
-    private void reconcile(MinecraftServer server) {
+    private ActiveTicket ticketFor(MinecraftServer server, WifiBlockRegistry wifi, EntityMaid maid, String id) {
+        var tier = PhoneHelper.getPhoneTier(maid);
+        var chunk = chunkOf(maid);
+        var dimension = maid.level().dimension();
+        record(server, maid, id, tier, chunk);
+        boolean smart = tier == MaidPhoneTier.SMART;
+        if (!smart && !(tier == MaidPhoneTier.WATCH && wifi.isCovered(dimension, chunk, COVER_RADIUS))) return null;
+        int distance = smart && AgentGoalService.hasActiveGoal(maid) ? AGENT_TICKET_DISTANCE
+                : demand.needsTicks(maid, server.getTickCount()) ? WALK_TICKET_DISTANCE : 0;
+        return new ActiveTicket(dimension, chunk, id, distance);
+    }
+
+    private void reconcile(MinecraftServer server, LoadedMaidIndex index, java.util.List<EntityMaid> changes) {
         Map<String, ActiveTicket> desired = new HashMap<>();
         Set<String> seen = new HashSet<>();
 
         // 1) 遍历已加载女仆：刷新联系人记录 + 计算所需票据
         WifiBlockRegistry wifi = WifiBlockRegistry.get(server);
-        for (ServerLevel level : server.getAllLevels()) {
-            for (Entity entity : level.getAllEntities()) {
-                if (entity instanceof EntityMaid maid) {
-                    String stableId = MaidStableIdHelper.getOrCreateStableId(maid);
-                    seen.add(stableId);
-                    record(server, maid, stableId);
-
-                    MaidPhoneTier tier = PhoneHelper.getPhoneTier(maid);
-                    // Pro 恒载；有活动 Agent 目标时扩大 radius；青春版仅当位于 WiFi 覆盖内才载
-                    boolean covered = tier == MaidPhoneTier.WATCH
-                            && wifi.isCovered(level.dimension(), chunkOf(maid), COVER_RADIUS);
-                    if (tier == MaidPhoneTier.SMART) {
-                        int distance = AgentGoalService.hasActiveGoal(maid)
-                                ? AGENT_TICKET_DISTANCE : 0;
-                        desired.put(stableId, new ActiveTicket(level.dimension(),
-                                chunkOf(maid), stableId, distance));
-                    } else if (covered) {
-                        desired.put(stableId, new ActiveTicket(level.dimension(),
-                                chunkOf(maid), stableId, 0));
-                    }
-                }
-            }
+        var loaded = index.snapshot(server);
+        for (var maid : changes) {
+            if (((ServerLevel) maid.level()).getEntity(maid.getId()) != maid) loaded.add(maid);
+        }
+        for (var maid : loaded) {
+            String id = MaidStableIdHelper.getOrCreateStableId(maid);
+            seen.add(id);
+            var ticket = ticketFor(server, wifi, maid, id);
+            if (ticket != null) desired.put(id, ticket);
         }
 
         // 2) 再水化：未加载但在簿、且记录有手机的女仆
@@ -166,16 +214,19 @@ public class TicketManager {
     }
 
     /** 把已加载女仆的坐标/手机档位刷新到联系人簿（供离线再水化与覆盖判断） */
-    private void record(MinecraftServer server, EntityMaid maid, String stableId) {
+    private void record(MinecraftServer server, EntityMaid maid, String stableId, MaidPhoneTier tier, ChunkPos chunk) {
         MaidContactBook book = MaidContactBook.get(server);
         ServerLevel level = (ServerLevel) maid.level();
         MaidContactEntry entry = book.getOrCreateEntry(stableId,
                 maid.getName().getString(),
                 // 无主女仆（/summon、刷怪蛋）getOwnerUUID() 为 null，null 安全处理
                 maid.getOwnerUUID() == null ? "" : maid.getOwnerUUID().toString());
-        entry.setDimension(level.dimension().location().toString());
-        entry.setLastChunkPos(chunkOf(maid));
-        entry.setLastPhoneTier(PhoneHelper.getPhoneTier(maid));
+        String dimension = level.dimension().location().toString();
+        if (!dimension.equals(entry.getDimension()) || !chunk.equals(entry.getLastChunkPos())
+                || tier != entry.getLastPhoneTier()) book.setDirty();
+        entry.setDimension(dimension);
+        entry.setLastChunkPos(chunk);
+        entry.setLastPhoneTier(tier);
     }
 
     private static ChunkPos chunkOf(EntityMaid maid) {

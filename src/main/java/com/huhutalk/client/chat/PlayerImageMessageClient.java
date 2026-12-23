@@ -23,6 +23,7 @@ public final class PlayerImageMessageClient {
     public record UploadResult(UUID requestId, UUID peer, Status status, ErrorCode error, PlayerImageMessage message) {}
     public record NewImage(UUID peer, PlayerImageMessage message) {}
     private static final long TIMEOUT = 55_000_000_000L;
+    private static final Map<UUID, List<PlayerImageMessage>> sortedMessages = new HashMap<>();
     private static final Map<UUID, LinkedHashMap<UUID, PlayerImageMessage>> messages = new HashMap<>();
     private static final List<UploadResult> results = new ArrayList<>();
     private static final List<NewImage> events = new ArrayList<>();
@@ -174,7 +175,7 @@ public final class PlayerImageMessageClient {
         histories.clear();
         for (var h : pendingHistories) h.future.completeExceptionally(new IllegalStateException("Disconnected"));
         var d = download; if (d != null) failDownload(d, new IllegalStateException("Disconnected"));
-        messages.clear(); events.clear(); results.clear();
+        messages.clear(); sortedMessages.clear(); events.clear(); results.clear();
         if (u != null) finish(u, Status.DISCONNECTED, null, null);
     }
     private static void finish(Upload u, Status status, ErrorCode error, PlayerImageMessage message) {
@@ -275,12 +276,16 @@ public final class PlayerImageMessageClient {
         }
     }
     private static boolean add(UUID peer, PlayerImageMessage message) {
-        return messages.computeIfAbsent(peer, ignored -> new LinkedHashMap<>()).putIfAbsent(message.messageId(), message) == null;
+        if (messages.computeIfAbsent(peer, ignored -> new LinkedHashMap<>()).putIfAbsent(message.messageId(), message) != null) return false;
+        sortedMessages.remove(peer);
+        return true;
     }
     public static List<PlayerImageMessage> messages(UUID peer) {
         syncConnection();
         var list = messages.get(peer);
-        return list == null ? List.of() : list.values().stream().sorted(Comparator.comparingLong(PlayerImageMessage::sequence)).toList();
+        if (list == null || list.isEmpty()) return List.of();
+        return sortedMessages.computeIfAbsent(peer, ignored ->
+                list.values().stream().sorted(Comparator.comparingLong(PlayerImageMessage::sequence)).toList());
     }
     public static List<UploadResult> drainResults() { syncConnection(); var copy = List.copyOf(results); results.clear(); return copy; }
     public static List<NewImage> drainEvents() { syncConnection(); var copy = List.copyOf(events); events.clear(); return copy; }

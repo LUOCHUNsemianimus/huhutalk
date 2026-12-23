@@ -10,6 +10,7 @@ import com.huhutalk.client.voice.PlayerCallClient;
 import com.huhutalk.client.voice.VoiceCallClient;
 import com.huhutalk.common.space.SpaceModels;
 import com.huhutalk.network.C2SSpacePacket;
+import com.huhutalk.network.SpaceLikersPayloads;
 import com.huhutalk.common.space.SpaceSubject;
 import com.huhutalk.phone.PhoneOverlay;
 import com.huhutalk.phone.pages.FeedPage;
@@ -72,6 +73,7 @@ final class DemoHostAcceptance {
     private CompletableFuture<Void> drained;
     private long failedAt;
     private boolean prepared;
+    private final SpaceVisualAcceptance visual = new SpaceVisualAcceptance();
     private Object spaceModelDraw;
     private boolean openedPhone;
     private MainPage initialDesktop;
@@ -79,6 +81,12 @@ final class DemoHostAcceptance {
     private List<?> originalStack;
     private long restoringAt;
     private boolean stackRecovered;
+    private long visualStarted;
+    private long visualElapsed;
+    private int likerStage;
+    private boolean authorScrolled;
+    private boolean scrollShotTaken;
+    private final List<SpaceModels.Liker> expectedLikers = new ArrayList<>();
 
     private boolean restorePhone() throws Exception {
         if (controlDesktop != null && PhoneOverlay.getCurrentPage() == controlDesktop) PhoneOverlay.popPage();
@@ -106,7 +114,12 @@ final class DemoHostAcceptance {
             return false;
         }
         try {
-            require(System.nanoTime() - started < 22_000_000_000L, "space stage timed out at " + stage);
+            long now = System.nanoTime();
+            if (visualStarted == 0) {
+                require(now - started - visualElapsed < 22_000_000_000L, "space stage timed out at " + stage);
+            } else {
+                require(now - visualStarted < 5_000_000_000L, "additional visual checks timed out at " + stage);
+            }
             if (stage == 0) {
                 if (!prepared) {
                     originalStack = stack();
@@ -122,6 +135,7 @@ final class DemoHostAcceptance {
                 if (PhoneOverlay.getRenderMode() == PhoneOverlay.RenderMode.MODEL
                         && java.util.Objects.equals(spaceModelDraw, readStatic(
                                 com.huhutalk.client.render.PhoneScreenTarget.class, "lastRedrawAt"))) return false;
+                visual.begin(mc);
                 start(mc);
             } else if (frame <= afterFrame || !uiSettled()) {
                 return false;
@@ -167,10 +181,10 @@ final class DemoHostAcceptance {
                                 && posts.getFirst() instanceof SpaceModels.PostView view && view.commentCount() == 2,
                                 "preset comments were not loaded with the post");
                         put(SPACE, "presetRendered", true);
-                        var extra = new Post(APPENDED, PLAYER, TIME + 10, "A second local post");
+                        var extra = new Post(APPENDED, PLAYER, TIME + 10, "散步回来了");
                         session.putPost(extra);
                         session.putPost(extra);
-                        var nested = new Comment(NESTED, POST, MAID, TIME + 3, "Second reply", REPLY);
+                        var nested = new Comment(NESTED, POST, MAID, TIME + 3, "桥头见", REPLY);
                         session.putComment(nested);
                         session.putComment(nested);
                     }
@@ -180,13 +194,44 @@ final class DemoHostAcceptance {
                         require(checkSkin(mc), "registered avatar head or hat pixels differ");
                         put(SPACE, "avatar", Map.of("texture", skin.toString(), "headAndHatPixels", true));
                         put(SPACE, "appendedPostDeduplicated", true);
+                        requireDefaultCover(author);
                         requestShot(AUTHOR_SHOT, SPACE);
                     }
                     case 5 -> {
-                        requireShot(AUTHOR_SHOT);
-                        target = POST;
-                        boundary("feed-demo-discussion");
-                        clickDiscussion(authorPage());
+                        var author = authorPage();
+                        int solidOffset = Math.max(1, geometry(fieldValue(author, "cover"), "bannerHeight")
+                                - geometry(author, "navHeight"));
+                        if (visualStarted == 0) {
+                            requireShot(AUTHOR_SHOT);
+                            SpaceVisualAcceptance.shot(AUTHOR_SHOT, SPACE);
+                            visualStarted = System.nanoTime();
+                            if (geometry(author, "maxScroll") < solidOffset) {
+                                session.putPost(new Post(id(9), PLAYER, TIME - 1, "沿湖散步\n桥边喝茶\n在码头看夕阳\n绕过柳树回家"));
+                                afterFrame = frame;
+                                return false;
+                            }
+                        }
+                        if (!authorScrolled) {
+                            int offset = geometry(author, "scrollOffset");
+                            if (offset < solidOffset) SpaceVisualAcceptance.scrollContent(author, solidOffset - offset + 1);
+                            authorScrolled = true;
+                            afterFrame = frame;
+                            return false;
+                        }
+                        if (!scrollShotTaken) {
+                            require(geometry(author, "scrollOffset") >= solidOffset, "author navigation is not solid");
+                            SpaceVisualAcceptance.shot("demo-space-scroll", SPACE);
+                            scrollShotTaken = true;
+                            target = POST;
+                            boundary("feed-demo-discussion");
+                        }
+                        var click = SpaceVisualAcceptance.discuss(author, POST);
+                        if (click == null) {
+                            afterFrame = frame;
+                            return false;
+                        }
+                        put(SPACE, "detailClickContent", click);
+                        finishVisualWindow();
                         boundary("feed-demo-detail");
                     }
                     case 6 -> {
@@ -207,7 +252,19 @@ final class DemoHostAcceptance {
                         requestShot(DETAIL_SHOT, SPACE);
                     }
                     case 7 -> {
-                        requireShot(DETAIL_SHOT);
+                        if (visualStarted == 0) {
+                            requireShot(DETAIL_SHOT);
+                            require(fieldValue(fieldValue(PhoneOverlay.getCurrentPage(), "likers"), "open") == null,
+                                    "detail must start with the liker list collapsed");
+                            SpaceVisualAcceptance.shot(DETAIL_SHOT, SPACE);
+                            visualStarted = System.nanoTime();
+                            boundary("feed-demo-likers");
+                        }
+                        if (!exerciseLikers()) {
+                            afterFrame = frame;
+                            return false;
+                        }
+                        finishVisualWindow();
                         target = MAID;
                         boundary("feed-demo-open-maid");
                         session.openSpace(MAID);
@@ -219,10 +276,12 @@ final class DemoHostAcceptance {
                                 "maid author target differs");
                         requirePosts(author, MAID, MAID_POST);
                         put(SPACE, "maidPresetOnly", true);
+                        requireDefaultCover(author);
                         requestShot(MAID_SHOT, SPACE);
                     }
                     case 9 -> {
                         requireShot(MAID_SHOT);
+                        SpaceVisualAcceptance.shot(MAID_SHOT, SPACE);
                         close("feed");
                         boundary("feed-closed-handle-check");
                         require(fieldValue(pages, "avatars") instanceof Map<?, ?> avatars && avatars.isEmpty()
@@ -320,6 +379,81 @@ final class DemoHostAcceptance {
         }
     }
 
+    private void finishVisualWindow() {
+        visualElapsed += System.nanoTime() - visualStarted;
+        visualStarted = 0;
+    }
+
+    private boolean exerciseLikers() throws Exception {
+        var detail = PhoneOverlay.getCurrentPage();
+        require(POST.equals(fieldValue(detail, "postId")), "liker interaction left the selected detail");
+        Object state = fieldValue(detail, "likers");
+        int pageSize = SpaceModels.LIKER_PAGE_SIZE;
+        switch (likerStage) {
+            case 0 -> {
+                if (!clickLikers(detail, false)) return false;
+            }
+            case 1 -> {
+                require(POST.equals(fieldValue(state, "open"))
+                        && expectedLikers.subList(0, pageSize).equals(fieldValue(state, "entries"))
+                        && Integer.valueOf(pageSize).equals(fieldValue(state, "next")), "incorrect first liker page");
+                SpaceVisualAcceptance.shot("demo-likes-open", SPACE);
+            }
+            case 2 -> {
+                if (!clickLikers(detail, true)) return false;
+            }
+            case 3 -> {
+                require(POST.equals(fieldValue(state, "open"))
+                        && expectedLikers.subList(pageSize, expectedLikers.size()).equals(fieldValue(state, "entries"))
+                        && Integer.valueOf(0).equals(fieldValue(state, "next")), "incorrect final liker page");
+                int offset = geometry(detail, "scrollOffset");
+                if (offset > 0) {
+                    SpaceVisualAcceptance.scrollContent(detail, -offset - 1);
+                    require(geometry(detail, "scrollOffset") < offset, "could not reveal the final liker page");
+                    return false;
+                }
+                SpaceVisualAcceptance.shot("demo-likes-next", SPACE);
+            }
+            case 4 -> {
+                if (!clickLikers(detail, false)) return false;
+            }
+            case 5 -> {
+                require(fieldValue(state, "open") == null && List.of().equals(fieldValue(state, "entries"))
+                        && Integer.valueOf(0).equals(fieldValue(state, "next")), "liker list did not collapse");
+                put(SPACE, "likerPages", Map.of("first", pageSize, "last", expectedLikers.size() - pageSize,
+                        "collapsed", true));
+                return true;
+            }
+            default -> throw new IllegalStateException("Unknown liker stage " + likerStage);
+        }
+        likerStage++;
+        return false;
+    }
+
+    private boolean clickLikers(Object detail, boolean next) throws Exception {
+        Object card = fieldValue(detail, "card");
+        Object layout = read(card, "likers");
+        int pad = geometry(detail, "pad");
+        int control = geometry(detail, "controlHeight");
+        int line = geometry(detail, "lineHeight");
+        int width = geometry(layout, next ? "nextWidth" : "toggleWidth");
+        require(width > 0, "missing liker control");
+        int top = pad + geometry(card, "actionTop") + control
+                + (List.class.cast(read(layout, "lines")).size() - 1) * line;
+        int hitTop = top + (next ? line : 0);
+        int hitHeight = next ? control : line;
+        int right = PhoneOverlay.getPhoneWidth() - 2 * pad;
+        int left = right - width;
+        int logicalY = hitTop + hitHeight / 2;
+        var click = SpaceVisualAcceptance.clickContent(detail, left + width / 2, logicalY,
+                next ? "next liker page" : "liker toggle");
+        if (click == null) return false;
+        String action = next ? "nextLikerClick" : likerStage == 0 ? "openLikerClick" : "collapseLikerClick";
+        put(SPACE, action, Map.of("content", click, "logicalY", logicalY, "scrollOffset", logicalY - click.get("y"),
+                "left", left, "right", right, "top", hitTop, "bottom", hitTop + hitHeight));
+        return true;
+    }
+
     private void drain() {
         var fence = new CompletableFuture<Void>();
         drained = fence;
@@ -364,10 +498,19 @@ final class DemoHostAcceptance {
         pages = fieldValue(session, "pages");
         session.putActor(new Actor(PLAYER, ActorKind.PLAYER, "Demo player", avatarPng()));
         session.putActor(new Actor(MAID, ActorKind.MAID, "Demo maid", null));
-        session.putPost(new Post(POST, PLAYER, TIME, "A local author post"));
-        session.putPost(new Post(MAID_POST, MAID, TIME, "A different author post"));
-        session.putComment(new Comment(ROOT, POST, PLAYER, TIME + 1, "Root comment", null));
-        session.putComment(new Comment(REPLY, POST, MAID, TIME + 2, "First reply", ROOT));
+        session.putPost(new Post(POST, PLAYER, TIME, "湖边的晚霞"));
+        session.putPost(new Post(MAID_POST, MAID, TIME, "今天的茶会"));
+        session.putComment(new Comment(ROOT, POST, PLAYER, TIME + 1, "照片真好看", null));
+        session.putComment(new Comment(REPLY, POST, MAID, TIME + 2, "下次一起去", ROOT));
+        if ("feed".equals(scenario)) {
+            for (int i = 0; i < SpaceModels.LIKER_PAGE_SIZE + 3; i++) {
+                UUID likerId = id(100 + i);
+                String name = "访客" + (i + 1);
+                session.putActor(new Actor(likerId, ActorKind.PLAYER, name, null));
+                session.like(POST, likerId);
+                expectedLikers.add(new SpaceModels.Liker(SpaceSubject.player(likerId), name));
+            }
+        }
         session.openSpace(actor);
         boundary(scenario + "-demo-author");
     }
@@ -484,6 +627,7 @@ final class DemoHostAcceptance {
             mark(ISOLATION, false, "Cleanup or observation failed: " + failure);
         } finally {
             if (channel != null && channel.pipeline().get(PROBE) == wire) channel.pipeline().remove(PROBE);
+            visual.restore(mc);
             restoringAt = System.nanoTime();
             try {
                 restorePhone();
@@ -496,7 +640,7 @@ final class DemoHostAcceptance {
     static List<?> realState() throws Exception {
         var voice = VoiceCallClient.snapshot();
         return Arrays.asList(readStatic(SpaceClient.class, "session"),
-                pendingSpace(),
+                pendingSpace(), Map.copyOf(Map.class.cast(readStatic(SpaceClient.class, "LIKERS"))),
                 PlayerCallClient.snapshot(), voice.active(), voice.maidId(), voice.phase(), voice.muted(),
                 readStatic(PlayerCallVideoCapture.class, "callId"), PlayerCallVideoCapture.isRear(),
                 readStatic(PlayerCallRemoteVideoTexture.class, "groupCall"),
@@ -532,23 +676,10 @@ final class DemoHostAcceptance {
                 && targetAuthor.toString().equals(reply.author().id());
     }
 
-    private static void clickDiscussion(Object author) throws Exception {
-        if (!(fieldValue(author, "rows") instanceof List<?> rows)) throw new IllegalStateException("No author rows");
-        int pad = geometry(author, "pad");
-        int top = geometry(author, "listHeaderHeight") + pad - geometry(author, "scrollOffset");
-        for (Object row : rows) {
-            if (read(row, "view") instanceof SpaceModels.PostView view && POST.equals(view.post().id())) {
-                var action = read(read(row, "actions"), "comments");
-                int x = pad + geometry(action, "left") + geometry(action, "width") / 2;
-                int y = top + geometry(row, "actionTop") + geometry(author, "controlHeight") / 2;
-                require(y >= 0 && y < geometry(author, "contentViewHeight"), "discussion action is clipped");
-                put(SPACE, "detailClickContent", Map.of("x", x, "y", y));
-                clickPhoneLocal(x, y + geometry(author, "contentTop") + PhoneOverlay.getStatusBarHeight());
-                return;
-            }
-            top += geometry(row, "height") + pad;
-        }
-        throw new IllegalStateException("Selected post was not laid out");
+    private static void requireDefaultCover(Object author) throws Exception {
+        Object cover = fieldValue(author, "cover");
+        require(fieldValue(cover, "photo") == null && fieldValue(cover, "texture") == null,
+                "demo author must use the default cover");
     }
 
     private boolean checkSkin(Minecraft mc) throws Exception {
@@ -713,9 +844,10 @@ final class DemoHostAcceptance {
                     case C2SSpacePacket.ProfilePacket profile -> profile.request().operation();
                     default -> null;
                 };
+                var likerRequest = packet.payload() instanceof SpaceLikersPayloads.Request request ? request : null;
                 modPackets.add(new Outbound(at, packet.payload().type().id().toString(),
-                        operation == null ? "unknown" : operation.getClass().getSimpleName(),
-                        operationTarget(operation), operation instanceof C2SSpacePacket.Feed feed ? feed : null,
+                        likerRequest != null ? "Likers" : operation == null ? "unknown" : operation.getClass().getSimpleName(),
+                        likerRequest != null ? postTarget(likerRequest.postId()) : operationTarget(operation), operation instanceof C2SSpacePacket.Feed feed ? feed : null,
                         operation instanceof C2SSpacePacket.ReadImage image ? image : null, boundary));
             } else if (msg instanceof net.minecraft.network.protocol.Packet<?>) {
                 ordinary++;

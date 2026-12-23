@@ -4,6 +4,7 @@ import com.huhutalk.api.phone.ui.PhoneImages;
 import com.huhutalk.api.phone.ui.PhonePage;
 import com.huhutalk.api.phone.ui.PhoneText;
 import com.huhutalk.client.PhotoLibrary;
+import com.huhutalk.client.settings.HuhuTalkClientSettings;
 import com.huhutalk.phone.PhoneOverlay;
 import com.huhutalk.api.phone.ui.PhoneShapes;
 import net.minecraft.client.gui.GuiGraphics;
@@ -74,7 +75,7 @@ public class GalleryPage extends PhonePage {
     /** 列表页底色用略深一档，与设置类页面一致 */
     @Override
     protected int pageBackground() {
-        return colors().pageBgList();
+        return modern() ? 0xFF171717 : colors().pageBgList();
     }
 
     /** 顶栏用 HuhuTalk 品牌粉（与聊天页/消息页/设置页一致），不跟主题走 */
@@ -105,12 +106,14 @@ public class GalleryPage extends PhonePage {
 
     // ==================== 布局（渲染与命中共用） ====================
 
+    private boolean modern() { return HuhuTalkClientSettings.isModernChat(); }
+
     private int margin() {
-        return PhoneText.px(8);
+        return PhoneText.px(modern() ? 4 : 8);
     }
 
     private int gap() {
-        return PhoneText.px(6);
+        return PhoneText.px(modern() ? 3 : 6);
     }
 
     /** 单格边长：把手机宽度按 3 列等分（含外边距与列间距） */
@@ -133,7 +136,7 @@ public class GalleryPage extends PhonePage {
 
     /** 第 index 格上缘（<b>逻辑</b>坐标，渲染时经 {@link #scrollY} 换到内容坐标） */
     private int cellY(int index) {
-        return PhoneText.px(8) + (index / COLS) * step();
+        return margin() + (index / COLS) * step();
     }
 
     @Override
@@ -141,13 +144,19 @@ public class GalleryPage extends PhonePage {
         if (rowCount() == 0) {
             return 0;
         }
-        return PhoneText.px(8) * 2 + rowCount() * step() - gap();
+        return margin() * 2 + rowCount() * step() - gap();
     }
 
     // ==================== 渲染 ====================
 
     @Override
     protected void renderContent(GuiGraphics g, int ox, int oy, int w, int h, float partialTick) {
+        if (items.isEmpty() && modern()) {
+            String empty = PhoneText.tr("gui.huhutalk.gallery.empty");
+            float scale = PhoneText.scale(1.0f);
+            ModernInk.draw(g, font(), empty, ox + (w - PhoneText.width(font(), empty, scale)) / 2f, oy + PhoneText.px(20), 0xFFAAAAAA, scale);
+            return;
+        }
         if (items.isEmpty()) {
             PhoneText.drawLeftIn(g, font(), PhoneText.tr("gui.huhutalk.gallery.empty"),
                     ox, oy + PhoneText.px(10), w, PhoneText.px(16), PhoneText.px(10),
@@ -170,6 +179,10 @@ public class GalleryPage extends PhonePage {
     private void drawCell(GuiGraphics g, int index, int x, int y, int cell) {
         String key = items.get(index);
         boolean on = selected.contains(key);
+        if (modern()) {
+            ModernGalleryUi.cell(g, font(), key, x, y, cell, selecting, on);
+            return;
+        }
 
         // 选中 → 整格缩到 0.8 倍并居中。
         // "变小"比"加一圈描边"更能一眼看出选中：周围会多出一圈空隙，即使在缩略图墙里也跳出来。
@@ -185,6 +198,7 @@ public class GalleryPage extends PhonePage {
             // getTextureSize 永不返回 null（取不到时兜底 24×24）
             int[] d = PhotoLibrary.getTextureSize(key);
             // cover：任意屏幕比例的截图贴进方格里都不变形
+            g.flush(); // Submit the rounded background before the immediate texture draw.
             PhoneImages.drawCover(g, tex, bx + inset, by + inset, box - inset * 2, box - inset * 2, d[0], d[1]);
         } else {
             g.fill(bx + inset, by + inset, bx + box - inset, by + box - inset, PLACEHOLDER);
@@ -197,6 +211,14 @@ public class GalleryPage extends PhonePage {
             int dy = by + PhoneText.px(2);
             g.fill(dx, dy, dx + dot, dy + dot, on ? ACCENT : DOT_OFF);
         }
+    }
+
+    @Override
+    protected void renderTopBar(GuiGraphics g, int x, int y, int w) {
+        if (!modern()) { super.renderTopBar(g, x, y, w); return; }
+        String title = selecting ? PhoneText.tr("gui.huhutalk.gallery.selected_count", selected.size())
+                : PhoneText.tr(pick == null ? "gui.huhutalk.gallery.title_count" : "gui.huhutalk.gallery.pick_count", items.size());
+        ModernGalleryUi.nav(g, font(), x, y, w, topBarHeight(), title, false, selecting);
     }
 
     @Override

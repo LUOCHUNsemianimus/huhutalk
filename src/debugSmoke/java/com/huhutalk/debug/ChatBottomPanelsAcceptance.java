@@ -84,6 +84,7 @@ final class ChatBottomPanelsAcceptance {
             }
             if (baseline == null) {
                 if (!uiSettled() || !correctMode() || !PhoneOverlay.isOperatingPhone()) return;
+                if (!held && !mediaFrame()) return;
                 if (page == null) {
                     openChat();
                     return;
@@ -129,6 +130,106 @@ final class ChatBottomPanelsAcceptance {
         } catch (Exception failure) {
             fail(failure.toString());
         }
+    }
+
+    private final SpaceVisualAcceptance mediaStyle = new SpaceVisualAcceptance();
+    private final java.util.List<String> sampleFiles = new java.util.ArrayList<>();
+    private com.huhutalk.phone.IPhonePage mediaPage;
+    private int mediaStage;
+
+    // Exercise real UI with isolated, easily identifiable pictures. No player messages are sent.
+    private boolean mediaFrame() throws Exception {
+        if (mediaStage == 10) return true;
+        switch (mediaStage) {
+            case 0 -> {
+                mediaStyle.begin(mc);
+                var dir = com.huhutalk.client.PhotoLibrary.photoDir();
+                java.nio.file.Files.createDirectories(dir);
+                String token = java.util.UUID.randomUUID().toString();
+                for (int i = 0; i < 7; i++) {
+                    var file = dir.resolve("zz-ui-" + token + "-" + i + ".png");
+                    var image = new java.awt.image.BufferedImage(48, 32, java.awt.image.BufferedImage.TYPE_INT_RGB);
+                    for (int y = 0; y < 32; y++) for (int x = 0; x < 48; x++)
+                        image.setRGB(x, y, x < 24 ? 0x127e91 : 0xff9d34);
+                    try (var stream = java.nio.file.Files.newOutputStream(file, java.nio.file.StandardOpenOption.CREATE_NEW)) {
+                        sampleFiles.add(file.getFileName().toString());
+                        require(javax.imageio.ImageIO.write(image, "png", stream), "PNG encoder unavailable");
+                    }
+                }
+                mediaPage = new com.huhutalk.phone.pages.MainPage();
+                PhoneOverlay.pushPage(mediaPage);
+            }
+            case 1 -> {
+                mediaShot("desktop");
+                PhoneOverlay.popPage();
+                mediaPage = new com.huhutalk.phone.pages.GalleryPage();
+                PhoneOverlay.pushPage(mediaPage);
+            }
+            case 2 -> {
+                mediaShot("gallery");
+                PhoneOverlay.popPage();
+                mediaPage = new ChatPage(stableId, name, true);
+                PhoneOverlay.pushPage(mediaPage);
+            }
+            case 3 -> {
+                mediaShot("idle");
+                toggle(GALLERY, "media gallery");
+            }
+            case 4 -> {
+                mediaShot("photos");
+                var chat = (ChatPage) mediaPage;
+                int top = geometry(chat, "panelTop", 0);
+                int side = geometry(chat, "galleryItemSize");
+                int dx = com.huhutalk.api.phone.ui.PhoneText.px(12) + side
+                        - com.huhutalk.api.phone.ui.PhoneText.px(2) - side / 8;
+                int dy = top + com.huhutalk.api.phone.ui.PhoneText.px(6)
+                        + com.huhutalk.api.phone.ui.PhoneText.px(2) + side / 8;
+                require(sampleFiles.getLast().equals(read(chat, "galleryDisplayItems") instanceof java.util.List<?> items
+                        ? items.getFirst() : null), "expected isolated photo first");
+                require((boolean) SpaceVisualAcceptance.invoke(chat, "hitGalleryDot",
+                        new Class<?>[]{double.class, double.class}, (double) dx, (double) dy)
+                        && sampleFiles.getLast().equals(fieldValue(chat, "selectedImageKey")), "gallery dot missed");
+                require(chat.mouseScrolled(24, top + side / 2, -1), "photo scroll rejected");
+            }
+            case 5 -> {
+                mediaShot("photos-scroll");
+                toggle(EMOTE, "media stickers");
+            }
+            case 6 -> {
+                mediaShot("stickers");
+                var chat = (ChatPage) mediaPage;
+                require(chat.mouseScrolled(24, geometry(chat, "panelTop", 0) + 30, -1), "sticker scroll rejected");
+            }
+            case 7 -> {
+                mediaShot("stickers-scroll");
+                toggle(TOOLS, "media tools");
+            }
+            case 8 -> {
+                mediaShot("tools");
+                toggle(TOOLS, "media tools close");
+            }
+            case 9 -> {
+                mediaShot("closed");
+                closeMedia();
+            }
+        }
+        PhoneOverlay.requestRedraw();
+        mediaStage++;
+        return false;
+    }
+
+    private void mediaShot(String key) throws Exception {
+        require(PhoneOverlay.getCurrentPage() == mediaPage, "unexpected media page " + key);
+        StyleProbe.shot("six-" + key);
+        addEvidence(FLOATING, "style-six-" + key + ".png");
+    }
+
+    private void closeMedia() {
+        if (mediaPage != null && PhoneOverlay.getCurrentPage() == mediaPage) PhoneOverlay.popPage();
+        mediaPage = null;
+        for (String file : sampleFiles) com.huhutalk.client.PhotoLibrary.deleteGallery(file);
+        sampleFiles.clear();
+        mediaStyle.restore(mc);
     }
 
     private void prepareMode() {
@@ -459,6 +560,7 @@ final class ChatBottomPanelsAcceptance {
                 : "floating anchor or input sequence incomplete");
         try {
             HuhuTalkClientSettings.setUiAnimation(false);
+            closeMedia();
             closeInput();
             if (PhoneOverlay.getCurrentPage() == page && page != null) PhoneOverlay.popPage();
             if (mc.player != null) {

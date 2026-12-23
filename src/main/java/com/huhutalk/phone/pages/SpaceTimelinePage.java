@@ -18,12 +18,14 @@ import java.util.UUID;
 abstract class SpaceTimelinePage extends SpacePhonePage {
     private static final int PAGE_SIZE = 12;
     private final SpaceSubject author;
+    private long cardsRevision = -1;
     private final SpacePostCards cards = new SpacePostCards(this);
     private final List<PostView> posts = new ArrayList<>();
     private final List<PostView> incoming = new ArrayList<>();
     private List<SpacePostCards.Card> rows = List.of();
     private int rowWidth;
     private float rowScale;
+    private boolean modernRows;
     private long nextCursor;
     private long refreshCursor;
     private long readAt;
@@ -48,6 +50,7 @@ abstract class SpaceTimelinePage extends SpacePhonePage {
     }
 
     @Override void refreshDemo() {
+        likers.clear();
         if (!posts.isEmpty()) saveScroll();
         posts.clear();
         posts.addAll(demo.source.posts(author));
@@ -127,15 +130,18 @@ abstract class SpaceTimelinePage extends SpacePhonePage {
         savedOffset = 0;
         setScrollOffset(0);
         refresh = true;
+        likers.collapse();
         dirty();
     }
 
     @Override void changed() {
+        likers.collapse();
         refresh = true;
         wantedPages = Math.max(wantedPages, loadedPages);
     }
 
     @Override void clear() {
+        likers.clear();
         if (!posts.isEmpty()) saveScroll();
         wantedPages = Math.max(wantedPages, loadedPages);
         posts.clear();
@@ -204,10 +210,13 @@ abstract class SpaceTimelinePage extends SpacePhonePage {
     private List<SpacePostCards.Card> rows() {
         int w = width() - 2 * pad();
         float scale = topBarTextScale();
-        if (rows.size() != posts.size() || w != rowWidth || scale != rowScale) {
+        long revision = cards.revision();
+        if (cardsRevision != revision || rows.size() != posts.size() || w != rowWidth || scale != rowScale || modernRows != ChatPage.modern()) {
             rows = posts.stream().map(view -> cards.layout(view, w)).toList();
             rowWidth = w;
+            cardsRevision = revision;
             rowScale = scale;
+            modernRows = ChatPage.modern();
         }
         return rows;
     }
@@ -236,7 +245,9 @@ abstract class SpaceTimelinePage extends SpacePhonePage {
         int pad = pad();
         g.enableScissor(x, y, x + w, bottom);
         try {
-            drawListHeader(g, x, y + scrollY(0), w);
+            if (!ChatPage.modern() || y + scrollY(listHeaderHeight()) > y) {
+                drawListHeader(g, x, y + scrollY(0), w);
+            }
             if (posts.isEmpty() && !footer()) {
                 String label = !current() || !available() ? tr("unavailable")
                         : refresh || refreshing || loading ? tr("loading") : emptyLabel();
@@ -247,7 +258,7 @@ abstract class SpaceTimelinePage extends SpacePhonePage {
             boolean firstRow = true;
             for (var row : rows()) {
                 int dividerY = rowY - Math.max(1, pad / 2);
-                if (!firstRow && dividerY >= y && dividerY < bottom) {
+                if (!ChatPage.modern() && !firstRow && dividerY >= y && dividerY < bottom) {
                     g.fill(x, dividerY, x + w, dividerY + 1, spaceDividerColor());
                 }
                 if (rowY >= bottom) break;
@@ -276,12 +287,13 @@ abstract class SpaceTimelinePage extends SpacePhonePage {
         int top = listHeaderHeight() + pad;
         for (var row : rows()) {
             var view = row.view();
-            if (hit(pad, top + pad, w - 2 * pad, cards.headerHeight(), x, logical)) {
+            if (cards.headerAt(pad, top, ChatPage.modern() ? w : w - 2 * pad, x, logical)) {
                 if (!view.post().author().equals(author)) {
                     PhoneOverlay.pushPage(new AuthorSpacePage(view.post().author(), demo));
                 }
                 return true;
             }
+            if (cards.clickLikers(row, 2 * pad, top, w - 2 * pad, x, logical)) return true;
             if (cards.clickImage(row, 2 * pad, top, x, logical)) return true;
             if (cards.clickVoice(row, 2 * pad, top, w - 2 * pad, x, logical)) return true;
             var selected = cards.actionAt(row, pad, top, x, logical);
@@ -297,7 +309,13 @@ abstract class SpaceTimelinePage extends SpacePhonePage {
                 return true;
             }
             int innerWidth = w - 2 * pad;
-            if (cards.clickCommentImage(view.post().id(), row.commentRows(), 2 * pad, top, x, logical)) return true;
+            if (row.moreCommentsTop() >= 0
+                    && hit(2 * pad, top + row.moreCommentsTop(), innerWidth, controlHeight(), x, logical)) {
+                PhoneOverlay.pushPage(new SpacePostPage(demo, view.post().id()));
+                return true;
+            }
+            int previewLeft = 2 * pad;
+            if (cards.clickCommentImage(view.post().id(), row.commentRows(), previewLeft, top, x, logical)) return true;
             var target = SpacePostCards.commentAt(row.commentRows(), 2 * pad, top, innerWidth, x, logical);
             if (target != null || (row.composerTop() >= 0
                     && hit(2 * pad, top + row.composerTop(), innerWidth, controlHeight(), x, logical))) {

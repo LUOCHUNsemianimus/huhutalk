@@ -89,7 +89,8 @@ public final class MaidMoveData {
             orderMove(maid, pos, dim, MoveArrival.HOME);
             return;
         }
-        orderMove(maid, pos, dim, MoveArrival.HOME);
+        maid = orderMove(maid, pos, dim, MoveArrival.HOME);
+        if (maid == null) return;
         // 写入目标任务字段（到点后 applyArrival 会读取并切换）
         CompoundTag tag = maid.getPersistentData().getCompound(KEY);
         tag.putString(TARGET_TASK, taskUid);
@@ -122,7 +123,8 @@ public final class MaidMoveData {
         cancelCurrentMove(maid);
         ResourceKey<Level> dim = owner.level().dimension();
         // 紧急呼叫直接传送，不依赖走路（内部已强制加载目标区块 + 安全落地）
-        teleportMaid(maid, anchor, dim);
+        maid = teleportMaid(maid, anchor, dim);
+        if (maid == null) return;
         // 不守家：跟随玩家 + 切工作模式保护（攻击类任务会跟随主人作战）
         maid.setHomeModeEnable(false);
         maid.clearRestriction();
@@ -172,9 +174,10 @@ public final class MaidMoveData {
     }
 
     /** 判定并执行：近走远传 */
-    private static void orderMove(EntityMaid maid, BlockPos targetPos, ResourceKey<Level> targetDim, MoveArrival arrival) {
+    @Nullable
+    private static EntityMaid orderMove(EntityMaid maid, BlockPos targetPos, ResourceKey<Level> targetDim, MoveArrival arrival) {
         if (maid == null || targetPos == null || targetDim == null) {
-            return;
+            return null;
         }
         // 重发时继承上一次移动记录的真实原任务（否则会把"寻路"模式当作原任务，到达后切不回真正模式）
         String inheritedPrevTask = getStoredPrevTask(maid);
@@ -201,18 +204,20 @@ public final class MaidMoveData {
             maid.setTask(TaskMoveTo.INSTANCE);
         } else if (arrival != MoveArrival.BACK) {
             // 远距离非"过来"：先传送到目标点，再用移动任务（统一到点处理 arrival/目标任务）
-            if (!teleportMaid(maid, targetPos, targetDim)) {
+            maid = teleportMaid(maid, targetPos, targetDim);
+            if (maid == null) {
                 // 传送失败（目标维度不存在 / 无安全落点）：不写 home、不写目标 NBT、不切任务，
                 // 避免把女仆的"家"持久化到错误/不可达坐标造成永久状态错乱
-                return;
+                return null;
             }
             relocateHomeToTarget(maid, targetPos);
             setCoordinateTarget(maid, targetPos, arrival, inheritedPrevTask);
             maid.setTask(TaskMoveTo.INSTANCE);
         } else {
             // 远距离"过来"：立即传送 + 到达收尾（不切移动任务）
-            teleportAndArrive(maid, targetPos, targetDim, arrival);
+            return teleportAndArrive(maid, targetPos, targetDim, arrival);
         }
+        return maid;
     }
 
     /** 取消当前移动：恢复原守家、清空 NBT、平衡范围计数（供防重入/新指令接管用） */
@@ -223,7 +228,7 @@ public final class MaidMoveData {
         }
         restoreOriginalHome(maid, tag);
         clear(maid);
-        endMove();
+        if (!alreadyWaiting(tag)) endMove();
     }
 
     /**
@@ -245,6 +250,14 @@ public final class MaidMoveData {
 
     public static boolean hasTarget(EntityMaid maid) {
         return maid.getPersistentData().contains(KEY);
+    }
+
+    public static long requestTime(EntityMaid maid) {
+        return maid.getPersistentData().getCompound(KEY).getLong("requestTime");
+    }
+
+    private static boolean alreadyWaiting(CompoundTag tag) {
+        return tag.getBoolean(NOTIFIED) && MoveArrival.MEET.name().equals(tag.getString(ARRIVAL));
     }
 
     /** 读取当前移动目标的到达动作（无目标时返回 BACK） */
@@ -275,6 +288,7 @@ public final class MaidMoveData {
     /** 构造基础标签：记录移动前任务（重发时继承真实原任务）+ 原守家坐标；临时调大范围 */
     private static CompoundTag baseTag(EntityMaid maid, MoveArrival arrival, String inheritedPrevTask) {
         CompoundTag tag = new CompoundTag();
+        tag.putLong("requestTime", maid.level().getGameTime());
         tag.putString(ARRIVAL, arrival.name());
         // 优先用继承的原任务（重发场景），否则取当前真实任务
         String prevTask = (inheritedPrevTask != null && !inheritedPrevTask.isEmpty())
@@ -380,20 +394,21 @@ public final class MaidMoveData {
             maid.clearRestriction();
         }
         clear(maid);
-        endMove();
+        if (!alreadyWaiting(tag)) endMove();
         finishArrival(maid, arrival, prevTask, targetTask);
     }
 
     // ============ 传送路径 ============
 
-    private static void teleportAndArrive(EntityMaid maid, BlockPos targetPos, ResourceKey<Level> targetDim, MoveArrival arrival) {
+    @Nullable
+    private static EntityMaid teleportAndArrive(EntityMaid maid, BlockPos targetPos, ResourceKey<Level> targetDim, MoveArrival arrival) {
         IMaidTask prevTask = maid.getTask();
         // 传送失败（维度不存在/无安全落点）：不做任何收尾状态改动，避免任务被错误切换
-        if (!teleportMaid(maid, targetPos, targetDim)) {
-            return;
-        }
+        maid = teleportMaid(maid, targetPos, targetDim);
+        if (maid == null) return null;
         String arrivalName = arrival == null ? MoveArrival.BACK.name() : arrival.name();
         finishArrival(maid, arrivalName, prevTask == null ? "" : prevTask.getUid().toString(), "");
+        return maid;
     }
 
     /**
@@ -406,13 +421,14 @@ public final class MaidMoveData {
      * "有安全落地高度"的位置，用返回 boolean 的 {@code teleportTo(ServerLevel,...)} 变体
      * 执行，任一成功即返回。
      */
-    private static boolean teleportMaid(EntityMaid maid, BlockPos targetPos, ResourceKey<Level> targetDim) {
+    @Nullable
+    private static EntityMaid teleportMaid(EntityMaid maid, BlockPos targetPos, ResourceKey<Level> targetDim) {
         if (!(maid.level() instanceof ServerLevel maidLevel)) {
-            return false;
+            return null;
         }
         ServerLevel targetLevel = maidLevel.getServer().getLevel(targetDim);
         if (targetLevel == null) {
-            return false;
+            return null;
         }
         // 强制加载目标区块：getChunk 同步加载/生成，避免远距离传送到未加载区块失败
         targetLevel.getChunk(targetPos.getX() >> 4, targetPos.getZ() >> 4);
@@ -430,10 +446,12 @@ public final class MaidMoveData {
             double y = landing.getY();
             // ServerLevel 变体返回 boolean，可判断成功；同维/跨维通用
             if (maid.teleportTo(targetLevel, x, y, z, Set.of(), maid.getYRot(), maid.getXRot())) {
-                return true;
+                // 跨维度会替换实体，移动目标与到达动作必须交给目的地实例。
+                if (targetLevel == maidLevel) return maid;
+                return targetLevel.getEntity(maid.getUUID()) instanceof EntityMaid moved ? moved : null;
             }
         }
-        return false;
+        return null;
     }
 
     /** 在目标点上方找第一个可安全站立的落地高度（目标 Y 向上抬 8 格，再向下扫到实心方块上方）。

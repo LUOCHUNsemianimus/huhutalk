@@ -14,12 +14,10 @@ import com.huhutalk.core.social.GroupActivity.Source;
 import com.huhutalk.core.social.SocialPolicyStore.Scope;
 
 import java.io.IOException;
-import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
-import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -36,6 +34,9 @@ import java.util.function.LongSupplier;
 public final class GroupActivityService {
     private static final Gson JSON = new Gson();
     private static final int SCHEMA = 3;
+    private static final byte[] HEADER = ("{\"schema\":" + SCHEMA + ",\"activities\":")
+            .getBytes(StandardCharsets.UTF_8);
+    private static final byte[] GATHERINGS = ",\"gatherings\":".getBytes(StandardCharsets.UTF_8);
 
     private record Journal(int schema, Map<UUID, GroupActivity> activities, Map<UUID, Gathering> gatherings) {}
 
@@ -66,6 +67,8 @@ public final class GroupActivityService {
     private final Function<Scope, Optional<Original>> observe;
     private Map<UUID, GroupActivity> activities;
     private Map<UUID, Gathering> gatherings;
+    private final SocialSnapshotFile.Entries<UUID, GroupActivity> activityJson = new SocialSnapshotFile.Entries<>(JSON);
+    private final SocialSnapshotFile.Entries<UUID, Gathering> gatheringJson = new SocialSnapshotFile.Entries<>(JSON);
 
     public GroupActivityService(Path worldRoot, SocialPolicyStore policy, LongSupplier clock,
                                 Function<Scope, Optional<Original>> observe) throws IOException {
@@ -73,8 +76,16 @@ public final class GroupActivityService {
         this.policy = Objects.requireNonNull(policy);
         this.clock = Objects.requireNonNull(clock);
         this.observe = Objects.requireNonNull(observe);
+        String contents;
         try {
-            Journal journal = Objects.requireNonNull(JSON.fromJson(Files.readString(file), Journal.class));
+            contents = Files.readString(file);
+        } catch (NoSuchFileException absent) {
+            activities = Map.of();
+            gatherings = Map.of();
+            return;
+        }
+        try {
+            Journal journal = Objects.requireNonNull(JSON.fromJson(contents, Journal.class));
             activities = Map.copyOf(journal.activities());
             if ((journal.schema() < 1 || journal.schema() > SCHEMA) || activities.entrySet().stream()
                     .anyMatch(entry -> !entry.getKey().equals(entry.getValue().plan().id()))) {
@@ -86,9 +97,6 @@ public final class GroupActivityService {
                     && activity.phase() != Phase.RETURNING ? end(activity, deliveredDiamond(activity)
                     ? End.MINING_COMPLETE : End.SERVER_RELOADED) : activity);
             if (!recovered.equals(activities)) commit(recovered, gatherings);
-        } catch (NoSuchFileException absent) {
-            activities = Map.of();
-            gatherings = Map.of();
         } catch (JsonParseException | IllegalArgumentException | NullPointerException invalid) {
             throw new IOException("Unreadable group activity journal", invalid);
         }
@@ -595,18 +603,16 @@ public final class GroupActivityService {
     }
 
     private void commit(Map<UUID, GroupActivity> next, Map<UUID, Gathering> nextGatherings) throws IOException {
-        Files.createDirectories(file.getParent());
-        Path temporary = Files.createTempFile(file.getParent(), ".group-activity-", ".tmp");
-        try {
-            Files.writeString(temporary, JSON.toJson(new Journal(SCHEMA, next, nextGatherings)));
-            try (var channel = FileChannel.open(temporary, StandardOpenOption.WRITE)) {
-                channel.force(true);
-            }
-            Files.move(temporary, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-            activities = Map.copyOf(next);
-            gatherings = Map.copyOf(nextGatherings);
-        } finally {
-            Files.deleteIfExists(temporary);
-        }
+        var committedActivities = Map.copyOf(next);
+        var committedGatherings = Map.copyOf(nextGatherings);
+        SocialSnapshotFile.replace(file, ".group-activity-", out -> {
+            out.write(HEADER);
+            activityJson.write(out, next);
+            out.write(GATHERINGS);
+            gatheringJson.write(out, nextGatherings);
+            out.write('}');
+        });
+        activities = committedActivities;
+        gatherings = committedGatherings;
     }
 }

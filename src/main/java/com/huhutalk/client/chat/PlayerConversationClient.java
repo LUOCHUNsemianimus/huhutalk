@@ -35,6 +35,10 @@ public final class PlayerConversationClient {
         long cursor, historyAt;
         boolean more = true;
         boolean discovered;
+        List<PlayerTextMessage> timelineText;
+        List<PlayerVoiceMessage> timelineVoice;
+        List<PlayerImageMessage> timelineImages;
+        List<TimelineRow> timeline;
         final Map<UUID, PlayerItemMessage> items = new LinkedHashMap<>();
         final Map<UUID, ItemClaim> itemClaims = new HashMap<>();
         long itemCursor, itemHistoryAt, itemSendAt;
@@ -117,7 +121,8 @@ public final class PlayerConversationClient {
     }
 
     public static void rememberWindowItem(UUID peer, PlayerItemMessage item) {
-        state(peer).items.putIfAbsent(item.messageId(), item);
+        State s = state(peer);
+        if (s.items.putIfAbsent(item.messageId(), item) == null) s.timeline = null;
     }
     public static void close(UUID peer) { if (peer.equals(active)) active = null; if (peer.equals(voicePeer) && voiceState == VoiceState.RECORDING) cancelVoice(peer); }
     public static UUID activePeer() {
@@ -149,16 +154,29 @@ public final class PlayerConversationClient {
     public static List<PlayerTextMessage> messages(UUID peer) { return PlayerTextMessageClient.messages(peer); }
     public static List<PlayerVoiceMessage> voiceMessages(UUID peer) { return PlayerVoiceMessageClient.messages(peer); }
     public static List<TimelineRow> timeline(UUID peer) {
-        List<TimelineRow> rows = new ArrayList<>();
-        for (var m : messages(peer)) rows.add(new TimelineRow(m.sequence(), m, null, null, null));
-        for (var m : voiceMessages(peer)) rows.add(new TimelineRow(m.sequence(), null, m, null, null));
-        for (var m : PlayerImageMessageClient.messages(peer)) rows.add(new TimelineRow(m.sequence(), null, null, m, null));
+        // 各消息源仅在新增或重置时替换不可变列表，图片查询还负责检查连接。
+        var texts = messages(peer);
+        var voices = voiceMessages(peer);
+        var images = PlayerImageMessageClient.messages(peer);
         State existing = states.get(peer);
+        if (existing != null && existing.timeline != null && existing.timelineText == texts
+                && existing.timelineVoice == voices && existing.timelineImages == images) return existing.timeline;
+        List<TimelineRow> rows = new ArrayList<>();
+        for (var m : texts) rows.add(new TimelineRow(m.sequence(), m, null, null, null));
+        for (var m : voices) rows.add(new TimelineRow(m.sequence(), null, m, null, null));
+        for (var m : images) rows.add(new TimelineRow(m.sequence(), null, null, m, null));
         if (existing != null) {
             for (var m : existing.items.values()) rows.add(new TimelineRow(m.sequence(), null, null, null, m));
         }
         rows.sort(Comparator.comparingLong(TimelineRow::sequence));
-        return List.copyOf(rows);
+        var snapshot = List.copyOf(rows);
+        if (existing != null) {
+            existing.timelineText = texts;
+            existing.timelineVoice = voices;
+            existing.timelineImages = images;
+            existing.timeline = snapshot;
+        }
+        return snapshot;
     }
     public static TimelineRow latest(UUID peer) { var rows = timeline(peer); return rows.isEmpty() ? null : rows.get(rows.size() - 1); }
     public static boolean itemLocked(UUID peer) { return state(peer).itemSendRequest != null; }
@@ -200,6 +218,7 @@ public final class PlayerConversationClient {
         if (PlayerItemTransferClient.history(id, peer, s.itemCursor)) { s.itemHistoryRequest = id; s.itemHistoryAt = System.currentTimeMillis(); }
     }
     private static void mergeItem(State s, PlayerItemMessage message) {
+        s.timeline = null;
         s.items.merge(message.messageId(), message, (old, incoming) -> !old.pending() && incoming.pending() ? old : incoming);
     }
     private static void queueVoice(UUID peer, State s) { if (s.voiceMore && !s.voicePending) voiceQueue.add(peer); }

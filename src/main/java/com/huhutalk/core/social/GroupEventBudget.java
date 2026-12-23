@@ -33,7 +33,7 @@ final class GroupEventBudget {
         return LocalDate.ofInstant(Instant.ofEpochMilli(now), ZoneOffset.UTC).toString();
     }
 
-    private static final int DEFAULT_LIMIT = 50;
+    private static final int DEFAULT_LIMIT = com.huhutalk.common.chat.WorldBudgetPreset.DAILY.events(0);
 
     private State state() throws IOException {
         if (state == null) {

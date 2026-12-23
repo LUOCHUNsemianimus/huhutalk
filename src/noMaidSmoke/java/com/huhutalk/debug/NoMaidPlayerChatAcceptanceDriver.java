@@ -169,7 +169,9 @@ public final class NoMaidPlayerChatAcceptanceDriver {
             }
             if (phase == 13) {
                 historyOk = true;
-                if (!offlineProfile()) finish(mc, "all checks passed");
+                if (!offlineProfile()) {
+                    if (!PhonePosePairProbe.enabled() || PhonePosePairProbe.tick(mc, role)) finish(mc, "all checks passed");
+                }
                 else phase = role.equals("Alice") ? 14 : 15;
             }
             if (phase == 14 && contactRequest == null && now >= nextRequest) {
@@ -205,6 +207,7 @@ public final class NoMaidPlayerChatAcceptanceDriver {
             if (phase == 22) { offlineOk = true; finish(mc, "all checks passed"); }
         } catch (Throwable error) {
             trace.add("failure: " + error);
+            if (PhonePosePairProbe.enabled()) PhonePosePairProbe.close();
             finish(mc, error.toString());
         }
     }

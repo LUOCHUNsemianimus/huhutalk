@@ -34,6 +34,10 @@ public final class PhoneShapes {
             g.fill(x, y, x + w, y + h, color);
             return;
         }
+        if (com.huhutalk.client.settings.HuhuTalkClientSettings.isModernChat()) {
+            SmoothRect.draw(g, x, y, w, h, r, color);
+            return;
+        }
         float rf = r;
         for (int py = y; py < y + h; py++) {
             int[] cut = cornerCut(r, rf, py, y, h);

@@ -19,6 +19,8 @@ public interface SocialModel {
     }
 
     interface DispatchObserver {
+        default boolean freeThought() { return false; }
+
         boolean beforeSend(String provider, String model) throws IOException;
 
         void response(int httpStatus, SocialPolicyStore.Usage usage) throws IOException;

@@ -143,11 +143,13 @@ public final class MaidSocialModel {
             else payload.systemChat(instruction);
             payload.userChat(input);
             if (site.hasThinkingField()) payload.disableThinking();
+            String body = SpaceSampling.apply(GSON.toJson(payload), observer != null && observer.freeThought(),
+                    site.id(), DefaultLLMSite.DEEPSEEK.id(), site.url(), model, site.isReasoningModel(model));
             var request = HttpRequest.newBuilder(URI.create(site.url()))
                     .timeout(Duration.ofSeconds(60))
                     .header("Content-Type", "application/json")
                     .header("Authorization", "Bearer " + site.secretKey())
-                    .POST(HttpRequest.BodyPublishers.ofString(GSON.toJson(payload)));
+                    .POST(HttpRequest.BodyPublishers.ofString(body));
             site.headers().forEach(request::header);
             var built = request.build();
             if (observer == null) {

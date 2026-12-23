@@ -84,7 +84,7 @@ public class DisplayRenderSettingsPage extends PhonePage {
 
     @Override
     protected int pageBackground() {
-        return colors().pageBgList();
+        return ChatPage.modern() ? ModernProfile.background() : colors().pageBgList();
     }
 
     /** 与旧设置页/设置 App 主页同品牌色顶栏 */
@@ -171,6 +171,23 @@ public class DisplayRenderSettingsPage extends PhonePage {
         int totalH;
     }
 
+    private static String label(String name) {
+        return PhoneText.tr("gui.huhutalk.display." + name);
+    }
+
+    private SpaceSettingsLayout.Layout modernLayout() {
+        var screen = SpaceSettingsLayout.group(label("layout"), List.of(
+                SpaceSettingsLayout.nav(label("aspect"), HuhuTalkClientSettings::getPhoneAspect, this::cycleAspect),
+                SpaceSettingsLayout.control(label("size"),
+                        Math.round(HuhuTalkClientSettings.getPhoneSize() * 100) + "%", phoneSizeSlider)), List.of());
+        var reading = SpaceSettingsLayout.group(label("reading"), List.of(
+                SpaceSettingsLayout.control(label("font"), "×" + fontScaleStepper.display(), fontScaleStepper),
+                SpaceSettingsLayout.control(label("brightness"),
+                        Math.round(HuhuTalkClientSettings.getScreenBrightness() * 100) + "%", brightnessSlider),
+                SpaceSettingsLayout.control(PhoneText.tr("gui.huhutalk.phone_settings.row.ink_screen"), inkScreenSwitch)), List.of());
+        return SpaceSettingsLayout.groupLayout(font(), width(), scrollOffset(), List.of(screen, reading));
+    }
+
     private Layout layout() {
         Font font = font();
         int cardX = PhoneText.px(CARD_PAD);
@@ -190,7 +207,7 @@ public class DisplayRenderSettingsPage extends PhonePage {
 
     @Override
     protected int contentHeight() {
-        return layout().totalH;
+        return ChatPage.modern() ? modernLayout().totalHeight() : layout().totalH;
     }
 
     // ==================== 渲染 ====================
@@ -198,6 +215,10 @@ public class DisplayRenderSettingsPage extends PhonePage {
     @Override
     protected void renderContent(GuiGraphics g, int originX, int originY, int w, int h, float partialTick) {
         syncFromSettings();
+        if (ChatPage.modern()) {
+            SpaceSettingsLayout.render(g, font(), modernLayout(), originX, originY, colors());
+            return;
+        }
         Layout L = layout();
         ColorScheme c = colors();
         int[] card = L.card;
@@ -237,6 +258,23 @@ public class DisplayRenderSettingsPage extends PhonePage {
 
     @Override
     protected boolean onContentClick(double localX, double localY, int button, int action) {
+        if (ChatPage.modern()) {
+            for (var row : modernLayout().rows()) {
+                var widget = row.widget();
+                if (action == GLFW.GLFW_PRESS && button == GLFW.GLFW_MOUSE_BUTTON_LEFT && row.hit(localX,localY)) {
+                    if (row.action() != null) {
+                        row.action().run();
+                        return true;
+                    }
+                    if (widget != null && widget.mousePressed(localX, localY, button)) return true;
+                }
+                if (action == GLFW.GLFW_RELEASE && widget instanceof PhoneSlider slider && slider.dragging()) {
+                    slider.mouseReleased(localX, localY, button);
+                    return true;
+                }
+            }
+            return false;
+        }
         layout(); // 命中前重新摆一遍，保证与刚才那次渲染用的是同一份布局
         for (PhoneRow row : rows) {
             if (action == GLFW.GLFW_PRESS && row.mousePressed(localX, localY, button)) {
@@ -251,6 +289,12 @@ public class DisplayRenderSettingsPage extends PhonePage {
 
     @Override
     protected void onContentMoved(double localX, double localY) {
+        if (ChatPage.modern()) {
+            modernLayout();
+            phoneSizeSlider.mouseDragged(localX, localY);
+            brightnessSlider.mouseDragged(localX, localY);
+            return;
+        }
         layout();
         for (PhoneRow row : rows) {
             row.mouseDragged(localX, localY); // 只有被按下的那个控件会收到

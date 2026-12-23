@@ -69,7 +69,7 @@ public class MaidVoiceSettingsPage extends VoiceSettingsPageBase {
 
     @Override
     protected int pageBackground() {
-        return colors().pageBgList();
+        return ChatPage.modern() ? ModernProfile.background() : colors().pageBgList();
     }
 
     @Override
@@ -138,7 +138,7 @@ public class MaidVoiceSettingsPage extends VoiceSettingsPageBase {
             y += lineH + PhoneText.px(2);
         }
         L.summaryH = y + PhoneText.px(9) - L.summaryTop;
-        y += PhoneText.px(GAP);
+        y = ChatPage.modern() ? L.summaryTop + L.summaryH + PhoneText.px(18) : y + PhoneText.px(GAP);
 
         L.voiceLabelY = y;
         y += PhoneText.px(LABEL_H);
@@ -171,7 +171,7 @@ public class MaidVoiceSettingsPage extends VoiceSettingsPageBase {
     @Override
     protected int contentHeight() {
         layout = layout();
-        return layout.totalH;
+        return layout.totalH + (ChatPage.modern() ? PhoneText.px(10) : 0);
     }
 
     private boolean canEditMaid() {
@@ -191,10 +191,13 @@ public class MaidVoiceSettingsPage extends VoiceSettingsPageBase {
         int innerX = cardX + PhoneText.px(INNER);
         int innerW = cardW - PhoneText.px(INNER) * 2;
 
-        PhoneShapes.fillRoundedRect(g, cardX, originY + scrollY(L.summaryTop), cardW,
-                L.summaryH, PhoneText.px(CARD_R), c.cardBg());
+        voiceCard(g, cardX, originY + scrollY(L.summaryTop), cardW, L.summaryH);
+        if (ChatPage.modern()) {
+            int top = L.voiceLabelY - PhoneText.px(9);
+            voiceCard(g, cardX, originY + scrollY(top), cardW, L.totalH - top);
+        }
         PhoneText.draw(g, font, PhoneText.tr("gui.huhutalk.voice_settings.maid.summary"),
-                innerX, originY + scrollY(L.summaryTitleY), c.textPrimary(), ts);
+                innerX, originY + scrollY(L.summaryTitleY), ChatPage.modern() ? ModernInbox.rose() : c.textPrimary(), ts);
         String effective = snapshot == null ? "…"
                 : PhoneText.tr("gui.huhutalk.voice_settings.maid.effective",
                 snapshot.effectiveVoiceId());

@@ -6,6 +6,7 @@ import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
 import com.github.tartaricacid.touhoulittlemaid.geckolib3.geo.animated.AnimatedGeoBone;
 import com.github.tartaricacid.touhoulittlemaid.geckolib3.geo.animated.AnimatedGeoModel;
 import com.github.tartaricacid.touhoulittlemaid.geckolib3.core.snapshot.BoneSnapshot;
+import com.huhutalk.client.render.MaidVideoCamera;
 import com.huhutalk.client.render.VideoCallView;
 import com.huhutalk.common.StableIdProvider;
 import com.huhutalk.common.voice.LipSyncController.MouthPose;
@@ -17,6 +18,7 @@ import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.WeakHashMap;
 
 /**
  * 把当前真实播放口型应用到女仆 Bedrock/Gecko 模型。
@@ -30,6 +32,11 @@ public final class MaidMouthRenderer {
 
     private static final ThreadLocal<Deque<Scope>> FRAMES =
             ThreadLocal.withInitial(ArrayDeque::new);
+
+    // TLM 构造 AnimatedGeoModel 时固定骨骼表。资源重载得到新实例，旧键可回收。
+    // 同一模型的普通渲染（null）和视频专属映射分开，所有动态状态仍由 Scope 恢复。
+    private static final ThreadLocal<Map<AnimatedGeoModel, Map<String, MouthIndex>>> MOUTH_INDICES =
+            ThreadLocal.withInitial(WeakHashMap::new);
 
     /** 视频 pass 中按模型调整嘴叶本地 Z，避免部分几何仍埋在脸部。 */
     private static final String WINE_FOX = "geckolib:winefox";
@@ -75,22 +82,23 @@ public final class MaidMouthRenderer {
         boolean camera = VideoCallView.isMaidCamera(maid);
         boolean groupCall = maid instanceof StableIdProvider provider && GroupVideoClient.isMaidInCall(provider.getStableId());
         String modelId = camera || groupCall ? maid.getModelId() : null;
-        if (camera && pose.get() == MouthPose.OPEN_SMILE1_INVERTED && WINE_FOX.equals(modelId)) {
-            for (Map.Entry<String, AnimatedGeoBone> entry : model.bones().entrySet()) {
-                if ("xiao".equalsIgnoreCase(entry.getKey())) {
-                    AnimatedGeoBone bone = entry.getValue();
-                    float rotation = bone.getRotationZ();
-                    float y = bone.getPositionY();
-                    if (restoreAfterRender(() -> { bone.setRotationZ(rotation); bone.setPositionY(y); })) {
-                        bone.setRotationZ(rotation + (float) Math.PI);
-                        // Geometry Y is opposite the Gecko position Y axis.
-                        bone.setPositionY(y - 0.075F);
-                    }
-                    break;
-                }
+        MouthIndex index = mouthIndex(modelId, model);
+        // 挂点探针在提交几何前结束。嘴骨影响头或右手链时仍执行原来的完整处理。
+        if (index.independentProbe() && MaidVideoCamera.isProbeSubject(maid)) {
+            return;
+        }
+        if (camera && pose.get() == MouthPose.OPEN_SMILE1_INVERTED && WINE_FOX.equals(modelId)
+                && index.smile() != null) {
+            AnimatedGeoBone bone = index.smile();
+            float rotation = bone.getRotationZ();
+            float y = bone.getPositionY();
+            if (restoreAfterRender(() -> { bone.setRotationZ(rotation); bone.setPositionY(y); })) {
+                bone.setRotationZ(rotation + (float) Math.PI);
+                // Geometry Y is opposite the Gecko position Y axis.
+                bone.setPositionY(y - 0.075F);
             }
         }
-        frame.applyCubesForModel(mouthBones(modelId, model, camera), pose.get(), modelId);
+        frame.applyCubesForModel(index.prepare(camera ? modelId : null), pose.get(), modelId);
     }
 
     /**
@@ -105,7 +113,7 @@ public final class MaidMouthRenderer {
             return false;
         }
         String modelId = maid.getModelId();
-        Map<String, MouthPoseSelector.BoneVisibility> bones = mouthBones(modelId, model, VideoCallView.isMaidCamera(maid));
+        var bones = mouthIndex(modelId, model).prepare(VideoCallView.isMaidCamera(maid) ? modelId : null);
         if (MouthPoseSelector.selectForModel(bones, desired, modelId) == null) {
             return false;
         }
@@ -113,17 +121,44 @@ public final class MaidMouthRenderer {
         return true;
     }
 
-    private static Map<String, MouthPoseSelector.BoneVisibility> mouthBones(
-            String modelId, AnimatedGeoModel model, boolean video) {
-        Map<String, MouthPoseSelector.BoneVisibility> bones = new HashMap<>();
+    private record MouthIndex(Map<String, GeckoBone> bones, AnimatedGeoBone smile, boolean independentProbe) {
+        Map<String, GeckoBone> prepare(String videoModel) {
+            if (videoModel != null) {
+                for (var entry : bones.entrySet()) {
+                    applyMouthDepth(videoModel, entry.getKey(), entry.getValue().bone());
+                }
+            }
+            return bones;
+        }
+    }
+
+    private static MouthIndex mouthIndex(String modelId, AnimatedGeoModel model) {
+        // 自定义子类可能提供动态骨骼表，不对它持有跨帧索引。
+        if (model.getClass() != AnimatedGeoModel.class) return buildMouthIndex(modelId, model);
+        Map<String, MouthIndex> indices = MOUTH_INDICES.get().computeIfAbsent(model, ignored -> new HashMap<>());
+        MouthIndex index = indices.get(modelId);
+        if (index == null) {
+            index = buildMouthIndex(modelId, model);
+            indices.put(modelId, index);
+        }
+        return index;
+    }
+
+    private static MouthIndex buildMouthIndex(String modelId, AnimatedGeoModel model) {
+        Map<String, GeckoBone> bones = new HashMap<>();
+        AnimatedGeoBone smile = null;
+        boolean independent = WINE_FOX.equals(modelId) && model.getClass() == AnimatedGeoModel.class
+                && !model.headBones().isEmpty() && !model.rightHandBones().isEmpty();
         for (Map.Entry<String, AnimatedGeoBone> entry : model.bones().entrySet()) {
+            if (smile == null && "xiao".equalsIgnoreCase(entry.getKey())) smile = entry.getValue();
             if (MouthPoseSelector.isMouthBone(entry.getKey())
                     || MouthPoseSelector.isModelMouthBone(modelId, entry.getKey())) {
-                applyMouthDepth(video ? modelId : null, entry.getKey(), entry.getValue());
                 bones.put(entry.getKey(), new GeckoBone(entry.getValue()));
+                if (independent && (model.headBones().contains(entry.getValue())
+                        || model.rightHandBones().contains(entry.getValue()))) independent = false;
             }
         }
-        return bones;
+        return new MouthIndex(bones, smile, independent);
     }
 
     /**

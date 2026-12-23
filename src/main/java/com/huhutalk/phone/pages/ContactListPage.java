@@ -113,6 +113,23 @@ public class ContactListPage extends PhonePage {
     private List<Row> rows = List.of();
     /** 已收起的分组（其余默认展开） */
     private final Set<String> collapsedGroups = new HashSet<>();
+    private final Set<String> searchCollapsed = new HashSet<>();
+
+    private final ModernInbox inbox = new ModernInbox();
+
+    @Override
+    protected int pageBackground() {
+        return ChatPage.modern() ? ModernInbox.paper() : super.pageBackground();
+    }
+
+    @Override
+    protected void renderTopBar(GuiGraphics g, int x, int y, int w) {
+        if (!ChatPage.modern()) {
+            super.renderTopBar(g, x, y, w);
+            return;
+        }
+        ModernInbox.header(g, x, y, w, topBarHeight(), PhoneText.tr("gui.huhutalk.contacts.title"), false);
+    }
 
     private final PhoneList<Row> list = new PhoneList<>() {
         @Override
@@ -158,8 +175,9 @@ public class ContactListPage extends PhonePage {
             if (row.group() == null && row.maid() == null) return;
             if (row.header()) {
                 // 点击分组标题栏：展开/收起
-                if (!collapsedGroups.remove(row.group())) {
-                    collapsedGroups.add(row.group());
+                Set<String> collapsed = inbox.filtering() ? searchCollapsed : collapsedGroups;
+                if (!collapsed.remove(row.group())) {
+                    collapsed.add(row.group());
                 }
                 refreshRows(); // 行数变了，必须重建（并让行高前缀和失效）
                 return;
@@ -251,24 +269,28 @@ public class ContactListPage extends PhonePage {
     protected void renderContent(GuiGraphics g, int originX, int originY, int w, int h, float partialTick) {
         refreshRows();
 
+        if (ChatPage.modern()) inbox.search(g, originX, originY, w, h, rows.isEmpty());
         if (rows.isEmpty()) {
+            if (inbox.filtering()) return;
             PhoneText.drawCenteredIn(g, font(), PhoneText.tr("gui.huhutalk.contacts.empty"), originX, originY, w, h,
                     colors().textSecondary(), PhoneText.scale(1.0f));
             return;
         }
-        list.setViewport(0, 0, w, h);
+        int offset = ChatPage.modern() ? ModernInbox.searchHeight() : 0;
+        list.setViewport(0, offset, w, h - offset);
         list.render(g, originX, originY);
     }
 
     @Override
     protected boolean onContentClick(double localX, double localY, int button, int action) {
         refreshRows();
+        if (ChatPage.modern() && inbox.click(localX, localY, width(), button, action)) return true;
         return list.mouseClicked(localX, localY, button, action);
     }
 
     @Override
     public boolean mouseScrolled(double relX, double relY, double scrollDelta) {
-        if (relY < contentTop()) {
+        if (relY < contentTop() + (ChatPage.modern() ? ModernInbox.searchHeight() : 0)) {
             return false; // 顶栏不滚
         }
         return list.mouseScrolled(scrollDelta);
@@ -288,6 +310,14 @@ public class ContactListPage extends PhonePage {
         // ⚠ 显示用译文；group 本身是稳定分组标识，收起状态与排序都用它
         String shown = PLAYER_GROUP.equals(group) ? PhoneText.tr("gui.huhutalk.contacts.players_group")
                 : STRANGER_GROUP.equals(group) ? PhoneText.tr("gui.huhutalk.contacts.strangers_group") : MaidGroupHelper.displayGroup(group);
+        if (ChatPage.modern()) {
+            g.fill(x, y, x+w, y+headerH, 0xFFF8F2F6);
+            ModernInbox.line(g, shown, x+PhoneText.px(9), y+headerH/2, w-PhoneText.px(34), .85f, ModernInbox.rose());
+            boolean closed = (inbox.filtering() ? searchCollapsed : collapsedGroups).contains(group);
+            ModernInbox.icon(g, closed ? 15 : 14, x+w-PhoneText.px(13), y+headerH/2, PhoneText.px(11),
+                    ModernInbox.rose(), closed ? ">" : "v");
+            return;
+        }
         PhoneText.draw(g, font, shown,
                 x + PhoneText.px(10),
                 y + (headerH - PhoneText.height(font, groupScale)) / 2f,
@@ -311,7 +341,15 @@ public class ContactListPage extends PhonePage {
         int avatarY = y + (entryH - avatar) / 2;
 
         ResourceLocation tex = MaidModPresence.isLoaded() ? MaidAvatarManager.getOrLoadTexture(info.stableId()) : null;
-        if (tex != null) {
+        if (ChatPage.modern()) {
+            if (tex != null) {
+                int[] dims = MaidAvatarManager.getTextureSize(info.stableId());
+                ModernInbox.round(g, avatarX, avatarY, avatar, () -> PhoneImages.draw(g, tex, avatarX, avatarY,
+                        avatar, avatar, dims == null ? avatar : dims[0], dims == null ? avatar : dims[1]));
+            } else {
+                ModernInbox.initial(g, avatarX, avatarY, avatar, info.name());
+            }
+        } else if (tex != null) {
             int[] d = MaidAvatarManager.getTextureSize(info.stableId());
             PhoneImages.draw(g, tex, avatarX, avatarY, avatar, avatar,
                     d != null ? d[0] : avatar, d != null ? d[1] : avatar);
@@ -345,6 +383,7 @@ public class ContactListPage extends PhonePage {
 
     /** 头像边长 = 名称(1.2x) + 状态(0.7x) 文字高度之和（随倍率缩放） */
     private static int avatarSize() {
+        if (ChatPage.modern()) return ModernInbox.avatar();
         Font font = Minecraft.getInstance().font;
         return (int) (font.lineHeight * (PhoneText.scale(NAME_SCALE) + PhoneText.scale(STATUS_SCALE)));
     }
@@ -355,7 +394,32 @@ public class ContactListPage extends PhonePage {
     }
 
     private void refreshRows() {
+        if (inbox.update(ChatPage.modern())) {
+            list.setScrollOffset(0);
+            searchCollapsed.clear();
+        }
         rows = buildRows();
+        if (inbox.filtering()) {
+            List<Row> matches = new ArrayList<>();
+            Row header = null;
+            for (Row row : rows) {
+                if (row.header()) {
+                    header = row;
+                    continue;
+                }
+                boolean hit = row.player() != null ? inbox.matches(row.player().name())
+                        || inbox.matches(NotificationManager.playerDisplayName(row.player().id(), row.player().name()))
+                        : inbox.matches(row.maid().name());
+                if (!hit) continue;
+                if (header != null) {
+                    matches.add(header);
+                    header = null;
+                }
+                if (!matches.isEmpty() && matches.getLast().header() && searchCollapsed.contains(matches.getLast().group())) continue;
+                matches.add(row);
+            }
+            rows = matches;
+        }
         list.invalidateLayout(); // 行高与行数都可能变了
     }
 
@@ -379,11 +443,11 @@ public class ContactListPage extends PhonePage {
         }
         history.sort(Comparator.comparing(Entry::name, String.CASE_INSENSITIVE_ORDER));
         out.add(new Row(true, PLAYER_GROUP, null, null));
-        if (!collapsedGroups.contains(PLAYER_GROUP)) {
+        if ((inbox.filtering() || !collapsedGroups.contains(PLAYER_GROUP))) {
             for (Entry player : history) out.add(new Row(false, null, null, player));
         }
         out.add(new Row(true, STRANGER_GROUP, null, null));
-        if (PlayerConversationClient.discoveryComplete() && !collapsedGroups.contains(STRANGER_GROUP)) {
+        if (PlayerConversationClient.discoveryComplete() && (inbox.filtering() || !collapsedGroups.contains(STRANGER_GROUP))) {
             online.entrySet().stream().filter(e -> !PlayerConversationClient.hasInteraction(e.getKey()))
                     .sorted(Map.Entry.comparingByValue(String.CASE_INSENSITIVE_ORDER))
                     .forEach(e -> out.add(new Row(false, null, null, new Entry(e.getKey(), e.getValue()))));
@@ -402,7 +466,7 @@ public class ContactListPage extends PhonePage {
 
         for (String group : names) {
             out.add(new Row(true, group, null, null));
-            if (!collapsedGroups.contains(group)) {
+            if ((inbox.filtering() || !collapsedGroups.contains(group))) {
                 for (S2CMaidListPacket.MaidDisplayInfo info : groups.get(group)) {
                     out.add(new Row(false, null, info, null));
                 }
@@ -413,7 +477,8 @@ public class ContactListPage extends PhonePage {
 
     private void renderPlayerItem(GuiGraphics g, int x, int y, int w, Entry player) {
         int avatar = avatarSize(), ax = x + PhoneText.px(10), ay = y + (itemH() - avatar) / 2;
-        PhoneImages.drawPlayerHead(g, player.id(), ax, ay, avatar);
+        if (ChatPage.modern()) ModernInbox.round(g, ax, ay, avatar, () -> PhoneImages.drawPlayerHead(g, player.id(), ax, ay, avatar));
+        else PhoneImages.drawPlayerHead(g, player.id(), ax, ay, avatar);
         var connection = Minecraft.getInstance().getConnection();
         String status = PhoneText.tr(connection != null && connection.getPlayerInfo(player.id()) != null
                 ? "gui.huhutalk.maid_status.online" : "gui.huhutalk.maid_status.offline");
@@ -430,6 +495,12 @@ public class ContactListPage extends PhonePage {
         int left = PhoneText.px(10) + avatarSize() + PhoneText.px(8);
         int reserved = favoriteSize(font) + PhoneText.px(10) + PhoneText.px(6);
         int maxW = Math.max(0, w - left - reserved);
+        if (ChatPage.modern()) {
+            ModernInbox.line(g, name, x+left, y+height/2-PhoneText.px(6), maxW, 1.04f, ModernInbox.ink());
+            ModernInbox.line(g, status, x+left, y+height/2+PhoneText.px(6), maxW, .82f, ModernInbox.muted());
+            ModernInbox.row(g, x, y, w, height, false);
+            return;
+        }
         float nameScale = PhoneText.scale(NAME_SCALE);
         float statusScale = PhoneText.scale(STATUS_SCALE);
         int nameH = PhoneText.height(font, nameScale);
@@ -440,7 +511,7 @@ public class ContactListPage extends PhonePage {
         g.fill(x + PhoneText.px(10), y + height - 1, x + w - PhoneText.px(10), y + height, SEPARATOR);
     }
 
-    private static String statusText(MaidStatus status) {
+    static String statusText(MaidStatus status) {
         if (status == null) {
             return PhoneText.tr("gui.huhutalk.maid_status.offline");
         }

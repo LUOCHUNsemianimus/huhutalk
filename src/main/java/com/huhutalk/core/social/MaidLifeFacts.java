@@ -113,6 +113,7 @@ public final class MaidLifeFacts {
         private WorkMode significantWork;
         private boolean outputsTruncated;
         private Batch pending;
+        private Batch deferredPrivate;
         private long consumedSequence;
         private UUID consumedBatch;
         private Inventory inventoryBaseline;
@@ -212,9 +213,7 @@ public final class MaidLifeFacts {
             }
             if (observedArrival) reasons.add(Reason.ARRIVAL);
             if (significantWork != null) reasons.add(Reason.SUSTAINED_WORK);
-            if (outputs.values().stream().anyMatch(output -> output.kind() != Kind.GATHER_OUTPUT)
-                    || outputs.values().stream().mapToLong(output -> output.item().count()).sum()
-                    >= preferences.outputThreshold()) {
+            if (qualifiedOutput(preferences)) {
                 reasons.add(Reason.VERIFIED_OUTPUT);
             }
             if (!photos.isEmpty()) reasons.add(Reason.ARCHIVED_PHOTO);
@@ -249,10 +248,44 @@ public final class MaidLifeFacts {
             return pending;
         }
 
+        private boolean qualifiedOutput(SocialPolicyStore.Preferences preferences) {
+            return outputs.values().stream().anyMatch(output -> output.kind() != Kind.GATHER_OUTPUT)
+                    || outputs.values().stream().mapToLong(output -> output.item().count()).sum()
+                    >= preferences.outputThreshold();
+        }
+
+        boolean yieldPrivate(long observedAt, Situation situation, SocialPolicyStore.Preferences preferences) {
+            if (pending == null || deferredPrivate != null || situation == null || pending.reasons().isEmpty()
+                    || !Set.of(Reason.RELATIONSHIP, Reason.STORAGE).containsAll(pending.reasons())
+                    || !pending.photos().isEmpty() || !pending.outputs().isEmpty()) return false;
+            Set<Reason> reasons = EnumSet.noneOf(Reason.class);
+            if (observedArrival) reasons.add(Reason.ARRIVAL);
+            if (significantWork != null) reasons.add(Reason.SUSTAINED_WORK);
+            if (qualifiedOutput(preferences)) reasons.add(Reason.VERIFIED_OUTPUT);
+            if (reasons.isEmpty()) return false;
+            deferredPrivate = pending;
+            pending = new Batch(UUID.randomUUID(), pending.sequence(), observedAt, reasons, significantWork,
+                    List.copyOf(outputs.values()), outputsTruncated, null, null, null, null, List.of(),
+                    List.of(), null, situation);
+            significantWork = null;
+            observedArrival = false;
+            outputs.clear();
+            outputsTruncated = false;
+            return true;
+        }
+
         void consume() {
             consumedSequence = pending.sequence();
             consumedBatch = pending.id();
             pending = null;
+            if (deferredPrivate != null) {
+                Batch old = deferredPrivate;
+                pending = new Batch(old.id(), consumedSequence + 1, old.observedAt(), old.reasons(), old.work(),
+                        old.outputs(), old.outputsTruncated(), old.lastMeeting(), old.lastOwnerMessageAt(),
+                        old.lastMaidReplyAt(), old.inventory(), old.photos(), old.storageChanges(),
+                        old.relationship(), old.situation());
+                deferredPrivate = null;
+            }
         }
 
         boolean consumed(Batch batch) {

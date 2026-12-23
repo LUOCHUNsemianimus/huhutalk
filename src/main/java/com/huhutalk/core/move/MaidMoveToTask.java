@@ -68,6 +68,10 @@ public class MaidMoveToTask extends Behavior<EntityMaid> {
     @Override
     protected void tick(ServerLevel level, EntityMaid maid, long gameTime) {
         // 集合点等待：检测主人是否到达
+        if (waiting && !MaidMoveData.wasArrivedNotified(maid)) {
+            waiting = false;
+            waitPoint = null;
+        }
         if (waiting) {
             tickWaiting(level, maid, gameTime);
             return;
@@ -115,7 +119,7 @@ public class MaidMoveToTask extends Behavior<EntityMaid> {
         this.waiting = true;
         this.waitPoint = point;
         // 恢复全局范围（不再需要大范围走动）
-        MaidMoveData.endMovePublic();
+        if (!MaidMoveData.wasArrivedNotified(maid)) MaidMoveData.endMovePublic();
         // 开启守家，驻留在目标点
         maid.setHomeModeEnable(true);
         maid.restrictTo(point, WAIT_RADIUS);
@@ -139,6 +143,21 @@ public class MaidMoveToTask extends Behavior<EntityMaid> {
         }
     }
 
+    /** 服务端对账也能检测主人靠近，不能依赖已暂停的行为自己唤醒。 */
+    public static boolean waitingForOwner(EntityMaid maid) {
+        if (!MaidMoveData.wasArrivedNotified(maid) || MaidMoveData.getArrival(maid) != MoveArrival.MEET) return false;
+        var target = MaidMoveData.resolveTarget(maid);
+        return target != null && !ownerReached(maid, target);
+    }
+
+    private static boolean ownerReached(EntityMaid maid, BlockPos point) {
+        LivingEntity owner = maid.getOwner();
+        if (owner == null || owner.isDeadOrDying() || owner.isSpectator() || owner.level() != maid.level()) return false;
+        double dx = point.getX() - owner.getX();
+        double dz = point.getZ() - owner.getZ();
+        return dx * dx + dz * dz <= MEET_RANGE * MEET_RANGE;
+    }
+
     /** 等待阶段：主人进入目标点附近 → 跟随 */
     private void tickWaiting(ServerLevel level, EntityMaid maid, long gameTime) {
         if (waitPoint == null) {
@@ -146,16 +165,7 @@ public class MaidMoveToTask extends Behavior<EntityMaid> {
             this.doStop(level, maid, gameTime);
             return;
         }
-        LivingEntity owner = maid.getOwner();
-        if (owner == null || owner.isDeadOrDying() || owner.isSpectator()) {
-            return; // 主人不在，继续等待
-        }
-        if (owner.level() != maid.level()) {
-            return; // 主人不在同一维度，继续等待
-        }
-        double dx = waitPoint.getX() - owner.getX();
-        double dz = waitPoint.getZ() - owner.getZ();
-        if (Math.sqrt(dx * dx + dz * dz) <= MEET_RANGE) {
+        if (ownerReached(maid, waitPoint)) {
             // 主人到达 → 关闭守家 + 切回原任务（跟随主人）
             waiting = false;
             waitPoint = null;

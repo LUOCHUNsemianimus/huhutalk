@@ -1,10 +1,14 @@
 package com.huhutalk.mixin;
 
 import com.huhutalk.client.render.SelfieCameraTarget;
+import com.huhutalk.client.render.PhonePlayerPose;
+import net.minecraft.client.player.AbstractClientPlayer;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.model.HumanoidModel;
 import net.minecraft.world.entity.HumanoidArm;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.util.Mth;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
@@ -40,6 +44,38 @@ public abstract class HumanoidModelSelfieMixin {
     @Inject(method = "setupAnim(Lnet/minecraft/world/entity/LivingEntity;FFFFF)V", at = @At("TAIL"))
     private void huhutalk$selfieArmPose(LivingEntity entity, float limbSwing, float limbSwingAmount,
                                         float ageInTicks, float netHeadYaw, float headPitch, CallbackInfo ci) {
+        if (entity instanceof AbstractClientPlayer player && PhonePlayerPose.current == player) {
+            int code = PhonePlayerPose.code(player);
+            HumanoidArm phoneArm = SelfieCameraTarget.selfieArm(player);
+            if (code != 0 && phoneArm != null) {
+                HumanoidModel<?> model = (HumanoidModel<?>) (Object) this;
+                boolean front = (code & 1) == 0;
+                float pitch = (front ? -1.3F : -1.6F) + Mth.clamp(model.head.xRot, -0.5F, 0.5F);
+                float yaw = Mth.clamp(model.head.yRot, -0.6F, 0.6F);
+                HumanoidArm usedArm = player.getUsedItemHand() == InteractionHand.MAIN_HAND
+                        ? player.getMainArm() : player.getMainArm().getOpposite();
+                boolean otherBusy = player.isUsingItem() && usedArm != phoneArm;
+                if (front) {
+                    var arm = phoneArm == HumanoidArm.RIGHT ? model.rightArm : model.leftArm;
+                    arm.xRot = pitch;
+                    arm.yRot = yaw + (phoneArm == HumanoidArm.RIGHT ? 0.16F : -0.16F);
+                    arm.zRot = 0.0F;
+                } else {
+                    float inward = Mth.lerp(PhonePlayerPose.gripProgress(player, code), 0.26F, 0.12F);
+                    if (!otherBusy || phoneArm == HumanoidArm.RIGHT) {
+                        model.rightArm.xRot = pitch;
+                        model.rightArm.yRot = yaw - inward;
+                        model.rightArm.zRot = 0.0F;
+                    }
+                    if (!otherBusy || phoneArm == HumanoidArm.LEFT) {
+                        model.leftArm.xRot = pitch;
+                        model.leftArm.yRot = yaw + inward;
+                        model.leftArm.zRot = 0.0F;
+                    }
+                }
+            }
+            return;
+        }
         if (!SelfieCameraTarget.isPlayerSelfiePass()) {
             return;
         }

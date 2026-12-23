@@ -1789,7 +1789,7 @@ public final class GroupVideoService {
     }
 
     static void groupChanged(MinecraftServer server, UUID id, Group group) {
-        GroupChatScheduler.audienceChanged(server, id);
+        GroupChatScheduler.membershipChanged(server, id);
         GroupPrivateSharing.membershipChanged(server, id, group);
         Session session = calls(server).get(id);
         if (session == null) return;

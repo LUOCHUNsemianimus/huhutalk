@@ -27,6 +27,7 @@ public final class SpaceModels {
     public static final int MAX_TEXT_LENGTH = 2048;
     public static final int MAX_PAGE_SIZE = 100;
     public static final int MAX_POST_IMAGES = 9;
+    public static final int LIKER_PAGE_SIZE = 24;
     public static final int MAX_LIKER_PREVIEW = 8;
     public static final int MAX_COMMENT_PREVIEW = 2;
     private static final Pattern SHA256 = Pattern.compile("[0-9a-f]{64}");

@@ -113,7 +113,9 @@ final class ProfileSlideAcceptance {
                 case WAIT_APP -> {
                     if (settled() && PhoneOverlay.getCurrentPage() instanceof MessageListPage) {
                         parent = PhoneOverlay.getCurrentPage();
-                        openProfile();
+                        if (run == 0 && "1".equals(System.getenv("HUHUTALK_THEME_PROBE"))) {
+                            if (!probeFloatingCursor()) return;
+                        } else openProfile();
                         moving = PhoneOverlay.getCurrentPage();
                         require(moving != parent && transition(), "profile entry did not push a transition");
                         observe("transTo");
@@ -215,6 +217,51 @@ final class ProfileSlideAcceptance {
             PhoneOverlay.toggle();
         }
         stage = Stage.WAIT_MODE;
+    }
+
+    private int cursorStep;
+    private String oldCursor;
+    private float oldX, oldY;
+
+    private boolean probeFloatingCursor() throws Exception {
+        Field x = overlayField("cursorNX"), y = overlayField("cursorNY");
+        if (cursorStep == 0) {
+            oldCursor = HuhuTalkClientSettings.getCursorTheme();
+            oldX = x.getFloat(null);
+            oldY = y.getFloat(null);
+            HuhuTalkClientSettings.setFoxCursor(false);
+            x.setFloat(null, .45f);
+            y.setFloat(null, .32f);
+        } else if (cursorStep == 2 || cursorStep == 4 || cursorStep == 6) {
+            String id = HuhuTalkClientSettings.getCursorTheme();
+            StyleProbe.shot("floating-" + cursorStep + "-" + id);
+            System.out.println("FLOAT_CURSOR " + id + " " + com.huhutalk.phone.CursorThemes.label()
+                    + " " + PhoneOverlay.getPhoneWidth() + "x" + overlayField("phoneTotalHeight").getInt(null));
+            if (cursorStep == 6) {
+                HuhuTalkClientSettings.setFoxCursor(true);
+                x.setFloat(null, (float) PhoneText.px(8) / PhoneOverlay.getPhoneWidth());
+                y.setFloat(null, (float) (PhoneText.px(5) + PhoneOverlay.getStatusBarHeight())
+                        / overlayField("phoneTotalHeight").getInt(null));
+            } else com.huhutalk.phone.CursorThemes.cycle();
+        } else if (cursorStep == 8) {
+            StyleProbe.shot("floating-target");
+            PhoneOverlay.onPhoneSideButton(true, GLFW.GLFW_PRESS);
+            PhoneOverlay.onPhoneSideButton(true, GLFW.GLFW_RELEASE);
+            put(id(), "foxSideClick", PhoneOverlay.getCurrentPage() != parent);
+            restoreCursor();
+            return true;
+        }
+        cursorStep++;
+        PhoneOverlay.requestRedraw();
+        return false;
+    }
+
+    private void restoreCursor() throws ReflectiveOperationException {
+        if (oldCursor == null) return;
+        overlayField("cursorNX").setFloat(null, oldX);
+        overlayField("cursorNY").setFloat(null, oldY);
+        HuhuTalkClientSettings.setCursorTheme(oldCursor);
+        oldCursor = null;
     }
 
     private void openProfile() throws ReflectiveOperationException {
@@ -398,6 +445,7 @@ final class ProfileSlideAcceptance {
 
     private void advance(Minecraft mc) {
         try {
+            restoreCursor();
             restoreSkin(mc);
             clearProbe();
             HuhuTalkClientSettings.setUiAnimation(false);
@@ -422,6 +470,7 @@ final class ProfileSlideAcceptance {
         if (originalMode == null) return;
         if (!done()) put(id(), "interruptedAt", stage.name());
         try {
+            restoreCursor();
             restoreSkin(mc);
             clearProbe();
             HuhuTalkClientSettings.setUiAnimation(false);

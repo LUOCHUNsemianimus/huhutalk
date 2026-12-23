@@ -1,5 +1,17 @@
 # 更新日志 / Changelog
 
+## 1.2.4 — 2026-12-24
+
+- 经典界面仍为默认，可切换现代界面与配色。重设计相机、图库与空间动态页面。
+- 问问 AI 新增更新红点、本地更新助手和设置直达。普通本机设置可确认、取消或撤销本次修改。
+- 群聊与互动支持自动额度。额度和付款需分别确认，活跃节奏不保证发言。
+- 优化视频渲染与常加载性能。
+
+- Classic UI remains the default, with an optional modern UI and color palettes. The camera, gallery, and Space feed pages have been redesigned.
+- Ask AI adds an update indicator, a local update assistant, and direct links to settings. You can confirm, cancel, or undo an ordinary local settings change.
+- Group chat and interactions support automatic quotas. Quotas and payments require separate confirmation, and an active pace does not guarantee a reply.
+- Improved video rendering and performance for constantly loaded areas.
+
 ## 1.2.3 — 2026-12-13
 
 - [#2](https://github.com/LUOCHUNsemianimus/huhutalk/issues/2) 车万女仆仍为可选依赖。若已安装，客户端和服务端均要求 1.5.3 或更高的兼容版本。1.5.2 缺少聊天历史压缩接口，旧版组合可能在创建女仆实体时崩溃。玩家互聊无需安装车万女仆。

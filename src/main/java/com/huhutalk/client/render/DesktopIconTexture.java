@@ -37,13 +37,13 @@ public final class DesktopIconTexture extends SimpleTexture {
 
     public static void draw(GuiGraphics graphics, ResourceLocation texture, int x, int y, int width, int height,
                             int textureWidth, int textureHeight) {
+        // Both original and filtered icons use immediate blits over queued tiles.
+        graphics.flush();
         if (!texture.getPath().startsWith(FILTERED_PREFIX)) {
             PhoneImages.draw(graphics, texture, x, y, width, height, textureWidth, textureHeight);
             return;
         }
 
-        // Flush the tile background before changing blend state for GuiGraphics' immediate blit.
-        graphics.flush();
         RenderSystem.enableBlend();
         RenderSystem.blendFuncSeparate(SourceFactor.SRC_ALPHA, DestFactor.ONE_MINUS_SRC_ALPHA,
                 SourceFactor.ONE, DestFactor.ONE_MINUS_SRC_ALPHA);

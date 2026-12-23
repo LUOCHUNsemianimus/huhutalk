@@ -47,6 +47,9 @@ public final class MaidPicnicMovement {
     private static final int MAX_DISTANCE_SQUARED = 24 * 24;
     private static final int EXPEDITION_RADIUS = 512;
     private static final Map<EntityMaid, Walk> WALKS = new WeakHashMap<>();
+    // 只由仍在推进的活动续期。即便导航尚未创建，停在无人区的女仆也能先获得运算机会。
+    private record Route(UUID activity, BlockPos target, int updated) {}
+    private static final Map<EntityMaid, Route> ROUTES = new WeakHashMap<>();
     private static final Map<EntityMaid, MiningTicket> MINING_TICKETS = new WeakHashMap<>();
     private static final TicketType<UUID> MINING_WALK = TicketType.create("huhutalk_mining_walk", UUID::compareTo, 40);
     public static final IMaidTask TASK = new IMaidTask() {
@@ -171,10 +174,29 @@ public final class MaidPicnicMovement {
     }
 
     public static boolean travel(Entity entity, UUID id, Original original, Place destination) {
-        if (!(entity instanceof EntityMaid maid) || !local(maid, destination) || !sameMode(maid, original)) return false;
+        if (!(entity instanceof EntityMaid maid) || !(maid.level() instanceof ServerLevel level)
+                || !level.dimension().location().toString().equals(destination.dimension())
+                || !sameMode(maid, original)) return false;
         if (!hold(entity, id, original)) return false;
+        requestWalk(maid, id, destination);
+        if (!local(maid, destination)) return false;
         walk(maid, destination);
         return true;
+    }
+
+    private static void requestWalk(EntityMaid maid, UUID id, Place destination) {
+        if (isMining(maid) || arrived(maid, destination)) {
+            ROUTES.remove(maid);
+            return;
+        }
+        ROUTES.put(maid, new Route(id, pos(destination.position()), maid.getServer().getTickCount()));
+    }
+
+    public static BlockPos walkDestination(EntityMaid maid, int now) {
+        var route = ROUTES.get(maid);
+        if (route == null || now - route.updated() > 20 || !marked(maid, route.activity()) || isMining(maid)
+                || maid.blockPosition().distSqr(route.target()) <= 2) return null;
+        return route.target();
     }
 
     public static boolean hold(Entity entity, UUID id, Original original) {
@@ -353,8 +375,9 @@ public final class MaidPicnicMovement {
                 if (maid.onGround() && !followingMiningLeg(maid, id) && canWalkTo(maid, original.position())) {
                     walk(maid, original.position());
                 }
-            } else if (local(maid, original.position())) {
-                walk(maid, original.position());
+            } else {
+                requestWalk(maid, id, original.position());
+                if (local(maid, original.position())) walk(maid, original.position());
             }
             return GroupActivity.Participation.RETURNING;
         }
@@ -405,6 +428,7 @@ public final class MaidPicnicMovement {
     }
 
     private static void clearWalk(EntityMaid maid) {
+        ROUTES.remove(maid);
         Walk walk = WALKS.remove(maid);
         if (walk == null) return;
         if (walk.target() == null) {

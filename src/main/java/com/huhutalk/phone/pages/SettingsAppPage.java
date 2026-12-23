@@ -122,6 +122,21 @@ public class SettingsAppPage extends PhonePage {
                     new Entry(MaidSocialSettingsPickerPage.TITLE_KEY, () -> "",
                             () -> PhoneOverlay.pushPage(new MaidSocialSettingsPickerPage())))));
 
+    private List<SpaceSettingsLayout.Group> shortcuts = List.of();
+
+    @Override public void onOpen() {
+        if (sections == SECTIONS) shortcuts = SettingsGuidePage.home();
+    }
+
+    private SpaceSettingsLayout.Layout guideLayout() {
+        return SpaceSettingsLayout.groupLayout(font(),width(),scrollOffset(),shortcuts);
+    }
+
+    @Override protected void renderTopBar(GuiGraphics g,int x,int y,int w) {
+        if (ChatPage.modern()) ChatPage.drawModernNav(g,font(),x,y,w,topBarHeight(),title(),"",0,0);
+        else super.renderTopBar(g,x,y,w);
+    }
+
     private final String titleKey;
     private final List<Section> sections;
 
@@ -161,7 +176,7 @@ public class SettingsAppPage extends PhonePage {
      */
     @Override
     protected int pageBackground() {
-        return colors().pageBgList();
+        return ChatPage.modern() ? ModernProfile.background() : colors().pageBgList();
     }
 
     @Override
@@ -202,7 +217,7 @@ public class SettingsAppPage extends PhonePage {
 
     private Layout layout(Font font) {
         Layout out = new Layout();
-        int y = PhoneText.px(TOP_PAD);
+        int y = PhoneText.px(TOP_PAD) + (shortcuts.isEmpty() ? 0 : guideLayout().totalHeight());
         for (Section s : sections) {
             out.titleYs.add(y);
             y += titleH(font) + PhoneText.px(TITLE_GAP);
@@ -229,6 +244,7 @@ public class SettingsAppPage extends PhonePage {
 
     @Override
     protected void renderContent(GuiGraphics g, int originX, int originY, int w, int h, float partialTick) {
+        if (!shortcuts.isEmpty()) SpaceSettingsLayout.render(g,font(),guideLayout(),originX,originY,colors());
         Font font = font();
         ColorScheme c = colors();
         Layout L = layout(font);
@@ -239,17 +255,18 @@ public class SettingsAppPage extends PhonePage {
         for (int si = 0; si < sections.size(); si++) {
             Section s = sections.get(si);
             PhoneText.draw(g, font, PhoneText.tr(s.titleKey()), originX + PhoneText.px(CARD_PAD + 2),
-                    originY + scrollY(L.titleYs.get(si)), c.textMuted(), PhoneText.scale(GROUP_SCALE));
+                    originY + scrollY(L.titleYs.get(si)), ChatPage.modern() ? ModernInbox.rose() : c.textMuted(), PhoneText.scale(GROUP_SCALE));
 
             int[] card = L.cards.get(si);
             int top = originY + scrollY(card[0]);
-            PhoneShapes.fillRoundedRect(g, cardX, top, cardW, card[1], PhoneText.px(8), c.cardBg());
+            if (ChatPage.modern()) ModernProfile.card(g, cardX, top, cardW, card[1]);
+            else PhoneShapes.fillRoundedRect(g, cardX, top, cardW, card[1], PhoneText.px(8), c.cardBg());
 
             for (int i = 0; i < s.entries().size(); i++) {
                 Entry e = s.entries().get(i);
                 int ry = originY + scrollY(rowY(L, si, i));
                 if (i > 0) {
-                    g.fill(cardX + PhoneText.px(8), ry, cardX + cardW - PhoneText.px(8), ry + 1, c.divider());
+                    g.fill(cardX + PhoneText.px(8), ry, cardX + cardW - PhoneText.px(8), ry + 1, ChatPage.modern() ? com.huhutalk.client.theme.ThemeManager.modern(0xFFF1E8ED) : c.divider());
                 }
                 // 左标题 / 右当前值 + 「›」。这里一次算清两列宽度：
                 // 先用当前语言的**实际**译文量出各自需要多宽，再按"值优先、标题让位"分配，
@@ -260,7 +277,7 @@ public class SettingsAppPage extends PhonePage {
                 int labelPad = PhoneText.px(12);
                 int rightPad = PhoneText.px(12);
                 int colGap = PhoneText.px(6);
-                int chevronW = PhoneText.width(font, "›", ts);
+                int chevronW = ChatPage.modern() ? PhoneText.px(11) : PhoneText.width(font, "›", ts);
                 int valueRight = cardW - rightPad - chevronW - PhoneText.px(4);
                 int columns = Math.max(0, valueRight - labelPad);
                 // 值最多占 45% 宽度；若值本身很短，就只预留它实际需要的宽度，把空间让给标题
@@ -273,8 +290,10 @@ public class SettingsAppPage extends PhonePage {
                 String shown = PhoneText.truncate(font, value, valueMax, ts);
                 int vw = PhoneText.width(font, shown, ts);
                 int textY = ry + (rowH - PhoneText.height(font, ts)) / 2;
-                PhoneText.draw(g, font, shown, cardX + valueRight - vw, textY, c.textSecondary(), ts);
-                PhoneText.draw(g, font, "›", cardX + cardW - rightPad - chevronW, textY, c.textMuted(), ts);
+                PhoneText.draw(g, font, shown, cardX + valueRight - vw, textY, ChatPage.modern() ? ModernInbox.muted() : c.textSecondary(), ts);
+                if (ChatPage.modern()) ModernInbox.icon(g, 15, cardX + cardW - rightPad,
+                        ry + rowH / 2, PhoneText.px(11), ModernInbox.rose(), "›");
+                else PhoneText.draw(g, font, "›", cardX + cardW - rightPad - chevronW, textY, c.textMuted(), ts);
             }
         }
     }
@@ -285,6 +304,13 @@ public class SettingsAppPage extends PhonePage {
     protected boolean onContentClick(double localX, double localY, int button, int action) {
         if (action != GLFW.GLFW_PRESS || button != GLFW.GLFW_MOUSE_BUTTON_LEFT) {
             return false;
+        }
+        if (localY < 0 || localY >= contentViewHeight()) return false;
+        if (!shortcuts.isEmpty()) for (var row : guideLayout().rows()) {
+            if (row.action() != null && row.hit(localX,localY)) {
+                row.action().run();
+                return true;
+            }
         }
         Layout L = layout(font());
         int cardX = PhoneText.px(CARD_PAD);

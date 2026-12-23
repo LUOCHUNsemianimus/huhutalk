@@ -1,6 +1,7 @@
 package com.huhutalk.common;
 
 import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
+import com.huhutalk.core.load.LoadedMaidIndex;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
@@ -52,6 +53,7 @@ public final class MaidStableIdHelper {
         if (server == null || stableId == null) {
             return null;
         }
+        if (server.isSameThread()) return LoadedMaidIndex.find(server, stableId);
         for (ServerLevel level : server.getAllLevels()) {
             for (Entity entity : level.getAllEntities()) {
                 if (entity instanceof EntityMaid maid && entity instanceof StableIdProvider provider) {

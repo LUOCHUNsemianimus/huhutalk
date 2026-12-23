@@ -95,7 +95,7 @@ public class SocialPolicyTest {
         var world = temporary.newFolder().toPath();
         var policy = new SocialPolicyStore(world);
         assertEquals(WorldPolicy.DEFAULT, policy.world());
-        assertEquals(12, policy.world().dailyLimit());
+        assertEquals(64, policy.world().dailyLimit());
         policy.setWorld(new WorldPolicy(Activity.DAILY, 0));
         assertEquals(Admission.LIMIT, new SocialPolicyStore(world).reservePersona(maid, FINGERPRINT, NOW).admission());
         policy.setWorld(new WorldPolicy(Activity.DAILY, 3));

@@ -2,6 +2,8 @@ package com.huhutalk.debug;
 
 import com.huhutalk.api.phone.ui.PhoneTextArea;
 import com.huhutalk.client.PhotoLibrary;
+import com.huhutalk.client.space.SpaceClient;
+import com.huhutalk.network.SpaceLikersPayloads.Result;
 import com.huhutalk.client.settings.HuhuTalkClientSettings;
 import com.huhutalk.common.space.SpaceModels;
 import com.huhutalk.common.space.SpaceModels.PlayerVisibility;
@@ -23,6 +25,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 
 import static com.huhutalk.debug.ChatCallUiAcceptanceDriver.*;
 import static com.huhutalk.debug.MaidSpacePrivacyAcceptanceDriver.invoke;
@@ -34,9 +37,9 @@ final class ComposePostAcceptance {
     static final String PUBLISH = "compose-post-publish";
 
     private enum Step {
-        PREPARE, OPEN, EDIT, OPEN_GALLERY, SELECT, DESELECT, RESELECT, BACK, REMOVE,
-        ADD_AGAIN, SELECT_AGAIN, RETURN, PERMISSION, OVERFLOW_RESIZE, OVERFLOW_GALLERY, OVERFLOW_SCROLL,
-        LEAVE, RECEIPT, CONFIRM_SHOT, COMPLETE
+        PREPARE, CLASSIC_OPEN, CLASSIC_CANCEL, OPEN, EDIT, OPEN_GALLERY, SELECT, DESELECT, RESELECT, BACK, REMOVE,
+        ADD_AGAIN, SELECT_AGAIN, RETURN, ORDER_SWAP, ORDER_RESTORE, ORDER_REMOVE, REMINDERS, REMINDER_BACK, PERMISSION, OVERFLOW_RESIZE, OVERFLOW_GALLERY, OVERFLOW_SCROLL,
+        LEAVE, RECEIPT, CONFIRM_SHOT, DETAIL, DETAIL_SHOT, COMPLETE
     }
 
     private record Box(int x, int y, int width, int height) {
@@ -48,6 +51,8 @@ final class ComposePostAcceptance {
     private final long deadline = System.nanoTime() + 30_000_000_000L;
     private final String token = UUID.randomUUID().toString();
     private final Path image = PhotoLibrary.photoDir().resolve("compose-fixture-" + token + ".png");
+    private final SpaceVisualAcceptance visual = new SpaceVisualAcceptance();
+    private final Path secondImage = image.resolveSibling("compose-second-" + token + ".png");
     private final List<Path> overflowImages = new ArrayList<>();
     private final boolean originalAnimation = HuhuTalkClientSettings.isUiAnimationEnabled();
     private final String originalAspect = HuhuTalkClientSettings.getPhoneAspect();
@@ -62,9 +67,16 @@ final class ComposePostAcceptance {
     private String pendingScenario;
     private int galleryReturnOffset;
     private boolean imageCreated;
+    private boolean secondImageCreated;
     private boolean finished;
     private Object editor;
     private String selectedHash;
+    private UUID publishedId;
+    private final UUID absentPostId = UUID.randomUUID();
+    private long likersDeadline;
+    private CompletableFuture<Result> ownLikers;
+    private CompletableFuture<Result> absentLikers;
+    private boolean pendingReminderReturn;
 
     ComposePostAcceptance(Minecraft mc) {
         slot = mc.player.getInventory().selected;
@@ -79,16 +91,22 @@ final class ComposePostAcceptance {
 
     boolean tick(Minecraft mc) {
         try {
+            if (step == Step.COMPLETE) {
+                boolean checked = verifyLikers(mc);
+                if (checked) mark(PUBLISH, true, "private post receipt, detail and liker authorization verified");
+                return checked;
+            }
             require(System.nanoTime() < deadline, "timed out at " + step);
             if (pendingShot != null) {
                 if (!isShotDone()) return false;
                 require(hasScenarioEvidence(pendingScenario, pendingShot + ".png"), "missing screenshot " + pendingShot);
+                SpaceVisualAcceptance.shot(pendingShot, pendingScenario);
                 pendingShot = null;
             }
             if (uiSettled()) advance(mc);
-            return step == Step.COMPLETE;
+            return false;
         } catch (Exception failure) {
-            mark(step == Step.RECEIPT || step == Step.CONFIRM_SHOT ? PUBLISH : id(), false, step + ": " + failure);
+            mark(step.ordinal() >= Step.RECEIPT.ordinal() ? PUBLISH : id(), false, step + ": " + failure);
             return true;
         }
     }
@@ -124,17 +142,25 @@ final class ComposePostAcceptance {
                 while (PhoneOverlay.isInSubPage()) PhoneOverlay.popPage();
                 if (!PhoneOverlay.isInChatApp()) PhoneOverlay.openChatApp();
                 PhoneOverlay.switchTab(PhoneOverlay.Tab.FEED);
+                visual.begin(mc);
+                HuhuTalkClientSettings.setModernChat(false);
+                PhoneOverlay.requestRedraw();
+                step = Step.CLASSIC_OPEN;
+            }
+            case CLASSIC_OPEN -> {
+                openComposer(false);
+                shot("classic-editor");
+                step = Step.CLASSIC_CANCEL;
+            }
+            case CLASSIC_CANCEL -> {
+                top(false, "cancel classic draft");
+                require(PhoneOverlay.getCurrentPage() instanceof FeedPage, "classic cancel did not return to feed");
+                HuhuTalkClientSettings.setModernChat(true);
+                PhoneOverlay.requestRedraw();
                 step = Step.OPEN;
             }
             case OPEN -> {
-                require(modeReady() && PhoneOverlay.getCurrentPage() instanceof FeedPage, "feed or render mode missing");
-                Object feed = PhoneOverlay.getCurrentPage();
-                int pad = number(feed, "pad");
-                int half = (PhoneOverlay.getPhoneWidth() - 3 * pad) / 2;
-                clickAt(feed, 2 * pad + 1.5 * half,
-                        number(feed, "composeTop") + number(feed, "controlHeight") / 2.0, "open composer from feed");
-                editor = PhoneOverlay.getCurrentPage();
-                require(editor.getClass().getSimpleName().equals("ComposePostPage"), "feed did not open composer");
+                openComposer(true);
                 step = Step.EDIT;
             }
             case EDIT -> {
@@ -190,6 +216,15 @@ final class ComposePostAcceptance {
             case RESELECT -> {
                 pickImage();
                 checkSelected();
+                if (!Files.exists(secondImage)) {
+                    Files.createFile(secondImage);
+                    secondImageCreated = true;
+                    var png = new BufferedImage(32, 32, BufferedImage.TYPE_INT_RGB);
+                    for (int y = 0; y < 32; y++) {
+                        for (int x = 0; x < 32; x++) png.setRGB(x, y, y < 16 ? 0x278b65 : 0x94255f);
+                    }
+                    require(ImageIO.write(png, "png", secondImage.toFile()), "PNG encoder unavailable");
+                }
                 step = Step.BACK;
             }
             case BACK -> {
@@ -219,7 +254,46 @@ final class ComposePostAcceptance {
             case RETURN -> {
                 top(false, "return with publish image");
                 checkSelected();
-                step = Step.PERMISSION;
+                step = Step.ORDER_SWAP;
+            }
+            case ORDER_SWAP -> {
+                clickBox(part("addImage"), "open gallery for second image");
+                pickImage(secondImage);
+                top(false, "return with two images");
+                checkOrder(image, secondImage);
+                order(1, -1);
+                checkOrder(secondImage, image);
+                shot("order-swapped");
+                step = Step.ORDER_RESTORE;
+            }
+            case ORDER_RESTORE -> {
+                order(0, 1);
+                checkOrder(image, secondImage);
+                shot("order-restored");
+                step = Step.ORDER_REMOVE;
+            }
+            case ORDER_REMOVE -> {
+                clickBox(box(partList("removePhotos").get(1)), "remove second photo");
+                checkSelected();
+                step = Step.REMINDERS;
+            }
+            case REMINDERS -> {
+                clickBox(part("reminders"), "open reminder picker");
+                require(Boolean.TRUE.equals(fieldValue(editor, "choosingReminders")), "reminder picker did not open");
+                step = Step.REMINDER_BACK;
+            }
+            case REMINDER_BACK -> {
+                if (Boolean.TRUE.equals(fieldValue(editor, "loadingReminders"))) return;
+                require("".equals(fieldValue(editor, "reminderError")), "reminder picker failed to load");
+                if (pendingReminderReturn) {
+                    top(false, "return without choosing reminders");
+                    require(Boolean.FALSE.equals(fieldValue(editor, "choosingReminders")), "reminder picker stayed open");
+                    checkSelected();
+                    step = Step.PERMISSION;
+                } else {
+                    pendingReminderReturn = true;
+                    shot("reminders");
+                }
             }
             case PERMISSION -> {
                 checkPermission("permission", PlayerVisibility.PUBLIC, PlayerVisibility.PRIVATE, false);
@@ -239,7 +313,7 @@ final class ComposePostAcceptance {
                 clickBox(part("addImage"), "open gallery for overflow");
                 for (Path extra : overflowImages) pickImage(extra);
                 top(false, "return with overflow images");
-                require(photos().size() == overflowImages.size(), "overflow photos did not attach");
+                require(photos().size() == SpaceModels.MAX_POST_IMAGES, "overflow photos did not attach");
                 step = Step.OVERFLOW_SCROLL;
             }
             case OVERFLOW_SCROLL -> {
@@ -279,6 +353,9 @@ final class ComposePostAcceptance {
                     require(post.author().id().equals(mc.player.getUUID().toString())
                             && post.playerVisibility() == PlayerVisibility.PRIVATE && post.images().size() == 1
                             && post.images().getFirst().sha256().equals(selectedHash), "published post payload differs from draft");
+                    if (DemoHostAcceptance.loadedFeedImages(PhoneOverlay.getCurrentPage()).stream()
+                            .noneMatch(key -> post.id().equals(key.postId()) && selectedHash.equals(key.hash()))) return;
+                    publishedId = post.id();
                     put(PUBLISH, "post", post);
                     shot(PUBLISH, PUBLISH);
                     step = Step.CONFIRM_SHOT;
@@ -286,11 +363,88 @@ final class ComposePostAcceptance {
                 }
             }
             case CONFIRM_SHOT -> {
-                mark(PUBLISH, true, "private post receipt displayed on the real feed");
+                Object feed = PhoneOverlay.getCurrentPage();
+                if (SpaceVisualAcceptance.discuss(feed, publishedId) == null) return;
+                step = Step.DETAIL;
+            }
+            case DETAIL -> {
+                Object detail = PhoneOverlay.getCurrentPage();
+                require(publishedId.equals(fieldValue(detail, "postId")), "wrong published detail");
+                if (!(fieldValue(detail, "post") instanceof PostView view)) return;
+                require(publishedId.equals(view.post().id())
+                        && view.post().author().id().equals(mc.player.getUUID().toString())
+                        && view.post().images().size() == 1
+                        && selectedHash.equals(view.post().images().getFirst().sha256()), "detail payload differs");
+                var textures = Map.class.cast(fieldValue(fieldValue(detail, "cards"), "textures"));
+                boolean photoReady = false;
+                for (Object key : textures.keySet()) {
+                    if (publishedId.equals(invoke(key, "postId")) && selectedHash.equals(invoke(key, "hash"))) {
+                        photoReady = true;
+                        break;
+                    }
+                }
+                if (!photoReady) return;
+                shot("compose-post-detail", PUBLISH);
+                step = Step.DETAIL_SHOT;
+            }
+            case DETAIL_SHOT -> {
                 step = Step.COMPLETE;
             }
             case COMPLETE -> { }
         }
+    }
+
+    private boolean verifyLikers(Minecraft mc) {
+        require(mc.getSingleplayerServer() != null && mc.getConnection() != null
+                && mc.getConnection().getConnection().isMemoryConnection(), "liker checks require the integrated connection");
+        if (ownLikers == null) {
+            likersDeadline = System.nanoTime() + 5_000_000_000L;
+            ownLikers = SpaceClient.likers(publishedId, 0);
+            absentLikers = SpaceClient.likers(absentPostId, 0);
+            return false;
+        }
+        require(System.nanoTime() < likersDeadline, "liker authorization timed out");
+        if (!ownLikers.isDone() || !absentLikers.isDone()) return false;
+        var own = ownLikers.join();
+        var absent = absentLikers.join();
+        require(own.allowed() && publishedId.equals(own.postId()) && own.cursor() == 0
+                && own.nextCursor() == 0 && own.entries().isEmpty(), "private owner did not receive an authorized empty list");
+        require(!absent.allowed() && absentPostId.equals(absent.postId()) && absent.cursor() == 0
+                && absent.nextCursor() == 0 && absent.entries().isEmpty(), "absent post did not receive an empty denial");
+        put(PUBLISH, "likerAuthorization", Map.of("privateOwner", own, "absentPost", absent));
+        return true;
+    }
+
+    private void openComposer(boolean modern) throws Exception {
+        require(modeReady() && PhoneOverlay.getCurrentPage() instanceof FeedPage, "feed or render mode missing");
+        Object feed = PhoneOverlay.getCurrentPage();
+        int pad = number(feed, "pad");
+        int width = PhoneOverlay.getPhoneWidth();
+        if (modern) {
+            int button = Integer.class.cast(SpaceVisualAcceptance.invoke(feed, "composeWidth", new Class<?>[]{int.class}, width));
+            click(width - pad - button / 2.0,
+                    PhoneOverlay.getStatusBarHeight() + number(feed, "contentTop") / 2.0, "open modern composer");
+        } else {
+            int half = (width - 3 * pad) / 2;
+            clickAt(feed, 2 * pad + 1.5 * half,
+                    number(feed, "composeTop") + number(feed, "controlHeight") / 2.0, "open classic composer");
+        }
+        editor = PhoneOverlay.getCurrentPage();
+        require(editor.getClass().getSimpleName().equals("ComposePostPage"), "feed did not open composer");
+    }
+
+    private void order(int index, int direction) throws Exception {
+        Object tile = partList("photos").get(index);
+        clickBox(box(SpaceVisualAcceptance.invoke(editor, "photoOrderButton",
+                new Class<?>[]{tile.getClass(), int.class}, tile, direction)), "move draft photo");
+    }
+
+    private void checkOrder(Path first, Path second) throws Exception {
+        var selected = photos();
+        require(selected.size() == 2
+                && first.getFileName().toString().equals(invoke(selected.get(0), "albumKey"))
+                && second.getFileName().toString().equals(invoke(selected.get(1), "albumKey")),
+                "photo order differs from draft");
     }
 
     private void pickImage() throws Exception {
@@ -310,7 +464,8 @@ final class ComposePostAcceptance {
 
     private void checkPermission(String evidence, PlayerVisibility initial, PlayerVisibility target,
                                  boolean requireOverflow) throws Exception {
-        Box row = part("visibility");
+        Object tile = invoke(layout(), "visibility");
+        Box row = box(SpaceVisualAcceptance.invoke(editor, "visibilityToggle", new Class<?>[]{tile.getClass()}, tile));
         int before = number(editor, "scrollOffset");
         int view = number(editor, "contentViewHeight");
         Box beforeRect = new Box(row.x(), row.y() - before, row.width(), row.height());
@@ -394,7 +549,7 @@ final class ComposePostAcceptance {
     private PhoneTextArea body() throws Exception { return PhoneTextArea.class.cast(fieldValue(editor, "body")); }
     private boolean modeReady() { return held ? PhoneOverlay.isModelScreen() : PhoneOverlay.isFloatingScreen(); }
     private String id() { return held ? HELD : FLOATING; }
-    private String draftText() { return "Compose fixture " + (held ? "held " : "floating ") + token; }
+    private String draftText() { return "湖边散步，拍下了晚霞。 " + (held ? "手持 " : "浮窗 ") + token.substring(0, 13); }
 
     private static int topOf(Object page) throws ReflectiveOperationException {
         return PhoneOverlay.getStatusBarHeight() + number(page, "contentTop");
@@ -407,7 +562,11 @@ final class ComposePostAcceptance {
     void finish(Minecraft mc) {
         if (finished) return;
         finished = true;
+        if (ownLikers != null) ownLikers.cancel(false);
+        if (absentLikers != null) absentLikers.cancel(false);
         if (editor != null && PhoneOverlay.getCurrentPage() == editor) PhoneOverlay.popPage();
+        if (publishedId != null && PhoneOverlay.getCurrentPage() != null && PhoneOverlay.getCurrentPage().getClass().getSimpleName().equals("SpacePostPage"))
+            PhoneOverlay.popPage();
         HuhuTalkClientSettings.setPhoneAspect(originalAspect);
         HuhuTalkClientSettings.setPhoneSize(originalSize);
         if (mc.player != null) {
@@ -423,8 +582,10 @@ final class ComposePostAcceptance {
                 PhoneOverlay.onHolderTick();
             }
         }
+        visual.restore(mc);
         HuhuTalkClientSettings.setUiAnimation(originalAnimation);
         if (imageCreated) overflowImages.add(image);
+        if (secondImageCreated) overflowImages.add(secondImage);
         for (Path path : overflowImages) {
             try {
                 Files.deleteIfExists(path);

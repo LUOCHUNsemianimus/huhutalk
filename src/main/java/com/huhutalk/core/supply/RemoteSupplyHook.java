@@ -1,12 +1,12 @@
 package com.huhutalk.core.supply;
 
 import com.github.tartaricacid.touhoulittlemaid.api.event.MaidTaskEnableEvent;
-import com.github.tartaricacid.touhoulittlemaid.api.event.MaidTickEvent;
 import com.github.tartaricacid.touhoulittlemaid.api.task.IMaidTask;
 import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
 import com.huhutalk.HuhuTalk;
 import com.huhutalk.common.MaidStableIdHelper;
 import com.huhutalk.core.chat.MaidNarrativeBus;
+import com.huhutalk.core.load.LoadedMaidIndex;
 import com.huhutalk.core.move.MaidMoveData;
 import com.huhutalk.core.move.TaskMoveTo;
 import com.huhutalk.core.rescue.PendingRescueManager;
@@ -32,7 +32,7 @@ import java.util.UUID;
  *
  * <h2>四个钩子各管什么</h2>
  * <ul>
- *   <li>{@link MaidTickEvent}（每 maid）：<b>工作期的开 / 关</b>。任务被切成补给模式就开启计数，
+ *   <li>服务器每 10 tick 先检查已加载女仆的工作期。任务被切成补给模式就开启计数，
  *       被切成别的就结账。中间被 {@code move_to} 借走时只<b>暂停</b>（见下）。</li>
  *   <li>{@link MaidTaskEnableEvent}：TLM <b>只在玩家手动切换</b>任务时 post 它
  *       （{@code MaidTaskPackage}；LLM 的 {@code switch_work_task} 不会）。
@@ -71,22 +71,19 @@ public class RemoteSupplyHook {
 
     // ==================== 工作期：开 / 暂停 / 结账 ====================
 
-    @SubscribeEvent
-    public void onMaidTick(MaidTickEvent event) {
-        EntityMaid maid = event.getMaid();
-        if (maid.level().isClientSide()) {
-            return;
-        }
-        MinecraftServer server = maid.getServer();
-        if (server == null || server.getTickCount() % MAID_CHECK_INTERVAL != 0) {
-            return;
-        }
+    private void reconcile(MinecraftServer server, EntityMaid maid) {
+        IMaidTask task = maid.getTask();
+        if (task != TaskRemoteSupply.INSTANCE && RemoteSupplySessions.isEmpty()) return;
         String stableId = MaidStableIdHelper.getOrCreateStableId(maid);
         if (stableId == null || stableId.isBlank()) {
             return;
         }
-        IMaidTask task = maid.getTask();
         RemoteSupplySession session = RemoteSupplySessions.get(stableId);
+        if (session != null && (!maid.isAlive() || !session.playerId().equals(maid.getOwnerUUID()))) {
+            RemoteSupplySessions.close(stableId);
+            session = null;
+        }
+        if (!maid.isAlive()) return;
 
         if (task == TaskRemoteSupply.INSTANCE) {
             if (session == null) {
@@ -172,6 +169,9 @@ public class RemoteSupplyHook {
     @SubscribeEvent
     public void onServerTick(ServerTickEvent.Post event) {
         MinecraftServer server = event.getServer();
+        if (server.getTickCount() % MAID_CHECK_INTERVAL == 0) {
+            for (var maid : LoadedMaidIndex.loaded(server)) reconcile(server, maid);
+        }
         RemoteSupplyService.tickServer(server);
         tickDeaths(server);
     }

@@ -1,6 +1,15 @@
 package com.huhutalk.mixin;
 
 import com.huhutalk.client.render.SelfieCameraTarget;
+import com.huhutalk.client.render.PhonePlayerPose;
+import com.mojang.math.Axis;
+import net.minecraft.client.player.AbstractClientPlayer;
+import net.minecraft.client.model.HumanoidModel;
+import net.minecraft.client.model.geom.ModelPart;
+import net.minecraft.client.renderer.texture.OverlayTexture;
+import net.minecraft.util.Mth;
+import net.minecraft.world.InteractionHand;
+import org.joml.Vector3f;
 import com.huhutalk.init.HuhuTalkItems;
 import com.mojang.blaze3d.vertex.PoseStack;
 import net.minecraft.client.Minecraft;
@@ -43,6 +52,39 @@ public abstract class ItemInHandLayerSelfieMixin {
     private void huhutalk$hideSelfiePhone(LivingEntity entity, ItemStack stack, ItemDisplayContext context,
                                           HumanoidArm arm, PoseStack poses, MultiBufferSource buffers,
                                           int packedLight, CallbackInfo ci) {
+        if (!SelfieCameraTarget.isPlayerSelfiePass() && entity instanceof AbstractClientPlayer player
+                && PhonePlayerPose.current == player && stack.is(HuhuTalkItems.PHONE_SMART.get())
+                && arm == SelfieCameraTarget.selfieArm(player)) {
+            int code = PhonePlayerPose.code(player);
+            Object parent = ((ItemInHandLayer<?, ?>) (Object) this).getParentModel();
+            if (code != 0 && parent instanceof HumanoidModel<?> model) {
+                HumanoidArm usedArm = player.getUsedItemHand() == InteractionHand.MAIN_HAND
+                        ? player.getMainArm() : player.getMainArm().getOpposite();
+                boolean twoHands = (code & 1) != 0 && !(player.isUsingItem() && usedArm != arm);
+                Vector3f center = huhutalk$palm(arm == HumanoidArm.RIGHT ? model.rightArm : model.leftArm, arm);
+                if (twoHands) {
+                    HumanoidArm other = arm.getOpposite();
+                    center.add(huhutalk$palm(other == HumanoidArm.RIGHT ? model.rightArm : model.leftArm, other)).mul(0.5F);
+                } else {
+                    center.x *= 0.9F;
+                }
+                poses.pushPose();
+                try {
+                    poses.translate(center.x, center.y - ((code & 1) == 0 ? 0.10F : 0.065F), center.z);
+                    poses.mulPose(Axis.YP.rotation(Mth.clamp(model.head.yRot, -0.6F, 0.6F)));
+                    poses.translate(0.0F, 0.0F, -0.145F);
+                    poses.mulPose(Axis.ZP.rotationDegrees(180.0F + 90.0F * PhonePlayerPose.gripProgress(player, code)));
+                    poses.scale(1.7F, 1.7F, 1.7F);
+                    poses.translate(0.0F, 0.03125F, 0.0F);
+                    Minecraft.getInstance().getItemRenderer().renderStatic(stack, ItemDisplayContext.NONE, packedLight,
+                            OverlayTexture.NO_OVERLAY, poses, buffers, player.level(), player.getId());
+                } finally {
+                    poses.popPose();
+                }
+                ci.cancel();
+                return;
+            }
+        }
         if (!SelfieCameraTarget.isPlayerSelfiePass()
                 || entity != Minecraft.getInstance().player
                 || !stack.is(HuhuTalkItems.PHONE_SMART.get())) {
@@ -52,4 +94,11 @@ public abstract class ItemInHandLayerSelfieMixin {
             ci.cancel();
         }
     }
+    private static Vector3f huhutalk$palm(ModelPart arm, HumanoidArm side) {
+        PoseStack local = new PoseStack();
+        arm.translateAndRotate(local);
+        return local.last().pose().transformPosition(new Vector3f(
+                side == HumanoidArm.RIGHT ? -1.0F / 16.0F : 1.0F / 16.0F, 9.5F / 16.0F, 0.0F));
+    }
+
 }

@@ -3,6 +3,7 @@ package com.huhutalk.core.space;
 import com.google.gson.Gson;
 import com.google.gson.JsonParser;
 import com.huhutalk.common.contact.PlayerIdentity;
+import com.huhutalk.common.space.SpaceModels;
 import com.huhutalk.common.space.SpaceSubject;
 import com.huhutalk.core.archive.ArchiveAssetStore;
 import com.huhutalk.core.chat.PlayerTextMessageStore;
@@ -45,6 +46,63 @@ import static org.junit.Assert.*;
 
 public class SpaceStoreTest {
     @Rule public TemporaryFolder folder = new TemporaryFolder();
+
+    @Test public void batchSnapshotsMatchSingleReadsAndRejectRevokedOwnership() throws Exception {
+        UUID owner = UUID.randomUUID();
+        var owners = new java.util.HashMap<String, UUID>();
+        var first = SpaceSubject.maid("first");
+        var second = SpaceSubject.maid("second");
+        owners.put(first.id(), owner);
+        owners.put(second.id(), owner);
+        var player = SpaceSubject.player(owner);
+        var store = new SpaceStore(folder.getRoot().toPath(), owners::get);
+        store.setMaidVisibility(player, first, MaidVisibilityChange.PUBLIC_INCLUDE_HISTORY);
+        var post = store.publishPlayer(owner, UUID.randomUUID(), "public", null);
+        var maids = List.of(first, second);
+        var visibility = store.explicitMaidVisibilities(player, maids);
+        var threads = store.smartThreads(owner, maids, post.id(), null, true);
+        for (var maid : maids) {
+            assertEquals(store.explicitMaidVisibility(player, maid), visibility.get(maid));
+            assertEquals(store.smartThread(owner, maid, post.id(), null, true), Optional.ofNullable(threads.get(maid)));
+        }
+        owners.put(second.id(), UUID.randomUUID());
+        assertFalse(store.explicitMaidVisibilities(player, maids).containsKey(second));
+        assertFalse(store.smartThreads(owner, maids, post.id(), null, true).containsKey(second));
+        store.setMaidVisibility(player, first, MaidVisibilityChange.OWNER_ONLY);
+        assertNotEquals(visibility.get(first), store.explicitMaidVisibilities(player, maids).get(first));
+    }
+
+    @Test public void likerPagesFollowPreviewOrderAndRecheckVisibility() throws Exception {
+        var owner = UUID.randomUUID();
+        var reader = SpaceSubject.player(UUID.randomUUID());
+        var store = new SpaceStore(folder.getRoot().toPath(), id -> owner);
+        var post = store.publishPlayer(owner, UUID.randomUUID(), "public", null);
+        int pageSize = SpaceModels.LIKER_PAGE_SIZE;
+        var empty = store.likers(reader, post.id(), 0).orElseThrow();
+        assertTrue(empty.entries().isEmpty());
+        assertEquals(0L, empty.nextCursor());
+        for (int i = pageSize; i >= 0; i--) {
+            store.setLiked(SpaceSubject.player(new UUID(0, i)), post.id(), true).orElseThrow();
+        }
+        var first = store.likers(reader, post.id(), 0).orElseThrow();
+        assertEquals(pageSize, first.entries().size());
+        assertEquals((long) pageSize, first.nextCursor());
+        assertEquals(store.detail(reader, post.id()).orElseThrow().likers(),
+                first.entries().subList(0, SpaceModels.MAX_LIKER_PREVIEW));
+        var second = store.likers(reader, post.id(), pageSize).orElseThrow();
+        assertEquals(1, second.entries().size());
+        assertEquals(SpaceSubject.player(new UUID(0, pageSize)), second.entries().getFirst().subject());
+        assertEquals(0L, second.nextCursor());
+        assertTrue(store.likers(reader, post.id(), pageSize * 2).isEmpty());
+        assertTrue(store.likers(reader, post.id(), 1).isEmpty());
+        assertTrue(store.likers(reader, post.id(), -1).isEmpty());
+
+        store.setContactPrivacy(owner, UUID.fromString(reader.id()), new ContactPrivacy(true, true));
+        assertEquals(store.likers(reader, UUID.randomUUID(), pageSize), store.likers(reader, post.id(), pageSize));
+        assertTrue(store.likers(reader, post.id(), 0).isEmpty());
+        var privatePost = store.publishPlayer(owner, UUID.randomUUID(), PlayerVisibility.PRIVATE, "private", null);
+        assertTrue(store.likers(reader, privatePost.id(), 0).isEmpty());
+    }
 
     @Test public void randomLikePlanSurvivesReopenAndReplaysWithoutAddingAnotherLike() throws Exception {
         Path world = folder.getRoot().toPath();

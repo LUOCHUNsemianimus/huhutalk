@@ -53,6 +53,9 @@ public final class PlayerCallVideoCapture {
         return thread;
     });
     private static TextureTarget target, selfieTarget;
+    // Only the render thread updates this reference. BUSY covers readback and the
+    // entire asynchronous encode, so the next capture cannot overwrite its input.
+    private static ByteBuffer readback;
     private static long facingRevision;
     private static final PlayerCallVideoCadence CADENCE = new PlayerCallVideoCadence();
     private static UUID callId;
@@ -80,6 +83,8 @@ public final class PlayerCallVideoCapture {
         boolean usePortrait = current != null
                 && VideoCallPortrait.replacesShadedCamera(current.equals(groupCall), false);
         if (sourceChanged) {
+            // An in-flight encoder keeps its own reference until it finishes.
+            readback = null;
             callId = current;
             // 新通话（或回到无通话）按当前设置决定初始朝向：只有当前 call UUID 就是群通话
             // 的 UUID 时才借用「群视频默认使用游戏视角」；私聊与无呼叫保持原来的前摄初始化。
@@ -199,7 +204,13 @@ public final class PlayerCallVideoCapture {
             previewRevision = revision;
             PhoneOverlay.requestRedraw();
             CADENCE.captured(now);
-            ENCODER.execute(() -> encode(pixels, generation, revision, capturedCall));
+            ENCODER.execute(() -> {
+                try {
+                    encode(pixels, generation, revision, capturedCall);
+                } finally {
+                    BUSY.set(false);
+                }
+            });
             submitted = true;
         } finally {
             if (!submitted) BUSY.set(false);
@@ -250,7 +261,8 @@ public final class PlayerCallVideoCapture {
             GL11.glPixelStorei(GL11.GL_PACK_ROW_LENGTH, 0);
             GL11.glPixelStorei(GL11.GL_PACK_SKIP_ROWS, 0);
             GL11.glPixelStorei(GL11.GL_PACK_SKIP_PIXELS, 0);
-            ByteBuffer pixels = BufferUtils.createByteBuffer(WIDTH * HEIGHT * 4);
+            if (readback == null) readback = BufferUtils.createByteBuffer(WIDTH * HEIGHT * 4);
+            ByteBuffer pixels = readback.clear();
             GL11.glReadPixels(0, 0, WIDTH, HEIGHT, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, pixels);
             return pixels;
         } finally {
@@ -367,7 +379,6 @@ public final class PlayerCallVideoCapture {
             LOGGER.warn("[HuhuTalk] Player call video encoding failed", e);
         } finally {
             image.flush();
-            BUSY.set(false);
         }
     }
 }

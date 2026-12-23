@@ -40,7 +40,8 @@ final class MaidSocialSettingsPickerPage extends PhonePage {
     private List<MaidDisplayInfo> maids = List.of();
 
     @Override protected String title() { return PhoneText.tr(TITLE_KEY); }
-    @Override protected int pageBackground() { return colors().pageBgList(); }
+
+    @Override protected int pageBackground() { return ChatPage.modern() ? ModernProfile.background() : colors().pageBgList(); }
     @Override protected int topBarBackground() { return BRAND_TOPBAR_BG; }
 
     @Override public void onOpen() {
@@ -128,9 +129,13 @@ final class MaidSocialSettingsPickerPage extends PhonePage {
         for (int i = 0; i < maids.size(); i++) {
             int top = scrollY(i * rowHeight());
             if (top + rowHeight() <= 0 || top >= h) continue;
-            PhoneShapes.fillRoundedRect(g, x + pad, y + top, w - 2 * pad, rowHeight() - 2, pad, colors().cardBg());
-            PhoneText.drawLeftIn(g, font(), maids.get(i).name(), x + pad, y + top, w - 2 * pad,
+            if (ChatPage.modern()) ModernProfile.card(g, x + pad, y + top, w - 2 * pad, rowHeight() - 2);
+            else PhoneShapes.fillRoundedRect(g, x + pad, y + top, w - 2 * pad, rowHeight() - 2, pad, colors().cardBg());
+            int arrow = ChatPage.modern() ? PhoneText.px(12) : 0;
+            PhoneText.drawLeftIn(g, font(), maids.get(i).name(), x + pad, y + top, w - 2 * pad - arrow,
                     rowHeight(), pad, colors().textPrimary(), topBarTextScale());
+            if (ChatPage.modern()) PhoneText.draw(g, font(), "›", x + w - 2 * pad - PhoneText.px(4),
+                    y + top + (rowHeight() - topBarLineHeight()) / 2, ModernInbox.rose(), topBarTextScale());
         }
     }
 

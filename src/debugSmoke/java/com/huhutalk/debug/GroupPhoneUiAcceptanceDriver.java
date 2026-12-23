@@ -155,12 +155,17 @@ public final class GroupPhoneUiAcceptanceDriver {
     private static final Map<String, Object> PASSED = new LinkedHashMap<>();
 
     private static final boolean LEGACY_CREATE = Boolean.getBoolean("huhutalk.acceptanceLegacyGroupCreate");
+    private static final boolean DIRECTOR_VISUAL = Boolean.getBoolean("huhutalk.acceptanceDirectorVisual");
+    private static final String DIRECTOR_VISUAL_CHECK = "group-director-visual";
+    private static CompletableFuture<com.huhutalk.core.social.DirectorVisualSmokeAccess.Scene> directorVisual;
     private static final boolean GROUP_SETTINGS_ONLY = Boolean.getBoolean("huhutalk.acceptancePerGroupSettings");
     private static GroupPhonePerGroupSettingsScenario settingsScenario;
     private static final boolean SPACE_SETTINGS_ONLY = Boolean.getBoolean("huhutalk.acceptanceSpaceSettingsOnly");
     private static final GroupPhoneLegacyCreationScenario LEGACY_SCENARIO = new GroupPhoneLegacyCreationScenario();
 
     private enum Step {
+        DIRECTOR_VISUAL_SETUP, DIRECTOR_LONG_START, DIRECTOR_LONG_END, DIRECTOR_OPEN_STICKER,
+        DIRECTOR_STICKER, DIRECTOR_VISUAL_DONE,
         LEGACY_CREATE,
         SETUP, OPEN_PHONE, OPEN_TALK, SELF_PROFILE, SELF_EDIT, SELF_COVER, COVER_DRAWER_CHANGE, COVER_CAPTURES, COVER_SELECT,
         PROFILE_CAPTURE, COVER_DRAWER_OPEN, COVER_DRAWER_VIEW, COVER_DRAWER_SAVE, PROFILE_DRAG_CLOSE, PROFILE_DRAG, PROFILE_ROTATION, PROFILE_SETTINGS, PROFILE_SETTINGS_BACK,
@@ -445,6 +450,10 @@ public final class GroupPhoneUiAcceptanceDriver {
             }
             case OPEN_TALK -> {
                 if (!(page instanceof MainPage)) return;
+                if (DIRECTOR_VISUAL) {
+                    advance(Step.DIRECTOR_VISUAL_SETUP);
+                    return;
+                }
                 if (GROUP_SETTINGS_ONLY) {
                     settingsScenario = new GroupPhonePerGroupSettingsScenario(fixture.first(), fixture.second());
                     advance(Step.PER_GROUP_SETTINGS);
@@ -462,6 +471,57 @@ public final class GroupPhoneUiAcceptanceDriver {
                         "HuhuTalk desktop icon did not open the inbox");
                 advance(LEGACY_CREATE ? Step.LEGACY_CREATE : Step.SELF_PROFILE);
             }
+            case DIRECTOR_VISUAL_SETUP -> {
+                if (directorVisual == null) {
+                    var input = Path.of(System.getenv("HUHUTALK_DIRECTOR_REPLAY_FILE"));
+                    var transcript = new ArrayList<String>();
+                    for (var entry : JsonParser.parseString(Files.readString(input)).getAsJsonArray()) {
+                        transcript.add(entry.getAsString());
+                    }
+                    var entry = com.huhutalk.client.PlayerStickerCatalog.list(true).getFirst();
+                    try (var bytes = mc.getResourceManager().getResourceOrThrow(entry.loc()).open()) {
+                        groupSticker = bytes.readAllBytes();
+                    }
+                    var server = mc.getSingleplayerServer();
+                    UUID owner = mc.player.getUUID();
+                    directorVisual = CompletableFuture.supplyAsync(() -> {
+                        try {
+                            return com.huhutalk.core.social.DirectorVisualSmokeAccess.prepare(
+                                    server.getPlayerList().getPlayer(owner), List.copyOf(FIXTURE_MAIDS), transcript, groupSticker);
+                        } catch (IOException failure) {
+                            throw new UncheckedIOException(failure);
+                        }
+                    }, server);
+                }
+                if (!directorVisual.isDone()) return;
+                openVisualGroup(directorVisual.join().replayGroup());
+                advance(Step.DIRECTOR_LONG_START);
+            }
+            case DIRECTOR_LONG_START, DIRECTOR_LONG_END -> {
+                if (!(page instanceof GroupChatPage chat) || !field(chat, "historyLoaded", Boolean.class)) return;
+                for (var row : directorVisual.join().replay()) {
+                    if (!hasMessage(chat, row)) return;
+                }
+                var message = directorVisual.join().replay().getLast();
+                boolean start = step == Step.DIRECTOR_LONG_START;
+                captureDirectorReply(chat, message, start);
+                advance(start ? Step.DIRECTOR_LONG_END : Step.DIRECTOR_OPEN_STICKER);
+            }
+            case DIRECTOR_OPEN_STICKER -> {
+                openVisualGroup(directorVisual.join().stickerGroup());
+                advance(Step.DIRECTOR_STICKER);
+            }
+            case DIRECTOR_STICKER -> {
+                if (!(page instanceof GroupChatPage chat)) return;
+                var scene = directorVisual.join();
+                if (!hasMessage(chat, scene.sticker()) || groupImagePoint(chat, MessageType.STICKER, groupSticker, "",
+                        scene.sticker()) == null) return;
+                capture(chat, "director-maid-sticker", Map.of("sender", scene.sticker().sender(),
+                        "sequence", scene.sticker().sequence(), "attachment", scene.sticker().attachment(),
+                        "usedEvents", scene.usedEvents()));
+                advance(Step.DIRECTOR_VISUAL_DONE);
+            }
+            case DIRECTOR_VISUAL_DONE -> finish(mc, null);
             case PER_GROUP_SETTINGS -> {
                 if (!settingsScenario.tick(mc, page)) return;
                 markPassed(GroupPhonePerGroupSettingsScenario.CHECK, GroupPhonePerGroupSettingsScenario.SHOTS);
@@ -3065,6 +3125,11 @@ public final class GroupPhoneUiAcceptanceDriver {
 
     private static int[] groupImagePoint(GroupChatPage chat, MessageType type, byte[] expected, String caption)
             throws ReflectiveOperationException {
+        return groupImagePoint(chat, type, expected, caption, null);
+    }
+
+    private static int[] groupImagePoint(GroupChatPage chat, MessageType type, byte[] expected, String caption,
+                                         Message expectedMessage) throws ReflectiveOperationException {
         var media = field(chat, "media", Object.class);
         var images = field(media, "images", Map.class);
         int viewHeight = layout(chat, "contentViewHeight");
@@ -3074,7 +3139,8 @@ public final class GroupPhoneUiAcceptanceDriver {
         for (var bubble : bubbles) {
             var message = (Message) method(bubble.getClass(), "message").invoke(bubble);
             var preview = images.get(message.attachment());
-            if (message.type() == type && message.text().equals(caption) && preview != null
+            if ((expectedMessage == null || expectedMessage.equals(message))
+                    && message.type() == type && message.text().equals(caption) && preview != null
                     && Arrays.equals(expected, field(preview, "original", byte[].class))) {
                 require(PhotoLibrary.getOrLoadTexture(field(preview, "key", String.class)) != null,
                         "Group media did not upload a texture");
@@ -3091,6 +3157,38 @@ public final class GroupPhoneUiAcceptanceDriver {
             y += (int) method(GroupChatPage.class, "bubbleRowHeight", bubble.getClass()).invoke(chat, bubble);
         }
         return null;
+    }
+
+    private static void openVisualGroup(Group group) throws ReflectiveOperationException {
+        var chat = (GroupChatPage) method(GroupChatPage.class, "chat", Group.class).invoke(null, group);
+        PhoneOverlay.pushPage(chat);
+    }
+
+    private static void captureDirectorReply(GroupChatPage chat, Message target, boolean start)
+            throws ReflectiveOperationException {
+        int view = layout(chat, "contentViewHeight");
+        int top = layout(chat, "historyTop");
+        int bottom = (int) method(GroupChatPage.class, "historyBottom", int.class).invoke(chat, view);
+        int y = (int) method(GroupChatPage.class, "firstBubbleY", int.class).invoke(chat, view)
+                + layout(chat, "scrollOffset");
+        int first = Integer.MAX_VALUE;
+        int last = Integer.MIN_VALUE;
+        var bubbles = (List<?>) method(GroupChatPage.class, "bubbles").invoke(chat);
+        for (var bubble : bubbles) {
+            int height = (int) method(GroupChatPage.class, "bubbleRowHeight", bubble.getClass()).invoke(chat, bubble);
+            if (target.equals(method(bubble.getClass(), "message").invoke(bubble))) {
+                first = Math.min(first, y);
+                last = y + height;
+            }
+            y += height;
+        }
+        require(first <= last, "Could not find the true model reply in the rendered history");
+        int offset = start ? first - top - 5 : last - bottom + 5;
+        method(PhonePage.class, "setScrollOffset", int.class).invoke(chat, offset);
+        capture(chat, start ? "director-long-reply-start" : "director-long-reply-end",
+                Map.of("sender", target.sender(), "characters", target.text().codePointCount(0, target.text().length()),
+                        "replyHeight", last - first, "historyHeight", bottom - top,
+                        "scrollOffset", layout(chat, "scrollOffset"), "sequence", target.sequence()));
     }
 
     private static boolean privateImageReady(ChatPage chat) throws ReflectiveOperationException {
@@ -3168,7 +3266,9 @@ public final class GroupPhoneUiAcceptanceDriver {
             throw new UncheckedIOException(failure);
         }
         try {
-            if (!LEGACY_CREATE && !GROUP_SETTINGS_ONLY) sponsorFixture = GroupPhoneSponsorSourceScenario.Fixture.install(owner);
+            if (!DIRECTOR_VISUAL && !LEGACY_CREATE && !GROUP_SETTINGS_ONLY) {
+                sponsorFixture = GroupPhoneSponsorSourceScenario.Fixture.install(owner);
+            }
         } catch (IOException failure) {
             throw new UncheckedIOException(failure);
         }
@@ -4111,6 +4211,8 @@ public final class GroupPhoneUiAcceptanceDriver {
             case "self-profile-cover", "profile-settings-gear" -> markPassed(file, List.of(file));
             case "profile-settings-navigation" -> markPassed(file, List.of("profile-settings-gear", file));
             case "group-sticker-inline" -> markPassed("group-media-inline", List.of("group-media-inline", "group-media-original", file));
+            case "director-maid-sticker" -> markPassed(DIRECTOR_VISUAL_CHECK,
+                    List.of("director-long-reply-start", "director-long-reply-end", file));
             case "maid-media-inline" -> markPassed("private-media-layout", List.of("player-media-inline", file));
             case "profile-model-auto" -> markPassed("profile-model-drag", List.of("profile-model-drag", file));
             case "profile-album-delete" -> markPassed("profile-album-edit", List.of("profile-album-view", file));
@@ -4175,6 +4277,8 @@ public final class GroupPhoneUiAcceptanceDriver {
         }
 
         var checks = new LinkedHashMap<String, Object>();
+        if (DIRECTOR_VISUAL) checks.put(DIRECTOR_VISUAL_CHECK, PASSED.getOrDefault(
+                DIRECTOR_VISUAL_CHECK, Map.of("status", "failed", "evidence", List.of())));
         if (LEGACY_CREATE) checks.put(GroupPhoneLegacyCreationScenario.CHECK, PASSED.getOrDefault(
                 GroupPhoneLegacyCreationScenario.CHECK, Map.of("status", "failed", "evidence", List.of())));
         checks.put(GroupPhoneSpaceSmartTimingScenario.CHECK,

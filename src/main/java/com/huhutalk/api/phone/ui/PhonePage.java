@@ -327,6 +327,15 @@ public abstract class PhonePage implements IPhonePage {
 
     @Override
     public final void render(GuiGraphics graphics, int baseX, int baseY, float partialTick) {
+        boolean previous = com.huhutalk.phone.pages.ModernSettingsText.enter(this);
+        try {
+            renderPage(graphics, baseX, baseY, partialTick);
+        } finally {
+            com.huhutalk.phone.pages.ModernSettingsText.restore(previous);
+        }
+    }
+
+    private void renderPage(GuiGraphics graphics, int baseX, int baseY, float partialTick) {
         int w = width();
         int h = height();
 
@@ -359,6 +368,12 @@ public abstract class PhonePage implements IPhonePage {
             return;
         }
         int barH = topBarHeight();
+        if (showBackButton() && getClass().getPackageName().equals("com.huhutalk.phone.pages")
+                && com.huhutalk.client.settings.HuhuTalkClientSettings.isModernChat() && !title().isEmpty()) {
+            com.huhutalk.phone.pages.ChatPage.drawModernNav(graphics, font(), baseX, baseY, w, barH, title(), "", 0, 0);
+            renderTopBarExtras(graphics, baseX, baseY, w, barH, baseY + (barH - topBarLineHeight()) / 2);
+            return;
+        }
         ColorScheme c = colors();
         graphics.fill(baseX, baseY, baseX + w, baseY + barH, topBarBackground());
 

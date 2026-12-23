@@ -42,6 +42,21 @@ public class HelpCatalogTest {
     }
 
     @Test
+    public void findsSpecificOutingQuotaAndInteractionQuestions() {
+        assertTopic("当前游戏未开启女仆外出", "social_world", HelpCatalog.Destination.SOCIAL_WORLD);
+        assertTopic("允许女仆自己组织活动", "social_world", HelpCatalog.Destination.SOCIAL_WORLD);
+        assertTopic("停下手头工作", "social_world", HelpCatalog.Destination.SOCIAL_WORLD);
+        assertTopic("互动频率", "social_world", HelpCatalog.Destination.SOCIAL_WORLD);
+        assertTopic("单女仆外出开关灰色", "social_maid", HelpCatalog.Destination.SOCIAL_MAID);
+        assertTopic("群聊额度", "social_group", HelpCatalog.Destination.SOCIAL_GROUP);
+        assertTopic("互动节奏", "space_automatic", HelpCatalog.Destination.SPACE);
+        assertTopic("Why are maid outings are disabled?", "social_world", HelpCatalog.Destination.SOCIAL_WORLD);
+        assertTopic("My maid outing switch is grayed out", "social_maid", HelpCatalog.Destination.SOCIAL_MAID);
+        assertTopic("How do I change the group chat quota?", "social_group", HelpCatalog.Destination.SOCIAL_GROUP);
+        assertTopic("space privacy", "space_automatic", HelpCatalog.Destination.SPACE);
+    }
+
+    @Test
     public void providesReferenceMaterialEvenForQuestionsWithNoKeywordMatch() {
         assertTrue(HelpCatalog.search("我刚进游戏，先从哪儿学起？").isEmpty());
         var references = HelpCatalog.referenceTopics();

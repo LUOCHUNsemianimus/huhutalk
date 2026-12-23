@@ -8,6 +8,8 @@ import com.huhutalk.client.render.LandscapePhoneViewfinder;
 import com.huhutalk.client.render.SelfieCameraTarget;
 import com.huhutalk.event.ClientModEvents;
 import com.huhutalk.phone.PhoneOverlay;
+import com.huhutalk.phone.pages.ModernCameraControls;
+import com.huhutalk.client.settings.HuhuTalkClientSettings;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphics;
@@ -82,6 +84,24 @@ public class PhoneCameraPage implements PhoneCameraHost {
 
     /** 当前是否使用前摄（自拍）。默认 false = 后摄。 */
     private boolean frontCamera = false;
+    private long shutterFeedbackUntil;
+    private float gripStart;
+    private long gripTransitionAt;
+    private long gripShutterAt;
+
+    public float gripProgress() {
+        float target = orientation == PhotoOrientation.LANDSCAPE ? 1.0F : 0.0F;
+        if (!HuhuTalkClientSettings.isUiAnimationEnabled() || gripTransitionAt == 0L) return target;
+        float t = Math.min(1.0F, (System.nanoTime() - gripTransitionAt) / 280_000_000.0F);
+        t = t * t * (3.0F - 2.0F * t);
+        return gripStart + (target - gripStart) * t;
+    }
+
+    public float gripShutterPress() {
+        if (!HuhuTalkClientSettings.isUiAnimationEnabled() || gripShutterAt == 0L) return 0.0F;
+        float t = (System.nanoTime() - gripShutterAt) / 180_000_000.0F;
+        return t >= 1.0F ? 0.0F : (float) Math.sin(Math.PI * Math.max(0.0F, t));
+    }
     private com.huhutalk.api.phone.camera.PhotoOrientation orientation = com.huhutalk.api.phone.camera.PhotoOrientation.PORTRAIT;
     /** 前摄抓图请求是否在途（防重复按快门）。 */
     private boolean selfieShotPending = false;
@@ -135,6 +155,8 @@ public class PhoneCameraPage implements PhoneCameraHost {
 
     @Override
     public void cameraToggleOrientation() {
+        gripStart = gripProgress();
+        gripTransitionAt = System.nanoTime();
         orientation = orientation.toggle();
         selfieRequestSeq++;
         selfieShotPending = false;
@@ -162,6 +184,11 @@ public class PhoneCameraPage implements PhoneCameraHost {
      */
     @Override
     public void cameraPrimaryAction() {
+        gripShutterAt = System.nanoTime();
+        if (HuhuTalkClientSettings.isModernChat()) {
+            shutterFeedbackUntil = System.currentTimeMillis() + 140;
+            PhoneOverlay.requestRedraw();
+        }
         if (frontCamera || isRearLandscapeMode()) {
             takeSelfiePhoto();
         } else {
@@ -193,6 +220,8 @@ public class PhoneCameraPage implements PhoneCameraHost {
      */
     @Override
     public void onClose() {
+        gripTransitionAt = 0L;
+        gripShutterAt = 0L;
         selfieRequestSeq++;
         selfieShotPending = false;
         PhoneOverlay.requestRedraw();
@@ -291,10 +320,24 @@ public class PhoneCameraPage implements PhoneCameraHost {
         int w = PhoneOverlay.getPhoneWidth();
         int h = PhoneOverlay.getPhoneHeight();
         if (PhoneOverlay.isModelScreen() && PhoneOverlay.isLandscapeCameraPreview()) {
-            LandscapePhoneViewfinder.render(graphics, font, baseX, baseY, w, h, frontCamera, lastShotKey);
+            if (HuhuTalkClientSettings.isModernChat()) {
+                LandscapePhoneViewfinder.renderModern(graphics, font, baseX, baseY, w, h, frontCamera, lastShotKey, System.currentTimeMillis() < shutterFeedbackUntil);
+            } else {
+                LandscapePhoneViewfinder.render(graphics, font, baseX, baseY, w, h, frontCamera, lastShotKey);
+            }
             return;
         }
         int navH = navH();
+        if (HuhuTalkClientSettings.isModernChat()) {
+            int viewTop = baseY + navH + PhoneText.px(8);
+            int bottom = baseY + viewBottom();
+            int left = baseX + PhoneText.px(8);
+            int right = baseX + w - PhoneText.px(8);
+            drawSelfiePreviewIfFront(graphics, font, left, viewTop, right - left, bottom - viewTop);
+            ModernCameraControls.portrait(graphics, font, baseX, baseY, w, h, navH, bottom,
+                    left, viewTop, right, frontCamera, lastShotKey, System.currentTimeMillis() < shutterFeedbackUntil);
+            return;
+        }
 
         // ---- 顶栏：与聊天内相机同款，左「< 返回 <返回键名>」、右「拍照」----
         // 两段共用同一个缩放：键名是玩家绑定的、可能很长，宁可一起缩也不让它们撞在一起。
@@ -392,6 +435,7 @@ public class PhoneCameraPage implements PhoneCameraHost {
             return;
         }
         g.fill(x, y, x + w, y + h, 0xFF000000);
+        g.flush();
         if (SelfieCameraTarget.isReady()) {
             SelfieCameraTarget.renderPreviewFit(g, x, y, w, h);
             return;

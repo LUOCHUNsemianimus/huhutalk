@@ -19,6 +19,7 @@ public final class PlayerTextMessageClient {
     public static final long DISCOVERY_RETRY_DELAY_MILLIS = 250;
     private record Pending(S2CPlayerTextPacket.Kind kind, UUID peer, long cursor, int limit) {}
     private static final Map<UUID, Pending> pending = new HashMap<>();
+    private static final Map<UUID, List<PlayerTextMessage>> sortedMessages = new HashMap<>();
     private static final Map<UUID, LinkedHashMap<UUID, PlayerTextMessage>> messages = new HashMap<>();
     private static final List<Event> events = new ArrayList<>();
     private static final Map<UUID, String> listPending = new HashMap<>();
@@ -46,7 +47,7 @@ public final class PlayerTextMessageClient {
         if (request != null && request.kind() == S2CPlayerTextPacket.Kind.HISTORY && request.peer().equals(peer)) pending.remove(id);
     }
     static void cancelDiscovery(UUID id) { listPending.remove(id); }
-    public static void onConnectionReset() { pending.clear(); messages.clear(); events.clear(); listPending.clear(); listEvents.clear(); }
+    public static void onConnectionReset() { pending.clear(); messages.clear(); sortedMessages.clear(); events.clear(); listPending.clear(); listEvents.clear(); }
     private static boolean available(CustomPacketPayload.Type<?> type) {
         var connection = Minecraft.getInstance().getConnection();
         return connection != null && NetworkRegistry.hasChannel(connection, type.id())
@@ -93,13 +94,17 @@ public final class PlayerTextMessageClient {
         var conversation = messages.computeIfAbsent(packet.peer(), ignored -> new LinkedHashMap<>());
         List<PlayerTextMessage> added = new ArrayList<>();
         for (var message : packet.messages()) if (conversation.putIfAbsent(message.messageId(), message) == null) added.add(message);
+        if (!added.isEmpty()) sortedMessages.remove(packet.peer());
         if (solicited || !added.isEmpty())
             events.add(new Event(packet.kind(), packet.status(), packet.requestId(), packet.peer(), List.copyOf(added),
                     packet.kind() == S2CPlayerTextPacket.Kind.HISTORY && packet.status() == S2CPlayerTextPacket.Status.OK ? sequence : 0,
                     packet.kind() == S2CPlayerTextPacket.Kind.HISTORY && packet.status() == S2CPlayerTextPacket.Status.OK && packet.messages().size() == request.limit()));
     }
     public static List<PlayerTextMessage> messages(UUID peer) {
-        var conversation = messages.get(peer); return conversation == null ? List.of() : conversation.values().stream().sorted(Comparator.comparingLong(PlayerTextMessage::sequence)).toList();
+        var list = messages.get(peer);
+        if (list == null || list.isEmpty()) return List.of();
+        return sortedMessages.computeIfAbsent(peer, ignored ->
+                list.values().stream().sorted(Comparator.comparingLong(PlayerTextMessage::sequence)).toList());
     }
 
     public static String displayText(PlayerTextMessage message) {

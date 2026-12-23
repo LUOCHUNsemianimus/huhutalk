@@ -64,7 +64,8 @@ final class SpacePrivacySettingsPage extends SpacePhonePage {
     }
 
     @Override protected String title() { return PhoneText.tr(TITLE_KEY); }
-    @Override protected int pageBackground() { return colors().pageBgList(); }
+
+    @Override protected int pageBackground() { return ChatPage.modern() ? ModernProfile.background() : colors().pageBgList(); }
     @Override boolean survivesSessionChange() { return true; }
 
     @Override void notice(SpaceClient.Update update) {
@@ -218,7 +219,8 @@ final class SpacePrivacySettingsPage extends SpacePhonePage {
 
     private void add(List<Row> rows, String text, String marker, Runnable action) {
         float scale = topBarTextScale();
-        int markerWidth = marker.isEmpty() ? 0 : PhoneText.width(font(), marker, scale) + pad();
+        int markerWidth = marker.isEmpty() ? (ChatPage.modern() && action != null ? PhoneText.px(12) : 0)
+                : PhoneText.width(font(), marker, scale) + pad();
         int wrapWidth = Math.max(1, (int) ((width() - 4 * pad() - markerWidth) / scale));
         var lines = font().split(Component.literal(text), wrapWidth);
         int top = rows.isEmpty() ? pad() : end(rows.getLast()) + pad();
@@ -235,18 +237,26 @@ final class SpacePrivacySettingsPage extends SpacePhonePage {
         for (Row row : layout()) {
             int top = scrollY(row.top());
             if (top + row.height() <= 0 || top >= h) continue;
-            int color = row.action() == null ? colors().textSecondary() : colors().textPrimary();
+            boolean modern = ChatPage.modern();
+            int color = modern ? (row.action() == null ? ModernInbox.muted() : ModernInbox.ink())
+                    : row.action() == null ? colors().textSecondary() : colors().textPrimary();
             if (row.action() != null || !row.marker().isEmpty()) {
-                PhoneShapes.fillRoundedRect(g, x + pad(), y + top, w - 2 * pad(), row.height(), pad(), colors().cardBg());
+                if (ChatPage.modern()) ModernProfile.card(g, x + pad(), y + top, w - 2 * pad(), row.height());
+                else PhoneShapes.fillRoundedRect(g, x + pad(), y + top, w - 2 * pad(), row.height(), pad(), colors().cardBg());
             }
             float scale = topBarTextScale();
             int lineY = y + top + pad();
             if (!row.marker().isEmpty()) {
                 int right = x + w - 2 * pad() - PhoneText.width(font(), row.marker(), scale);
-                PhoneText.draw(g, font(), row.marker(), right, lineY, color, scale);
+                if (modern) ModernInk.draw(g, font(), row.marker(), right, lineY,
+                        row.action() == null ? ModernInbox.muted() : ModernInbox.rose(), scale);
+                else PhoneText.draw(g, font(), row.marker(), right, lineY, color, scale);
             }
+            if (ChatPage.modern() && row.action() != null && row.marker().isEmpty())
+                ModernInk.draw(g, font(), "›", x + w - 2 * pad() - PhoneText.px(4), lineY, ModernInbox.rose(), scale);
             for (var line : row.lines()) {
-                PhoneText.draw(g, font(), line, x + 2 * pad(), lineY, color, scale);
+                if (modern) ModernInk.draw(g, font(), line, x + 2 * pad(), lineY, color, scale);
+                else PhoneText.draw(g, font(), line, x + 2 * pad(), lineY, color, scale);
                 lineY += topBarLineHeight();
             }
         }

@@ -2,6 +2,7 @@ package com.huhutalk.phone.pages;
 
 import com.huhutalk.api.phone.ui.PhoneText;
 import com.huhutalk.client.theme.ThemeManager;
+import com.huhutalk.client.settings.HuhuTalkClientSettings;
 import com.huhutalk.api.phone.ui.PhoneShapes;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphics;
@@ -37,7 +38,7 @@ final class GalleryDeleteButton {
 
     /** 文字相对倍率：小一号，不抢标题 */
     private static float scale() {
-        return PhoneText.scale(0.75f);
+        return PhoneText.scale(HuhuTalkClientSettings.isModernChat() ? 0.9f : 0.75f);
     }
 
     /** 胶囊底色：主题的危险色（暗红） */
@@ -62,11 +63,15 @@ final class GalleryDeleteButton {
         return new int[]{x, y, w, h, padX, padY};
     }
 
+    static int width(Font font, int barW, int barH) { return barW - rect(font, barW, barH)[0]; }
+
     /** 画在顶栏右侧。 */
     static void render(GuiGraphics g, Font font, int baseX, int baseY, int barW, int barH) {
         int[] r = rect(font, barW, barH);
         PhoneShapes.fillRoundedRect(g, baseX + r[0], baseY + r[1], r[2], r[3], r[3] / 2, bg());
-        PhoneText.draw(g, font, label(),
+        if (HuhuTalkClientSettings.isModernChat()) ModernInk.draw(g, font, label(),
+                baseX + r[0] + r[4], baseY + r[1] + r[5], TEXT_COLOR, scale());
+        else PhoneText.draw(g, font, label(),
                 baseX + r[0] + r[4], baseY + r[1] + r[5], TEXT_COLOR, scale());
     }
 

@@ -53,6 +53,18 @@ public final class GroupChat {
             }
         }
 
+        /** Counts the persisted roster, including offline members. Never infer a payer from presence. */
+        public int playerCount() {
+            return (int) members.stream().filter(m -> m.actor().kind() == Kind.PLAYER).count();
+        }
+
+        public java.util.Optional<UUID> solePlayer() {
+            UUID first = members.getFirst().actor().id();
+            return playerCount() == 1 && members.stream().allMatch(m ->
+                    m.actor().kind() == Kind.PLAYER || first.equals(m.owner()))
+                    ? java.util.Optional.of(first) : java.util.Optional.empty();
+        }
+
         public Member member(Actor actor) {
             return members.stream().filter(member -> member.actor().equals(actor)).findFirst().orElse(null);
         }

@@ -65,7 +65,7 @@ final class SpaceInteractionTimingPage extends SpacePhonePage {
             () -> interval < MAX_SECONDS, () -> interval > 0, this::colors);
 
     @Override protected String title() { return label("title"); }
-    @Override protected int pageBackground() { return colors().pageBgList(); }
+    @Override protected int pageBackground() { return ChatPage.modern() ? ModernProfile.background() : colors().pageBgList(); }
     @Override boolean survivesSessionChange() { return true; }
 
     @Override void clear() {
@@ -178,7 +178,7 @@ final class SpaceInteractionTimingPage extends SpacePhonePage {
     }
 
     private SpaceSettingsLayout.Layout layout() {
-        return SpaceSettingsLayout.layout(font(), width(), scrollOffset(), groups());
+        return SpaceSettingsLayout.groupLayout(font(), width(), scrollOffset(), groups());
     }
 
     @Override protected int contentHeight() {
@@ -199,7 +199,7 @@ final class SpaceInteractionTimingPage extends SpacePhonePage {
         } finally {
             g.disableScissor();
         }
-        SpaceSettingsLayout.renderActions(g, font(), x, y, width(), view, colors(),
+        SpaceSettingsLayout.renderGroupActions(g, font(), x, y, width(), view, colors(),
                 label("cancel"), label("save"), pending == null,
                 loaded && pending == null && SpaceClient.timingAvailable());
     }
@@ -288,6 +288,19 @@ final class SpaceInteractionTimingPage extends SpacePhonePage {
             int downColor = usable && canDecrease.get() ? colors.accent() : colors.textMuted();
             int x = originX + x();
             int y = originY + y();
+            if (ChatPage.modern()) {
+                for (int i = 0; i < 2; i++) {
+                    boolean active = usable && (i == 0 ? canIncrease.get() : canDecrease.get());
+                    int top = y + i * (box + gap);
+                    com.huhutalk.api.phone.ui.PhoneShapes.fillRoundedRect(g, x, top, box, box,
+                            box / 3, active ? com.huhutalk.client.theme.ThemeManager.modern(0xFFF9E3ED) : 0xFFEFE9ED);
+                    int cx = x + box / 2, cy = top + box / 2, d = Math.max(1, box / 4);
+                    int ink = active ? ModernInbox.rose() : ModernInbox.muted();
+                    g.fill(cx - d, cy, cx + d + 1, cy + 1, ink);
+                    if (i == 0) g.fill(cx, cy - d, cx + 1, cy + d + 1, ink);
+                }
+                return;
+            }
             PhoneText.drawCenteredIn(g, font, "▲", x, y, box, box, upColor,
                     PhoneText.scale(ARROW_SCALE));
             PhoneText.drawCenteredIn(g, font, "▼", x, y + box + gap, box, box, downColor,

@@ -19,6 +19,7 @@ import com.huhutalk.network.S2CSpacePacket;
 import com.huhutalk.network.SpaceParticipationPayloads;
 import com.huhutalk.network.SpaceInteractionTimingPayloads;
 import com.huhutalk.network.SpaceLikeSettingsPayloads;
+import com.huhutalk.network.SpaceLikersPayloads;
 import com.huhutalk.network.SpaceParticipationOutcomePayloads;
 import com.huhutalk.common.space.SpaceModels.ParticipationMode;
 import net.minecraft.client.Minecraft;
@@ -51,6 +52,7 @@ import static com.huhutalk.network.S2CSpacePacket.*;
 public final class SpaceClient {
     private static final long REQUEST_TIMEOUT = TimeUnit.SECONDS.toNanos(30);
     private static final int MAX_REQUESTS = 8;
+    private static final Map<UUID, LikersRequest> LIKERS = new HashMap<>();
     private static final Map<UUID, Pending> PENDING = new HashMap<>();
     private static final List<Consumer<Update>> OBSERVERS = new ArrayList<>();
     private static final Map<UUID, SettingsRequest<SpaceParticipationPayloads.Result>> PARTICIPATION = new HashMap<>();
@@ -536,6 +538,44 @@ public final class SpaceClient {
         if (matchesSettingsRequest(pending, result.owner(), recipient)) pending.future().complete(result);
     }
 
+    public static boolean likersAvailable() {
+        return settingsChannels(SpaceLikersPayloads.Request.TYPE.id(), SpaceLikersPayloads.Result.TYPE.id());
+    }
+
+    /** Call on the client thread. Start at zero and continue only with a nonzero nextCursor. */
+    public static CompletableFuture<SpaceLikersPayloads.Result> likers(UUID postId, int cursor) {
+        if (postId == null || cursor < 0 || cursor % SpaceModels.LIKER_PAGE_SIZE != 0) {
+            return CompletableFuture.failedFuture(new IllegalArgumentException("Invalid space likers request"));
+        }
+        if (!likersAvailable() || LIKERS.size() >= MAX_REQUESTS) {
+            return CompletableFuture.failedFuture(new IllegalStateException("Space likers request unavailable"));
+        }
+        UUID exchange = UUID.randomUUID();
+        var future = new CompletableFuture<SpaceLikersPayloads.Result>();
+        var pending = new LikersRequest(postId, cursor, new SettingsRequest<>(session, System.nanoTime(), future));
+        LIKERS.put(exchange, pending);
+        future.whenComplete((result, error) -> Minecraft.getInstance().execute(() -> LIKERS.remove(exchange, pending)));
+        try {
+            PacketDistributor.sendToServer(new SpaceLikersPayloads.Request(exchange, postId, cursor));
+        } catch (RuntimeException failure) {
+            HuhuTalk.LOGGER.warn("Could not request space likers", failure);
+            future.completeExceptionally(failure);
+        }
+        return future;
+    }
+
+    public static void receiveLikers(SpaceLikersPayloads.Result result, Player recipient) {
+        syncSession();
+        var pending = LIKERS.get(result.exchange());
+        if (pending != null && pending.postId().equals(result.postId()) && pending.cursor() == result.cursor()
+                && session != null && matchesSettingsRequest(pending.request(), session.player(), recipient)
+                && System.nanoTime() - pending.request().started() < REQUEST_TIMEOUT) {
+            pending.request().future().complete(result);
+        }
+    }
+
+    private record LikersRequest(UUID postId, int cursor, SettingsRequest<SpaceLikersPayloads.Result> request) {}
+
     public static boolean participationOutcomesAvailable() {
         return settingsChannels(SpaceParticipationOutcomePayloads.Request.TYPE.id(),
                 SpaceParticipationOutcomePayloads.Result.TYPE.id());
@@ -582,6 +622,7 @@ public final class SpaceClient {
         List<SettingsRequest<?>> requests = new java.util.ArrayList<>(PARTICIPATION.values());
         requests.addAll(TIMING.values());
         requests.addAll(LIKE_SETTINGS.values());
+        LIKERS.values().forEach(pending -> requests.add(pending.request()));
         OUTCOMES.values().forEach(pending -> requests.add(pending.request()));
         return requests;
     }
@@ -607,6 +648,7 @@ public final class SpaceClient {
         var stale = PENDING.values().stream()
                 .filter(pending -> reason == Update.SESSION_CHANGED || !pending.keepOnInvalidation).toList();
         stale.forEach(pending -> PENDING.remove(pending.exchange));
+        for (var pending : List.copyOf(LIKERS.values())) pending.request().future().cancel(false);
         notifyObservers(reason);
         for (Pending pending : stale) {
             if (pending.download != null) pending.download.cancel();

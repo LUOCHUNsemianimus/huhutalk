@@ -225,6 +225,7 @@ public final class ConversationArchivePage extends PhonePage {
     public static void receiveTimeline(com.huhutalk.network.ConversationTimelinePayloads.Result result) {
         switch (PhoneOverlay.getCurrentPage()) {
             case ConversationArchivePage page -> page.timeline.receive(result);
+            case GroupTracePage page -> page.receiveTimeline(result);
             case GroupChatPage page -> page.receiveTimeline(result);
             case ChatPage page -> page.receiveTimeline(result);
             case null, default -> {}

@@ -2,10 +2,9 @@ package com.huhutalk.core.rescue;
 
 import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
 import com.huhutalk.common.PhoneHelper;
+import com.huhutalk.core.load.LoadedMaidIndex;
 import com.huhutalk.core.transfer.MaidTransferService;
 import net.minecraft.server.MinecraftServer;
-import net.minecraft.server.level.ServerLevel;
-import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.player.Player;
 import org.jetbrains.annotations.Nullable;
 
@@ -140,19 +139,8 @@ public final class RescueMaidPicker {
         if (server == null || owner == null) {
             return out;
         }
-        for (ServerLevel level : server.getAllLevels()) {
-            for (Entity entity : level.getAllEntities()) {
-                if (!(entity instanceof EntityMaid maid)) {
-                    continue;
-                }
-                if (!maid.isAlive() || !maid.isOwnedBy(owner)) {
-                    continue;
-                }
-                if (!PhoneHelper.hasPhone(maid)) {
-                    continue;
-                }
-                out.add(maid);
-            }
+        for (var maid : LoadedMaidIndex.inLevelOrder(server)) {
+            if (maid.isAlive() && maid.isOwnedBy(owner) && PhoneHelper.hasPhone(maid)) out.add(maid);
         }
         return out;
     }

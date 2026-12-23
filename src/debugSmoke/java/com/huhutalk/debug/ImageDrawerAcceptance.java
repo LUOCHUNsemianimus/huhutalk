@@ -51,6 +51,10 @@ final class ImageDrawerAcceptance {
     private final float pitch;
     private final CompletableFuture<GroupSeed> groupPreparation;
     private GroupSeed groupSeed;
+    private Object loadedAvatar;
+    private boolean hasAvatar() throws ReflectiveOperationException {
+        return loadedAvatar != null && member(loadedAvatar,"png",true)!=null;
+    }
     private int run;
     private Stage stage;
     private long deadline;
@@ -195,11 +199,17 @@ final class ImageDrawerAcceptance {
                 require(PhoneOverlay.getCurrentPage() == page, "page changed during loading");
                 if (group()) {
                     boolean optionsLoaded = flag(page, "optionsLoaded");
-                    long revision = Number.class.cast(member(page, "avatarRevision", false)).longValue();
-                    boolean avatarLoaded = !flag(page, "avatarReading") && revision >= 0;
+                    var type = Class.forName("com.huhutalk.phone.pages.GroupAvatar");
+                    var cache = type.getDeclaredField("CUSTOM");
+                    cache.setAccessible(true);
+                    var reading = type.getDeclaredField("reading");
+                    reading.setAccessible(true);
+                    loadedAvatar = ((Map<?,?>)cache.get(null)).get(groupSeed.id());
+                    long revision = com.huhutalk.client.chat.GroupMediaClient.avatarRevision(groupSeed.id());
+                    boolean avatarLoaded = loadedAvatar != null && !groupSeed.id().equals(reading.get(null)) && (long)member(loadedAvatar,"revision",true)==revision;
                     record("options", optionsLoaded ? "loaded" : "pending");
                     record("avatar-load", avatarLoaded ? Map.of("revision", revision,
-                            "customImage", member(page, "avatarBytes", false) != null) : "pending");
+                            "customImage", hasAvatar()) : "pending");
                     if (!optionsLoaded || !avatarLoaded) return;
                 } else if (member(page, "profile", false) == null) return;
                 configure();
@@ -272,7 +282,7 @@ final class ImageDrawerAcceptance {
             case INSTANT -> {
                 shot("instant-open", sample("instant-open"));
                 boolean viewable = group() || member(page, "cover", true) != null;
-                boolean downloadable = group() ? member(page, "avatarBytes", false) != null : viewable;
+                boolean downloadable = group() ? hasAvatar() : viewable;
                 int downloadY = top(1) + 2 * row + row / 2;
                 record("download", Map.of("rowY", downloadY, "panelTop", top(1), "rowHeight", row,
                         "available", downloadable, "input", downloadable ? "geometry only" : "disabled click"));

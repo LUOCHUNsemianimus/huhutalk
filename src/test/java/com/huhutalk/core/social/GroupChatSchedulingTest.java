@@ -85,6 +85,16 @@ public final class GroupChatSchedulingTest {
     }
 
     @Test
+    public void onlyPlayerTextBypassesAutoCallsIncludingLegacyAndRetrieval() {
+        for (var trigger : java.util.List.of(GroupDialogueScheduler.Trigger.CONTEXT,GroupDialogueScheduler.Trigger.EXPLICIT)) {
+            assertNull(GroupChatScheduler.textWorldStage(GroupPaymentService.Stage.JUDGMENT,trigger,false,false,false,true));
+            assertNull(GroupChatScheduler.textWorldStage(GroupPaymentService.Stage.REPLY,trigger,true,false,true,true));
+            assertEquals(SocialPolicyStore.Stage.GROUP_SUMMARY,
+                    GroupChatScheduler.textWorldStage(GroupPaymentService.Stage.SUMMARY,trigger,false,false,false,true));
+        }
+    }
+
+    @Test
     public void metersModelStagesIndependentlyOfTheExplicitPersonalPayer() {
         var reply = GroupPaymentService.Stage.REPLY;
         assertNull(GroupChatScheduler.textWorldStage(reply, GroupDialogueScheduler.Trigger.EXPLICIT, false, false, false));

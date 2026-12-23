@@ -133,6 +133,9 @@ public final class PhoneScreenTarget {
      * 让网络推送/异步状态不至于一直不刷新。
      */
     private static final long MAX_IDLE_MS = 100L;
+    // Separate from the idle redraw interval. A visible but static screen still needs its texture.
+    private static final long SCREEN_RETENTION_NANOS = 30_000_000_000L;
+    private static long hiddenSince;
 
     private static TextureTarget fbo;
     private static ResourceLocation location;
@@ -180,6 +183,28 @@ public final class PhoneScreenTarget {
      */
     public static void beginFrame() {
         pending = false;
+        if (fbo == null) return;
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.level != null && mc.player != null) {
+            if (PhoneOverlay.hasModelScreen()) {
+                hiddenSince = 0L;
+                return;
+            }
+            long now = System.nanoTime();
+            if (hiddenSince == 0L) hiddenSince = now;
+            if (now - hiddenSince < SCREEN_RETENTION_NANOS) return;
+        }
+        // RenderFrameEvent.Pre runs on the render thread with the main target bound.
+        // destroyBuffers unbinds the framebuffer, so restore it before rendering the world.
+        if (location != null) mc.getTextureManager().release(location);
+        location = null;
+        renderType = null;
+        fbo.destroyBuffers();
+        fbo = null;
+        mc.getMainRenderTarget().bindWrite(true);
+        hiddenSince = 0L;
+        lastRedrawAt = 0L;
+        dirty = true;
     }
 
     // ==================== 每帧出图 ====================

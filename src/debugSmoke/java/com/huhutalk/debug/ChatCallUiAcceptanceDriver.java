@@ -187,6 +187,7 @@ public final class ChatCallUiAcceptanceDriver {
     private static VoiceDeviceSlots.Lease leaseTwo;
     private static String stableA;
     private static String stableB;
+    private static HuhuTalkClientSettings.CallMicrophone originalMic;
     private static String originalAspect;
     private static float originalSize;
     private static boolean cleanupsDone;
@@ -807,6 +808,7 @@ public final class ChatCallUiAcceptanceDriver {
             error("observeCallFrame", exception);
         }
         capturePendingShot();
+        if (StyleProbe.running()) StyleProbe.frame();
         if (profileSlide != null) profileSlide.frame(Minecraft.getInstance());
         if (imageDrawer != null) imageDrawer.frame();
         if (bottomPanels != null) bottomPanels.frame();
@@ -910,6 +912,8 @@ public final class ChatCallUiAcceptanceDriver {
     }
 
     static void capturePendingShot() {
+        if (shotPending && ("03-call-audio".equals(shotName) || "08-video-narrow".equals(shotName)
+                || "video-control-hover-text".equals(shotName)) && StyleProbe.sampleCall(shotName)) return;
         if (!shotPending) return;
         shotPending = false;
         Minecraft mc = Minecraft.getInstance();
@@ -1316,6 +1320,10 @@ public final class ChatCallUiAcceptanceDriver {
         }
         leaseOne = VoiceDeviceSlots.tryAcquire();
         leaseTwo = VoiceDeviceSlots.tryAcquire();
+        // Both device slots are intentionally occupied. Avoid automatic capture on connection.
+        originalMic = HuhuTalkClientSettings.callMicrophone();
+        HuhuTalkClientSettings.setCallMicrophone(new HuhuTalkClientSettings.CallMicrophone(
+                false, originalMic.thresholdDbfs(), originalMic.silenceMillis()));
         originalAspect = HuhuTalkClientSettings.getPhoneAspect();
         originalSize = HuhuTalkClientSettings.getPhoneSize();
         HuhuTalkClientSettings.setPhoneAspect("9:16");
@@ -1486,6 +1494,7 @@ public final class ChatCallUiAcceptanceDriver {
             abortRemaining(mc, "chat_not_open", "currentPage=" + PhoneOverlay.getCurrentPage());
             return;
         }
+        if (StyleProbe.hold(chatA)) return;
         put("contact-names", "chatTitleCustom", chatName(chatA));
         put("contact-names", "chatStableIdCustom", chatA.getStableId());
         recordExtraToolTable();
@@ -3140,6 +3149,9 @@ public final class ChatCallUiAcceptanceDriver {
         if (ticks < 4) {
             return;
         }
+        if (ticks == 4) put("dialing-cancel","originalClickSettled",uiSettled());
+        if ((!uiSettled() || !panelReady(chatA)) && ticks < 80) return;
+        put("dialing-cancel","hangupTick",ticks);
         boolean clicked = clickChatCallTool("dialing-cancel", "redialHangupButton");
         put("dialing-cancel", "redialHangupClicked", clicked);
         ticks = 0;
@@ -3488,22 +3500,21 @@ public final class ChatCallUiAcceptanceDriver {
 
     private static void recordExtraToolTable() {
         try {
-            Field field = ChatPage.class.getDeclaredField("EXTRA_TOOLS");
+            Field field = ChatPage.class.getDeclaredField("EXTRA_TOOL_LABELS");
             field.setAccessible(true);
             Object value = field.get(null);
-            if (value instanceof String[][] tools) {
+            if (value instanceof String[] tools) {
                 List<Map<String, Object>> list = new ArrayList<>();
                 for (int i = 0; i < tools.length; i++) {
                     Map<String, Object> entry = new LinkedHashMap<>();
                     entry.put("index", i);
-                    entry.put("icon", tools[i][0]);
-                    entry.put("nameKey", tools[i][1]);
+                    entry.put("nameKey", tools[i]);
                     list.add(entry);
                 }
                 boolean sameLevel = tools.length >= 4
-                        && FILE_TRANSFER_KEY.equals(tools[0][1])
-                        && AUDIO_CALL_KEY.equals(tools[2][1])
-                        && VIDEO_CALL_KEY.equals(tools[3][1]);
+                        && FILE_TRANSFER_KEY.equals(tools[0])
+                        && AUDIO_CALL_KEY.equals(tools[2])
+                        && VIDEO_CALL_KEY.equals(tools[3]);
                 put("attachment-audio", "extraTools", list);
                 put("attachment-audio", "audioUsesSameToolGrid", sameLevel);
                 put("attachment-video", "extraTools", list);
@@ -3942,6 +3953,8 @@ public final class ChatCallUiAcceptanceDriver {
             // 收尾动作不改变场景结论。
         }
         try {
+            if ("1".equals(System.getenv("HUHUTALK_MODERN_REGRESSION"))) HuhuTalkClientSettings.setModernChat(false);
+            if (originalMic != null) HuhuTalkClientSettings.setCallMicrophone(originalMic);
             HuhuTalkClientSettings.setPhoneAspect(originalAspect);
             HuhuTalkClientSettings.setPhoneSize(originalSize);
         } catch (Throwable ignored) {

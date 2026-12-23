@@ -48,7 +48,7 @@ final class GroupSchedulingHomePage extends PhonePage {
     record Section(String key, List<Entry> entries) {
     }
 
-    private enum SponsorState { IDLE, LOADING, ON, PAUSED, OFF, UNKNOWN }
+    private enum SponsorState { LOCAL, MISSING, IDLE, LOADING, ON, PAUSED, OFF, UNKNOWN }
 
     private final Group group;
     private final ClientPacketListener connection;
@@ -57,6 +57,9 @@ final class GroupSchedulingHomePage extends PhonePage {
     private SponsorState sponsorState = SponsorState.IDLE;
     private long sponsorDeadline;
     private long sponsorRetryAt;
+    private GroupDiagnostics diagnostic;
+    private boolean details;
+    private int directoryOffset;
 
     GroupSchedulingHomePage(Group group, ClientPacketListener connection) {
         this.group = group;
@@ -67,14 +70,54 @@ final class GroupSchedulingHomePage extends PhonePage {
         this.sections = List.copyOf(sections);
     }
 
-    @Override protected String title() { return PhoneText.tr(TITLE_KEY, group.name()); }
-    @Override protected int pageBackground() { return colors().pageBgList(); }
+    @Override protected String title() {
+        return details ? GroupDiagnostics.tr("title") : PhoneText.tr(TITLE_KEY, group.name());
+    }
+    @Override protected int pageBackground() { return ChatPage.modern() ? com.huhutalk.client.theme.ThemeManager.modern(0xFFF7F2F5) : colors().pageBgList(); }
+
+    @Override protected void renderTopBar(GuiGraphics g, int x, int y, int w) {
+        if (ChatPage.modern()) ChatPage.drawModernNav(g, font(), x, y, w, topBarHeight(), title(), "", 0, 0);
+        else super.renderTopBar(g, x, y, w);
+    }
+
     @Override protected int topBarBackground() { return BRAND_TOPBAR_BG; }
     @Override protected double scrollSpeed() { return SettingsPage.SCROLL_SPEED; }
     @Override protected int contentHeight() { return layout().totalHeight(); }
 
     @Override public void onOpen() {
         readSponsor();
+        refreshDiagnostic();
+    }
+
+    private void refreshDiagnostic() {
+        diagnostic = new GroupDiagnostics(group.id());
+        diagnostic.read();
+        PhoneOverlay.requestRedraw();
+    }
+
+    void acceptDiagnostic(com.huhutalk.network.GroupDiagnosticPayloads.Result result,
+                          net.minecraft.world.entity.player.Player player) {
+        if (diagnostic != null) diagnostic.accept(result, player);
+    }
+
+    private void showDetails() {
+        directoryOffset = scrollOffset();
+        details = true;
+        if (diagnostic == null || diagnostic.expired()) refreshDiagnostic();
+        setScrollOffset(0);
+        PhoneOverlay.requestRedraw();
+    }
+
+    @Override public boolean onBackPressed() {
+        if (!details) return false;
+        details = false;
+        setScrollOffset(directoryOffset);
+        PhoneOverlay.requestRedraw();
+        return true;
+    }
+
+    @Override protected void onBack() {
+        if (!onBackPressed()) super.onBack();
     }
 
     @Override public void onClose() {
@@ -85,6 +128,12 @@ final class GroupSchedulingHomePage extends PhonePage {
     /** 由客户端 tick 调用：只处理本页可见期间的赞助状态读超时与重试。 */
     void tick() {
         long now = System.nanoTime();
+        if (diagnostic == null && connection == Minecraft.getInstance().getConnection())
+            refreshDiagnostic();
+        if (diagnostic != null && diagnostic.waiting() && diagnostic.expired()) {
+            diagnostic.timeout();
+            PhoneOverlay.requestRedraw();
+        }
         if (sponsorDeadline != 0 && now - sponsorDeadline >= 0) {
             cancelSponsorRead();
             sponsorState = SponsorState.UNKNOWN;
@@ -118,6 +167,8 @@ final class GroupSchedulingHomePage extends PhonePage {
             if (receipt.result() == GroupDialoguePaymentPayloads.Result.OK) {
                 var sponsor = receipt.sponsor();
                 sponsorState = receipt.token() == null || sponsor == null ? SponsorState.OFF
+                        : sponsor.own() && sponsor.version() == 0
+                                ? (sponsor.enabled() ? SponsorState.LOCAL : SponsorState.MISSING)
                         : sponsor.paused() ? SponsorState.PAUSED
                         : sponsor.enabled() ? SponsorState.ON : SponsorState.OFF;
             } else {
@@ -145,6 +196,8 @@ final class GroupSchedulingHomePage extends PhonePage {
     /** 赞助行右侧的当前状态；未知/读取中保持简短，不扩散成新的详情页。 */
     String sponsorValue() {
         return switch (sponsorState) {
+            case LOCAL -> GroupChatPage.tr("scene.local");
+            case MISSING -> GroupChatPage.tr("scene.key");
             case ON -> tr("payment.status_on");
             case PAUSED -> tr("payment.status_paused");
             case OFF -> tr("payment.status_off");
@@ -158,22 +211,37 @@ final class GroupSchedulingHomePage extends PhonePage {
         boolean connected = connection != null && connection == Minecraft.getInstance().getConnection()
                 && connection.getConnection().isConnected();
         var groups = new ArrayList<SpaceSettingsLayout.Group>();
+        if (connected && GroupDiagnostics.supported(
+                com.huhutalk.client.social.SocialSettingsClient.Session.current())) {
+            if (details) return detailsLayout();
+            groups.add(SpaceSettingsLayout.group("", List.of(SpaceSettingsLayout.nav(
+                    GroupDiagnostics.tr("title"), () -> diagnostic == null ? GroupDiagnostics.tr("unavailable")
+                            : diagnostic.summary(), this::showDetails)), List.of()));
+        }
+        if (connected) {
+            var session = com.huhutalk.client.social.SocialSettingsClient.Session.current();
+            var limit = GroupBudgetPage.supported(session)
+                    ? SpaceSettingsLayout.nav(GroupBudgetPage.tr("hubTitle"), () -> GroupBudgetPage.tr("today"),
+                            () -> PhoneOverlay.pushPage(new GroupBudgetPage(group.id())))
+                    : SpaceSettingsLayout.control(GroupBudgetPage.tr("hubTitle"), tr("unsupported"), null).enabled(false);
+            groups.add(SpaceSettingsLayout.group("", List.of(limit), List.of()));
+        }
         for (Section section : sections) {
             var rows = new ArrayList<SpaceSettingsLayout.Row>();
             for (Entry entry : section.entries()) {
                 if (connected && entry.open() != null) {
                     rows.add(entry.value() == null
-                            ? SpaceSettingsLayout.nav(tr(entry.key()), entry.open())
-                            : SpaceSettingsLayout.nav(tr(entry.key()), entry.value(), entry.open()));
+                            ? SpaceSettingsLayout.nav(entryLabel(entry.key()), entry.open())
+                            : SpaceSettingsLayout.nav(entryLabel(entry.key()), entry.value(), entry.open()));
                 } else {
                     String help = !connected ? "disconnected"
                             : entry.disabledHelp() != null ? entry.disabledHelp() : "unsupported";
-                    rows.add(SpaceSettingsLayout.control(tr(entry.key()), tr(help), null).enabled(false));
+                    rows.add(SpaceSettingsLayout.control(entryLabel(entry.key()), tr(help), null).enabled(false));
                 }
             }
             groups.add(SpaceSettingsLayout.group(tr(section.key()), rows, List.of()));
         }
-        return SpaceSettingsLayout.layout(font(), width(), scrollOffset(), groups);
+        return SpaceSettingsLayout.groupLayout(font(), width(), scrollOffset(), groups);
     }
 
     @Override protected void renderContent(GuiGraphics g, int originX, int originY, int w, int h, float tick) {
@@ -190,6 +258,66 @@ final class GroupSchedulingHomePage extends PhonePage {
             }
         }
         return false;
+    }
+
+    private void addEntry(List<SpaceSettingsLayout.Row> rows, String key) {
+        for (var section : sections) for (var entry : section.entries()) {
+            if (!entry.key().equals(key)) continue;
+            if (entry.open() != null) rows.add(SpaceSettingsLayout.nav(entryLabel(key), entry.open()));
+            else rows.add(SpaceSettingsLayout.control(entryLabel(key),
+                    tr(entry.disabledHelp() == null ? "unsupported" : entry.disabledHelp()), null).enabled(false));
+        }
+    }
+
+    private SpaceSettingsLayout.Layout detailsLayout() {
+        var groups = new ArrayList<SpaceSettingsLayout.Group>();
+        var rows = new ArrayList<SpaceSettingsLayout.Row>();
+        var s = diagnostic == null ? null : diagnostic.data();
+        if (s != null) {
+            rows.add(SpaceSettingsLayout.note(GroupDiagnostics.tr(GroupDiagnostics.funding(s))));
+            rows.add(SpaceSettingsLayout.note(GroupDiagnostics.tr("direct")));
+            rows.add(SpaceSettingsLayout.text(GroupDiagnostics.tr(GroupDiagnostics.payment(s))));
+            addEntry(rows, "payment");
+            groups.add(SpaceSettingsLayout.group(GroupDiagnostics.tr("count", s.players()), rows, List.of()));
+            rows = new ArrayList<>();
+            rows.add(SpaceSettingsLayout.note(GroupDiagnostics.tr(GroupDiagnostics.replies(s))));
+            addEntry(rows, "ordinary");
+            rows.add(SpaceSettingsLayout.note(GroupDiagnostics.tr(GroupDiagnostics.opening(s))));
+            if (s.seconds() > 0 && GroupDiagnostics.opening(s).equals("waiting"))
+                rows.add(SpaceSettingsLayout.note(GroupDiagnostics.tr("seconds", s.seconds())));
+            addEntry(rows, "opening");
+            if (!s.worldBudget() || !s.events()) {
+                if (!s.worldBudget() && !s.opening()) rows.add(SpaceSettingsLayout.note(GroupDiagnostics.tr("world")));
+                if (!s.events() && (!s.opening() || !s.worldBudget()))
+                    rows.add(SpaceSettingsLayout.note(GroupDiagnostics.tr("events")));
+                rows.add(SpaceSettingsLayout.nav(GroupDiagnostics.tr("world_settings"),
+                        () -> PhoneOverlay.pushPage(new SocialSettingsPage(SocialSettingsPage.Scope.WORLD))));
+            }
+            groups.add(SpaceSettingsLayout.group(GroupDiagnostics.tr("conditions"), rows, List.of()));
+            rows = new ArrayList<>();
+            rows.add(SpaceSettingsLayout.formButton(GroupDiagnostics.tr("explain"), this::explain, true));
+        } else {
+            rows.add(SpaceSettingsLayout.note(GroupDiagnostics.tr(diagnostic != null && diagnostic.waiting()
+                    ? "loading" : "unavailable")));
+        }
+        rows.add(SpaceSettingsLayout.formButton(GroupDiagnostics.tr("refresh"), this::refreshDiagnostic, false)
+                .enabled(diagnostic == null || !diagnostic.waiting()));
+        groups.add(SpaceSettingsLayout.group("", rows, List.of()));
+        return SpaceSettingsLayout.groupLayout(font(), width(), scrollOffset(), groups);
+    }
+
+    private void explain() {
+        PhoneOverlay.pushPage(AskAiPage.forDiagnostic(group.id().toString()));
+    }
+
+    private String entryLabel(String key) {
+        if (key.equals("payment")
+                && (sponsorState == SponsorState.LOCAL || sponsorState == SponsorState.MISSING))
+            return GroupChatPage.tr("scene.model");
+        return switch (key) {
+            case "ordinary", "opening", "continuation" -> GroupChatPage.scheduleLabel("directory." + key);
+            default -> tr(key);
+        };
     }
 
     private static String tr(String key) { return PhoneText.tr(PREFIX + key); }

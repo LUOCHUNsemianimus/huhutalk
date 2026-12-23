@@ -16,6 +16,7 @@ public final class SpacePayloadRegistration {
         SpaceParticipationOutcomePayloads.register(registrar);
         SpaceInteractionTimingPayloads.register(registrar);
         SpaceLikeSettingsPayloads.register(registrar);
+        SpaceLikersPayloads.register(registrar);
         var optional = registrar.versioned("huhutalk-space-interactions-v4").optional();
         optional.playToServer(C2SSpacePacket.TYPE, C2SSpacePacket.STREAM_CODEC,
                 (packet, context) -> context.enqueueWork(() -> {

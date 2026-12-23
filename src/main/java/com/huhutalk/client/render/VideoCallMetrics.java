@@ -3,6 +3,7 @@ package com.huhutalk.client.render;
 import com.huhutalk.client.voice.VoiceCallClient;
 import com.mojang.logging.LogUtils;
 import net.minecraft.client.Minecraft;
+import net.neoforged.neoforge.client.event.RenderLevelStageEvent.Stage;
 import org.slf4j.Logger;
 
 import java.util.Arrays;
@@ -264,6 +265,116 @@ public final class VideoCallMetrics {
                 state.frames);
     }
 
+    // Only the two named video feeds arm this render-thread trace. Stage events
+    // delimit wall time including other listeners and driver waits, not GPU time.
+    private static final StageTrace TRACE = ENABLED ? new StageTrace() : null;
+
+    static void beginWorldPass(String feed, long start) {
+        if (hasVideoWindow()) TRACE.begin(feed, windowId, start);
+    }
+
+    public static void onWorldStage(Stage stage) {
+        if (!ENABLED || !TRACE.collecting) return;
+        if (stage == Stage.AFTER_SKY) TRACE.mark(1, System.nanoTime());
+        else if (stage == Stage.AFTER_SOLID_BLOCKS) TRACE.mark(2, System.nanoTime());
+        else if (stage == Stage.AFTER_CUTOUT_BLOCKS) TRACE.mark(3, System.nanoTime());
+        else if (stage == Stage.AFTER_ENTITIES) TRACE.mark(4, System.nanoTime());
+        else if (stage == Stage.AFTER_BLOCK_ENTITIES) TRACE.mark(5, System.nanoTime());
+        else if (stage == Stage.AFTER_PARTICLES) TRACE.mark(6, System.nanoTime());
+        else if (stage == Stage.AFTER_WEATHER) TRACE.mark(7, System.nanoTime());
+        else if (stage == Stage.AFTER_LEVEL) TRACE.mark(8, System.nanoTime());
+    }
+
+    static void finishWorldPass(long rendered, long output) {
+        TRACE.finish(rendered, output);
+    }
+
+    static void commitWorldPass(String feed) {
+        FeedPath path = feedPath(feed);
+        if (path == null || !hasVideoWindow() || !TRACE.matches(feed, windowId)) return;
+        path.world.add(TRACE.times[StageTrace.NAMES.length] - TRACE.times[0]);
+        path.output.add(TRACE.outputNanos);
+        if (TRACE.earlyLayers) path.earlyLayerFrames++;
+        if (TRACE.invalid) {
+            path.unordered++;
+            return;
+        }
+        for (int i = 0; i < path.intervals.length; i++) {
+            long elapsed = TRACE.interval(i);
+            if (elapsed >= 0) path.intervals[i].add(elapsed);
+        }
+    }
+
+    static void discardWorldPass() {
+        TRACE.reset();
+    }
+
+    static void recordProbe(long elapsed) {
+        if (hasVideoWindow()) MAID_PATH.probe.add(elapsed);
+    }
+
+    static final class StageTrace {
+        static final String[] NAMES = {"throughSky", "throughSolid", "cutouts", "entities",
+                "blockEntities", "throughParticles", "throughWeather", "throughLevel", "return"};
+        private final long[] times = new long[NAMES.length + 1];
+        private String feed;
+        private long window, outputNanos;
+        private int seen, last;
+        private boolean collecting, invalid, earlyLayers;
+
+        void begin(String name, long id, long start) {
+            if (feed != null) {
+                // Nested entry cannot safely be attributed to either camera.
+                reset();
+                return;
+            }
+            feed = name;
+            window = id;
+            collecting = true;
+            invalid = false;
+            earlyLayers = false;
+            seen = 1;
+            last = 0;
+            times[0] = start;
+        }
+
+        void mark(int index, long now) {
+            if (!collecting) return;
+            // Shader shadow passes may emit terrain events before AFTER_SKY.
+            // Without that boundary the main terrain layers cannot be identified.
+            if (last == 0 && (index == 2 || index == 3)) {
+                earlyLayers = true;
+                return;
+            }
+            if (index <= last || now - times[last] < 0) invalid = true;
+            times[index] = now;
+            seen |= 1 << index;
+            last = index;
+        }
+
+        void finish(long rendered, long output) {
+            if (!collecting) return;
+            mark(NAMES.length, rendered);
+            outputNanos = output - rendered;
+            collecting = false;
+        }
+
+        boolean matches(String name, long id) {
+            return !collecting && name.equals(feed) && window == id;
+        }
+
+        long interval(int index) {
+            // Require both adjacent boundaries. Do not fold missing work into the next bucket.
+            if (invalid || feed == null || collecting || ((seen >> index) & 3) != 3) return -1L;
+            return times[index + 1] - times[index];
+        }
+
+        void reset() {
+            collecting = false;
+            feed = null;
+        }
+    }
+
     private static void logFeedPaths(String reason) {
         if (MAID_PATH.initialized) {
             logFeedPath(reason, MAID_PATH);
@@ -512,6 +623,8 @@ public final class VideoCallMetrics {
         logHeapSnapshot(reason);
         // 汇总采样：只输出窗口内实际成功出过图的固定 Feed，条件未变化也不做额外统计。
         logFeedPaths(reason);
+        MAID_PATH.logTimes(reason);
+        PLAYER_PATH.logTimes(reason);
     }
 
     /**
@@ -539,6 +652,11 @@ public final class VideoCallMetrics {
     /** 单个固定 Feed 的当前观测；只有固定两个实例，不按实体/历史增长。 */
     private static final class FeedPath {
         final String feed;
+        final Samples world = ENABLED ? new Samples() : null;
+        final Samples output = ENABLED ? new Samples() : null;
+        final Samples probe;
+        final Samples[] intervals = ENABLED ? new Samples[StageTrace.NAMES.length] : null;
+        long unordered, earlyLayerFrames;
         boolean initialized;
         String renderPath = "";
         boolean cropped;
@@ -554,9 +672,36 @@ public final class VideoCallMetrics {
 
         FeedPath(String feed) {
             this.feed = feed;
+            probe = ENABLED && VideoCallView.FEED_MAID.equals(feed) ? new Samples() : null;
+            if (ENABLED) Arrays.setAll(intervals, i -> new Samples());
+        }
+
+        void logTimes(String reason) {
+            if (ENABLED && world.total() > 0) {
+                LOGGER.info("[HuhuTalk/VideoMetrics] phase=world-pass window={} reason={} feed={} worldMs({}) outputMs({})",
+                        windowId, reason, feed, world.summary(), output.summary());
+                for (int i = 0; i < intervals.length; i++) {
+                    Samples sample = intervals[i];
+                    LOGGER.info("[HuhuTalk/VideoMetrics] phase=stage window={} reason={} feed={} part={} unavailable={} unordered={} earlyLayerFrames={} ms({})",
+                            windowId, reason, feed, StageTrace.NAMES[i], world.total() - sample.total(),
+                            unordered, earlyLayerFrames, sample.summary());
+                }
+            }
+            if (probe != null && probe.total() > 0) {
+                LOGGER.info("[HuhuTalk/VideoMetrics] phase=probe window={} reason={} feed={} ms({})",
+                        windowId, reason, feed, probe.summary());
+            }
         }
 
         void clear() {
+            if (ENABLED) {
+                world.clear();
+                output.clear();
+                if (probe != null) probe.clear();
+                for (Samples interval : intervals) interval.clear();
+                unordered = 0L;
+                earlyLayerFrames = 0L;
+            }
             initialized = false;
             renderPath = "";
             cropped = false;

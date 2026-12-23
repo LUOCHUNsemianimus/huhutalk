@@ -2,6 +2,9 @@ package com.huhutalk.mixin;
 
 import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
 import com.huhutalk.client.render.VideoCallView;
+import com.huhutalk.client.render.PhonePlayerPose;
+import com.huhutalk.client.render.SelfieCameraTarget;
+import net.minecraft.client.player.AbstractClientPlayer;
 import com.huhutalk.integration.maid.MaidModPresence;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
@@ -34,6 +37,17 @@ abstract class LevelRendererGroupSelfieMixin {
     @WrapMethod(method = "renderEntity")
     private void huhutalk$posePhotoActor(Entity entity, double x, double y, double z, float tick,
                                          PoseStack stack, MultiBufferSource buffers, Operation<Void> original) {
+        if (entity instanceof AbstractClientPlayer player && !SelfieCameraTarget.isRendering()
+                && (!MaidModPresence.isLoaded() || VideoCallView.groupSnapshotPose() == null)) {
+            var previous = PhonePlayerPose.current;
+            PhonePlayerPose.current = player;
+            try {
+                original.call(entity, x, y, z, tick, stack, buffers);
+            } finally {
+                PhonePlayerPose.current = previous;
+            }
+            return;
+        }
         var photo = MaidModPresence.isLoaded() ? VideoCallView.groupSnapshotPose() : null;
         var pose = photo == null ? null : photo.actors().get(entity);
         if (pose == null || !(entity instanceof LivingEntity actor)) {

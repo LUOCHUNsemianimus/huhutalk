@@ -21,12 +21,10 @@ import com.huhutalk.core.social.MaidLifeProfile.WorkTenure;
 import com.huhutalk.core.social.SocialPolicyStore.Preferences;
 
 import java.io.IOException;
-import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
-import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -44,11 +42,18 @@ public final class MaidLifeStore {
     private static final int MAX_CAREER_TENURES = 64;
     private static final int MAX_RECENT_EVENTS = 32;
     private static final int CHECKPOINT_TICKS = 6_000;
+    private static final int PREPARE_WINDOW_TICKS = 20;
+    private static final byte[] HEADER = ("{\"schema\":" + SCHEMA + ",\"profiles\":")
+            .getBytes(StandardCharsets.UTF_8);
+    private final SocialSnapshotFile.Entries<String, Stored> encoded = new SocialSnapshotFile.Entries<>(GSON);
 
     private final Path file;
     private final Map<String, Stored> profiles;
     private final Map<String, Live> live = new HashMap<>();
     private final Map<Scope, Map<UUID, Long>> storageFailures = new HashMap<>();
+    private final Map<Scope, SpaceMaterial> spaceMaterials = new HashMap<>();
+    private final Map<Scope, UUID> projectedBatches = new HashMap<>();
+    private static final long MATERIAL_TTL = 24 * 60 * 60 * 1000L;
     private boolean dirty;
 
     public MaidLifeStore(Path worldRoot) throws IOException {
@@ -103,9 +108,15 @@ public final class MaidLifeStore {
         }
         long observed = consecutive && working && previous.work() != null && sameTask ? delta : 0;
         Career career = observeCareer(saved.career(), workTask ? sample.taskId() : null, working, gameDay, observed, place);
+        encoded.invalidate(key);
         saved.facts().observe(now, sample.situation(), work, meeting, inventory, preferences);
         profiles.put(key, new Stored(current, meeting, modes, saved.recentEvents(), saved.facts(), career, saved.storage()));
         dirty = true;
+        // Prepare the final staggered samples ahead of the synchronous checkpoint.
+        // Any later fact, storage or receipt mutation invalidates this entry.
+        if (Math.floorMod(now, CHECKPOINT_TICKS) > CHECKPOINT_TICKS - PREPARE_WINDOW_TICKS) {
+            encoded.encode(key, profiles.get(key));
+        }
     }
 
     public void record(UUID owner, String maidId, Event event) {
@@ -120,6 +131,7 @@ public final class MaidLifeStore {
         Stored saved = profiles.computeIfAbsent(key, ignored -> Stored.empty());
         if (saved.recentEvents().stream().anyMatch(existing -> existing.kind() == event.kind()
                 && existing.reference().equals(event.reference()))) return;
+        encoded.invalidate(key);
         saved.facts().recordChat(event.kind(), event.at());
         if (event.kind() == Kind.AGENT_ARRIVAL) saved.facts().recordArrival();
         for (ItemCount item : outputs) saved.facts().recordOutput(event.kind(), item, event.at());
@@ -145,6 +157,7 @@ public final class MaidLifeStore {
             if (transfer.remaining() > 0) seen.put(todo.id(), tick);
             else seen.remove(todo.id());
             if (previous == null || transfer.remaining() == 0) {
+                encoded.invalidate(scope.key());
                 dirty = true;
                 changed = true;
             }
@@ -165,7 +178,10 @@ public final class MaidLifeStore {
 
     public void acknowledgeStorage(Scope scope, MaidStorageTasks.Todo todo) throws IOException {
         Stored saved = profiles.get(scope.key());
-        if (saved != null && saved.storage().acknowledge(todo)) dirty = true;
+        if (saved != null && saved.storage().acknowledge(todo)) {
+            encoded.invalidate(scope.key());
+            dirty = true;
+        }
         flush();
     }
 
@@ -175,13 +191,74 @@ public final class MaidLifeStore {
         return saved == null ? Optional.empty() : Optional.ofNullable(saved.facts().pending());
     }
 
+    public Optional<Batch> yieldPrivateForSpace(Scope scope, long now, SocialPolicyStore policy) {
+        Stored saved = profiles.get(scope.key());
+        if (saved == null || saved.lastObserved() == null || !policy.effective(scope).spacePost()) return pending(scope);
+        Batch batch = saved.facts().pending();
+        if (batch == null || policy.lifeFactsReceipt(scope, batch.id()).isPresent()
+                || policy.lifeFactsAdmission(scope, batch.id(), now, false) != Admission.COOLDOWN
+                || policy.lifeFactsAdmission(scope, batch.id(), now, true) != Admission.RESERVED) return pending(scope);
+        if (saved.facts().yieldPrivate(saved.lastObserved().at(), saved.lastObserved().sample().situation(),
+                policy.preferences(scope))) {
+            encoded.invalidate(scope.key());
+            dirty = true;
+        }
+        return pending(scope);
+    }
+
+    /** Ephemeral inspiration only. Photo visibility must be checked again before external use. */
+    public record SpaceMaterial(LifePostHint hint, Photo photo, long time) {}
+
+    public boolean alreadyProjectedSpaceMaterial(Scope scope, Batch batch) {
+        return batch.id().equals(projectedBatches.get(scope));
+    }
+
+    public void projectSpaceMaterial(Scope scope, Batch batch, Photo photo, long now) {
+        if (photo != null && (photo.source() != MaidLifeProfile.Source.SPACE
+                || photo.audience() != MaidLifeProfile.Audience.SPACE_POLICY || !batch.photos().contains(photo))) {
+            throw new IllegalArgumentException("Invalid space photo");
+        }
+        if (alreadyProjectedSpaceMaterial(scope, batch)) return;
+        projectedBatches.put(scope, batch.id());
+        var decision = new MaidLifeDecision.Decision(MaidLifeDecision.Outlet.SPACE, null, null,
+                photo == null ? null : "space_photo");
+        if (!MaidLifeDecision.shareable(batch, photo != null)) {
+            spaceMaterials.remove(scope);
+            return;
+        }
+        spaceMaterials.put(scope, new SpaceMaterial(LifePostHint.from(batch, decision), photo, now));
+    }
+
+    public Optional<SpaceMaterial> spaceMaterial(Scope scope, long now) {
+        SpaceMaterial material = spaceMaterials.get(scope);
+        if (material != null && (now < material.time() || now - material.time() >= MATERIAL_TTL)) {
+            spaceMaterials.remove(scope);
+            material = null;
+        }
+        return Optional.ofNullable(material);
+    }
+
+    public void clearSpaceMaterial(Scope scope) {
+        spaceMaterials.remove(scope);
+        projectedBatches.remove(scope);
+    }
+
+    public static boolean purelyPublic(Batch batch) {
+        return !batch.reasons().contains(MaidLifeFacts.Reason.RELATIONSHIP)
+                && !batch.reasons().contains(MaidLifeFacts.Reason.STORAGE)
+                && batch.storageChanges().isEmpty()
+                && batch.photos().stream().allMatch(photo -> photo.source() == MaidLifeProfile.Source.SPACE
+                        && photo.audience() == MaidLifeProfile.Audience.SPACE_POLICY);
+    }
+
     boolean consumed(Scope scope, Batch batch) {
         Stored saved = profiles.get(scope.key());
         return saved != null && saved.facts().consumed(batch);
     }
 
-    void discard(Scope scope, Batch batch) throws IOException {
+    public void discard(Scope scope, Batch batch) throws IOException {
         if (pending(scope).filter(batch::equals).isEmpty()) return;
+        encoded.invalidate(scope.key());
         profiles.get(scope.key()).facts().consume();
         dirty = true;
         flush();
@@ -194,15 +271,22 @@ public final class MaidLifeStore {
 
     Optional<Claim> claim(Scope scope, UUID batchId, long now, SocialPolicyStore policy, boolean tracked)
             throws IOException {
+        return claim(scope, batchId, now, policy, tracked, false, false);
+    }
+
+    Optional<Claim> claim(Scope scope, UUID batchId, long now, SocialPolicyStore policy, boolean tracked,
+                          boolean space, boolean spacePhoto) throws IOException {
         Batch batch = pending(scope).orElse(null);
         if (batch == null || !batch.id().equals(batchId)) return Optional.empty();
-        Admission admission = policy.lifeFactsAdmission(scope, batchId, now);
+        boolean eligible = space && MaidLifeDecision.shareable(batch, spacePhoto);
+        Admission admission = policy.lifeFactsAdmission(scope, batchId, now, eligible);
         if (admission != Admission.RESERVED && admission != Admission.DUPLICATE) return Optional.empty();
         flush();
-        var reservation = policy.reserveLifeFacts(scope, batch.id(), now, tracked);
+        var reservation = policy.reserveLifeFacts(scope, batch.id(), now, tracked, eligible);
         if (reservation.admission() != Admission.RESERVED && reservation.admission() != Admission.DUPLICATE) {
             return Optional.empty();
         }
+        encoded.invalidate(scope.key());
         profiles.get(scope.key()).facts().consume();
         dirty = true;
         try {
@@ -245,11 +329,15 @@ public final class MaidLifeStore {
 
     public void forget(String maidId) {
         live.remove(maidId);
+        spaceMaterials.keySet().removeIf(scope -> scope.maidId().equals(maidId));
+        projectedBatches.keySet().removeIf(scope -> scope.maidId().equals(maidId));
         storageFailures.keySet().removeIf(scope -> scope.maidId().equals(maidId));
     }
 
     public void forgetOwner(UUID owner) {
         live.values().removeIf(value -> value.owner().equals(owner));
+        spaceMaterials.keySet().removeIf(scope -> scope.owner().equals(owner));
+        projectedBatches.keySet().removeIf(scope -> scope.owner().equals(owner));
         storageFailures.keySet().removeIf(scope -> scope.owner().equals(owner));
     }
 
@@ -259,18 +347,12 @@ public final class MaidLifeStore {
 
     public void flush() throws IOException {
         if (!dirty) return;
-        Files.createDirectories(file.getParent());
-        Path temporary = Files.createTempFile(file.getParent(), ".maid-life-", ".tmp");
-        try {
-            Files.writeString(temporary, GSON.toJson(new Snapshot(SCHEMA, profiles)));
-            try (var channel = FileChannel.open(temporary, StandardOpenOption.WRITE)) {
-                channel.force(true);
-            }
-            Files.move(temporary, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-            dirty = false;
-        } finally {
-            Files.deleteIfExists(temporary);
-        }
+        SocialSnapshotFile.replace(file, ".maid-life-", out -> {
+            out.write(HEADER);
+            encoded.write(out, profiles);
+            out.write('}');
+        });
+        dirty = false;
     }
 
     private Map<String, Stored> load() throws IOException {

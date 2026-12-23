@@ -2,6 +2,10 @@ package com.huhutalk.client.render;
 
 import com.mojang.blaze3d.systems.RenderSystem;
 import org.joml.Matrix4f;
+import org.joml.Vector3f;
+import org.joml.Quaternionf;
+import org.joml.Vector4f;
+import com.huhutalk.api.phone.camera.PhoneCameraPage;
 
 import com.huhutalk.init.HuhuTalkItems;
 import com.huhutalk.client.voice.GroupVideoClient;
@@ -249,7 +253,7 @@ public final class ProPhoneHandRenderer {
         poseStack.mulPose(Axis.XP.rotationDegrees(-45.0F * swingArc));
         poseStack.mulPose(Axis.YP.rotationDegrees(-30.0F * side * swingArc));
         poseStack.scale(OFFHAND_SCALE, OFFHAND_SCALE, OFFHAND_SCALE);
-        renderPhoneBody(mc, player, poseStack, null, buffer, light, stack, 0.0F);
+        renderPhoneBody(mc, player, poseStack, null, buffer, light, stack, 0.0F, 0.0F);
     }
 
     // ==================== 姿势（照抄 ItemInHandRenderer.renderTwoHandedMap） ====================
@@ -292,6 +296,10 @@ public final class ProPhoneHandRenderer {
         //
         // ⚠ 相机模式的 tilt 用**另一个参考俯仰**（见 CAM_TILT_REF_PITCH）：
         // 取 +90 时，正常俯仰范围内 tilt 恒为 0 = 手机始终垂直于视线，先天就没有"随俯仰打转"。
+        PhoneCameraPage gripCamera = PhoneOverlay.isCameraMode()
+                && PhoneOverlay.getCurrentPage() instanceof PhoneCameraPage page ? page : null;
+        float grip = gripCamera == null ? 0.0F : gripCamera.gripProgress();
+        float press = gripCamera == null ? 0.0F : gripCamera.gripShutterPress();
         float tilt = raisedPose
                 ? calculateMapTilt(pitch + CAM_TILT_REF_PITCH)
                 : calculateMapTilt(pitch);
@@ -301,6 +309,11 @@ public final class ProPhoneHandRenderer {
         } else {
             poseStack.translate(0.0F, 0.04F + equippedProgress * -1.2F + tilt * -0.5F, -0.72F);
             referencePose.translate(0.0F, 0.04F + tilt * -0.5F, -0.72F);
+        }
+        if (gripCamera != null) {
+            poseStack.translate(-0.096F * grip, Mth.lerp(grip, -0.055F, -0.116F), 0.0F);
+            float retreat = cameraFrameRetreat(poseStack, tilt, f, grip);
+            poseStack.translate(0.0F, 0.0F, -retreat);
         }
         poseStack.mulPose(Axis.XP.rotationDegrees(tilt * -85.0F));
         referencePose.mulPose(Axis.XP.rotationDegrees(tilt * -85.0F));
@@ -312,10 +325,10 @@ public final class ProPhoneHandRenderer {
             HumanoidArm phoneArm = phoneHand == InteractionHand.MAIN_HAND
                     ? player.getMainArm() : player.getMainArm().getOpposite();
             if (!singleHand || phoneArm == HumanoidArm.RIGHT) {
-                renderPhoneHand(mc, player, poseStack, buffer, packedLight, HumanoidArm.RIGHT);
+                renderPhoneHand(mc, player, poseStack, buffer, packedLight, HumanoidArm.RIGHT, grip, press, gripCamera != null);
             }
             if (!singleHand || phoneArm == HumanoidArm.LEFT) {
-                renderPhoneHand(mc, player, poseStack, buffer, packedLight, HumanoidArm.LEFT);
+                renderPhoneHand(mc, player, poseStack, buffer, packedLight, HumanoidArm.LEFT, grip, press, gripCamera != null);
             }
             poseStack.popPose();
         }
@@ -335,7 +348,44 @@ public final class ProPhoneHandRenderer {
         float alignWeight = videoMainHold ? 0.0F : raisedPose
                 ? 1.0F
                 : Mth.clamp((pitch - 30.0F) / 10.0F, 0.0F, 1.0F);
-        renderPhoneBody(mc, player, poseStack, referencePose, buffer, packedLight, stack, alignWeight);
+        renderPhoneBody(mc, player, poseStack, referencePose, buffer, packedLight, stack, alignWeight, grip);
+    }
+
+    private static float cameraFrameRetreat(PoseStack poseStack, float tilt, float swingRoot, float grip) {
+        // The shift is applied before arm and body transforms, in the same local -Z direction.
+        Matrix4f base = new Matrix4f(RenderSystem.getProjectionMatrix())
+                .mul(RenderSystem.getModelViewMatrix()).mul(poseStack.last().pose());
+        Vector4f direction = base.transform(new Vector4f(0.0F, 0.0F, -1.0F, 0.0F));
+        PoseStack body = new PoseStack();
+        body.last().pose().set(poseStack.last().pose());
+        body.mulPose(Axis.XP.rotationDegrees(tilt * -85.0F));
+        body.mulPose(Axis.XP.rotationDegrees(Mth.sin(swingRoot * (float) Math.PI) * 20.0F));
+        applyCameraPose(body, tilt);
+        applyPhoneBodyTransform(body, grip);
+        Matrix4f mvp = new Matrix4f(RenderSystem.getProjectionMatrix())
+                .mul(RenderSystem.getModelViewMatrix()).mul(body.last().pose());
+        float retreat = 0.0F;
+        // Include both depth faces: the decorative parts extend beyond the screen rectangle.
+        for (float x : new float[] {6.6F / 16.0F, 9.4F / 16.0F}) {
+            for (float y : new float[] {5.1F / 16.0F, 10.53F / 16.0F}) {
+                for (float z : new float[] {7.57F / 16.0F, 8.25F / 16.0F}) {
+                    Vector4f p = mvp.transform(new Vector4f(x, y, z, 1.0F));
+                    // Clip against a 3% inset on all sides in homogeneous coordinates.
+                    for (int axis = 0; axis < 2; axis++) {
+                        float coordinate = axis == 0 ? p.x : p.y;
+                        float delta = axis == 0 ? direction.x : direction.y;
+                        for (int sign : new int[] {-1, 1}) {
+                            float deficit = sign * coordinate - 0.97F * p.w;
+                            float gain = 0.97F * direction.w - sign * delta;
+                            if (gain > 1.0E-6F) {
+                                retreat = Math.max(retreat, deficit / gain);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return Math.max(0.0F, retreat);
     }
 
     private static void alignVideoBodyToView(PoseStack poseStack) {
@@ -379,18 +429,46 @@ public final class ProPhoneHandRenderer {
 
 
     /**
-     * 单手（用于双手持握的两条手臂）：逐字照抄原版 {@code ItemInHandRenderer.renderMapHand}。
-     * 直接复用 {@link PlayerRenderer} 的手部模型，因此皮肤/袖子/手臂动画全部原版一致。
+     * 绘制一侧手臂：复用 {@link PlayerRenderer} 的手部模型，并插值地图式与横握姿态。
      */
     private static void renderPhoneHand(Minecraft mc, AbstractClientPlayer player, PoseStack poseStack,
-                                        MultiBufferSource buffer, int packedLight, HumanoidArm side) {
+                                        MultiBufferSource buffer, int packedLight, HumanoidArm side,
+                                        float grip, float press, boolean cameraGrip) {
         PlayerRenderer playerRenderer = (PlayerRenderer) mc.getEntityRenderDispatcher().getRenderer(player);
         poseStack.pushPose();
         float f = side == HumanoidArm.RIGHT ? 1.0F : -1.0F;
-        poseStack.mulPose(Axis.YP.rotationDegrees(92.0F));
-        poseStack.mulPose(Axis.XP.rotationDegrees(45.0F));
-        poseStack.mulPose(Axis.ZP.rotationDegrees(f * -41.0F));
-        poseStack.translate(f * 0.3F, -1.1F, 0.45F);
+        float x = side == HumanoidArm.RIGHT ? 0.55F : -0.36F;
+        // Midpoint between the standard (6 px) and slim (5.5 px) palm centers.
+        float palmX = -f * 5.75F / 16.0F;
+        float palmY = 12.0F / 16.0F;
+        if (!cameraGrip || grip <= 0.0F) {
+            poseStack.translate(0.0F, 0.004F * press, 0.0F);
+            poseStack.mulPose(Axis.YP.rotationDegrees(92.0F));
+            poseStack.mulPose(Axis.XP.rotationDegrees(45.0F));
+            poseStack.mulPose(Axis.ZP.rotationDegrees(f * -41.0F));
+            poseStack.translate(f * 0.3F, -1.1F, 0.45F);
+        } else if (grip >= 1.0F) {
+            poseStack.mulPose(Axis.YP.rotationDegrees(-90.0F));
+            poseStack.translate(x - f * 0.006F * press, -0.17F + 0.012F * press, -0.04F);
+            poseStack.mulPose(Axis.ZP.rotationDegrees(f * 20.0F));
+            poseStack.translate(-palmX, -palmY, 0.0F);
+        } else {
+            Matrix4f oldPose = new Matrix4f().rotateY((float) Math.toRadians(92))
+                    .rotateX((float) Math.toRadians(45)).rotateZ((float) Math.toRadians(f * -41))
+                    .translate(f * 0.3F, -1.1F, 0.45F);
+            oldPose.m31(oldPose.m31() + 0.004F * press);
+            Matrix4f newPose = new Matrix4f().rotateY((float) Math.toRadians(-90))
+                    .translate(x - f * 0.006F * press, -0.17F + 0.012F * press, -0.04F)
+                    .rotateZ((float) Math.toRadians(f * 20.0F))
+                    .translate(-palmX, -palmY, 0.0F);
+            Vector3f position = oldPose.transformPosition(palmX, palmY, 0.0F, new Vector3f())
+                    .lerp(newPose.transformPosition(palmX, palmY, 0.0F, new Vector3f()), grip);
+            Quaternionf rotation = oldPose.getUnnormalizedRotation(new Quaternionf())
+                    .slerp(newPose.getUnnormalizedRotation(new Quaternionf()), grip);
+            poseStack.translate(position.x, position.y, position.z);
+            poseStack.mulPose(rotation);
+            poseStack.translate(-palmX, -palmY, 0.0F);
+        }
         if (side == HumanoidArm.RIGHT) {
             playerRenderer.renderRightHand(poseStack, buffer, packedLight, player);
         } else {
@@ -405,18 +483,21 @@ public final class ProPhoneHandRenderer {
      */
     private static void renderPhoneBody(Minecraft mc, AbstractClientPlayer player, PoseStack poseStack,
                                         PoseStack referencePose, MultiBufferSource buffer, int packedLight,
-                                        ItemStack stack, float alignWeight) {
+                                        ItemStack stack, float alignWeight, float cameraGrip) {
         boolean landscape = PhoneOverlay.isLandscapeCameraPreview();
+        PhoneCameraPage gripCamera = PhoneOverlay.isCameraMode()
+                && PhoneOverlay.getCurrentPage() instanceof PhoneCameraPage page ? page : null;
+        float rotation = gripCamera == null ? (landscape ? 1.0F : 0.0F) : cameraGrip;
         poseStack.pushPose();
-        applyPhoneBodyTransform(poseStack, landscape);
 
         // 参考姿态施加同一 body transform，但不含实际 equip/swing 运动：
         // 用它求屏幕底边中心对齐到原版生命/饱食度首行上沿所需的局部 Y 位移。
-        if (!landscape && referencePose != null && alignWeight > 0.0F) {
-            applyPhoneBodyTransform(referencePose, false);
+        if (gripCamera == null && rotation < 1.0F && referencePose != null && alignWeight > 0.0F) {
+            applyPhoneBodyTransform(referencePose, 0.0F);
             float alignDelta = PhoneScreenTarget.localYCompensation(referencePose);
-            poseStack.translate(0.0F, alignDelta * alignWeight, 0.0F);
+            poseStack.translate(0.0F, alignDelta * PHONE_SCALE * alignWeight * (1.0F - rotation), 0.0F);
         }
+        applyPhoneBodyTransform(poseStack, rotation);
 
         ItemRenderer itemRenderer = mc.getItemRenderer();
         BakedModel model = itemRenderer.getModel(stackForMode(mc, stack), mc.level, player, 0);
@@ -448,11 +529,11 @@ public final class ProPhoneHandRenderer {
      * 机身与离屏屏幕共享的最终局部变换（基础 offset、出厂旋转、缩放、居中）。
      * 正常绘制与静止参考姿态必须调用本方法，避免两套变换漂移。
      */
-    private static void applyPhoneBodyTransform(PoseStack poseStack, boolean landscape) {
+    private static void applyPhoneBodyTransform(PoseStack poseStack, float landscape) {
         poseStack.translate(0.0F, PHONE_OFFSET_Y, PHONE_OFFSET_Z);
         poseStack.mulPose(Axis.XP.rotationDegrees(PHONE_ROT_X));
         poseStack.mulPose(Axis.YP.rotationDegrees(PHONE_ROT_Y));
-        poseStack.mulPose(Axis.ZP.rotationDegrees(PHONE_ROT_Z + (landscape ? 90.0F : 0.0F)));
+        poseStack.mulPose(Axis.ZP.rotationDegrees(PHONE_ROT_Z + landscape * 90.0F));
         poseStack.scale(PHONE_SCALE, PHONE_SCALE, PHONE_SCALE);
         // 0~1 空间 → 以模型中心为原点（与 ItemRenderer.render 的 "-0.5" 同理）
         poseStack.translate(-0.5F, -0.5F, -0.5F);

@@ -21,8 +21,8 @@ import java.util.*;
  * 聊天历史 + 草稿存储（按世界隔离 + 磁盘持久化）。
  * 键为女仆 stableId（死亡/复活不变）。
  * <p>
- * 内存中保留当前所有已加载世界的数据；每次写入后同步落盘到
- * .minecraft/huhutalk/chat/<世界key>.json。
+ * 消息保存时写入完整 JSON，输入期间只同步写同目录的 .drafts。
+ * 草稿快照绑定主文件版本，完整保存后即使残留旧快照也不会恢复旧草稿。
  * 切换世界时：保存旧世界 -> 切换 key -> 从磁盘加载新世界。
  * 游戏完全退出后重新进入存档，历史依然存在。
  */
@@ -31,6 +31,8 @@ public class ChatHistoryStorage {
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
 
     private static String currentWorldKey = "default";
+    private static UUID currentSnapshot;
+    private static boolean draftWriteFailed;
     private static final Map<String, Map<String, List<ChatMessageEntry>>> WORLD_HISTORY = new HashMap<>();
     private static final Map<String, Map<String, String>> WORLD_DRAFTS = new HashMap<>();
 
@@ -40,6 +42,8 @@ public class ChatHistoryStorage {
             saveToDisk(currentWorldKey); // 旧世界落盘
         }
         currentWorldKey = newKey;
+        currentSnapshot = null;
+        draftWriteFailed = false;
         WORLD_HISTORY.putIfAbsent(newKey, new HashMap<>());
         WORLD_DRAFTS.putIfAbsent(newKey, new HashMap<>());
         loadFromDisk(newKey); // 新世界从磁盘恢复
@@ -268,11 +272,12 @@ public class ChatHistoryStorage {
     /** 删除某女仆的整段会话记录（消息列表"删除会话"用）。返回是否删除成功 */
     public static boolean deleteConversation(String stableId) {
         List<ChatMessageEntry> removed = currentHistory().remove(stableId);
-        currentDrafts().remove(stableId); // 一并清除草稿
         if (removed != null && !removed.isEmpty()) {
+            currentDrafts().remove(stableId);
             saveToDisk(currentWorldKey);
             return true;
         }
+        setDraft(stableId, "");
         return false;
     }
 
@@ -403,8 +408,22 @@ public class ChatHistoryStorage {
     }
 
     public static void setDraft(String stableId, String draft) {
-        currentDrafts().put(stableId, draft == null ? "" : draft);
-        saveToDisk(currentWorldKey); // 草稿同样落盘
+        String value = draft == null ? "" : draft;
+        if (!draftWriteFailed && value.equals(getDraft(stableId))) return;
+        if (value.isEmpty()) currentDrafts().remove(stableId);
+        else currentDrafts().put(stableId, value);
+        // 首次保存（含旧格式升级）先建立主文件和版本。
+        if (currentSnapshot == null) {
+            draftWriteFailed = !saveToDisk(currentWorldKey);
+            return;
+        }
+        try {
+            writeAtomic(draftFile(currentWorldKey), new DraftSnapshot(currentSnapshot, currentDrafts()));
+            draftWriteFailed = false;
+        } catch (IOException e) {
+            LOGGER.warn("[HuhuTalk] 草稿写入失败，回退到完整保存", e);
+            draftWriteFailed = !saveToDisk(currentWorldKey);
+        }
     }
 
     public static String getDraft(String stableId) {
@@ -445,8 +464,25 @@ public class ChatHistoryStorage {
 
     /** JSON 文件结构：history 与 drafts 均用 stableId 字符串作 key */
     private static class WorldSaveData {
+        UUID snapshot;
         Map<String, List<ChatMessageEntry>> history = new HashMap<>();
         Map<String, String> drafts = new HashMap<>();
+    }
+
+    private record DraftSnapshot(UUID snapshot, Map<String, String> drafts) {}
+
+    private static Path draftFile(String key) {
+        return storageDir().resolve(sanitizeKey(key) + ".drafts");
+    }
+
+    private static void writeAtomic(Path file, Object data) throws IOException {
+        Path tmp = file.resolveSibling(file.getFileName() + ".tmp");
+        Files.writeString(tmp, GSON.toJson(data));
+        try {
+            Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        } catch (IOException atomicEx) {
+            Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING);
+        }
     }
 
     private static boolean saveToDisk(String key) {
@@ -471,14 +507,14 @@ public class ChatHistoryStorage {
             }
             Path file = worldFile(key);
             Files.createDirectories(file.getParent());
-            // 原子写入：先写临时文件再重命名，避免写一半崩溃/断电导致 JSON 损坏（损坏 JSON 下次读取会崩）
-            Path tmp = file.resolveSibling(file.getFileName() + ".tmp");
-            Files.writeString(tmp, GSON.toJson(data));
+            data.snapshot = UUID.randomUUID();
+            writeAtomic(file, data);
+            currentSnapshot = data.snapshot;
+            draftWriteFailed = false;
             try {
-                Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-            } catch (IOException atomicEx) {
-                // 文件系统不支持原子移动时退化为普通覆盖
-                Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING);
+                Files.deleteIfExists(draftFile(key));
+            } catch (IOException cleanup) {
+                LOGGER.warn("[HuhuTalk] 旧草稿快照清理失败", cleanup);
             }
             return true;
         } catch (IOException e) {
@@ -506,6 +542,18 @@ public class ChatHistoryStorage {
                 }
             }
 
+            currentSnapshot = data == null ? null : data.snapshot;
+            if (currentSnapshot != null && Files.exists(draftFile(key))) {
+                try {
+                    var saved = GSON.fromJson(Files.readString(draftFile(key)), DraftSnapshot.class);
+                    if (saved != null && currentSnapshot.equals(saved.snapshot()) && saved.drafts() != null
+                            && !saved.drafts().containsValue(null)) {
+                        drafts = new HashMap<>(saved.drafts());
+                    }
+                } catch (IOException | JsonParseException invalid) {
+                    LOGGER.warn("[HuhuTalk] 草稿快照不可读，保留主文件草稿", invalid);
+                }
+            }
             WORLD_HISTORY.put(key, hist);
             WORLD_DRAFTS.put(key, drafts);
         } catch (JsonParseException e) {

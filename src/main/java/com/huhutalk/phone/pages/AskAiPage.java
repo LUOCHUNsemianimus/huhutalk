@@ -50,6 +50,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
+import com.huhutalk.network.GroupRepairPayloads.Topic;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
@@ -83,6 +84,136 @@ public final class AskAiPage extends PhonePage {
     private List<HelpCatalog.Topic> topics = List.of();
     private CompletableFuture<AskAiClient.Reply> pending;
     private List<AskAiClient.Turn> history = List.of();
+    private AskAiSession.Topic memory;
+    private long generation;
+    private boolean sessionMenu;
+    private boolean toolsOpen, shortcutsOpen;
+    private Topic initialDiagnosis, diagnosticTopic;
+    private GroupRepairPage diagnosis;
+
+    // Page-local only. Never add reports, setting values or review actions to model history.
+    private record LocalCard(int after, String heading, String detail, String button, Runnable review, LocalSettingChange change) {}
+    private final List<LocalCard> localCards = new ArrayList<>();
+
+    static boolean inlineEnabled() { return modernAssistant(); }
+
+    static AskAiPage diagnose(UUID group, Topic topic) {
+        var page = forGroup(group.toString());
+        page.initialDiagnosis = topic;
+        return page;
+    }
+
+    GroupRepairPage activeDiagnosis() {
+        return current() && attached() && inlineEnabled() && Session.current().equals(groupSession) ? diagnosis : null;
+    }
+
+    private void addLocal(String heading, String detail, String button, Runnable review) {
+        addLocal(heading,detail,button,review,null);
+    }
+
+    private void addLocal(String heading, String detail, String button, Runnable review, LocalSettingChange change) {
+        if (localCards.size() >= AskAiConversationStore.MAX_TURNS) localCards.removeFirst();
+        localCards.add(new LocalCard(history.size(),heading,detail,button,review,change));
+        shortcutsOpen = showExamples = toolsOpen = false;
+        scrollToLatest = true;
+        PhoneOverlay.requestRedraw();
+    }
+
+    private void suggest(SettingsGuide.Request request) {
+        var item = request.item();
+        memory.setting = item;
+        String detail = SettingsGuide.tr(item.key()+".help");
+        var change = LocalSettingChange.offer(request);
+        if (change != null) {
+            for (var card : localCards)
+                if (card.change() != null && card.change().item == item) card.change().invalidate();
+            addLocal(item.label(),detail,null,null,change);
+            return;
+        }
+        Integer before = item.read();
+        if (before != null) detail += "\n" + SettingsGuide.tr("before",item.format(before));
+        if (request.budget() != null) {
+            detail += "\n" + SettingsGuide.tr("after",GroupBudgetPage.tr(request.budget().name())+" "+request.value())
+                    + "\n" + SettingsGuide.tr("budgetReview");
+        } else if (request.value() != null && item.valid(request.value())) {
+            detail += "\n" + (request.value().equals(before) ? SettingsGuide.tr("same")
+                    : SettingsGuide.tr("after",item.format(request.value())) + "\n" + tr("not_applied"));
+        }
+        addLocal(item.label(),detail,request.value() == null ? "details_local" : "review_local",
+                () -> PhoneOverlay.pushPage(new SettingsGuidePage(request)));
+    }
+
+    private void checkDiagnosis() {
+        if (diagnosis == null) return;
+        if (activeDiagnosis() == null) {
+            diagnosis.onClose();
+            diagnosis = null;
+            return;
+        }
+        diagnosis.tick();
+        if (diagnosis.waiting()) return;
+        Topic topic = diagnosticTopic;
+        String summary = diagnosis.summary();
+        diagnosis.onClose();
+        diagnosis = null;
+        addLocal(GroupRepairPage.tr(topic.name()),summary,"details_group",
+                () -> PhoneOverlay.pushPage(new GroupRepairPage(UUID.fromString(groupId),null,topic)));
+    }
+
+    private void beginDiagnosis(Topic topic) {
+        if (!attached() || busy() || !current()) return;
+        if (groupId.isEmpty()) {
+            GroupChatPage.openRepairPicker(topic,true);
+            return;
+        }
+        if (!Session.current().equals(groupSession)) { status = "settings_unavailable"; return; }
+        pendingQuestion = status = "";
+        diagnosticTopic = topic;
+        diagnosis = new GroupRepairPage(UUID.fromString(groupId),null,topic);
+        diagnosis.readFor(this);
+        scrollToLatest = true;
+        PhoneOverlay.requestRedraw();
+    }
+
+    private Session opened;
+
+    private boolean attached() {
+        var session = AskAiSession.client();
+        return opened != null && opened.equals(Session.current()) && generation == session.generation()
+                && memory == session.topic(scopeKey());
+    }
+
+    private void resetContext(boolean fresh) {
+        if (busy() || !current() || !attached()) return;
+        var session = AskAiSession.client();
+        if (fresh) session.start(scopeKey());
+        else session.clear();
+        GroupFollowUp.clear();
+        topics = List.of();
+        showSources = showSettings = false;
+        connectionStatus = "";
+        quickSetupNeedsKey = false;
+        onClose();
+        onOpen();
+        sessionMenu = false;
+        status = fresh ? "session_started" : "session_cleared";
+        scrollToLatest = false;
+        setScrollOffset(0);
+        PhoneOverlay.requestRedraw();
+    }
+
+    private void resume(String scope) {
+        if (!current() || busy() || !attached() || !scope.equals(AskAiSession.client().recent())) return;
+        if (scope.startsWith("maid:")) PhoneOverlay.pushPage(new AskAiPage(scope.substring(5)));
+        else if (scope.startsWith("group:")) PhoneOverlay.pushPage(forGroup(scope.substring(6)));
+    }
+
+    private void toggleSession() {
+        sessionMenu = !sessionMenu;
+        scrollToLatest = false;
+        setScrollOffset(0);
+        PhoneOverlay.requestRedraw();
+    }
     private String conversationPlayer = "";
     private String conversationWorld = "";
     private String conversationScope = "";
@@ -107,6 +238,14 @@ public final class AskAiPage extends PhonePage {
     private boolean maidDirectoryChooser;
     /** 从桌面群名预检带来的首个问题；由新的群页面在本页作用域建立后提交一次。 */
     private String initialQuestion = "";
+    private boolean diagnosticDraft;
+    private GroupDiagnostics diagnosticRead;
+
+    static AskAiPage forDiagnostic(String groupId) {
+        var page = forGroup(groupId);
+        page.diagnosticDraft = true;
+        return page;
+    }
     /** 本段群对话最近一次成功确认的字段意图；只用于短续问，不扩大成整套设置。 */
     private List<AskAiGroupSettingsRead.Fact> groupFactIntent = List.of();
     private String liveSettings = "";
@@ -179,27 +318,43 @@ public final class AskAiPage extends PhonePage {
     }
 
     @Override public void onOpen() {
+        if (!attached()) localCards.clear();
+        shortcutsOpen = toolsOpen = false;
         conversationPlayer = playerKey();
         conversationWorld = AskAiConversationStore.currentWorldKey();
         conversationScope = scopeKey();
+        opened = Session.current();
+        var session = AskAiSession.client();
+        generation = session.generation();
+        memory = session.topic(conversationScope);
+        sessionMenu = false;
         // 女仆/群聊上下文固定为打开页面时的连接/存档/玩家；变化后只丢弃，不退回桌面读取。
         maidSession = maidId.isEmpty() ? null : Session.current();
-        maidFactIntent = List.of();
-        maidVoiceIntent = false;
+        maidFactIntent = memory.maid;
+        maidVoiceIntent = memory.voice;
         maidVoiceReading = null;
-        groupFactIntent = List.of();
+        groupFactIntent = memory.group;
         cancelLeftoverDirectory();
-        history = AskAiConversationStore.clientStore().load(conversationPlayer, conversationWorld,
+        history = memory.fresh ? memory.display : AskAiConversationStore.clientStore().load(conversationPlayer, conversationWorld,
                 conversationScope);
         status = "";
         pendingQuestion = "";
         composer.value("");
         searched = !history.isEmpty();
         showExamples = false;
-        scrollToLatest = !history.isEmpty();
+        scrollToLatest = !history.isEmpty() || !localCards.isEmpty();
         groupDirectoryChooser = false;
         maidDirectoryChooser = false;
         // 桌面群名/女仆名预检带来问题时，先按本页作用域加载历史，再走本页正常只读流程提交一次。
+        if (initialDiagnosis != null) {
+            Topic topic = initialDiagnosis;
+            initialDiagnosis = null;
+            beginDiagnosis(topic);
+        }
+        if (diagnosticDraft) {
+            composer.value(shippedFactLine(GroupDiagnostics.PREFIX + "question"));
+            diagnosticDraft = false;
+        }
         if (!initialQuestion.isBlank()) {
             String question = initialQuestion;
             initialQuestion = "";
@@ -229,6 +384,7 @@ public final class AskAiPage extends PhonePage {
     }
 
     @Override public void onClose() {
+        for (var card : localCards) if (card.change() != null) card.change().invalidate();
         stopRequest();
         keyInput.value("");
         editingKey = false;
@@ -258,11 +414,21 @@ public final class AskAiPage extends PhonePage {
     }
 
     private boolean busy() {
-        return reading != null || pending != null || groupReading != null || directoryReading != null
+        return diagnosis != null || diagnosticRead != null || reading != null || pending != null || groupReading != null || directoryReading != null
                 || maidReading != null || maidVoiceReading != null || quickSetupRequest != null;
     }
 
     private void stopRequest() {
+        if (diagnosis != null) {
+            diagnosis.onClose();
+            diagnosis = null;
+            status = "cancelled";
+        }
+        if (diagnosticRead != null) {
+            diagnosticRead = null;
+            liveSettings = "";
+            status = "cancelled";
+        }
         if (quickSetupRequest != null) {
             // The server may already have applied the request.
             quickSetupRequest = null;
@@ -307,6 +473,8 @@ public final class AskAiPage extends PhonePage {
     }
 
     private void ask() {
+        if (!attached()) { status = "settings_unavailable"; PhoneOverlay.requestRedraw(); return; }
+        sessionMenu = false;
         if (busy()) {
             return;
         }
@@ -317,6 +485,51 @@ public final class AskAiPage extends PhonePage {
         String question = AskAiClient.redact(draft.strip());
         if (question.isBlank()) {
             return;
+        }
+        if (AskAiUpdates.intent(question)) {
+            composer.value("");
+            PhoneOverlay.pushPage(new AskAiUpdates(AskAiUpdates.socialIntent(question)));
+            return;
+        }
+        if (inlineEnabled()) {
+            shortcutsOpen = showExamples = toolsOpen = editingKey = false;
+            keyInput.value("");
+        }
+        if (maidId.isEmpty()) {
+            if (GroupTracePage.intent(question,!groupId.isEmpty())) {
+                composer.value("");
+                openTrace(GroupTraceMatcher.extract(question));
+                return;
+            }
+            var topic = GroupRepairPage.intent(question,!groupId.isEmpty());
+            if (topic != null) {
+                composer.value("");
+                if (inlineEnabled()) {
+                    status = pendingQuestion = "";
+                    beginDiagnosis(topic);
+                } else openRepair(topic);
+                return;
+            }
+            var target = GroupFollowUp.current(groupId);
+            if (target != null) {
+                var follow = GroupFollowUp.parse(question,target.field());
+                if (follow != null) {
+                    openFollow(target,follow);
+                    return;
+                }
+            }
+        }
+        if (groupId.isEmpty() && maidId.isEmpty()) {
+            var local = SettingsGuide.parse(question);
+            if (local == null && memory.setting != null) local = memory.setting.follow(question);
+            if (local != null) {
+                composer.value("");
+                if (inlineEnabled()) {
+                    status = pendingQuestion = "";
+                    suggest(local);
+                } else PhoneOverlay.pushPage(new SettingsGuidePage(local));
+                return;
+            }
         }
         if (quickSetupCommand(question)) {
             quickSetup(question);
@@ -347,6 +560,41 @@ public final class AskAiPage extends PhonePage {
             }
         }
         submit(question);
+    }
+
+    private void openFollow(GroupFollowUp.Target target,GroupFollowUp.Question follow) {
+        if (busy() || !current() || !maidId.isEmpty()) return;
+        if (GroupFollowUp.current(groupId) != target || (!groupId.isEmpty() && !Session.current().equals(groupSession))) {
+            status = "settings_unavailable";
+            PhoneOverlay.requestRedraw();
+            return;
+        }
+        composer.value("");
+        PhoneOverlay.pushPage(new GroupBudgetPage(target,follow));
+    }
+
+    private void openTrace(String query) {
+        if (busy() || !current() || !maidId.isEmpty()) return;
+        if (groupId.isEmpty()) GroupChatPage.openTracePicker(query);
+        else if (Session.current().equals(groupSession)) PhoneOverlay.pushPage(new GroupTracePage(UUID.fromString(groupId),null,query));
+        else {
+            status = "settings_unavailable";
+            PhoneOverlay.requestRedraw();
+        }
+    }
+
+    private void openRepair(com.huhutalk.network.GroupRepairPayloads.Topic topic) {
+        if (busy() || !current()) return;
+        if (groupId.isEmpty() && topic != null) {
+            GroupChatPage.openRepairPicker(topic);
+            return;
+        }
+        if (!groupId.isEmpty() && !Session.current().equals(groupSession)) {
+            status = "settings_unavailable";
+            PhoneOverlay.requestRedraw();
+            return;
+        }
+        PhoneOverlay.pushPage(new GroupRepairPage(groupId.isEmpty() ? null : UUID.fromString(groupId),null,topic));
     }
 
     private static boolean quickSetupCommand(String question) {
@@ -386,7 +634,8 @@ public final class AskAiPage extends PhonePage {
         if (!(PhoneOverlay.getCurrentPage() instanceof AskAiPage page) || !page.current()
                 || !reply.request().equals(page.quickSetupRequest)
                 || !reply.group().toString().equals(page.groupId) || !page.groupSession.equals(Session.current())) return;
-        page.quickSetupNeedsKey = reply.result() == com.huhutalk.core.social.GroupChatService.QuickSetup.NEEDS_KEY;
+        page.quickSetupNeedsKey = reply.result() == com.huhutalk.core.social.GroupChatService.QuickSetup.NEEDS_KEY
+                || reply.result() == com.huhutalk.core.social.GroupChatService.QuickSetup.OTHER_SPONSOR;
         page.finishQuickSetup(switch (reply.result()) {
             case READY -> "quick_setup_ready";
             case NEEDS_KEY -> "quick_setup_needs_key";
@@ -514,6 +763,11 @@ public final class AskAiPage extends PhonePage {
         if (result.outcome() == AskAiMaidSettingsRead.Outcome.OK) {
             // 授权成功但没有字段时清掉旧意图，避免之后的短续问把上一轮主题串过来。
             maidFactIntent = result.selected();
+            if (attached()) {
+                memory.maid = List.copyOf(maidFactIntent);
+                memory.voice = false;
+                AskAiSession.client().select(scopeKey());
+            }
             liveSettings = result.facts();
             status = "";
             // 明确音色状态问题或已确认语音主题的短续问，再追加一次目标女仆的音色快照；
@@ -570,6 +824,7 @@ public final class AskAiPage extends PhonePage {
         reading = null;
         if (result.outcome() == AskAiMaidVoiceRead.Outcome.OK) {
             maidVoiceIntent = true;
+            if (attached()) memory.voice = true;
             liveSettings = liveSettings.isBlank() ? result.facts()
                     : liveSettings + "\n" + result.facts();
             status = "";
@@ -630,7 +885,36 @@ public final class AskAiPage extends PhonePage {
     }
 
     /** 客户端 tick：群只读超时、以及页面打开后的会话变化都在本地失败，不发送任何旧事实。 */
+    void acceptDiagnostic(com.huhutalk.network.GroupDiagnosticPayloads.Result receipt,
+                          net.minecraft.world.entity.player.Player player) {
+        if (diagnosticRead == null || !diagnosticRead.accept(receipt, player)) return;
+        var snapshot = diagnosticRead.data();
+        diagnosticRead = null;
+        if (snapshot == null || !groupSession.equals(Session.current())) {
+            diagnosticFailed();
+            return;
+        }
+        // Translate only bounded facts using the shipped resources, never server text or resource packs.
+        var text = shippedGroupFactsText();
+        var facts = new ArrayList<String>();
+        if (!liveSettings.isBlank()) facts.add(liveSettings);
+        for (String key : GroupDiagnostics.facts(snapshot)) facts.add(text.tr(GroupDiagnostics.PREFIX + key));
+        if ("waiting".equals(GroupDiagnostics.opening(snapshot)))
+            facts.add(text.tr(GroupDiagnostics.PREFIX + "seconds", snapshot.seconds()));
+        liveSettings = String.join("\n", facts);
+        status = "";
+        sendQuestion(pendingQuestion, groupSession);
+    }
+
+    private void diagnosticFailed() {
+        diagnosticRead = null;
+        liveSettings = "";
+        status = "group_read_failed";
+        PhoneOverlay.requestRedraw();
+    }
+
     void tickGroupRead() {
+        if (diagnosticRead != null && diagnosticRead.expired()) diagnosticFailed();
         var attempt = groupReading;
         if (attempt == null) {
             return;
@@ -662,7 +946,16 @@ public final class AskAiPage extends PhonePage {
         if (result.outcome() == AskAiGroupSettingsRead.Outcome.OK) {
             // 授权成功但没有字段时清掉旧意图，避免之后的短续问把上一轮主题串过来。
             groupFactIntent = result.selected();
+            if (attached()) {
+                memory.group = List.copyOf(groupFactIntent);
+                AskAiSession.client().select(scopeKey());
+            }
             liveSettings = result.facts();
+            if (GroupDiagnostics.requested(question) && GroupDiagnostics.supported(session)) {
+                diagnosticRead = new GroupDiagnostics(UUID.fromString(groupId));
+                diagnosticRead.read();
+                return;
+            }
             status = "";
             // 回执已由 accept 核对过页面、玩家、目标和存档会话；发送沿用同一个已核对会话。
             sendQuestion(question, session);
@@ -686,7 +979,7 @@ public final class AskAiPage extends PhonePage {
         boolean configHint = anyTerm(query, "设置", "配置", "回复", "文字", "文本", "调度",
                 "setting", "settings", "config", "configuration", "reply", "replies", "text",
                 "schedule", "scheduling");
-        return groupHint && configHint;
+        return groupHint && (configHint || GroupDiagnostics.requested(question));
     }
 
     private static boolean anyTerm(String query, String... terms) {
@@ -1197,6 +1490,15 @@ public final class AskAiPage extends PhonePage {
                 topics, key -> ManualTextSource.shippedText(language, key)));
         // 命中的随包设置事实排在帮助之后、当前设置快照之前：静态事实优先于旧回答，实时快照仍最后覆盖。
         sources.addAll(AskAiSettingKnowledge.sourcesFor(question, language, AskAiPage::currentLocalSetting));
+        if (groupId.isEmpty() && maidId.isEmpty()) {
+            var matches = SettingsGuide.find(question);
+            if (!matches.isEmpty() && question.strip().length() >= 2) {
+                String prefix = "gui.huhutalk.guide." + matches.getFirst().key();
+                String name = shippedFactLine(prefix);
+                String help = shippedFactLine(prefix + ".help");
+                if (!name.isBlank() && !help.isBlank()) sources.add(new AskAiClient.Source(name,help));
+            }
+        }
         String settingsForQuestion = contactSettings.isBlank() ? liveSettings : contactSettings;
         if (!settingsForQuestion.isBlank()) {
             String settingsLabel = !groupId.isEmpty()
@@ -1210,10 +1512,12 @@ public final class AskAiPage extends PhonePage {
         String version = ModList.get().getModContainerById(HuhuTalk.MOD_ID)
                 .map(container -> container.getModInfo().getVersion().toString()).orElse("unknown");
         status = "waiting";
+        if (!attached()) { status = "settings_unavailable"; PhoneOverlay.requestRedraw(); return; }
+        var context = memory.context();
         var request = personalKey
-                ? AskAiClient.askWithHistory(question, history, sources, version, language,
+                ? AskAiClient.askWithHistory(question, context, sources, version, language,
                         MaidModPresence.isLoaded())
-                : AskAiClient.askUsingLocalSiteWithHistory(question, history, sources, version, language);
+                : AskAiClient.askUsingLocalSiteWithHistory(question, context, sources, version, language);
         PhoneOverlay.requestRedraw();
         pending = request;
         request.whenComplete((reply, failure) -> client.execute(() -> {
@@ -1275,12 +1579,19 @@ public final class AskAiPage extends PhonePage {
     }
 
     private void record(AskAiClient.Turn turn) {
-        if (turn == null || turn.question() == null || turn.question().isBlank()) return;
+        if (!attached() || turn == null || turn.question() == null || turn.question().isBlank()) return;
         var updated = new ArrayList<>(history);
         updated.add(turn);
-        while (updated.size() > AskAiConversationStore.MAX_TURNS) updated.removeFirst();
+        while (updated.size() > AskAiConversationStore.MAX_TURNS) {
+            updated.removeFirst();
+            localCards.removeIf(c -> c.after() == 0);
+            localCards.replaceAll(c -> new LocalCard(c.after()-1,c.heading(),c.detail(),c.button(),c.review(),c.change()));
+        }
         // Keep the live page history even when the disk write fails.
         history = List.copyOf(updated);
+        memory.add(turn);
+        if (memory.fresh) memory.display = history;
+        AskAiSession.client().select(scopeKey());
         AskAiConversationStore.clientStore().append(conversationPlayer, conversationWorld,
                 conversationScope, turn);
     }
@@ -1309,6 +1620,8 @@ public final class AskAiPage extends PhonePage {
         if (quickSetupRequest != null && System.nanoTime() - quickSetupDeadline >= 0) {
             finishQuickSetup("quick_setup_unknown");
         }
+        if (!localCards.isEmpty() && (!inlineEnabled() || !attached())) localCards.clear();
+        checkDiagnosis();
         actions.clear();
         int view = contentViewHeight();
         if (scrollToLatest) {
@@ -1323,6 +1636,7 @@ public final class AskAiPage extends PhonePage {
             g.disableScissor();
         }
         // The composer is drawn after the scroll clip is released so it is always complete.
+        composerActionStart = actions.size();
         renderComposer(g, x, y, w, view);
         if (scrollToLatest) {
             setScrollOffset(Integer.MAX_VALUE);
@@ -1330,43 +1644,200 @@ public final class AskAiPage extends PhonePage {
         }
     }
 
+    static boolean modernAssistant() {
+        return ChatPage.modern();
+    }
+
+    @Override
+    protected int pageBackground() {
+        return modernAssistant() ? ModernProfile.background() : super.pageBackground();
+    }
+
+    private int toolsWidth() { return PhoneText.px(24); }
+
+    @Override protected void renderTopBar(GuiGraphics g,int x,int y,int w) {
+        if (!inlineEnabled()) { super.renderTopBar(g,x,y,w); return; }
+        ChatPage.drawModernNav(g,font(),x,y,w,topBarHeight(),title(),"",0,toolsWidth());
+    }
+
+    @Override protected boolean onTopBarClick(double x,double y,int button,int action) {
+        if (!inlineEnabled() || x < width()-toolsWidth() || button != GLFW.GLFW_MOUSE_BUTTON_LEFT
+                || action != GLFW.GLFW_PRESS) return false;
+        toolsOpen = !toolsOpen;
+        sessionMenu = editingKey = scrollToLatest = false;
+        keyInput.value("");
+        setScrollOffset(0);
+        PhoneOverlay.requestRedraw();
+        return true;
+    }
+
+    private void toggleShortcuts() {
+        shortcutsOpen = !shortcutsOpen;
+        showExamples = false;
+        scrollToLatest = false;
+        setScrollOffset(0);
+        PhoneOverlay.requestRedraw();
+    }
+
+    private int composerActionStart;
+
+    private void toggleConnection() {
+        editingKey = !editingKey;
+        if (editingKey) {
+            scrollToLatest = false;
+            setScrollOffset(0);
+        }
+    }
+
+    private void act(LocalCard card, LocalSettingChange.State expected, boolean cancel) {
+        if (!current() || !inlineEnabled() || !attached() || busy() || !localCards.contains(card)
+                || opened.player() == null || opened.connection() == null
+                || !opened.connection().getConnection().isConnected()) return;
+        var change = card.change();
+        if (change.state() == expected) {
+            if (cancel) change.cancel();
+            else change.commit(expected == LocalSettingChange.State.APPLIED);
+        }
+        PhoneOverlay.requestRedraw();
+    }
+
+    private int changeCard(GuiGraphics g, int x, int y, int w, int top, LocalCard c) {
+        var change = c.change();
+        var state = change.state();
+        String before = change.item.format(change.before);
+        String target = change.item.format(change.target);
+        String body = switch (state) {
+            case OFFER -> c.detail() + "\n" + SettingsGuide.tr("before",before) + "\n"
+                    + SettingsGuide.tr("after",target) + "\n" + tr("local_scope");
+            case APPLIED -> tr("local_done",target) + "\n" + tr("local_restore",before);
+            case CLOSED -> tr("local_done",target) + "\n" + tr("local_closed");
+            case EXPIRED -> tr("local_expired");
+            case CANCELLED -> tr("local_cancelled");
+            case UNDONE -> tr("local_undone",before);
+            case UNKNOWN -> tr("local_unknown");
+            case SAME -> SettingsGuide.tr("same") + " " + target;
+        };
+        int pad = PhoneText.px(7);
+        int next = card(g,x+pad,y,w-2*pad,top,c.heading(),body,true);
+        if (busy()) return next;
+        if (state == LocalSettingChange.State.OFFER)
+            return shortcuts(g,x,y,w,next,"local_apply",() -> act(c,state,false),
+                    "local_cancel",() -> act(c,state,true),true);
+        if (state == LocalSettingChange.State.APPLIED)
+            return rowButton(g,x,y,w,next,"local_undo",() -> act(c,state,false));
+        return next;
+    }
+
+    private int shortcuts(GuiGraphics g, int x, int y, int w, int top,
+                          String first, Runnable left, String second, Runnable right) {
+        return shortcuts(g,x,y,w,top,first,left,second,right,false);
+    }
+
+    private int shortcuts(GuiGraphics g, int x, int y, int w, int top, String first, Runnable left,
+                          String second, Runnable right, boolean primary) {
+        int pad = PhoneText.px(7), gap = PhoneText.px(4);
+        int half = (w - 2 * pad - gap) / 2;
+        float scale = PhoneText.scale(.88f);
+        if (Math.max(PhoneText.width(font(), tr(first), scale), PhoneText.width(font(), tr(second), scale))
+                + 2 * gap > half) {
+            button(g,x,y,pad,top,w-2*pad,rowButtonStep()-gap,first,primary,left);
+            return rowButton(g,x,y,w,top+rowButtonStep(),second,right);
+        }
+        int h = rowButtonStep() - gap;
+        button(g, x, y, pad, top, half, h, first, primary, left);
+        button(g, x, y, pad + half + gap, top, half, h, second, false, right);
+        return top + rowButtonStep();
+    }
+
     private void layoutContent(GuiGraphics g, int x, int y, int w, int view) {
         int pad = PhoneText.px(7);
         int bodyWidth = Math.max(1, w - 2 * pad);
         int next = pad;
 
-        // Connection controls stay at the top: one visible control, no dead content.
-        next = rowButton(g, x, y, w, next, editingKey ? "close_connection" : "connection", () -> {
-            editingKey = !editingKey;
-            if (editingKey) {
-                scrollToLatest = false;
-                setScrollOffset(0);
+        next = rowButton(g, x, y, w, next, AskAiUpdates.unread() ? "updates_unread" : "updates",
+                () -> PhoneOverlay.pushPage(new AskAiUpdates(false)));
+        boolean inline = inlineEnabled();
+        boolean tools = !inline || toolsOpen || editingKey;
+        boolean conversation = !history.isEmpty() || !localCards.isEmpty() || !pendingQuestion.isEmpty() || busy();
+        if (tools) {
+            boolean paired = modernAssistant() && !busy() && !editingKey && attached() && !sessionMenu;
+            if (paired) {
+                next = shortcuts(g,x,y,w,next,"session_open",this::toggleSession,"tools_link",this::toggleConnection);
+            } else if (!busy() && !editingKey && attached()) {
+                next = rowButton(g,x,y,w,next,sessionMenu ? "session_close" : "session_open",this::toggleSession);
+                if (sessionMenu) {
+                    var session = AskAiSession.client();
+                    String kind = !maidId.isEmpty() ? "session_maid" : !groupId.isEmpty() ? "session_group" : "session_general";
+                    String subject = memory.setting != null ? memory.setting.label() : tr(kind);
+                    next = card(g,x+pad,y,bodyWidth,next,null,tr("session_note",subject,memory.context().size()),false);
+                    String recent = session.recent();
+                    if (scopeKey().equals("general") && recent != null && !recent.equals("general"))
+                        next = rowButton(g,x,y,w,next,recent.startsWith("maid:") ? "resume_maid" : "resume_group",() -> resume(recent));
+                    if (memory.setting != null)
+                        next = rowButton(g,x,y,w,next,"session_setting",() -> PhoneOverlay.pushPage(
+                                new SettingsGuidePage(new SettingsGuide.Request(memory.setting,null,null))));
+                    next = rowButton(g,x,y,w,next,"session_new",() -> resetContext(true));
+                    next = rowButton(g,x,y,w,next,"session_clear",() -> resetContext(false));
+                    next = card(g,x+pad,y,bodyWidth,next,null,tr("session_hint"),false);
+                }
             }
-        });
-        if (editingKey) {
-            keyInput.placeholder(tr("key_placeholder"));
-            keyInput.bounds(pad, scrollY(next), bodyWidth, PhoneText.px(20));
-            keyInput.render(g, x, y);
-            next += PhoneText.px(24);
-            if (AskAiClient.hasKey()) {
-                next = rowButton(g, x, y, w, next, "clear_key", () -> {
-                    stopRequest();
-                    AskAiClient.setKey("");
-                    connectionStatus = "";
+            if (!paired) next = rowButton(g, x, y, w, next, editingKey ? "close_connection" : "connection", this::toggleConnection);
+            if (editingKey) {
+                keyInput.placeholder(tr("key_placeholder"));
+                keyInput.bounds(pad, scrollY(next), bodyWidth, PhoneText.px(20));
+                keyInput.render(g, x, y);
+                next += PhoneText.px(24);
+                if (AskAiClient.hasKey()) {
+                    next = rowButton(g, x, y, w, next, "clear_key", () -> {
+                        stopRequest();
+                        AskAiClient.setKey("");
+                        connectionStatus = "";
+                    });
+                }
+                String notice = AskAiClient.hasKey() ? "personal_connection"
+                        : MaidModPresence.isLoaded() && AskAiClient.canUseLocalSite() ? "inherited_connection" : "personal_required";
+                next = card(g, x + pad, y, bodyWidth, next, null, tr(notice) + "\n" + tr("connection_notice"), false);
+            }
+            if (!connectionStatus.isEmpty()) {
+                next = card(g, x + pad, y, bodyWidth, next, null, tr(connectionStatus), false);
+            }
+
+        }
+        boolean quick = !inline || (!tools && (!conversation || shortcutsOpen));
+        if (inline && !tools && conversation && !busy())
+            next = rowButton(g,x,y,w,next,shortcutsOpen ? "quick_hide" : "quick_show",this::toggleShortcuts);
+        if (quick && !busy() && maidId.isEmpty() && !editingKey)
+        {
+            var target = GroupFollowUp.current(groupId);
+            if (target != null) {
+                next = rowButton(g,x,y,w,next,"follow_budget",() -> openFollow(target,
+                        new GroupFollowUp.Question(target.field(),null,null,false,false)));
+                next = rowButton(g,x,y,w,next,"forget_budget",() -> {
+                    GroupFollowUp.clear();
+                    PhoneOverlay.requestRedraw();
                 });
             }
-            String notice = AskAiClient.hasKey() ? "personal_connection"
-                    : MaidModPresence.isLoaded() && AskAiClient.canUseLocalSite() ? "inherited_connection" : "personal_required";
-            next = card(g, x + pad, y, bodyWidth, next, null, tr(notice) + "\n" + tr("connection_notice"), false);
+            if (inline) {
+                next = shortcuts(g,x,y,w,next,"quick_replies",() -> beginDiagnosis(Topic.REPLIES),
+                        "quick_opening",() -> beginDiagnosis(Topic.OPENING));
+                if (groupId.isEmpty()) {
+                    next = shortcuts(g,x,y,w,next,"tools_trace",() -> openTrace(""),"quick_settings",
+                            () -> PhoneOverlay.pushPage(new SettingsGuidePage("")));
+                } else next = rowButton(g,x,y,w,next,"tools_trace",() -> openTrace(""));
+            } else if (modernAssistant()) {
+                next = shortcuts(g,x,y,w,next,"tools_repair",() -> openRepair(null),"tools_trace",() -> openTrace(""));
+            } else {
+                next = rowButton(g,x,y,w,next,"repair_group",() -> openRepair(null));
+                next = rowButton(g,x,y,w,next,"group_trace",() -> openTrace(""));
+            }
         }
-        if (!connectionStatus.isEmpty()) {
-            next = card(g, x + pad, y, bodyWidth, next, null, tr(connectionStatus), false);
-        }
-
+        if (!inline && !busy() && groupId.isEmpty() && maidId.isEmpty() && !editingKey)
+            next = rowButton(g,x,y,w,next,"settings_guide",
+                    () -> PhoneOverlay.pushPage(new SettingsGuidePage("")));
         boolean showStarterQuestions = !busy() && history.isEmpty() && pendingQuestion.isEmpty()
                 && (!searched || topics.isEmpty());
-        if (showStarterQuestions) {
-            if (!searched && status.isEmpty() && !editingKey && connectionStatus.isEmpty() && !showExamples) {
+        if (quick && (inline ? !conversation || shortcutsOpen : showStarterQuestions)) {
+            if ((!inline || !conversation) && !searched && status.isEmpty() && !editingKey && connectionStatus.isEmpty() && !showExamples) {
                 int examplesTop = view - pad - rowButtonStep();
                 next = Math.max(examplesTop, drawWelcome(g, x + pad, y, bodyWidth, next, examplesTop));
             }
@@ -1403,10 +1874,28 @@ public final class AskAiPage extends PhonePage {
         }
 
         // Conversation: completed exchanges first, then the single pending player question.
-        for (var turn : history) {
+        for (int index = 0; index <= history.size(); index++) {
+            if (inline) {
+                for (LocalCard c : localCards) {
+                    if (c.after() != index) continue;
+                    if (c.change() != null) {
+                        next = changeCard(g,x,y,w,next,c);
+                        continue;
+                    }
+                    next = card(g,x+pad,y,bodyWidth,next,c.heading(),c.detail(),true);
+                    if (!busy()) next = rowButton(g,x,y,w,next,c.button(),() -> {
+                        if (current() && attached() && inlineEnabled() && !busy() && localCards.contains(c))
+                            c.review().run();
+                    });
+                }
+            }
+            if (index == history.size()) break;
+            var turn = history.get(index);
             next = bubble(g, x + pad, y, bodyWidth, next, turn.question(), true);
             next = bubble(g, x + pad, y, bodyWidth, next, turn.answer(), false);
         }
+        if (inline && diagnosis != null)
+            next = card(g,x+pad,y,bodyWidth,next,null,GroupRepairPage.tr("reading"),false);
         if (!pendingQuestion.isEmpty()) {
             next = bubble(g, x + pad, y, bodyWidth, next, pendingQuestion, true);
         }
@@ -1418,7 +1907,7 @@ public final class AskAiPage extends PhonePage {
         }
         if (groupDirectoryChooser && !busy()) {
             next = rowButton(g, x, y, w, next, "open_group_chooser",
-                    GroupChatPage::openSchedulingPicker);
+                    GroupChatPage::openAssistantSchedulingPicker);
         }
         if (maidDirectoryChooser && !busy()) {
             next = rowButton(g, x, y, w, next, "open_contacts",
@@ -1461,7 +1950,7 @@ public final class AskAiPage extends PhonePage {
     private void renderComposer(GuiGraphics g, int x, int y, int w, int view) {
         int pad = PhoneText.px(7);
         int gap = PhoneText.px(COMPOSER_GAP_PX);
-        g.fill(x, y + view, x + w, y + view + composerHeight(), colors().pageBg());
+        g.fill(x, y + view, x + w, y + view + composerHeight(), modernAssistant() ? ModernInbox.paper() : colors().pageBg());
         g.fill(x, y + view, x + w, y + view + 1, colors().divider());
 
         int fieldHeight = composer.preferredHeight(font());
@@ -1488,7 +1977,7 @@ public final class AskAiPage extends PhonePage {
         int inset = PhoneText.px(6);
         float scale = PhoneText.scale(0.92f);
         int lineHeight = Math.max(1, PhoneText.height(font(), scale)) + PhoneText.px(2);
-        int cap = Math.max(PhoneText.px(24), Math.round(width * 0.84f));
+        int cap = Math.max(PhoneText.px(24), Math.round(width * (modernAssistant() ? .91f : .84f)));
         var lines = wrap(text, cap - 2 * inset, scale);
         int textWidth = 0;
         for (var line : lines) textWidth = Math.max(textWidth, PhoneText.width(font(), line, scale));
@@ -1496,15 +1985,18 @@ public final class AskAiPage extends PhonePage {
         int bubbleHeight = lines.size() * lineHeight + 2 * inset;
         int left = player ? x + width - bubbleWidth : x;
         int dy = y + scrollY(top);
-        PhoneShapes.fillRoundedRect(g, left, dy, bubbleWidth, bubbleHeight, PhoneText.px(BUBBLE_RADIUS_PX),
+        if (modernAssistant()) {
+            PhoneShapes.fillRoundedRect(g, left, dy, bubbleWidth, bubbleHeight, PhoneText.px(6),
+                    player ? com.huhutalk.client.theme.ThemeManager.modern(0xFFFFDBE7) : ModernInbox.paper());
+        } else PhoneShapes.fillRoundedRect(g, left, dy, bubbleWidth, bubbleHeight, PhoneText.px(BUBBLE_RADIUS_PX),
                 player ? colors().playerBubble() : colors().maidBubble());
-        int color = player ? colors().playerText() : colors().maidText();
+        int color = modernAssistant() ? ModernInbox.ink() : player ? colors().playerText() : colors().maidText();
         int lineY = dy + inset;
         for (var line : lines) {
             PhoneText.draw(g, font(), line, left + inset, lineY, color, scale);
             lineY += lineHeight;
         }
-        return top + bubbleHeight + PhoneText.px(5);
+        return top + bubbleHeight + PhoneText.px(modernAssistant() ? 8 : 5);
     }
 
     private int card(GuiGraphics g, int x, int y, int width, int top, String heading, String text, boolean primary) {
@@ -1516,16 +2008,17 @@ public final class AskAiPage extends PhonePage {
         int gap = title.isEmpty() ? 0 : PhoneText.px(3);
         int cardHeight = (body.size() + title.size()) * lineHeight + 2 * inset + gap;
         int dy = y + scrollY(top);
-        PhoneShapes.fillRoundedRect(g, x, dy, width, cardHeight, inset, colors().cardBg());
+        if (modernAssistant()) ModernProfile.card(g, x, dy, width, cardHeight);
+        else PhoneShapes.fillRoundedRect(g, x, dy, width, cardHeight, inset, colors().cardBg());
         int lineY = dy + inset;
         for (var line : title) {
-            PhoneText.draw(g, font(), line, x + inset, lineY, colors().accent(), scale);
+            PhoneText.draw(g, font(), line, x + inset, lineY, modernAssistant() ? ModernInbox.rose() : colors().accent(), scale);
             lineY += lineHeight;
         }
         lineY += gap;
         for (var line : body) {
             PhoneText.draw(g, font(), line, x + inset, lineY,
-                    primary ? colors().textPrimary() : colors().textSecondary(), scale);
+                    modernAssistant() ? ModernInbox.ink() : primary ? colors().textPrimary() : colors().textSecondary(), scale);
             lineY += lineHeight;
         }
         return top + cardHeight + PhoneText.px(5);
@@ -1557,9 +2050,15 @@ public final class AskAiPage extends PhonePage {
     private void buttonAt(GuiGraphics g, int originX, int originY, int x, int y, int w, int h, String key,
                           boolean primary, Runnable run) {
         int background = run == null ? colors().neutralBg() : primary ? colors().accentSoft() : colors().cardBg();
-        PhoneShapes.fillRoundedRect(g, originX + x, originY + y, w, h, Math.min(6, h / 2), background);
-        PhoneText.drawCenteredIn(g, font(), tr(key), originX + x, originY + y, w, h,
-                run == null ? colors().textMuted() : colors().textPrimary(), PhoneText.scale(0.88f));
+        int ink = run == null ? colors().textMuted() : colors().textPrimary();
+        int radius = Math.min(6, h / 2);
+        if (modernAssistant()) {
+            background = run == null ? 0xFFEDE7EB : primary ? ModernInbox.rose() : com.huhutalk.client.theme.ThemeManager.modern(0xFFFBE1EC);
+            ink = run == null ? ModernInbox.muted() : primary ? -1 : ModernInbox.rose();
+            radius = PhoneText.px(6);
+        }
+        PhoneShapes.fillRoundedRect(g, originX + x, originY + y, w, h, radius, background);
+        PhoneText.drawCenteredIn(g, font(), tr(key), originX + x, originY + y, w, h, ink, PhoneText.scale(.88f));
         if (run != null) actions.add(new Action(x, y, w, h, run));
     }
 
@@ -1582,7 +2081,11 @@ public final class AskAiPage extends PhonePage {
     }
 
     private boolean runAction(double localX, double localY) {
-        for (Action entry : actions) {
+        // A scrolled example may lie behind Send. Only hit-test the visible layer.
+        boolean pinned = localY >= contentViewHeight();
+        for (int i = 0; i < actions.size(); i++) {
+            if (modernAssistant() && pinned != (i >= composerActionStart)) continue;
+            Action entry = actions.get(i);
             if (hit(entry.x(), entry.y(), entry.width(), entry.height(), localX, localY)) {
                 entry.perform().run();
                 PhoneOverlay.requestRedraw();
@@ -1623,7 +2126,7 @@ public final class AskAiPage extends PhonePage {
             case SOCIAL_WORLD -> PhoneOverlay.pushPage(new SocialSettingsPage());
             case SOCIAL_OWNER -> PhoneOverlay.pushPage(new SocialSettingsPage(SocialSettingsPage.Scope.OWNER));
             case SOCIAL_MAID -> PhoneOverlay.pushPage(new MaidSocialSettingsPickerPage());
-            case SOCIAL_GROUP -> GroupChatPage.openSchedulingPicker();
+            case SOCIAL_GROUP -> GroupChatPage.openAssistantSchedulingPicker();
             case SPACE -> SpaceParticipationSettingsPage.open();
             case NONE -> { }
         }

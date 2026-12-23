@@ -275,6 +275,7 @@ public final class VideoCallView {
         boolean maidPathChanged = MAID.setPortrait(maidPortrait);
         boolean playerPathChanged = PLAYER.setPortrait(playerPortrait);
         if (maidFacingChanged || playerFacingChanged || maidPathChanged || playerPathChanged) {
+            VideoCallMetrics.reset("camera-change");
             nextFrame = 0L;
             PhoneOverlay.requestRedraw();
         }
@@ -322,8 +323,10 @@ public final class VideoCallView {
             } else {
                 // 前置挂点探针在计时之外；maidRenderMs 只包住本 Feed 的实际离屏出图。
                 // 极高性能档的前摄也复用同一探针镜头，女仆后摄仍保留真实世界视角。
+                long probeStart = !maidRear && VideoCallMetrics.isEnabled() ? System.nanoTime() : 0L;
                 if (!maidRear) MaidVideoCamera.probe(mc, subject, deltaTracker);
                 else MaidVideoCamera.reset();
+                long probeNanos = probeStart == 0L ? 0L : System.nanoTime() - probeStart;
                 renderingMaid = true;
                 long maidStart = VideoCallMetrics.beginMaidFrame();
                 boolean maidRendered = false;
@@ -335,6 +338,7 @@ public final class VideoCallView {
                 } finally {
                     renderingMaid = false;
                     VideoCallMetrics.endMaidFrame(maidStart, maidRendered);
+                    if (maidRendered && probeStart != 0L) VideoCallMetrics.recordProbe(probeNanos);
                 }
             }
             if (playerPreview) {

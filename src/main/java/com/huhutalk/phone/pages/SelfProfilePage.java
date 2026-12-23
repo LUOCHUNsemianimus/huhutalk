@@ -42,6 +42,21 @@ final class SelfProfilePage extends ProfileOverviewPage {
         if (player != null) PhoneOverlay.pushPage(new SelfProfilePage(SpaceSubject.player(player.getUUID())));
     }
 
+    @Override protected int pageBackground() {
+        return ChatPage.modern() ? ModernProfile.background() : super.pageBackground();
+    }
+
+    @Override protected void renderTopBar(GuiGraphics g, int x, int y, int w) {
+        if (!ChatPage.modern()) {
+            super.renderTopBar(g, x, y, w);
+            return;
+        }
+        int h = topBarHeight();
+        g.fill(x,y,x+w,y+h,ModernInbox.paper());
+        ModernProfile.center(g,title(),x+w/8,y+h/2,w*3/4,1f,ModernInbox.ink());
+        ModernInbox.icon(g,8,x+w-2*pad(),y+h/2,PhoneText.px(13),ModernInbox.rose(),"×");
+    }
+
     @Override protected String title() { return tr("profile.title"); }
     @Override protected boolean showBackButton() { return false; }
 
@@ -101,9 +116,11 @@ final class SelfProfilePage extends ProfileOverviewPage {
         var cover = cover();
         g.enableScissor(x, y, x + w, footer);
         try {
-            g.fillGradient(x, top, x + w, top + coverHeight(), colors().accent(), colors().cardBg());
+            if (ChatPage.modern()) ModernProfile.cover(g, x, top, w, coverHeight());
+            else g.fillGradient(x, top, x + w, top + coverHeight(), colors().accent(), colors().cardBg());
             if (cover != null) albumPicture(g, cover, x, top, w, coverHeight(), false);
-            PhoneShapes.fillRoundedRect(g, x + pad(), top + cardTop(), w - 2 * pad(), cardHeight(),
+            if (ChatPage.modern()) ModernProfile.card(g,x+pad(),top+cardTop(),w-2*pad(),cardHeight());
+            else PhoneShapes.fillRoundedRect(g, x + pad(), top + cardTop(), w - 2 * pad(), cardHeight(),
                     2 * pad(), colors().cardBg());
             if (!coverDrawer.viewing()) drawModel(g, x, top);
             drawProfileDetails(g, x, top, w);
@@ -111,7 +128,7 @@ final class SelfProfilePage extends ProfileOverviewPage {
         } finally {
             g.disableScissor();
         }
-        g.fill(x, footer, x + w, y + h, colors().pageBg());
+        g.fill(x, footer, x + w, y + h, ChatPage.modern() ? ModernProfile.background() : colors().pageBg());
         drawSettingsButton(g, x + pad(), y + settingsY());
         coverDrawer.render(g, font(), colors(), x, y, w, h, controlHeight(), manageable() && !writing,
                 cover != null, cover != null, (left, imageTop, imageW, imageH) -> {
@@ -122,6 +139,12 @@ final class SelfProfilePage extends ProfileOverviewPage {
     private void drawSettingsButton(GuiGraphics g, int x, int y) {
         int w = half();
         int h = controlHeight();
+        if (ChatPage.modern()) {
+            PhoneShapes.fillRoundedRect(g,x,y,w,h,h/2,ModernInbox.rose());
+            ModernInbox.icon(g,6,x+2*pad(),y+h/2,PhoneText.px(11),-1,"⚙");
+            ModernInbox.line(g,tr("profile.settings"),x+3*pad(),y+h/2,w-4*pad(),.88f,-1);
+            return;
+        }
         int background = colors().cardBg();
         int foreground = colors().textPrimary();
         PhoneShapes.fillRoundedRect(g, x, y, w, h, pad(), background);
@@ -150,12 +173,15 @@ final class SelfProfilePage extends ProfileOverviewPage {
     private void drawProfileDetails(GuiGraphics g, int x, int top, int w) {
         int left = x + modelWidth() + 2 * pad();
         int available = w - modelWidth() - 4 * pad();
-        int avatar = Math.min(controlHeight(), available / 3);
+        int avatar = Math.min(controlHeight() + (ChatPage.modern() ? pad() : 0), available / 3);
         int info = top + cardTop() + pad();
-        SpaceDisplay.avatar(g, subject, left, info, avatar, colors().textMuted());
+        if (!ChatPage.modern()) SpaceDisplay.avatar(g, subject, left, info, avatar, colors().textMuted());
         String title = profile == null || profile.details().name().isBlank()
                 ? SpaceDisplay.name(subject) : profile.details().name();
-        drawText(g, title, left + avatar + pad(), info + (avatar - lineHeight()) / 2,
+        if (ChatPage.modern()) {
+            ModernProfile.avatar(g, subject, title, left, info, avatar);
+            ModernInbox.line(g,title,left+avatar+pad(),info+avatar/2,available-avatar-pad(),1.06f,ModernInbox.ink());
+        } else drawText(g, title, left + avatar + pad(), info + (avatar - lineHeight()) / 2,
                 available - avatar - pad(), colors().textPrimary());
         String bio = profile == null ? profileMessage() : profile.details().signature();
         var lines = font().split(net.minecraft.network.chat.Component.literal(bio),
@@ -163,12 +189,17 @@ final class SelfProfilePage extends ProfileOverviewPage {
         int lineY = info + avatar + pad();
         int bottom = top + cardTop() + cardHeight() - pad();
         for (var line : lines) {
-            if (lineY + lineHeight() > bottom - (manageable() ? lineHeight() : 0)) break;
-            PhoneText.draw(g, font(), line, left, lineY, colors().textSecondary(), topBarTextScale());
+            if (lineY + lineHeight() > bottom - (manageable() ? (ChatPage.modern() ? controlHeight() : lineHeight()) : 0)) break;
+            if (ChatPage.modern()) ModernInk.draw(g, font(), line, left, lineY, ModernInbox.muted(), topBarTextScale());
+            else PhoneText.draw(g, font(), line, left, lineY, colors().textSecondary(), topBarTextScale());
             lineY += lineHeight();
         }
         if (manageable()) {
-            drawText(g, tr("profile.edit") + " \u203a", left, bottom - lineHeight(), available, colors().accent());
+            if (ChatPage.modern()) {
+                int h = controlHeight();
+                PhoneShapes.fillRoundedRect(g,left,bottom-h,available,h,h/2,0xFFF8E3EC);
+                ModernProfile.center(g,tr("profile.edit"),left+pad(),bottom-h/2,available-2*pad(),.9f,ModernInbox.rose());
+            } else drawText(g, tr("profile.edit") + " \u203a", left, bottom - lineHeight(), available, colors().accent());
         }
     }
 

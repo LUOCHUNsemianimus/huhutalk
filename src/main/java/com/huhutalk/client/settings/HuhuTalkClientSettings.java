@@ -36,7 +36,11 @@ public final class HuhuTalkClientSettings {
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
 
     // ==================== 内存态（默认值） ====================
+    private static boolean modernChat;
+    private static String cursorTheme = "dot";
     private static String themeId = "pearl_pink";
+    private static String modernPaletteId = "pearl_pink";
+    private static int modernCustomRgb = 0xDE7E7E;
     /** 手机壳方块 id（如 "minecraft:iron_block"），空串表示默认无自定义壳 */
     private static String phoneCaseBlock = "";
     /** 手机屏幕比例（宽:高），可选 "20:9" / "9:16" / "4:3"。默认 9:16（标准竖屏，避免默认过细长导致按键误触） */
@@ -282,7 +286,34 @@ public final class HuhuTalkClientSettings {
 
     // ==================== 读 ====================
 
+    public static String getCursorTheme() { return cursorTheme; }
+
+    public static boolean isFoxCursor() { return "fox".equals(cursorTheme); }
+
+    public static void setFoxCursor(boolean value) {
+        setCursorTheme(value ? "fox" : "dot");
+    }
+
+    public static void setCursorTheme(String id) {
+        cursorTheme = id == null || id.isBlank() ? "dot" : id;
+        save();
+    }
+
+    public static boolean isModernChat() { return modernChat; }
+
+    public static void setModernChat(boolean value) {
+        modernChat = value;
+        save();
+    }
+
     public static String getThemeId() { return themeId; }
+    public static String getModernPaletteId() { return modernPaletteId; }
+    public static int getModernCustomRgb() { return modernCustomRgb; }
+    public static void setModernPalette(String id, int rgb) {
+        modernPaletteId = com.huhutalk.client.theme.ModernPalette.validId(id) ? id : "pearl_pink";
+        modernCustomRgb = rgb & 0xFFFFFF;
+        save();
+    }
     public static String getPhoneCaseBlock() { return phoneCaseBlock; }
     public static String getPhoneAspect() { return phoneAspect; }
     public static float getPhoneSize() { return phoneSize; }
@@ -868,7 +899,15 @@ public final class HuhuTalkClientSettings {
             if (data == null) {
                 return;
             }
+            modernChat = data.modernChat;
+            cursorTheme = data.cursorTheme == null || data.cursorTheme.isBlank()
+                    ? (data.foxCursor ? "fox" : "dot") : data.cursorTheme;
             themeId = data.themeId != null ? data.themeId : "pearl_pink";
+            String paletteId = data.modernPaletteId != null && data.modernPaletteId.isJsonPrimitive() && data.modernPaletteId.getAsJsonPrimitive().isString()
+                    ? data.modernPaletteId.getAsString() : null;
+            modernPaletteId = com.huhutalk.client.theme.ModernPalette.validId(paletteId) ? paletteId : "pearl_pink";
+            int customRgb = readInt(data.modernCustomRgb, 0xDE7E7E);
+            modernCustomRgb = customRgb >= 0 && customRgb <= 0xFFFFFF ? customRgb : 0xDE7E7E;
             phoneCaseBlock = data.phoneCaseBlock != null ? data.phoneCaseBlock : "";
             if (data.phoneAspect != null && !data.phoneAspect.isBlank()) phoneAspect = data.phoneAspect;
             if (data.phoneSize > 0f) phoneSize = Math.max(0.5f, Math.min(1.0f, data.phoneSize));
@@ -1082,7 +1121,12 @@ public final class HuhuTalkClientSettings {
     public static void save() {
         try {
             SettingsData data = new SettingsData();
+            data.modernChat = modernChat;
+            data.foxCursor = isFoxCursor();
+            data.cursorTheme = cursorTheme;
             data.themeId = themeId;
+            data.modernPaletteId = new JsonPrimitive(modernPaletteId);
+            data.modernCustomRgb = new JsonPrimitive(modernCustomRgb);
             data.phoneCaseBlock = phoneCaseBlock;
             data.phoneAspect = phoneAspect;
             data.phoneSize = phoneSize;
@@ -1145,7 +1189,12 @@ public final class HuhuTalkClientSettings {
 
     /** JSON 结构 */
     private static class SettingsData {
+        boolean modernChat;
+        boolean foxCursor;
+        String cursorTheme;
         String themeId;
+        JsonElement modernPaletteId;
+        JsonElement modernCustomRgb;
         String phoneCaseBlock;
         String phoneAspect;
         float phoneSize;

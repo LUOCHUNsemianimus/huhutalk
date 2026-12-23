@@ -2,6 +2,9 @@ package com.huhutalk.phone.pages;
 
 import com.huhutalk.api.phone.ui.PhoneDropdown;
 import com.huhutalk.api.phone.ui.PhoneShapes;
+import com.huhutalk.api.phone.ui.PhoneStepper;
+import com.huhutalk.api.phone.ui.PhoneSlider;
+import com.huhutalk.api.phone.ui.PhoneSwitch;
 import com.huhutalk.api.phone.ui.PhoneText;
 import com.huhutalk.api.phone.ui.PhoneWidget;
 import com.huhutalk.client.theme.ColorScheme;
@@ -103,6 +106,35 @@ final class SpaceSettingsLayout {
         private boolean stacked;
         /** 禁用行不响应点击，并用弱化色绘制，避免把旧摘要当成可提交入口。 */
         private boolean enabled = true;
+        private boolean emphasized;
+        private boolean formButton;
+        private boolean secondary;
+        private boolean largeStepper;
+        private Runnable editNumber;
+        private int numberHeight;
+        private double fraction = -1;
+
+        Row usage(long used, int limit) {
+            if (limit > 0) fraction = Math.clamp((double) used / limit, 0, 1);
+            return this;
+        }
+
+        Row numberEditor(Runnable edit) {
+            editNumber = edit;
+            return this;
+        }
+
+        boolean editAt(double px, double py) {
+            if (!enabled || editNumber == null || !hitRect(valueX, valueY - SpaceSettingsLayout.px(4),
+                    valueWidth, numberHeight, px, py)) return false;
+            editNumber.run();
+            return true;
+        }
+
+        Row largeStepper() {
+            largeStepper = true;
+            return this;
+        }
 
         private Row(Supplier<String> label, Supplier<String> value, PhoneWidget widget,
                     Runnable action, boolean note, boolean actionRow, boolean navigation) {
@@ -227,6 +259,19 @@ final class SpaceSettingsLayout {
         return new Row(() -> label, null, null, null, false, false, false);
     }
 
+    static Row emphasis(String label) {
+        Row row = text(label);
+        row.emphasized = true;
+        return row;
+    }
+
+    static Row formButton(String label, Runnable action, boolean primary) {
+        Row button = action(label, action);
+        button.formButton = true;
+        button.secondary = !primary;
+        return button;
+    }
+
     static Row action(String label, Runnable action) {
         return new Row(() -> label, null, null, action, false, true, false);
     }
@@ -246,7 +291,7 @@ final class SpaceSettingsLayout {
     }
 
     /** 一个分组在内容坐标里的落位。 */
-    private record Box(Group group, int titleY, int cardX, int cardY, int cardW, int cardH) {
+    private record Box(Group group, List<FormattedCharSequence> heading, int titleY, int cardX, int cardY, int cardW, int cardH) {
     }
 
     /**
@@ -257,6 +302,7 @@ final class SpaceSettingsLayout {
         private final List<Box> boxes = new ArrayList<>();
         private final List<Row> rows = new ArrayList<>();
         private int totalHeight;
+        private boolean modern;
 
         int totalHeight() {
             return totalHeight;
@@ -268,33 +314,73 @@ final class SpaceSettingsLayout {
     }
 
     static Layout layout(Font font, int phoneWidth, int scrollOffset, List<Group> groups) {
+        return layout(font, phoneWidth, scrollOffset, groups, false);
+    }
+
+    // Only group management opts in. Hit testing and drawing use the same wrapped geometry.
+    static Layout groupLayout(Font font, int phoneWidth, int scrollOffset, List<Group> groups) {
+        return layout(font, phoneWidth, scrollOffset, groups, ChatPage.modern());
+    }
+
+    private static Layout layout(Font font, int phoneWidth, int scrollOffset, List<Group> groups, boolean modern) {
         int cardX = px(SIDE_PAD_PX);
         int cardW = Math.max(1, phoneWidth - 2 * cardX);
         Layout out = new Layout();
+        out.modern = modern;
         int y = px(TOP_PAD_PX);
 
         for (Group group : groups) {
             int titleY = -1;
+            List<FormattedCharSequence> heading = List.of();
             if (group.title() != null && !group.title().isBlank()) {
                 titleY = scrollY(y, scrollOffset);
-                y += PhoneText.height(font, PhoneText.scale(GROUP_SCALE)) + px(TITLE_GAP_PX);
+                float scale = PhoneText.scale(GROUP_SCALE);
+                if (modern) {
+                    int room = phoneWidth - 2 * px(TITLE_PAD_PX);
+                    heading = font.split(Component.literal(group.title()), Math.max(1, (int) (room / scale)));
+                }
+                y += Math.max(1, heading.size()) * PhoneText.height(font, scale) + px(TITLE_GAP_PX);
             }
 
             int cardTop = y;
-            for (Row row : group.rows()) {
-                layoutRow(row, font, cardX, scrollY(y, scrollOffset), cardW);
+            List<Row> rows = group.rows();
+            for (int i = 0; i < rows.size(); i++) {
+                Row row = rows.get(i);
+                if (modern && row.formButton) {
+                    int count = buttonCount(font, rows, i, cardW);
+                    if (count > 1) {
+                        int gap = px(4);
+                        int pad = px(ROW_PAD_PX);
+                        int span = cardW - 2 * pad + gap;
+                        int height = 0;
+                        for (int j = 0; j < count; j++) {
+                            Row button = rows.get(i + j);
+                            int left = j * span / count;
+                            int width = (j + 1) * span / count - left - gap;
+                            layoutRow(button, font, cardX + left, scrollY(y, scrollOffset), width + 2 * pad, true);
+                            height = Math.max(height, button.height);
+                            out.rows.add(button);
+                        }
+                        for (int j = 0; j < count; j++) rows.get(i + j).height = height;
+                        i += count - 1;
+                        y += height;
+                        continue;
+                    }
+                }
+                layoutRow(row, font, cardX, scrollY(y, scrollOffset), cardW, modern);
                 y += row.height();
+                if (modern && row.fraction >= 0) y += px(8);
                 // 下拉展开的列表位于组内行与行之间：占位高度用同一游标推开后续行，
                 // 同时计入卡片底色，卡内后续行与卡片底边才不会错位。
                 y += row.extraHeight();
                 out.rows.add(row);
             }
-            out.boxes.add(new Box(group, titleY, cardX, scrollY(cardTop, scrollOffset), cardW, y - cardTop));
+            out.boxes.add(new Box(group, heading, titleY, cardX, scrollY(cardTop, scrollOffset), cardW, y - cardTop));
 
             if (!group.notes().isEmpty()) {
                 y += px(NOTE_GAP_PX);
                 for (Row note : group.notes()) {
-                    layoutRow(note, font, cardX, scrollY(y, scrollOffset), cardW);
+                    layoutRow(note, font, cardX, scrollY(y, scrollOffset), cardW, modern);
                     y += note.height();
                     out.rows.add(note);
                 }
@@ -305,11 +391,25 @@ final class SpaceSettingsLayout {
         return out;
     }
 
+    // Pack only adjacent actions from one section. Long translations keep their own row.
+    private static int buttonCount(Font font, List<Row> rows, int first, int width) {
+        int widest = px(28);
+        int count = 0;
+        for (int i = first; i < rows.size() && count < 3; i++) {
+            Row row = rows.get(i);
+            if (!row.formButton) break;
+            widest = Math.max(widest, PhoneText.width(font, row.label.get(), PhoneText.scale(ACTION_SCALE)) + px(8));
+            if ((count + 1) * widest + count * px(4) > width - 2 * px(ROW_PAD_PX)) break;
+            count++;
+        }
+        return Math.max(1, count);
+    }
+
     private static int scrollY(int logicalY, int scrollOffset) {
         return logicalY - scrollOffset;
     }
 
-    private static void layoutRow(Row row, Font font, int x, int y, int width) {
+    private static void layoutRow(Row row, Font font, int x, int y, int width, boolean modern) {
         row.x = x;
         row.y = y;
         row.width = width;
@@ -319,9 +419,23 @@ final class SpaceSettingsLayout {
         float textScale = row.note ? PhoneText.scale(NOTE_SCALE) : PhoneText.scale(1.0f);
         int innerW = Math.max(1, width - 2 * pad);
 
+        if (modern && row.actionRow) {
+            float scale = PhoneText.scale(ACTION_SCALE);
+            row.lines = font.split(Component.literal(row.label.get()), Math.max(1, (int) ((innerW - px(8)) / scale)));
+            row.height = 2 * vpad + Math.max(px(row.formButton ? 21 : 18), row.lines.size() * PhoneText.height(font, scale) + px(6));
+            return;
+        }
         int widgetW = row.widget != null ? Math.max(1, row.widget.preferredWidth(font)) : 0;
         int widgetH = row.widget != null ? Math.max(1, row.widget.preferredHeight(font)) : 0;
         int valueW = row.value != null ? PhoneText.width(font, row.value.get(), PhoneText.scale(1.0f)) : 0;
+        if (modern && row.largeStepper) {
+            widgetW = Math.max(widgetW, px(14));
+            widgetH = 2 * widgetW + px(2);
+            if (row.editNumber != null) {
+                valueW = Math.max(px(25), valueW + px(8));
+                row.numberHeight = PhoneText.height(font, PhoneText.scale(1f)) + px(8);
+            }
+        }
         int lineH = PhoneText.height(font, PhoneText.scale(1.0f));
         int controlH = Math.max(widgetH, lineH);
         // 滑块/下拉这类控件自报 STACKED：标签占一行，控件占满下一行整宽。
@@ -344,14 +458,14 @@ final class SpaceSettingsLayout {
         }
         // 导航行右侧固定保留「摘要 + ›」的宽度，标签在剩余宽度内换行。
         int arrowW = row.navigation
-                ? Math.max(1, PhoneText.width(font, NAV_ARROW, PhoneText.scale(1.0f))) : 0;
+                ? (modern ? px(11) : Math.max(1, PhoneText.width(font, NAV_ARROW, PhoneText.scale(1.0f)))) : 0;
         int valueGap = valueW > 0 ? px(WIDGET_GAP_PX) : 0;
         if (row.navigation || row.widget == null && row.value != null) {
             // 左标签、右侧摘要与箭头一起量一次：放不下时先让标签换行，仍不足就改成上下两行。
             row.valueLines = List.of();
             int valueRoom = Math.max(1, innerW - arrowW - valueGap);
             boolean stackValue = valueW > 0
-                    && innerW - arrowW - valueGap - valueW < px(MIN_LABEL_PX);
+                    && innerW - arrowW - valueGap - valueW < px(modern ? 68 : MIN_LABEL_PX);
             int labelWrap = stackValue ? innerW
                     : Math.max(1, innerW - arrowW - valueGap - valueW);
             row.lines = font.split(Component.literal(row.label.get()),
@@ -416,11 +530,20 @@ final class SpaceSettingsLayout {
         List<Row> overlays = new ArrayList<>();
         for (Box box : layout.boxes) {
             Group group = box.group();
-            if (group.title() != null && !group.title().isBlank() && box.titleY() >= 0) {
+            if (layout.modern) {
+                float scale = PhoneText.scale(GROUP_SCALE);
+                int top = originY + box.titleY();
+                for (var line : box.heading()) {
+                    ModernInk.draw(g, font, line, originX + px(TITLE_PAD_PX), top, ModernInbox.rose(), scale);
+                    top += PhoneText.height(font, scale);
+                }
+            } else if (group.title() != null && !group.title().isBlank() && box.titleY() >= 0) {
                 PhoneText.draw(g, font, group.title(), originX + px(TITLE_PAD_PX),
                         originY + box.titleY(), colors.textMuted(), PhoneText.scale(GROUP_SCALE));
             }
-            if (box.cardH() > 0) {
+            if (box.cardH() > 0 && layout.modern) {
+                ModernProfile.card(g, originX + box.cardX(), originY + box.cardY(), box.cardW(), box.cardH());
+            } else if (box.cardH() > 0) {
                 PhoneShapes.fillRoundedRect(g, originX + box.cardX(), originY + box.cardY(),
                         box.cardW(), box.cardH(), px(CARD_RADIUS_PX), colors.cardBg());
             }
@@ -428,33 +551,42 @@ final class SpaceSettingsLayout {
             List<Row> rows = group.rows();
             for (int i = 0; i < rows.size(); i++) {
                 Row row = rows.get(i);
-                if (i < rows.size() - 1) {
+                if (layout.modern && row.fraction >= 0) {
+                    int left = originX + row.x + px(10), top = originY + row.y + row.height;
+                    int width = Math.max(1, row.width - px(20)), height = px(3);
+                    PhoneShapes.fillRoundedRect(g, left, top, width, height, height / 2, com.huhutalk.client.theme.ThemeManager.modern(0xFFF3E5EB));
+                    int filled = (int)Math.round(width * row.fraction);
+                    if (filled > 0) PhoneShapes.fillRoundedRect(g, left, top, filled, height,
+                            Math.min(filled, height) / 2, ModernInbox.rose());
+                }
+                if (i < rows.size() - 1 && row.y() != rows.get(i + 1).y()) {
                     // 分隔线落在展开列表的下方（即下一行的起点），不横穿下拉选项。
-                    int dividerY = originY + row.y() + row.height() + row.extraHeight();
+                    int dividerY = originY + row.y() + row.height() + row.extraHeight()
+                            + (layout.modern && row.fraction >= 0 ? px(8) : 0);
                     g.fill(originX + box.cardX() + px(DIVIDER_PAD_PX), dividerY,
                             originX + box.cardX() + box.cardW() - px(DIVIDER_PAD_PX), dividerY + 1,
-                            colors.divider());
+                            layout.modern ? 0xFFF0E8ED : colors.divider());
                 }
                 if (row.extraHeight() > 0) {
                     overlays.add(row);
                     continue;
                 }
-                drawRow(g, font, row, originX, originY, colors);
+                drawRow(g, font, row, originX, originY, colors, layout.modern);
             }
         }
         // 说明排在卡片之后，不参与卡片底色与分隔线。
         for (Box box : layout.boxes) {
             for (Row note : box.group().notes()) {
-                drawRow(g, font, note, originX, originY, colors);
+                drawRow(g, font, note, originX, originY, colors, layout.modern);
             }
         }
         for (Row overlay : overlays) {
-            drawRow(g, font, overlay, originX, originY, colors);
+            drawRow(g, font, overlay, originX, originY, colors, layout.modern);
         }
     }
 
     private static void drawRow(GuiGraphics g, Font font, Row row, int originX, int originY,
-                                ColorScheme colors) {
+                                ColorScheme colors, boolean modern) {
         int x = originX + row.x();
         int y = originY + row.y();
         int pad = px(ROW_PAD_PX);
@@ -464,6 +596,20 @@ final class SpaceSettingsLayout {
             int buttonY = row.actionY();
             int buttonW = row.actionWidth();
             int buttonH = row.actionHeight();
+            if (modern) {
+                int left = originX + buttonX, top = originY + buttonY;
+                PhoneShapes.fillRoundedRect(g, left, top, buttonW, buttonH, px(5),
+                        !row.enabled ? 0xFFEFE9ED : row.secondary ? com.huhutalk.client.theme.ThemeManager.modern(0xFFF9E3ED) : ModernInbox.rose());
+                float scale = PhoneText.scale(ACTION_SCALE);
+                int lineHeight = PhoneText.height(font, scale);
+                int ty = top + (buttonH - row.lines.size() * lineHeight) / 2;
+                for (var line : row.lines) {
+                    float tx = left + (buttonW - font.width(line) * scale) / 2f;
+                    ModernInk.draw(g, font, line, tx, ty, !row.enabled ? ModernInbox.muted() : row.secondary ? ModernInbox.rose() : -1, scale);
+                    ty += lineHeight;
+                }
+                return;
+            }
             PhoneShapes.fillRoundedRect(g, originX + buttonX, originY + buttonY, buttonW, buttonH,
                     buttonH / 2, row.enabled ? colors.accentSoft() : colors.neutralBg());
             PhoneText.drawCenteredIn(g, font, row.label.get(), originX + buttonX, originY + buttonY,
@@ -475,15 +621,21 @@ final class SpaceSettingsLayout {
         float textScale = row.note ? PhoneText.scale(NOTE_SCALE) : PhoneText.scale(1.0f);
         int color = row.note ? colors.textSecondary()
                 : row.enabled ? colors.textPrimary() : colors.textMuted();
+        if (modern) color = row.note || !row.enabled ? ModernInbox.muted() : row.emphasized ? ModernInbox.rose() : ModernInbox.ink();
         int lineH = PhoneText.height(font, textScale);
         int labelH = row.lines.size() * lineH;
         // 叠放时标签贴行顶，值/控件在下方；否则在整行里垂直居中。
         int lineY = row.stacked ? y + px(ROW_V_PAD_PX) : y + (row.height() - labelH) / 2;
         for (FormattedCharSequence line : row.lines) {
-            PhoneText.draw(g, font, line, x + pad, lineY, color, textScale);
+            if (modern) ModernInk.draw(g, font, line, x + pad, lineY, color, textScale * .92f);
+            else PhoneText.draw(g, font, line, x + pad, lineY, color, textScale);
             lineY += lineH;
         }
 
+        if (modern) {
+            drawModernControl(g, font, row, originX, originY);
+            return;
+        }
         if (row.navigation || row.widget == null && row.value != null) {
             int valueColor = row.enabled ? colors.textPrimary() : colors.textMuted();
             if (row.value != null && !row.valueLines.isEmpty()) {
@@ -512,6 +664,64 @@ final class SpaceSettingsLayout {
                         originY + row.valueY, colors.textPrimary(), PhoneText.scale(1.0f));
             }
             row.widget.render(g, originX, originY);
+        }
+    }
+
+    private static void drawModernControl(GuiGraphics g, Font font, Row row, int ox, int oy) {
+        boolean enabled = row.enabled && (row.widget == null || row.widget.enabled());
+        int ink = enabled ? ModernInbox.rose() : ModernInbox.muted();
+        int y = oy + row.valueY;
+        float scale = PhoneText.scale(1f);
+        if (!row.valueLines.isEmpty()) {
+            for (var line : row.valueLines) {
+                ModernInk.draw(g, font, line, ox + row.valueX, y, ink, scale);
+                y += PhoneText.height(font, scale);
+            }
+        } else if (row.value != null && row.valueWidth > 0) {
+            if (row.editNumber != null) {
+                PhoneShapes.fillRoundedRect(g, ox + row.valueX, y - px(4), row.valueWidth,
+                        row.numberHeight, px(4), com.huhutalk.client.theme.ThemeManager.modern(0xFFF9E3ED));
+                int offset = (row.valueWidth - PhoneText.width(font, row.value.get(), scale)) / 2;
+                ModernInk.draw(g, font, row.value.get(), ox + row.valueX + offset, y, ink, scale);
+            } else ModernInk.draw(g, font, row.value.get(), ox + row.valueX, y, ink, scale);
+        }
+        if (row.navigation) {
+            ModernInbox.icon(g, 15, ox + row.x + row.width - px(ROW_PAD_PX), oy + row.y + row.height / 2,
+                    px(11), ink, "›");
+        }
+        if (row.widget == null) return;
+        int x = ox + row.widget.x(), top = oy + row.widget.y();
+        int w = row.widget.width(), h = row.widget.height();
+        if (row.widget instanceof PhoneDropdown dropdown && !dropdown.expanded() && !dropdown.animating()) {
+            int arrow = px(12);
+            PhoneShapes.fillRoundedRect(g, x, top, w, h, Math.min(h / 3, px(5)),
+                    enabled ? com.huhutalk.client.theme.ThemeManager.modern(0xFFF9E9F1) : 0xFFEFE9ED);
+            ModernInbox.line(g, dropdown.selectedText(), x + px(5), top + h / 2, w - arrow - px(9), .84f, ink);
+            ModernInbox.icon(g, 14, x + w - arrow / 2 - px(3), top + h / 2, arrow, ink, "⌄");
+        } else if (row.widget instanceof PhoneSlider slider) {
+            int cy = top + h / 2, radius = px(5), thick = px(3);
+            int fill = (int) Math.round(w * slider.value());
+            PhoneShapes.fillRoundedRect(g, x, cy - thick/2, w, thick, thick/2, com.huhutalk.client.theme.ThemeManager.modern(0xFFECDDE5));
+            if (fill > 0) PhoneShapes.fillRoundedRect(g, x, cy - thick/2, fill, thick, Math.min(thick,fill)/2, ink);
+            PhoneShapes.fillRoundedRect(g, x + fill - radius, cy - radius, 2*radius, 2*radius, radius, ink);
+            int dot = px(3);
+            PhoneShapes.fillRoundedRect(g, x + fill - dot, cy - dot, 2*dot, 2*dot, dot, ModernInbox.paper());
+        } else if (row.widget instanceof PhoneStepper) {
+            for (int i = 0; i < 2; i++) {
+                int ty = top + i * (h - w);
+                PhoneShapes.fillRoundedRect(g, x, ty, w, w, w / 3, enabled ? com.huhutalk.client.theme.ThemeManager.modern(0xFFF9E3ED) : 0xFFEFE9ED);
+                int cx = x + w / 2, cy = ty + w / 2, d = Math.max(1, w / 4);
+                g.fill(cx - d, cy, cx + d + 1, cy + 1, ink);
+                if (i == 0) g.fill(cx, cy - d, cx + 1, cy + d + 1, ink);
+            }
+        } else if (row.widget instanceof PhoneSwitch toggle) {
+            int track = toggle.value() ? (enabled ? ModernInbox.rose() : 0xFFC295A6)
+                    : (enabled ? 0xFFACA0AB : 0xFFD7CFD4);
+            PhoneShapes.fillRoundedRect(g, x, top, w, h, h / 2, track);
+            int knob = Math.max(1, h - 2);
+            PhoneShapes.fillRoundedRect(g, toggle.value() ? x + w - h + 1 : x + 1, top + 1, knob, knob, knob / 2, -1);
+        } else {
+            row.widget.render(g, ox, oy);
         }
     }
 
@@ -592,6 +802,34 @@ final class SpaceSettingsLayout {
                 actions.buttonWidth(), actions.height(), save,
                 saveEnabled ? colors.accent() : colors.neutralBg(),
                 colors.topBarText(), colors.neutralText(), saveEnabled);
+    }
+
+    static void renderGroupActions(GuiGraphics g, Font font, int originX, int originY, int phoneWidth,
+                                   int viewHeight, ColorScheme colors, String cancel, String save,
+                                   boolean cancelEnabled, boolean saveEnabled) {
+        if (!ChatPage.modern()) {
+            renderActions(g, font, originX, originY, phoneWidth, viewHeight, colors, cancel, save,
+                    cancelEnabled, saveEnabled);
+            return;
+        }
+        Actions a = actions(phoneWidth, viewHeight);
+        g.fill(originX, originY + viewHeight, originX + phoneWidth,
+                originY + viewHeight + actionsHeight(), ModernProfile.background());
+        modernAction(g, font, originX + a.cancelX(), originY + a.y(), a.buttonWidth(), a.height(),
+                cancel, cancelEnabled, false);
+        modernAction(g, font, originX + a.saveX(), originY + a.y(), a.buttonWidth(), a.height(),
+                save, saveEnabled, true);
+    }
+
+    private static void modernAction(GuiGraphics g, Font font, int x, int y, int width, int height,
+                                     String label, boolean enabled, boolean primary) {
+        int background = !enabled ? 0xFFEFE9ED : primary ? ModernInbox.rose() : com.huhutalk.client.theme.ThemeManager.modern(0xFFF9E3ED);
+        int color = !enabled ? ModernInbox.muted() : primary ? 0xFFFFFFFF : ModernInbox.rose();
+        PhoneShapes.fillRoundedRect(g, x, y, width, height, height / 2, background);
+        float scale = PhoneText.scale(ACTION_SCALE);
+        String shown = PhoneText.truncate(font, label, Math.max(0, width - 2 * px(4)), scale);
+        ModernInk.draw(g, font, shown, x + (width - PhoneText.width(font, shown, scale)) / 2,
+                y + (height - PhoneText.height(font, scale)) / 2, color, scale);
     }
 
     private static void drawAction(GuiGraphics g, Font font, int originX, int originY,

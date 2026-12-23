@@ -50,8 +50,16 @@ final class ContactSettingsPage extends SpacePhonePage {
         this.onQuote = onQuote;
     }
 
+    @Override protected void renderTopBar(GuiGraphics g, int x, int y, int w) {
+        if (ChatPage.modern()) ChatPage.drawModernNav(g, font(), x, y, w, topBarHeight(), title(), "", 0, 0);
+        else super.renderTopBar(g, x, y, w);
+    }
+
+    @Override protected int pageBackground() {
+        return ChatPage.modern() ? ModernProfile.background() : colors().pageBgList();
+    }
+
     @Override protected String title() { return ContactInfoPage.label("settings"); }
-    @Override protected int pageBackground() { return colors().pageBgList(); }
 
     @Override void clear() {
         super.clear();
@@ -137,6 +145,7 @@ final class ContactSettingsPage extends SpacePhonePage {
     private Row textRow(String text, int top, Boolean checked, Runnable action) {
         int available = width() - 4 * pad();
         if (checked != null) available -= toggle.preferredWidth(font()) + pad();
+        else if (ChatPage.modern() && action != null) available -= 2 * pad();
         var lines = font().split(Component.literal(text), Math.max(1, (int) (available / topBarTextScale())));
         return new Row(lines, top, lines.size() * lineHeight() + 2 * pad(), checked, action);
     }
@@ -162,11 +171,16 @@ final class ContactSettingsPage extends SpacePhonePage {
             int top = scrollY(row.top());
             if (top + row.height() <= 0 || top >= h) continue;
             if (row.action() != null || row.checked() != null) {
-                PhoneShapes.fillRoundedRect(g, x + pad(), y + top, w - 2 * pad(), row.height(), pad(), colors().cardBg());
+                if (ChatPage.modern()) {
+                    ModernProfile.card(g, x+pad(), y+top, w-2*pad(), row.height());
+                    if (row.checked() == null) ModernInbox.icon(g,15,x+w-3*pad(),y+top+row.height()/2,
+                            PhoneText.px(10),ModernInbox.rose(),"›");
+                } else PhoneShapes.fillRoundedRect(g, x + pad(), y + top, w - 2 * pad(), row.height(), pad(), colors().cardBg());
             }
             if (row.checked() != null) {
                 int switchW = toggle.preferredWidth(font());
                 int switchH = toggle.preferredHeight(font());
+                toggle.setEnabled(!ChatPage.modern() || row.action() != null);
                 toggle.setValue(row.checked());
                 toggle.bounds(w - 2 * pad() - switchW, top + (row.height() - switchH) / 2, switchW, switchH);
                 toggle.render(g, x, y);
@@ -174,7 +188,9 @@ final class ContactSettingsPage extends SpacePhonePage {
             int lineY = y + top + pad();
             int color = row.action() == null ? colors().textSecondary() : colors().textPrimary();
             for (var line : row.lines()) {
-                PhoneText.draw(g, font(), line, x + 2 * pad(), lineY, color, topBarTextScale());
+                if (ChatPage.modern()) ModernInk.draw(g, font(), line, x+2*pad(), lineY,
+                        row.action() == null ? ModernInbox.muted() : ModernInbox.ink(), topBarTextScale());
+                else PhoneText.draw(g, font(), line, x + 2 * pad(), lineY, color, topBarTextScale());
                 lineY += lineHeight();
             }
         }

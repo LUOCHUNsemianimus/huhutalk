@@ -3,6 +3,7 @@ package com.huhutalk.debug;
 import com.huhutalk.api.phone.demo.DemoPhoneHost;
 import com.huhutalk.api.phone.demo.DemoPhoneHost.*;
 import com.huhutalk.client.chat.GroupInboxClient;
+import com.huhutalk.client.settings.HuhuTalkClientSettings;
 import com.huhutalk.client.render.PhoneScreenTarget;
 import com.huhutalk.client.render.PhoneStatusBanner;
 import com.huhutalk.client.voice.GroupVideoClient;
@@ -39,8 +40,11 @@ final class DemoGroupCallAcceptance {
     private static final UUID PLAYER = new UUID(0x4855485544454d4fL, 20);
     private static final UUID MAID = new UUID(PLAYER.getMostSignificantBits(), 21);
     private static final UUID GROUP_ID = new UUID(PLAYER.getMostSignificantBits(), 22);
-    private static final List<String> NAMES = List.of("Demo player", "Demo maid");
-    private static final Group DEFINITION = new Group(GROUP_ID, "Demo group", List.of(PLAYER, MAID));
+    private static final boolean LAYOUT = "1".equals(System.getenv("HUHUTALK_GROUP_LAYOUT"));
+    private static final List<String> NAMES = LAYOUT ? List.of("阿澈", "小雨") : List.of("Demo player", "Demo maid");
+    private Boolean savedStyle;
+    private long layoutAt;
+    private static final Group DEFINITION = new Group(GROUP_ID, LAYOUT ? "周末野餐小队" : "Demo group", List.of(PLAYER, MAID));
     private static final long TIME = 1_790_000_000_000L;
     private static final long DEADLINE = 22_000_000_000L;
     private static final long HELD_MIN_MILLIS = 1500;
@@ -227,6 +231,7 @@ final class DemoGroupCallAcceptance {
                 if (!rendered(RenderMode.MODEL)
                         || readStatic(PhoneOverlay.class, "renderedDemoFullscreen") == null) return false;
                 requirePending(CallDisplay.PHONE_FULLSCREEN, GROUP_ID);
+                if (StyleProbe.sampleCall("invite")) return false;
                 capture(mc, frame, CALL, "demo-call-held-invite");
             }
             case 11 -> {
@@ -264,7 +269,27 @@ final class DemoGroupCallAcceptance {
                 bubbles(GROUP, "afterHangupMessages", true);
                 capture(mc, frame, GROUP, "demo-group-held-appended");
             }
-            case 15 -> beginCleanup();
+            case 15 -> {
+                if (!LAYOUT) {
+                    beginCleanup();
+                    return true;
+                }
+                savedStyle = HuhuTalkClientSettings.isModernChat();
+                String[] lines = {"明天去野餐吧？", "好呀！", "要带什么呢？", "我带三明治。", "还有冰红茶！",
+                        "那我带水果和蛋糕。", "去上次那片白桦林怎么样？", "好，就在湖边。", "那里还能看日落。",
+                        "我先去铺好野餐垫。", "别忘了带相机呀！", "收到，桥头见！"};
+                String senders = "PMMPPMMPPMMP";
+                for (int i = 0; i < lines.length; i++)
+                    session.addGroupMessage(message(4 + i, senders.charAt(i) == 'P' ? PLAYER : MAID, lines[i]));
+                layoutStyle(true);
+            }
+            case 16, 17 -> {
+                if (System.nanoTime() - layoutAt < 650_000_000L || !rendered(RenderMode.MODEL)) return false;
+                require(PhoneOverlay.getCurrentPage() == groupPage, "lost group page");
+                StyleProbe.shot(stage == 16 ? "group-modern" : "group-classic");
+                if (stage == 16) layoutStyle(false);
+                else beginCleanup();
+            }
             default -> throw new IllegalStateException("unknown stage");
         }
         return true;
@@ -366,7 +391,20 @@ final class DemoGroupCallAcceptance {
         wire.mark(channel, marker);
     }
 
+    private void layoutStyle(boolean modern) throws Exception {
+        HuhuTalkClientSettings.setModernChat(modern);
+        var cache = GroupChatPage.class.getDeclaredField("wraps");
+        cache.setAccessible(true);
+        cache.set(groupPage, null);
+        layoutAt = System.nanoTime();
+        PhoneOverlay.requestRedraw();
+    }
+
     private void beginCleanup() {
+        if (savedStyle != null) {
+            HuhuTalkClientSettings.setModernChat(savedStyle);
+            savedStyle = null;
+        }
         cleanupAt = System.nanoTime();
         boundary("group-call-cleanup");
     }

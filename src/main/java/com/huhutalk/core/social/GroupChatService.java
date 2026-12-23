@@ -590,11 +590,11 @@ public final class GroupChatService {
             var payments = GroupChatScheduler.payments(server);
             GroupChatSchedulingSettings.configureQuietDirector(root, groupId, groups.createGreeting(groupId));
             GroupChatScheduler.audienceChanged(server, groupId);
-            return switch (payments.prepareStarterSponsor(player, groupId, 50)) {
-                case READY -> QuickSetup.READY;
-                case NEEDS_KEY -> QuickSetup.NEEDS_KEY;
-                case OTHER_SPONSOR -> QuickSetup.OTHER_SPONSOR;
-            };
+            // Quick setup changes scheduling only. It must never appoint a payer or resume a paused budget.
+            var status = payments.sponsorStatus(player, groupId, true);
+            if (!status.own() || status.paused() || status.version() != 0 && !status.enabled())
+                return QuickSetup.OTHER_SPONSOR;
+            return status.enabled() ? QuickSetup.READY : QuickSetup.NEEDS_KEY;
         } catch (SecurityException denied) {
             return QuickSetup.DENIED;
         } catch (IOException | IllegalStateException unavailable) {

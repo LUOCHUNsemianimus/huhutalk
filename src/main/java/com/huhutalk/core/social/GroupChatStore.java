@@ -374,6 +374,23 @@ final class GroupChatStore {
         return new Page(document.group, List.copyOf(messages.reversed()), false);
     }
 
+    // Resolve all trace rows against the same membership and visibility snapshot.
+    java.util.Map<Long,String> traceTexts(UUID id, Actor player,
+            List<com.huhutalk.network.GroupTracePayloads.Row> rows) throws IOException {
+        var doc = require(id,player,null);
+        long floor = visibilityFloor(doc,player,null);
+        var found = new java.util.HashMap<Long,String>();
+        for (var row : rows) {
+            long seq = row.sequence();
+            if (seq <= floor || seq <= 0 || seq > doc.entries.size()) continue;
+            var entry = doc.entries.get(Math.toIntExact(seq-1));
+            var msg = entry.message;
+            if (msg.type() == MessageType.TEXT && msg.sender().equals(player) && msg.sequence() == seq
+                    && msg.timestampMillis() == row.time() && visible(doc,player,entry)) found.put(seq,msg.text());
+        }
+        return found;
+    }
+
     boolean canSeeMessage(UUID group, Actor actor, UUID owner, long sequence) throws IOException {
         var document = require(group, actor, owner);
         return sequence > visibilityFloor(document, actor, owner) && sequence <= document.entries.size()

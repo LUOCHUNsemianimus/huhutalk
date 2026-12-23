@@ -1387,6 +1387,16 @@ public final class MaidCallAnimationAcceptanceDriver {
                 sample.put("rightForeArmPosition",
                         bonePosition(model.bones().get("RightForeArm")));
                 if (!model.rightHandBones().isEmpty()) {
+                    // Keep parent motion separate from local arm offsets in the idle diagnostic.
+                    Map<String, Object> chain = new LinkedHashMap<>();
+                    for (var bone : model.rightHandBones()) {
+                        String name = model.bones().entrySet().stream()
+                                .filter(entry -> entry.getValue() == bone).map(Map.Entry::getKey)
+                                .findFirst().orElse("#" + chain.size());
+                        chain.put(name, List.of(bonePosition(bone), boneRotation(bone),
+                                List.of(bone.getScaleX(), bone.getScaleY(), bone.getScaleZ())));
+                    }
+                    sample.put("rightHandChain", chain);
                     PoseStack handStack = new PoseStack();
                     boolean handZero = RenderUtils.prepMatrixForLocator(handStack,
                             model.rightHandBones());

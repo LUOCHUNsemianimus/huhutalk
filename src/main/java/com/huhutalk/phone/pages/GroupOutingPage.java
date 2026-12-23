@@ -177,7 +177,7 @@ public final class GroupOutingPage extends PhonePage {
                     () -> loadDraft(saved, version)).enabled(idle() && (draft == null || !saved.equals(draft))));
             groupings.add(SpaceSettingsLayout.group(GroupChatPage.tr("outing_roster"), choices, List.of()));
         }
-        return SpaceSettingsLayout.layout(font(), width(), scrollOffset(), groupings);
+        return SpaceSettingsLayout.groupLayout(font(), width(), scrollOffset(), groupings);
     }
 
     private void addPlanRows(List<SpaceSettingsLayout.Row> rows) {
@@ -226,7 +226,13 @@ public final class GroupOutingPage extends PhonePage {
     }
 
     @Override protected String title() { return GroupChatPage.tr("outing_title"); }
-    @Override protected int pageBackground() { return colors().pageBgList(); }
+    @Override protected int pageBackground() { return ChatPage.modern() ? com.huhutalk.client.theme.ThemeManager.modern(0xFFF7F2F5) : colors().pageBgList(); }
+
+    @Override protected void renderTopBar(GuiGraphics g, int x, int y, int w) {
+        if (ChatPage.modern()) ChatPage.drawModernNav(g, font(), x, y, w, topBarHeight(), title(), "", 0, 0);
+        else super.renderTopBar(g, x, y, w);
+    }
+
     @Override protected int topBarBackground() { return BRAND_TOPBAR_BG; }
     @Override protected int contentHeight() { return settingsLayout().totalHeight(); }
 

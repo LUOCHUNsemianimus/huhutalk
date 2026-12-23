@@ -48,6 +48,10 @@ public final class IncomingVideoCallScreen {
     private static void render(GuiGraphics g, int x, int y, int width, int height,
                                String name, String detail, DemoCallOverlay.Avatar drawAvatar,
                                boolean pending, boolean outgoing) {
+        if (ChatPage.modern()) {
+            modernInvite(g, x, y, width, height, name, detail, drawAvatar, pending, outgoing);
+            return;
+        }
         Minecraft mc = Minecraft.getInstance();
         int avatar = Math.max(1, width * 2 / 5);
         int nameHeight = Math.max(1, width / 6);
@@ -65,6 +69,39 @@ public final class IncomingVideoCallScreen {
         if (!outgoing) button(width, height, true).draw(g, x, y, Icon.ANSWER,
                 pending ? VideoCallControls.DISABLED : VideoCallControls.ANSWER, false);
         button(width, height, false).draw(g, x, y, Icon.HANGUP, pending ? VideoCallControls.DISABLED : VideoCallControls.HANGUP, false);
+    }
+
+    private static void modernInvite(GuiGraphics g, int x, int y, int w, int h,
+                                     String name, String detail, DemoCallOverlay.Avatar avatar,
+                                     boolean pending, boolean outgoing) {
+        VideoCallControls.backdrop(g, x, y, w, h);
+        Button accept = button(w, h, true), reject = button(w, h, false);
+        int center = x + w / 2;
+        int line = Math.max(1, PhoneText.height(Minecraft.getInstance().font, PhoneText.scale(1.18f)));
+        int size = Math.max(1, Math.min(w * 2 / 5, reject.y() - 6 * line));
+        int top = y + Math.max(1, (reject.y() - size - 3 * line) / 2);
+        if (!outgoing && detail != null && !detail.isBlank() && top - y > 3 * line) {
+            VideoCallControls.caption(g, PhoneText.tr("gui.huhutalk.player_call.incoming.title"),
+                    x + 4, (y + top) / 2, w - 8, PhoneText.scale(.92f), 0xFFFBE8F2);
+        }
+        int left = center - size / 2;
+        VideoCallControls.portrait(g, left, top, size, () -> avatar.draw(g, left, top, size));
+        int cy = top + size + line + size / 9;
+        VideoCallControls.caption(g, name, x + 4, cy, w - 8, PhoneText.scale(1.18f), -1);
+        String subtitle = detail != null && !detail.isBlank() ? detail : PhoneText.tr("gui.huhutalk.player_call.incoming.title");
+        VideoCallControls.caption(g, subtitle, x + 4, cy + line * 3 / 2, w - 8, PhoneText.scale(.88f), 0xFFF5CFE2);
+        if (!outgoing) accept.draw(g, x, y, Icon.ANSWER,
+                pending ? VideoCallControls.DISABLED : VideoCallControls.ANSWER, false);
+        reject.draw(g, x, y, Icon.HANGUP, pending ? VideoCallControls.DISABLED : VideoCallControls.HANGUP, false);
+        int bottom = reject.y() + reject.size();
+        if (!outgoing && h - bottom >= line) {
+            int labelWidth = reject.x() - accept.x();
+            int labelY = y + bottom + (h - bottom) / 2;
+            ModernProfile.center(g, PhoneText.tr("gui.huhutalk.player_call.incoming.accept"),
+                    x + accept.x() + (accept.size() - labelWidth) / 2, labelY, labelWidth, .8f, -1);
+            ModernProfile.center(g, PhoneText.tr("gui.huhutalk.player_call.incoming.reject"),
+                    x + reject.x() + (reject.size() - labelWidth) / 2, labelY, labelWidth, .8f, -1);
+        }
     }
 
     public static void click(int width, int height, double x, double y, int mouseButton, int action) {

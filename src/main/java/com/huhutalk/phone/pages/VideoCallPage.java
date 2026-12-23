@@ -268,7 +268,11 @@ public final class VideoCallPage extends PhonePage {
                                  double mouseX, double mouseY) {
         graphics.enableScissor(x, y, x + width, y + height);
         try {
-            graphics.fill(x, y, x + width, y + height, 0xFF050506);
+            if (ChatPage.modern() && (isVoiceCall() || isGroupCall())) {
+                VideoCallControls.backdrop(graphics, x, y, width, height);
+            } else {
+                graphics.fill(x, y, x + width, y + height, 0xFF050506);
+            }
             if (isDemoCall()) {
                 drawDemoCall(graphics, x, y, width, height);
                 return;
@@ -330,9 +334,18 @@ public final class VideoCallPage extends PhonePage {
             int pipH = Math.max(1, pipW * 3 / 2);
             int pipX = x + width - margin - pipW;
             int pipY = y + flip.y() + flip.size() + margin;
-            graphics.fill(pipX - 1, pipY - 1, pipX + pipW + 1, pipY + pipH + 1, 0xA0FFFFFF);
-            graphics.fill(pipX, pipY, pipX + pipW, pipY + pipH, 0xFF050506);
-            if (isVoiceCall()) {
+            boolean portrait = isVoiceCall() && ChatPage.modern();
+            if (!portrait) {
+                graphics.fill(pipX - 1, pipY - 1, pipX + pipW + 1, pipY + pipH + 1, 0xA0FFFFFF);
+                graphics.fill(pipX, pipY, pipX + pipW, pipY + pipH, 0xFF050506);
+            }
+            if (portrait) {
+                var self = Minecraft.getInstance().player;
+                int side = Math.min(pipW, px(36));
+                int left = pipX + (pipW - side) / 2;
+                if (self != null) VideoCallControls.portrait(graphics, left, pipY, side,
+                        () -> com.huhutalk.api.phone.ui.PhoneImages.drawPlayerHead(graphics, self.getUUID(), left, pipY, side));
+            } else if (isVoiceCall()) {
                 var self = Minecraft.getInstance().player;
                 if (self != null) drawPlayerAvatar(graphics, self.getUUID(), pipX, pipY, pipW, pipH);
             } else if (isPlayerCall()) PlayerCallVideoCapture.drawLocalPreview(graphics, pipX, pipY, pipW, pipH);
@@ -344,11 +357,50 @@ public final class VideoCallPage extends PhonePage {
         int statusInset = flip.size() + 2 * margin;
         int statusWidth = Math.max(1, width - 2 * statusInset);
         int lineHeight = Math.max(1, flip.size() / 2);
+        String state = status();
+        if (ChatPage.modern()) {
+            int pad = px(3);
+            int textWidth = Math.max(PhoneText.width(font(), elapsed, textScale(.85f)),
+                    PhoneText.width(font(), state, textScale(.75f)));
+            int plate = Math.min(statusWidth, textWidth + px(16));
+            PhoneShapes.fillRoundedRect(graphics, x + (width - plate) / 2, y + margin - pad,
+                    plate, lineHeight * 2 + 2 * pad, px(7), 0xCC241E30);
+        }
         centerText(graphics, elapsed, x + statusInset, y + margin, statusWidth, lineHeight, 0.85F);
-        centerText(graphics, status(), x + statusInset, y + margin + lineHeight, statusWidth, lineHeight, 0.75F);
+        centerText(graphics, state, x + statusInset, y + margin + lineHeight, statusWidth, lineHeight, 0.75F);
+    }
+
+    private void drawVoicePortrait(GuiGraphics g, int x, int y, int w, int h) {
+        int top = controlButton(Icon.MINIMIZE, w, h).size() + px(20);
+        int bottom = controlButton(Icon.HANGUP, w, h).y() - px(24);
+        int line = PhoneText.height(font(), textScale(1.12f));
+        int size = Math.max(1, Math.min(w * 2 / 5, bottom - top - 3 * line));
+        int left = x + (w - size) / 2;
+        int ay = y + Math.max(top, (top + bottom - size - 2 * line) / 2);
+        String name = displayNameFor();
+        if (isPlayerCall()) {
+            VideoCallControls.portrait(g, left, ay, size,
+                    () -> com.huhutalk.api.phone.ui.PhoneImages.drawPlayerHead(g, playerId, left, ay, size));
+        } else {
+            var texture = com.huhutalk.client.MaidAvatarManager.getOrLoadTexture(stableId);
+            var dims = texture == null ? null : com.huhutalk.client.MaidAvatarManager.getTextureSize(stableId);
+            if (dims == null) {
+                String letter = name.isBlank() ? "?" : name.substring(0, name.offsetByCodePoints(0, 1));
+                VideoCallControls.portrait(g, left, ay, size, null);
+                VideoCallControls.caption(g, letter, left, ay + size / 2, size,
+                        size * .27f / Math.max(1, font().lineHeight), ModernInbox.rose());
+            } else VideoCallControls.portrait(g, left, ay, size,
+                    () -> com.huhutalk.api.phone.ui.PhoneImages.draw(g, texture, left, ay, size, size, dims[0], dims[1]));
+        }
+        VideoCallControls.caption(g, name, x + px(6), ay + size + size / 9 + line,
+                w - px(12), textScale(1.12f), -1);
     }
 
     private boolean drawPrivateAvatar(GuiGraphics graphics, int x, int y, int width, int height) {
+        if (ChatPage.modern()) {
+            drawVoicePortrait(graphics, x, y, width, height);
+            return true;
+        }
         if (isPlayerCall()) {
             drawPlayerAvatar(graphics, playerId, x, y, width, height);
         } else {
@@ -372,6 +424,15 @@ public final class VideoCallPage extends PhonePage {
                               double mouseX, double mouseY) {
         int margin = px(8);
         Icon hovered = null;
+        boolean modern = ChatPage.modern();
+        if (modern) {
+            Button first = controlButton(isGroupCall() || isPlayerCall() ? Icon.MIC : Icon.INTERRUPT, width, height);
+            Button last = controlButton(Icon.HANGUP, width, height);
+            int pad = Math.min(margin / 2, px(4));
+            int barH = first.size() + 2 * pad;
+            PhoneShapes.fillRoundedRect(graphics, x + first.x() - pad, y + first.y() - pad,
+                    last.x() + last.size() - first.x() + 2 * pad, barH, barH / 2, 0xC1261C30);
+        }
         for (Icon icon : Icon.values()) {
             if (!hasControl(icon)) continue;
             Button button = controlButton(icon, width, height);
@@ -384,8 +445,9 @@ public final class VideoCallPage extends PhonePage {
             if (isPlayerCall() && icon == Icon.HANGUP && PlayerCallClient.pending() != null) {
                 color = VideoCallControls.DISABLED;
             }
-            button.draw(graphics, x, y, icon, color, muted);
-            if (button.hit(mouseX, mouseY)) hovered = icon;
+            boolean hot = button.hit(mouseX, mouseY);
+            button.draw(graphics, x, y, icon, color, muted, hot);
+            if (hot) hovered = icon;
         }
         if (hovered != null) {
             Button button = controlButton(hovered, width, height);
@@ -393,6 +455,15 @@ public final class VideoCallPage extends PhonePage {
                     ? button.y() + button.size() + px(2) : button.y() - px(17);
             int labelWidth = width - 2 * margin;
             int labelHeight = px(15);
+            if (modern) {
+                String text = controlLabel(hovered);
+                float scale = textScale(.8f);
+                int w = Math.min(labelWidth, PhoneText.width(font(), text, scale) + px(12));
+                int left = x + Math.clamp(button.x() + (button.size() - w) / 2, margin, Math.max(margin, width - margin - w));
+                PhoneShapes.fillRoundedRect(graphics, left, y + labelY, w, labelHeight, px(5), 0xF22B2031);
+                VideoCallControls.caption(graphics, text, left + 2, y + labelY + labelHeight / 2, w - 4, scale, -1);
+                return;
+            }
             CallIcon.drawBackground(graphics, x + margin, y + labelY, labelWidth,
                     labelHeight, VideoCallControls.NEUTRAL);
             float scale = textScale(0.8F);
@@ -420,6 +491,10 @@ public final class VideoCallPage extends PhonePage {
                 : PhoneText.tr("gui.huhutalk.group_video.participants", state.members().size()) + " · " + elapsed;
         int rosterY = y + margin + flipSize / 2;
         int rosterHeight = flipSize - flipSize / 2;
+        if (ChatPage.modern() && !voice && PhoneText.width(font(), subtitle, textScale(.8f))
+                + rosterHeight * 2 / 3 + 3 * px(3) > titleWidth) {
+            subtitle = state.members().size() + " · " + elapsed;
+        }
         drawLabeledControl(graphics, CallIcon.MEMBERS, subtitle, x + titleInset, rosterY,
                 titleWidth, rosterHeight, VideoCallControls.NEUTRAL, 0.8F);
 
@@ -554,6 +629,25 @@ public final class VideoCallPage extends PhonePage {
     private void drawLabeledControl(GuiGraphics graphics, CallIcon icon, String label, int x, int y,
                                     int w, int h, int background, float scale) {
         if (w <= 0 || h <= 0) return;
+        if (ChatPage.modern()) {
+            int size = Math.min(h * 2 / 3, px(12));
+            float factor = textScale(scale);
+            int gap = px(3);
+            PhoneShapes.fillRoundedRect(graphics, x + 1, y, Math.max(1, w - 2), h,
+                    Math.min(h / 3, px(6)), VideoCallControls.modernColor(background));
+            if (w < size + 3 * gap + px(12)) {
+                VideoCallControls.drawGlyph(graphics, icon, x + w / 2f, y + h / 2f, Math.min(w, size), background);
+            } else {
+                int room = w - size - 3 * gap;
+                String text = PhoneText.truncate(font(), label, room, factor);
+                int tw = PhoneText.width(font(), text, factor);
+                int left = x + (w - tw - size - gap) / 2;
+                VideoCallControls.drawGlyph(graphics, icon, left + size / 2f, y + h / 2f, size, background);
+                VideoCallControls.caption(graphics, text, left + size + gap, y + h / 2, tw, factor,
+                        VideoCallControls.foreground(background));
+            }
+            return;
+        }
         CallIcon.drawBackground(graphics, x, y, w, h, background);
         icon.drawWithLabel(graphics, Minecraft.getInstance().font, label, x, y, w, h,
                 0xFF282127, PhoneText.scale(scale));
@@ -561,6 +655,18 @@ public final class VideoCallPage extends PhonePage {
 
     private void drawGroupButton(GuiGraphics graphics, String label, int x, int y, int w, int h, boolean enabled) {
         if (w <= 0) return;
+        if (ChatPage.modern()) {
+            PhoneShapes.fillRoundedRect(graphics, x + 1, y, Math.max(1, w - 2), h, px(5),
+                    enabled ? VideoCallControls.modernColor(VideoCallControls.NEUTRAL) : 0xFF332939);
+            if ("‹".equals(label) || "›".equals(label)) {
+                int arrow = "‹".equals(label) ? 5 : 7;
+                if (ModernInk.icon(graphics, arrow, x + w / 2f, y + h / 2f, Math.min(h - 2, px(13)),
+                        enabled ? 0xFFFFFAFD : 0xFF998999)) return;
+            }
+            VideoCallControls.caption(graphics, label, x + 2, y + h / 2, w - 4,
+                    textScale(.85f), enabled ? -1 : 0xFFB2A3B1);
+            return;
+        }
         PhoneShapes.fillRoundedRect(graphics, x, y, w, h, px(4), enabled ? 0xFF34343F : 0xFF19191C);
         centerText(graphics, label, x, y, w, h, 0.85F);
     }
@@ -776,6 +882,10 @@ public final class VideoCallPage extends PhonePage {
     }
 
     private void centerText(GuiGraphics graphics, String text, int x, int y, int w, int h, float size) {
+        if (ChatPage.modern()) {
+            VideoCallControls.caption(graphics, text, x + 2, y + h / 2, w - 4, textScale(size), -1);
+            return;
+        }
         float scale = textScale(size);
         String fit = PhoneText.truncate(font(), text, Math.max(1, w - 4), scale);
         PhoneText.drawCenteredIn(graphics, font(), fit, x, y, w, h, 0xFFFFFFFF, scale);

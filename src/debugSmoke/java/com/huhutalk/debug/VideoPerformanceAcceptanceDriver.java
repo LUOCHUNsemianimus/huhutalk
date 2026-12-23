@@ -220,6 +220,9 @@ public final class VideoPerformanceAcceptanceDriver {
     private static final int MEMORY_STAGE_REDIAL_WARMUP = 13;
     private static final int MEMORY_STAGE_REDIAL_SAMPLE = 14;
     private static final int MEMORY_STAGE_REDIAL_AWAIT_HANGUP = 15;
+    private static final int MEMORY_STAGE_SHADOW = 16;
+    private static final boolean SHADOW_RATE = "1".equals(System.getenv("HUHUTALK_FIXTURE_SHADOW_RATE"));
+    private static final boolean SHADOW_SWEEP = SHADOW_RATE || "1".equals(System.getenv("HUHUTALK_FIXTURE_SHADOW_SWEEP"));
     private static final int REDIAL_ROUNDS = 2;
     private static final String REDIAL_SCENE_PREFIX = "redial-video-";
     /** 拨号到接通+静音+真实出图的有界等待；超时记录事实并退回 blocked。 */
@@ -529,6 +532,7 @@ public final class VideoPerformanceAcceptanceDriver {
         // 定位只在客户端确认服务端已就绪后请求一次，并在真实服务端 tick 执行；
         // 不在客户端每帧 teleport，也不在服务端线程之外改实体位置。
         applyFixturePoseOnServerTick();
+        if (RESTART && SHADOW_SWEEP) ShadowSweep.serverClock(current);
     }
 
     @SubscribeEvent
@@ -603,6 +607,7 @@ public final class VideoPerformanceAcceptanceDriver {
 
     @SubscribeEvent
     public static void onRenderFrame(RenderFrameEvent.Post event) {
+        if (SHADOW_RATE && RESTART) ShadowSweep.frame++;
         if (!enabled() || finished || !shotPending) {
             return;
         }
@@ -2545,6 +2550,182 @@ public final class VideoPerformanceAcceptanceDriver {
         }
     }
 
+    /** Optional, isolated restart-only comparison. Keep the normal redial and its 12 s sample intact. */
+    @SubscribeEvent
+    public static void onShadowStage(net.neoforged.neoforge.client.event.RenderLevelStageEvent event) {
+        if (!SHADOW_RATE || !RESTART || finished || ShadowSweep.started == 0
+                || !SelfieCameraTarget.isRendering()) return;
+        ShadowSweep.capture(event);
+    }
+
+    private static final class ShadowSweep {
+        private static final String[] ORDER = SHADOW_RATE ? new String[]{"normal", "normal", "normal"}
+                : new String[]{"normal", "short", "off", "normal", "off", "short", "normal"};
+        private static long frame;
+        private static final List<Object> trace = new ArrayList<>();
+        private static java.lang.reflect.Field modelView, projection;
+        private static Method cameraPosition;
+
+        static void capture(net.neoforged.neoforge.client.event.RenderLevelStageEvent event) {
+            long now = System.nanoTime();
+            boolean maid = com.huhutalk.client.render.VideoCallView.isRenderingMaidFeed();
+            var stage = event.getStage();
+            trace.add(List.of(frame, maid, stage.toString(), now));
+            if (stage != net.neoforged.neoforge.client.event.RenderLevelStageEvent.Stage.AFTER_SKY) return;
+            try {
+                if (cameraPosition == null) {
+                    Class<?> renderer = Class.forName(IRIS + "shadows.ShadowRenderer");
+                    modelView = renderer.getField("MODELVIEW");
+                    projection = renderer.getField("PROJECTION");
+                    cameraPosition = Class.forName(IRIS + "uniforms.CameraUniforms").getMethod("getUnshiftedCameraPosition");
+                }
+                var pos = (org.joml.Vector3d) cameraPosition.invoke(null);
+                var cam = event.getCamera();
+                var eye = cam.getPosition();
+                trace.add(List.of(frame, maid, "transform", new double[]{pos.x, pos.y, pos.z},
+                        ((org.joml.Matrix4f) modelView.get(null)).get(new float[16]),
+                        ((org.joml.Matrix4f) projection.get(null)).get(new float[16]),
+                        new double[]{eye.x, eye.y, eye.z, cam.getYRot(), cam.getXRot()}));
+            } catch (ReflectiveOperationException | RuntimeException ex) {
+                evidence.put("transformError", ex.toString());
+            }
+        }
+        private static final String IRIS = "net.irisshaders.iris.";
+        private static final Map<String, Object> evidence = new LinkedHashMap<>();
+        private static final List<Map<String, Object>> samples = new ArrayList<>();
+        private static int index;
+        private static long readyAt, started;
+        private static String quality, distance;
+        private static Map<String, Object> sample;
+        private static volatile boolean noon;
+        private static long savedDay, savedTick = -1;
+
+        static void serverClock(MinecraftServer server) {
+            if (noon) {
+                if (savedTick < 0) {
+                    savedDay = server.overworld().getDayTime();
+                    savedTick = server.overworld().getGameTime();
+                }
+                server.overworld().setDayTime(6000L);
+            } else if (savedTick >= 0) {
+                server.overworld().setDayTime(savedDay + server.overworld().getGameTime() - savedTick);
+                savedTick = -1;
+            }
+        }
+
+        private static Object iris(String method) throws Exception {
+            return Class.forName(IRIS + "Iris").getMethod(method).invoke(null);
+        }
+
+        private static String option(String name) throws Exception {
+            Object pack = ((java.util.Optional<?>) iris("getCurrentPack")).orElseThrow();
+            Object options = pack.getClass().getMethod("getShaderPackOptions").invoke(pack);
+            Object values = options.getClass().getMethod("getOptionValues").invoke(options);
+            return (String) Class.forName(IRIS + "shaderpack.option.values.OptionValues")
+                    .getMethod("getStringValueOrDefault", String.class).invoke(values, name);
+        }
+
+        @SuppressWarnings("unchecked")
+        private static void configure(String q, String d) throws Exception {
+            Map<String, String> changes = (Map<String, String>) iris("getShaderPackOptionQueue");
+            changes.put("SHADOW_QUALITY", q);
+            changes.put("shadowDistance", d);
+            iris("reload");
+        }
+
+        private static void split(String reason) throws Exception {
+            Method reset = Class.forName("com.huhutalk.client.render.VideoCallMetrics")
+                    .getDeclaredMethod("reset", String.class);
+            reset.setAccessible(true);
+            reset.invoke(null, reason);
+        }
+
+        private static Map<String, Object> snapshot(Minecraft mc) throws Exception {
+            Map<String, Object> data = memoryActualState(mc);
+            data.put("iris", irisState());
+            data.put("pack", iris("getCurrentPackName"));
+            data.put("quality", option("SHADOW_QUALITY"));
+            data.put("distance", option("shadowDistance"));
+            data.put("display", display(mc));
+            data.put("dayTime", mc.level.getDayTime());
+            data.put("raining", mc.level.isRaining());
+            data.put("viewChunks", mc.options.getEffectiveRenderDistance());
+            // Last executed shadow pass. This field may remain stale when shadows are disabled.
+            data.put("lastShadowChunks", Class.forName(IRIS + "shadows.ShadowRenderer")
+                    .getField("renderDistance").getInt(null));
+            data.put("epochMs", System.currentTimeMillis());
+            return data;
+        }
+
+        private static void save() throws Exception {
+            writeJson(outputDirectory().resolve("shadow-sweep.json"), evidence);
+        }
+
+        static boolean tick(Minecraft mc) {
+            try {
+                if (readyAt == 0) {
+                    if (index == 0) {
+                        quality = option("SHADOW_QUALITY");
+                        distance = option("shadowDistance");
+                        evidence.put("original", snapshot(mc));
+                        evidence.put("samples", samples);
+                        noon = !SHADOW_RATE;
+                    }
+                    split("shadow-setup-" + index);
+                    sample = new LinkedHashMap<>();
+                    sample.put("index", index);
+                    sample.put("mode", ORDER[index]);
+                    samples.add(sample);
+                    save();
+                    String q = "off".equals(ORDER[index]) ? "-1" : quality;
+                    String d = "short".equals(ORDER[index]) ? "64.0" : distance;
+                    if (index != 0 && !SHADOW_RATE) configure(q, d);
+                    readyAt = elapsedMs() + 6000L;
+                    return false;
+                }
+                if (elapsedMs() < readyAt) return false;
+                if (started == 0) {
+                    sample.put("start", snapshot(mc));
+                    save();
+                    split("shadow-warmup-" + index);
+                    started = elapsedMs();
+                    return false;
+                }
+                if (elapsedMs() - started < 12000L) return false;
+                split("shadow-sample-" + index);
+                if (SHADOW_RATE) {
+                    writeJson(outputDirectory().resolve("shadow-trace-" + index + ".json"), Map.of("events", trace));
+                    if (trace.isEmpty() || evidence.containsKey("transformError")) {
+                        throw new IllegalStateException("Missing shadow trace or unreadable Iris transform");
+                    }
+                    trace.clear();
+                }
+                sample.put("end", snapshot(mc));
+                save();
+                started = readyAt = 0;
+                if (++index < ORDER.length) return false;
+                noon = false;
+                boolean restored = quality.equals(option("SHADOW_QUALITY"))
+                        && distance.equals(option("shadowDistance"));
+                evidence.put("restored", restored);
+                save();
+                if (!restored) throw new IllegalStateException("Shadow settings did not return to baseline");
+                return true;
+            } catch (Exception ex) {
+                noon = false;
+                evidence.put("failure", ex.toString());
+                try {
+                    if (!SHADOW_RATE && quality != null && distance != null) configure(quality, distance);
+                } catch (Exception restore) {
+                    evidence.put("restoreFailure", restore.toString());
+                }
+                try { save(); } catch (Exception io) { ex.addSuppressed(io); }
+                error("shadowSweep", ex);
+                return true;
+            }
+        }
+    }
+
     private static void tickRestartMemory(Minecraft mc) {
         if (tickMemoryWindows(mc)) {
             finish(mc);
@@ -2710,6 +2891,15 @@ public final class VideoPerformanceAcceptanceDriver {
                 }
                 recordMemoryWindow(mc, redialSceneName(), memoryStartEpochMs,
                         System.currentTimeMillis());
+                if (RESTART && SHADOW_SWEEP && redialIndex + 1 == REDIAL_ROUNDS) {
+                    memoryStage = MEMORY_STAGE_SHADOW;
+                    return false;
+                }
+                restoreRealisticFinal();
+                hangupForMemory();
+            }
+            case MEMORY_STAGE_SHADOW -> {
+                if (!ShadowSweep.tick(mc)) return false;
                 restoreRealisticFinal();
                 hangupForMemory();
             }

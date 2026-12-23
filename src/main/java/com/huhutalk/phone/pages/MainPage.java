@@ -662,6 +662,9 @@ public class MainPage implements IPhonePage {
                             PhoneText.scale(0.75f));
                 }
             }
+            if (KEY_ASK_AI.equals(app.key) && AskAiUpdates.unread()) {
+                graphics.fill(x + iconW - 8, y - 5, x + iconW + 1, y + 4, 0xFFFF0000);
+            }
             // 手册首次未看：右上角小红点提示
             if (app.behavior == AppBehavior.MANUAL && !HuhuTalkClientSettings.isManualSeen()) {
                 int dotX = x + iconW - 8;

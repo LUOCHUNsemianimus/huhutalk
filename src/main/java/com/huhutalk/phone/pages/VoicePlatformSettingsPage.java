@@ -75,6 +75,7 @@ public class VoicePlatformSettingsPage extends VoiceSettingsPageBase {
     @Override
     public void onOpen() {
         initialized = false;
+        modelGuide = false;
         designOpen = false;
         cloneOpen = false;
         libraryOpen = false;
@@ -138,7 +139,7 @@ public class VoicePlatformSettingsPage extends VoiceSettingsPageBase {
 
     @Override
     protected int pageBackground() {
-        return colors().pageBgList();
+        return ChatPage.modern() ? ModernProfile.background() : colors().pageBgList();
     }
 
     @Override
@@ -170,7 +171,11 @@ public class VoicePlatformSettingsPage extends VoiceSettingsPageBase {
         VoiceSettingsProtocol.Entry entry;
     }
 
+    private boolean modelGuide;
+
     private static final class Layout {
+        int soundTop;
+        int guideY;
         int platformTop;
         int platformH;
         int platformTitleY;
@@ -230,6 +235,30 @@ public class VoicePlatformSettingsPage extends VoiceSettingsPageBase {
         int totalH;
     }
 
+    private int placeKey(Layout L, int y, int lineH, int innerX, int innerW) {
+        L.keyLabelY = y;
+        y += PhoneText.px(LABEL_H);
+        L.keyY = y;
+        keyInput.bounds(innerX, scrollY(y), innerW, PhoneText.px(BOX_H));
+        y += PhoneText.px(BOX_H) + PhoneText.px(3);
+        if (mode == VoiceSettingsProtocol.CredentialMode.INDEPENDENT) {
+            L.keyHintY = y;
+            y += lineH + PhoneText.px(2);
+        }
+        L.clearKeyY = y;
+        y += PhoneText.px(TOGGLE_H) + PhoneText.px(GAP);
+        return y;
+    }
+
+    private int placeWorkspace(Layout L, int y, int innerX, int innerW) {
+        L.workspaceLabelY = y;
+        y += PhoneText.px(LABEL_H);
+        L.workspaceY = y;
+        workspaceInput.bounds(innerX, scrollY(y), innerW, PhoneText.px(BOX_H));
+        y += PhoneText.px(BOX_H) + PhoneText.px(GAP);
+        return y;
+    }
+
     private Layout layout() {
         Font font = font();
         float ts = PhoneText.scale(1.0f);
@@ -245,26 +274,38 @@ public class VoicePlatformSettingsPage extends VoiceSettingsPageBase {
         L.platformTop = y;
         L.platformTitleY = y + PhoneText.px(10);
         y = L.platformTitleY + lineH + PhoneText.px(4);
-        L.modelLabelY = y;
-        y += PhoneText.px(LABEL_H);
-        L.modelValueY = y;
-        y += lineH + PhoneText.px(2);
-        L.modelHelpY = y;
-        y += lineH * 10 + PhoneText.px(GAP);
-        L.workspaceLabelY = y;
-        y += PhoneText.px(LABEL_H);
-        L.workspaceY = y;
-        workspaceInput.bounds(innerX, scrollY(y), innerW, PhoneText.px(BOX_H));
-        y += PhoneText.px(BOX_H) + PhoneText.px(GAP);
+        boolean modern = ChatPage.modern();
+        if (!modern) {
+            L.modelLabelY = y;
+            y += PhoneText.px(LABEL_H);
+            L.modelValueY = y;
+            y += lineH + PhoneText.px(2);
+            L.modelHelpY = y;
+            y += lineH * 10 + PhoneText.px(GAP);
+            y = placeWorkspace(L, y, innerX, innerW);
+        }
         L.modeLabelY = y;
         y += PhoneText.px(LABEL_H);
         L.modeRowY = y;
         y += PhoneText.px(TOGGLE_H) + PhoneText.px(GAP);
+        if (modern) {
+            y = placeKey(L, y, lineH, innerX, innerW);
+            y = placeWorkspace(L, y, innerX, innerW);
+            L.soundTop = y + PhoneText.px(12);
+            y = L.soundTop + PhoneText.px(10);
+        }
         L.defaultLabelY = y;
         y += PhoneText.px(LABEL_H);
         L.defaultY = y;
         defaultVoiceInput.bounds(innerX, scrollY(y), innerW, PhoneText.px(BOX_H));
         y += PhoneText.px(BOX_H) + PhoneText.px(GAP);
+        if (modern) {
+            L.modelLabelY = y;
+            L.modelValueY = y + PhoneText.px(LABEL_H);
+            L.guideY = L.modelValueY + lineH + PhoneText.px(3);
+            L.modelHelpY = L.guideY + PhoneText.px(TOGGLE_H + 4);
+            y = L.modelHelpY + (modelGuide ? 10 * lineH : 0) + PhoneText.px(4);
+        }
         L.defaultInstructionLabelY = y;
         y += PhoneText.px(LABEL_H);
         L.defaultInstructionY = y;
@@ -282,17 +323,7 @@ public class VoicePlatformSettingsPage extends VoiceSettingsPageBase {
         y += lineH + PhoneText.px(4);
         L.previewButtonY = y;
         y += PhoneText.px(BTN_H) + PhoneText.px(GAP);
-        L.keyLabelY = y;
-        y += PhoneText.px(LABEL_H);
-        L.keyY = y;
-        keyInput.bounds(innerX, scrollY(y), innerW, PhoneText.px(BOX_H));
-        y += PhoneText.px(BOX_H) + PhoneText.px(3);
-        if (mode == VoiceSettingsProtocol.CredentialMode.INDEPENDENT) {
-            L.keyHintY = y;
-            y += lineH + PhoneText.px(2);
-        }
-        L.clearKeyY = y;
-        y += PhoneText.px(TOGGLE_H) + PhoneText.px(GAP);
+        if (!modern) y = placeKey(L, y, lineH, innerX, innerW);
         L.saveY = y;
         y += PhoneText.px(BTN_H) + PhoneText.px(8);
         if (!canEditPlatform()) {
@@ -433,17 +464,22 @@ public class VoicePlatformSettingsPage extends VoiceSettingsPageBase {
         int innerW = cardW - PhoneText.px(INNER) * 2;
 
         // 平台配置卡
-        PhoneShapes.fillRoundedRect(g, cardX, originY + scrollY(L.platformTop),
-                cardW, L.platformH, PhoneText.px(CARD_R), c.cardBg());
+        if (ChatPage.modern()) {
+            voiceCard(g, cardX, originY + scrollY(L.platformTop), cardW,
+                    L.soundTop - L.platformTop - PhoneText.px(8));
+            voiceCard(g, cardX, originY + scrollY(L.soundTop), cardW, L.platformTop + L.platformH - L.soundTop);
+            drawButton(g, innerX, originY + scrollY(L.guideY), innerW, PhoneText.px(TOGGLE_H),
+                    PhoneText.tr("gui.huhutalk.voice_settings." + (modelGuide ? "hide_models" : "show_models")), true, false);
+        } else voiceCard(g, cardX, originY + scrollY(L.platformTop), cardW, L.platformH);
         PhoneText.draw(g, font, PhoneText.tr("gui.huhutalk.voice_settings.platform.title"),
-                innerX, originY + scrollY(L.platformTitleY), c.textPrimary(),
+                innerX, originY + scrollY(L.platformTitleY), ChatPage.modern() ? ModernInbox.rose() : c.textPrimary(),
                 PhoneText.scale(1.0f));
         drawLabel(g, innerX, originY + scrollY(L.modelLabelY),
                 "gui.huhutalk.voice_settings.platform.model", c.textSecondary());
         drawWrapped(g, VoiceIds.modelForVoice(effectiveDefaultVoiceId()), innerX,
                 originY + scrollY(L.modelValueY), innerW, c.textPrimary(),
                 PhoneText.scale(0.68f));
-        for (int line = 1; line <= 10; line++) {
+        for (int line = 1; line <= 10 && (!ChatPage.modern() || modelGuide); line++) {
             drawWrapped(g, PhoneText.tr(
                             "gui.huhutalk.voice_settings.platform.model.help." + line),
                     innerX, originY + scrollY(L.modelHelpY + (line - 1) * lineH),
@@ -607,8 +643,17 @@ public class VoicePlatformSettingsPage extends VoiceSettingsPageBase {
                                int originX, int originY, int cardX, int cardW) {
         int top = originY + scrollY(headerY);
         int height = Math.max(PhoneText.px(HEADER_H), scrollY(bottomY) - scrollY(headerY));
-        PhoneShapes.fillRoundedRect(g, cardX, top, cardW, height,
-                PhoneText.px(CARD_R), c.cardBg());
+        voiceCard(g, cardX, top, cardW, height);
+        if (ChatPage.modern()) {
+            int cy = top + PhoneText.px(HEADER_H) / 2;
+            ModernInbox.line(g, PhoneText.tr(titleKey), cardX + PhoneText.px(INNER), cy,
+                    cardW - PhoneText.px(INNER + 28), .92f, ModernInbox.ink());
+            int cx = cardX + cardW - PhoneText.px(15);
+            int d = PhoneText.px(4);
+            g.fill(cx - d, cy - 1, cx + d, cy + 1, ModernInbox.rose());
+            if (!open) g.fill(cx - 1, cy - d, cx + 1, cy + d, ModernInbox.rose());
+            return;
+        }
         PhoneText.draw(g, font, PhoneText.tr(titleKey), cardX + PhoneText.px(INNER),
                 top + (PhoneText.px(HEADER_H) - PhoneText.height(font, PhoneText.scale(1.0f))) / 2f,
                 c.textPrimary(), PhoneText.scale(0.92f));
@@ -623,10 +668,10 @@ public class VoicePlatformSettingsPage extends VoiceSettingsPageBase {
         int half = (w - gap) / 2;
         boolean independent = mode == VoiceSettingsProtocol.CredentialMode.INDEPENDENT;
         drawButton(g, x, y, half, PhoneText.px(TOGGLE_H),
-                PhoneText.tr("gui.huhutalk.voice_settings.mode.independent"),
+                PhoneText.tr(ChatPage.modern() ? "gui.huhutalk.voice_settings.independent_short" : "gui.huhutalk.voice_settings.mode.independent"),
                 canEditPlatform() && !busy, independent);
         drawButton(g, x + half + gap, y, w - half - gap, PhoneText.px(TOGGLE_H),
-                PhoneText.tr("gui.huhutalk.voice_settings.mode.legacy"),
+                PhoneText.tr(ChatPage.modern() ? "gui.huhutalk.voice_settings.legacy_short" : "gui.huhutalk.voice_settings.mode.legacy"),
                 canEditPlatform() && !busy, !independent);
     }
 
@@ -704,6 +749,12 @@ public class VoicePlatformSettingsPage extends VoiceSettingsPageBase {
         int gap = PhoneText.px(6);
         int half = (innerW - gap) / 2;
 
+        if (ChatPage.modern() && hitButton(innerX, L.guideY, innerW, PhoneText.px(TOGGLE_H),
+                localX, logical, button, action)) {
+            modelGuide = !modelGuide;
+            com.huhutalk.phone.PhoneOverlay.requestRedraw();
+            return true;
+        }
         if (canEditPlatform() && !busy && hitButton(innerX, L.modeRowY, half,
                 PhoneText.px(TOGGLE_H), localX, logical, button, action)) {
             mode = VoiceSettingsProtocol.CredentialMode.INDEPENDENT;

@@ -163,6 +163,23 @@ public final class VoiceBubbleSmokeDriver {
             return;
         }
         Minecraft mc = Minecraft.getInstance();
+        if (Boolean.getBoolean("huhutalk.voiceBubbleManual")) {
+            if (VoiceBubbleSmokeBackend.isFatal()) {
+                check("serverPreparation", false, VoiceBubbleSmokeBackend.getFatalDetail());
+                pass = 2;
+                finish(mc);
+                return;
+            }
+            if (mc.player == null || mc.level == null || !VoiceBubbleSmokeBackend.isReady()) return;
+            if (page == null) {
+                pass = 2;
+                initializeClient(mc);
+                mc.player.setXRot(43.0F);
+                VoiceBubbleManualProbe.install(mc, outputDir(), List.of(generatedRef, probeRef));
+            }
+            VoiceBubbleManualProbe.tick(mc);
+            return;
+        }
         if (clientStartedNanos < 0) {
             clientStartedNanos = System.nanoTime();
             pass = Integer.parseInt(System.getProperty(VoiceBubbleSmokeBackend.PROP_PASS, "1").trim());
@@ -382,6 +399,7 @@ public final class VoiceBubbleSmokeDriver {
                 check("reloadFromZero", sawLoadingAtZero && state(page, generatedRef)
                                 == VoicePlaybackSession.State.PLAYING,
                         "saw LOADING at pos0 then PLAYING");
+                if (PhoneOverlay.isModelScreen()) PhoneOverlay.toggle();
                 PhoneOverlay.toggle(); // 收起手机
                 hiddenTicks = 0;
                 phase = 19;
@@ -539,6 +557,13 @@ public final class VoiceBubbleSmokeDriver {
                 ChatHistoryStorage.getMessages(stable), probeRef.messageId()),
                 "probe message id=" + probeRef.messageId());
         mc.setScreen(null);
+        if (Boolean.getBoolean("huhutalk.voiceBubblePhysicalClick")) {
+            mc.options.setCameraType(net.minecraft.client.CameraType.FIRST_PERSON);
+            mc.player.setItemInHand(net.minecraft.world.InteractionHand.MAIN_HAND,
+                    new net.minecraft.world.item.ItemStack(com.huhutalk.init.HuhuTalkItems.PHONE_SMART.get()));
+            PhoneOverlay.onHolderTick();
+            check("physicalPhone", PhoneOverlay.hasModelScreen(), "Pro phone model screen");
+        }
         if (!PhoneOverlay.isVisible()) {
             PhoneOverlay.toggle();
         }
@@ -936,14 +961,30 @@ public final class VoiceBubbleSmokeDriver {
             try {
                 var statusBar = PhoneOverlay.class.getDeclaredField("STATUSBAR_H");
                 statusBar.setAccessible(true);
-                return PhoneOverlay.handlePhoneLocalMouse(bubbleX, bubbleY + PhoneText.px(statusBar.getInt(null)),
-                        GLFW.GLFW_MOUSE_BUTTON_LEFT, GLFW.GLFW_PRESS);
+                double y = bubbleY + PhoneText.px(statusBar.getInt(null));
+                if (Boolean.getBoolean("huhutalk.voiceBubblePhysicalClick")) {
+                    float width = PhoneOverlay.getPhoneWidth();
+                    float height = (int) screenField("phoneTotalHeight").get(null);
+                    if (width <= 0 || height <= 0) return false;
+                    screenField("cursorNX").setFloat(null, (float) (bubbleX / width));
+                    screenField("cursorNY").setFloat(null, (float) (y / height));
+                    PhoneOverlay.onPhoneSideButton(true, GLFW.GLFW_PRESS);
+                    PhoneOverlay.onPhoneSideButton(true, GLFW.GLFW_RELEASE);
+                    return true;
+                }
+                return PhoneOverlay.handlePhoneLocalMouse(bubbleX, y, GLFW.GLFW_MOUSE_BUTTON_LEFT, GLFW.GLFW_PRESS);
             } catch (ReflectiveOperationException failure) {
                 error("overlayVoiceClick", failure);
                 return false;
             }
         }
         return target.mouseClicked(bubbleX, bubbleY, GLFW.GLFW_MOUSE_BUTTON_LEFT, GLFW.GLFW_PRESS);
+    }
+
+    private static Field screenField(String name) throws ReflectiveOperationException {
+        var field = PhoneOverlay.class.getDeclaredField(name);
+        field.setAccessible(true);
+        return field;
     }
 
     private static boolean clickBottomPlus(ChatPage target) {

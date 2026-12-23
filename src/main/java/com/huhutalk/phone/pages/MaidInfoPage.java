@@ -342,9 +342,14 @@ public class MaidInfoPage extends PhonePage {
     }
 
     /** 列表 / 条目类页面底色：主题里比主要背景深一档（旧实现硬编码 0xFFF0E4EA） */
+    @Override protected void renderTopBar(GuiGraphics g, int x, int y, int w) {
+        if (ChatPage.modern()) ChatPage.drawModernNav(g, font(), x, y, w, topBarHeight(), title(), "", 0, 0);
+        else super.renderTopBar(g, x, y, w);
+    }
+
     @Override
     protected int pageBackground() {
-        return colors().pageBgList();
+        return ChatPage.modern() ? ModernProfile.background() : colors().pageBgList();
     }
 
     /** 顶栏锁成品牌色：新增配色方案时本页仍与聊天 / 消息 / 设置是同一台手机（旧实现硬编码 0xFFDE7E7E） */
@@ -545,13 +550,22 @@ public class MaidInfoPage extends PhonePage {
             int[] d = MaidAvatarManager.getTextureSize(stableId);
             int tw = d != null ? d[0] : size;
             int th = d != null ? d[1] : size;
-            g.blit(tex, avX, avY, size, size, 0.0f, 0.0f, tw, th, tw, th);
+            if (ChatPage.modern()) ModernInbox.round(g,avX,avY,size,
+                    () -> g.blit(tex, avX, avY, size, size, 0.0f, 0.0f, tw, th, tw, th));
+            else g.blit(tex, avX, avY, size, size, 0.0f, 0.0f, tw, th, tw, th);
         } else {
-            PhoneShapes.fillRoundedRect(g, avX, avY, size, size, 8, 0xFFB0BEC5);
+            if (ChatPage.modern()) ModernInbox.initial(g, avX, avY, size, maidName);
+            else PhoneShapes.fillRoundedRect(g, avX, avY, size, size, 8, 0xFFB0BEC5);
         }
 
         String status = MaidStatusCache.get(stableId);
         if (status.isEmpty()) status = "…";
+        if (ChatPage.modern()) {
+            int room = width() - L.nameX - PhoneText.px(10);
+            ModernInbox.line(g,maidName,originX+L.nameX,avY+size/2-PhoneText.px(7),room,1.2f,ModernInbox.ink());
+            ModernInbox.line(g,status,originX+L.nameX,avY+size/2+PhoneText.px(7),room,.88f,ModernInbox.muted());
+            return;
+        }
         PhoneText.draw(g, font, maidName, originX + L.nameX, originY + scrollY(L.nameTop),
                 colors().textPrimary(), PhoneText.scale(1.75f));
         PhoneText.draw(g, font, status, originX + L.nameX, originY + scrollY(L.statusTop),
@@ -565,7 +579,8 @@ public class MaidInfoPage extends PhonePage {
         PhoneText.draw(g, font, PhoneText.tr("gui.huhutalk.maid_info.manage"), originX + PhoneText.px(12),
                 originY + scrollY(L.manageTitleY) - PhoneText.px(4), c.textMuted(), s);
         // 大矩形（含 8 行，灰色横线分隔；展开外貌输入框时会自动包住它）
-        PhoneShapes.fillRoundedRect(g, rectX, originY + scrollY(L.manageRectY), rectW, L.manageRectH, CARD_R, c.cardBg());
+        if (ChatPage.modern()) ModernProfile.card(g, rectX, originY + scrollY(L.manageRectY), rectW, L.manageRectH);
+        else PhoneShapes.fillRoundedRect(g, rectX, originY + scrollY(L.manageRectY), rectW, L.manageRectH, CARD_R, c.cardBg());
         String[] labels = {
                 PhoneText.tr("gui.huhutalk.maid_info.action.message"),
                 PhoneText.tr("gui.huhutalk.maid_info.action.delete_history"),
@@ -584,7 +599,11 @@ public class MaidInfoPage extends PhonePage {
         for (int i = 0; i < labels.length; i++) {
             int y = originY + scrollY(L.cardY[i]);
             int textY = settingTextY(font, y, cardH(), s);
-            PhoneText.draw(g, font, labels[i], rectX + PhoneText.px(12), textY, i == 1 || i == 2 ? c.dangerBg() : i == 3 ? 0xFF2E7D32 : c.textPrimary(), s);
+            if (ChatPage.modern()) {
+                int occupied = i == 8 || i == 9 ? contactToggle.preferredWidth(font) : PhoneText.px(12);
+                ModernInbox.line(g,labels[i],rectX+PhoneText.px(12),y+cardH()/2,
+                        rectW-PhoneText.px(26)-occupied,.92f,i==1 || i==2 ? 0xFFBC2947 : ModernInbox.ink());
+            } else PhoneText.draw(g, font, labels[i], rectX + PhoneText.px(12), textY, i == 1 || i == 2 ? c.dangerBg() : i == 3 ? 0xFF2E7D32 : c.textPrimary(), s);
             if (i == labels.length - 1) {
                 // 最后一行不画「›」（它不跳转，只展开下面的输入框），改画展开箭头 + 填写状态
                 PhoneText.draw(g, font, maidAppearanceOpen ? "▲" : "▼",
@@ -655,7 +674,8 @@ public class MaidInfoPage extends PhonePage {
         PhoneText.draw(g, font, PhoneText.tr("gui.huhutalk.maid_info.section.sos"), originX + PhoneText.px(12),
                 originY + scrollY(L.sosTitleY) - PhoneText.px(4), c.textMuted(), s);
         // 大矩形（含 SOS呼叫 / 工作模式 2 行 + 展开时的工作模式列表）
-        PhoneShapes.fillRoundedRect(g, rectX, originY + scrollY(L.sosRectY), rectW, L.sosRectH, CARD_R, c.cardBg());
+        if (ChatPage.modern()) ModernProfile.card(g, rectX, originY + scrollY(L.sosRectY), rectW, L.sosRectH);
+        else PhoneShapes.fillRoundedRect(g, rectX, originY + scrollY(L.sosRectY), rectW, L.sosRectH, CARD_R, c.cardBg());
 
         boolean bound = SosBindCache.isBound(stableId);
         int danger = c.dangerBg();
@@ -748,7 +768,8 @@ public class MaidInfoPage extends PhonePage {
         PhoneText.draw(g, font, PhoneText.tr("gui.huhutalk.maid_info.section.groups"), originX + PhoneText.px(12),
                 originY + scrollY(L.groupTitleY) - PhoneText.px(4), c.textMuted(), s);
         // 大矩形（含当前分组折叠栏 + 展开时的选项/新建分组）
-        PhoneShapes.fillRoundedRect(g, rectX, originY + scrollY(L.groupRectY), rectW, L.groupRectH, CARD_R, c.cardBg());
+        if (ChatPage.modern()) ModernProfile.card(g, rectX, originY + scrollY(L.groupRectY), rectW, L.groupRectH);
+        else PhoneShapes.fillRoundedRect(g, rectX, originY + scrollY(L.groupRectY), rectW, L.groupRectH, CARD_R, c.cardBg());
 
         String current = currentGroup(); // 稳定分组标识：比较与落盘都用它
         int boxY = originY + scrollY(L.groupBoxY);

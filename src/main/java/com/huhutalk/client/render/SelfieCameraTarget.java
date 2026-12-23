@@ -185,6 +185,7 @@ public final class SelfieCameraTarget {
     private static float shaderProjectionScaleX = 1.0F;
     private static float shaderProjectionScaleY = 1.0F;
     private static ResourceLocation textureLocation;
+    private static FboTexture textureProxy;
     private static boolean failed;
     private static boolean active;
     /** 是否至少成功出过一帧。没有它 {@link #isReady()} 会把「刚建好但还没画」当成可显示 */
@@ -575,8 +576,9 @@ public final class SelfieCameraTarget {
         try {
             rearVideoPass = rear;
             playerVideoFrontPass = playerFront;
-            renderSelfie(mc, deltaTracker, subject == mc.player ? null : subject, output);
+            renderSelfie(mc, deltaTracker, subject == mc.player ? null : subject, output, metrics ? feedName : null);
             if (metrics) {
+                VideoCallMetrics.commitWorldPass(feedName);
                 // 只有离屏 pass 正常完成才记该路实际尺寸；异常/未出图的窗口不被当成有效出图。
                 VideoCallMetrics.recordFeedRendered(feedName, renderPath, cropped,
                         worldWidth, worldHeight, output.width, output.height,
@@ -584,6 +586,7 @@ public final class SelfieCameraTarget {
             }
             return true;
         } finally {
+            if (metrics) VideoCallMetrics.discardWorldPass();
             rearVideoPass = false;
             playerVideoFrontPass = false;
             shaderPathActive = false;
@@ -610,6 +613,7 @@ public final class SelfieCameraTarget {
         }
         int tw = fbo.width;
         int th = fbo.height;
+        ensureTextureProxy(Minecraft.getInstance());
         graphics.blit(textureLocation, x, y, w, h, rearPhoto ? 0.0F : (float) tw, (float) th, rearPhoto ? tw : -tw, -th, tw, th);
     }
 
@@ -722,12 +726,18 @@ public final class SelfieCameraTarget {
             hasRendered = false;
         }
         if (textureLocation == null) {
-            ResourceLocation path = ResourceLocation.fromNamespaceAndPath("huhutalk", "selfie_camera_dynamic");
-            mc.getTextureManager().register(path, new FboTexture());
-            textureLocation = path;
+            textureLocation = ResourceLocation.fromNamespaceAndPath("huhutalk", "selfie_camera_dynamic");
+            textureProxy = new FboTexture();
         }
+        ensureTextureProxy(mc);
 
         configureShaderCrop(mc, width, height);
+    }
+
+    private static void ensureTextureProxy(Minecraft mc) {
+        if (mc.getTextureManager().getTexture(textureLocation, null) != textureProxy) {
+            mc.getTextureManager().register(textureLocation, textureProxy);
+        }
     }
 
     private static void configureShaderCrop(Minecraft mc, int width, int height) {
@@ -786,13 +796,16 @@ public final class SelfieCameraTarget {
         shaderProjectionScaleX = 1.0F;
         shaderProjectionScaleY = 1.0F;
         ResourceLocation location = textureLocation;
+        FboTexture proxy = textureProxy;
         textureLocation = null;
+        textureProxy = null;
         Minecraft mc = Minecraft.getInstance();
         RenderSystem.recordRenderCall(() -> {
             if (target != null) {
                 target.destroyBuffers();
             }
-            if (location != null && mc != null) {
+            if (location != null && mc != null
+                    && mc.getTextureManager().getTexture(location, null) == proxy) {
                 mc.getTextureManager().release(location);
             }
         });
@@ -828,10 +841,11 @@ public final class SelfieCameraTarget {
     }
 
     private static void renderSelfie(Minecraft mc, DeltaTracker deltaTracker, Entity subject) {
-        renderSelfie(mc, deltaTracker, subject, fbo);
+        renderSelfie(mc, deltaTracker, subject, fbo, null);
     }
 
-    private static void renderSelfie(Minecraft mc, DeltaTracker deltaTracker, Entity subject, TextureTarget output) {
+    private static void renderSelfie(Minecraft mc, DeltaTracker deltaTracker, Entity subject, TextureTarget output,
+                                     String metricsFeed) {
         final GameRenderer gameRenderer = mc.gameRenderer;
         final LevelRenderer levelRenderer = mc.levelRenderer;
         final RenderTarget oldMain = mc.getMainRenderTarget();
@@ -899,17 +913,19 @@ public final class SelfieCameraTarget {
             pushedModelView = true;
 
             // 完整世界 pass：天空 / 地形 / 实体（含本地玩家模型）/ 方块实体 / 天气，且不含 HUD
+            long worldStart = metricsFeed == null ? 0L : System.nanoTime();
+            if (metricsFeed != null) VideoCallMetrics.beginWorldPass(metricsFeed, worldStart);
             gameRenderer.renderLevel(deltaTracker);
+            long outputStart = metricsFeed == null ? 0L : System.nanoTime();
 
             if (cropped) {
-                // 完整世界渲染结束后，把真实主靶的 2:3 中央区域 LINEAR 缩放到 400x600 输出靶。
-                // Iris 会重置 viewport，所以不能用「改 viewport 到 400x600」的方式裁切。
-                blitCropToOutput(scene, output);
+                blitOpaqueCrop(scene, output);
+            } else {
+                makeColorOpaque(output);
             }
-
-            // 天空/雾可能留下 alpha=0 的有效颜色。截图会强制不透明，但 GUI 着色器会丢弃这些像素。
-            // 在世界渲染结束后统一 alpha，使预览与成片一致；保留 RGB 和深度。只对输出靶做。
-            makeColorOpaque(output);
+            if (metricsFeed != null) {
+                VideoCallMetrics.finishWorldPass(outputStart, System.nanoTime());
+            }
         } finally {
             if (pushedModelView) {
                 modelView.popMatrix();
@@ -971,28 +987,25 @@ public final class SelfieCameraTarget {
         }
     }
 
-    /**
-     * 把光影自拍（真实主靶）的 2:3 中央区域 LINEAR 缩放到固定 400x600 输出靶。
-     * <p>
-     * 只复制 {@code GL_COLOR_BUFFER_BIT}：深度/模板保留在主靶里，绝不从输出靶反向读，
-     * 也不修改 Iris 内部管线。颜色附件默认就是 COLOR_ATTACHMENT0。
-     * 绑定状态在 finally 还原；viewport 由随后的 {@link #makeColorOpaque} 绑定输出靶时设置。
-     */
-    private static void blitCropToOutput(RenderTarget source, TextureTarget destination) {
-        final int oldReadBinding = GL11.glGetInteger(GL30.GL_READ_FRAMEBUFFER_BINDING);
-        final int oldDrawBinding = GL11.glGetInteger(GL30.GL_DRAW_FRAMEBUFFER_BINDING);
+    private static final float[] OPAQUE_ALPHA = {0f, 0f, 0f, 1f};
+
+    // Only used at the end of renderSelfie. Its finally block rebinds the main framebuffer
+    // for both read and draw. Keep the destination bound across the blit and alpha clear.
+    private static void blitOpaqueCrop(RenderTarget source, TextureTarget destination) {
+        RenderSystem.disableScissor();
+        GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, source.frameBufferId);
+        GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, destination.frameBufferId);
+        GL30.glBlitFramebuffer(
+                shaderCropX, shaderCropY,
+                shaderCropX + shaderCropWidth, shaderCropY + shaderCropHeight,
+                0, 0, destination.width, destination.height,
+                GL11.GL_COLOR_BUFFER_BIT, GL11.GL_LINEAR);
+        // Sky and fog can leave alpha zero. Clear only alpha without changing GL_COLOR_CLEAR_VALUE.
+        RenderSystem.colorMask(false, false, false, true);
         try {
-            RenderSystem.disableScissor();
-            GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, source.frameBufferId);
-            GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, destination.frameBufferId);
-            GL30.glBlitFramebuffer(
-                    shaderCropX, shaderCropY,
-                    shaderCropX + shaderCropWidth, shaderCropY + shaderCropHeight,
-                    0, 0, destination.width, destination.height,
-                    GL11.GL_COLOR_BUFFER_BIT, GL11.GL_LINEAR);
+            GL30.glClearBufferfv(GL11.GL_COLOR, 0, OPAQUE_ALPHA);
         } finally {
-            GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, oldReadBinding);
-            GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, oldDrawBinding);
+            RenderSystem.colorMask(true, true, true, true);
         }
     }
 

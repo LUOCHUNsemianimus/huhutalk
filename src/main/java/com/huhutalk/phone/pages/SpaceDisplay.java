@@ -84,6 +84,21 @@ final class SpaceDisplay {
     }
 
     /** Space attachments never enter the shared gallery or disk cache. */
+    static void maskCorners(GuiGraphics g, int x, int y, int w, int h, int radius, int color) {
+        int r = Math.min(radius, Math.min(w, h) / 2);
+        for (int row = 0; row < r; row++) {
+            double dy = r - row - 0.5;
+            int inset = (int) Math.round(r - Math.sqrt(r * r - dy * dy));
+            if (inset == 0) break;
+            int top = y + row;
+            int bottom = y + h - 1 - row;
+            g.fill(x, top, x + inset, top + 1, color);
+            g.fill(x + w - inset, top, x + w, top + 1, color);
+            g.fill(x, bottom, x + inset, bottom + 1, color);
+            g.fill(x + w - inset, bottom, x + w, bottom + 1, color);
+        }
+    }
+
     record Texture(ResourceLocation id, int width, int height) {
         static Texture load(byte[] png) throws IOException {
             NativeImage image = NativeImage.read(new ByteArrayInputStream(png));

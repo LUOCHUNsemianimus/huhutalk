@@ -22,8 +22,7 @@ import java.util.UUID;
  * </ul>
  *
  * <h2>线程</h2>
- * 所有入口都在服务端主线程（TLM 的 {@code MaidTickEvent} 与 NeoForge 的
- * {@code ServerTickEvent.Post}），因此内部直接用 {@link HashMap}。
+ * 所有入口都在服务端主线程，由服务器 tick 核对工作期，因此内部直接用 {@link HashMap}。
  */
 public final class RemoteSupplySessions {
 

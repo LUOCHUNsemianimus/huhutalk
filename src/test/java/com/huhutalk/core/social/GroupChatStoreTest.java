@@ -94,7 +94,7 @@ public class GroupChatStoreTest {
         assertTrue(settings.autonomySnapshot(group).profile().greeting());
         assertTrue(GroupChatSchedulingSettings.quietDirector(world, group));
         var budget = new SocialPolicyStore(world).groupEvents();
-        assertEquals(50, budget.balance(0).limit());
+        assertEquals(3, budget.balance(0).limit());
         budget.setLimit(12);
         assertEquals(12, new SocialPolicyStore(world).groupEvents().balance(0).limit());
     }
@@ -150,7 +150,7 @@ public class GroupChatStoreTest {
             assertNull(reopened.reserve(held.event(), held.group(), now));
         }
         var separate = new SocialPolicyStore(temporary.newFolder().toPath()).groupEvents();
-        assertEquals(50, separate.balance(now).remaining());
+        assertEquals(3, separate.balance(now).remaining());
     }
 
     @Test public void outletPacingSurvivesReopeningAndHistoryWritesWithoutCrossTypeBlocking() throws Exception {
@@ -2249,5 +2249,34 @@ public class GroupChatStoreTest {
 
     private static Member failResolve() {
         throw new AssertionError("A persisted retry must not resolve candidates again");
+    }
+
+    @Test public void legacyWorldRetainsItsLimitsAndExhaustsRequestsFirst() throws Exception {
+        var world = temporary.newFolder().toPath();
+        var chat = new GroupChatStore(world);
+        var store = new SocialPolicyStore(world);
+        store.setWorld(store.world().withBudget(12, false, false));
+        store.groupEvents().setLimit(50);
+        store = new SocialPolicyStore(world);
+        var budget = store.groupEvents();
+        var group = chat.create(alice, UUID.randomUUID(), "Budget", List.of(first.actor()), ignored -> first).group().id();
+        var scope = new SocialPolicyStore.Scope(first.owner(), first.actor().id().toString());
+        var director = new SocialPolicyStore.GroupScope(group, null);
+        long now = System.currentTimeMillis();
+        for (int i = 0; i < 6; i++) {
+            var ticket = budget.reserve(UUID.randomUUID(), group, now);
+            var turn = UUID.randomUUID();
+            assertNotNull(store.reserveGroupModel(director, SocialPolicyStore.Stage.GROUP_JUDGMENT,
+                    turn, UUID.randomUUID(), now).request());
+            assertNotNull(store.reserveGroupModel(scope, SocialPolicyStore.Stage.GROUP_OPENING,
+                    group, turn, UUID.randomUUID(), now).request());
+            assertTrue(budget.bind(ticket, turn));
+            chat.send(group, first.actor(), first.owner(), turn, "Reply " + i);
+            budget.reconcile(ticket, chat, true);
+        }
+        assertEquals(12, store.usedToday(now));
+        assertEquals(44, budget.balance(now).remaining());
+        assertEquals(SocialPolicyStore.Admission.LIMIT, store.reserveGroupModel(director,
+                SocialPolicyStore.Stage.GROUP_JUDGMENT, UUID.randomUUID(), UUID.randomUUID(), now).admission());
     }
 }

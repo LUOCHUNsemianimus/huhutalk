@@ -13,6 +13,7 @@ import com.huhutalk.HuhuTalk;
 import com.huhutalk.api.phone.camera.PhoneCameraHost;
 import com.huhutalk.api.phone.ui.PhoneDropdownAnimation;
 import com.huhutalk.api.phone.ui.PhoneText;
+import net.minecraft.resources.ResourceLocation;
 import com.huhutalk.api.phone.demo.DemoPhoneHost;
 import com.huhutalk.client.render.PhoneScreenTarget;
 import com.huhutalk.client.voice.CallEndSnapshot;
@@ -40,6 +41,7 @@ import com.huhutalk.phone.pages.ContactListPage;
 import com.huhutalk.phone.pages.MainPage;
 import com.huhutalk.phone.pages.FeedPage;
 import com.huhutalk.phone.pages.MessageListPage;
+import com.huhutalk.phone.pages.ModernInbox;
 import com.huhutalk.phone.pages.SettingsPage;
 import com.huhutalk.api.phone.ui.PhoneShapes;
 import com.mojang.math.Axis;
@@ -362,6 +364,7 @@ public class PhoneOverlay {
      * 于是较大那个屏幕上永远够不到右边和底边（实测踩到）。
      * 归一化后两个模式看到的是同一个「相对位置」，各自映射到自己的矩形即可。
      */
+
     private static float cursorNX = 0.5f;
     private static float cursorNY = 0.5f;
     /** 手机整体高度（状态栏 + 内容 + 水印栏）；渲染时更新，供光标映射与钳制 */
@@ -976,7 +979,7 @@ public class PhoneOverlay {
     }
 
     /**
-     * 独立光标本体：白色圆点 + 粉色芯，按住时外圈放大。
+     * 独立光标。图案与点击共用局部坐标，切换界面风格不改变输入。
      * <p>
      * 画在 {@link #render} 内部（而不是 GUI 层），所以它会自动进入模型屏的离屏纹理 ——
      * 这正是「光标活在 Overlay 坐标系里」的关键好处：两个模式零额外适配。
@@ -1007,12 +1010,43 @@ public class PhoneOverlay {
         // 里那句 translate(0,0,200f)），正是因为同一个原因。光标是整台手机最上层的东西，
         // 所以要抬得比 150（物品本体）和 200（原版角标）都高，取 300。
         graphics.pose().pushPose();
-        graphics.pose().translate(0f, 0f, 300f);
-        PhoneShapes.fillRoundedRect(graphics, cx - outer / 2, cy - outer / 2, outer, outer, outer / 2,
-                active ? 0x55FFFFFF : 0x22FFFFFF);
-        PhoneShapes.fillRoundedRect(graphics, cx - 3, cy - 3, 6, 6, 3, active ? 0xFFFFFFFF : 0x88FFFFFF);
-        PhoneShapes.fillRoundedRect(graphics, cx - 1, cy - 1, 2, 2, 1, active ? 0xFFDE7E7E : 0x66DE7E7E);
-        graphics.pose().popPose();
+        try {
+            graphics.pose().translate(0f, 0f, 300f);
+            var theme = CursorThemes.selected();
+            if (theme != null) {
+                drawImageCursor(graphics, cx, cy, baseX + phoneWidth, active, theme);
+                return;
+            }
+            PhoneShapes.fillRoundedRect(graphics, cx - outer / 2, cy - outer / 2, outer, outer, outer / 2,
+                    active ? 0x55FFFFFF : 0x22FFFFFF);
+            if (HuhuTalkClientSettings.isModernChat()) {
+                PhoneShapes.fillRoundedRect(graphics, cx - 4, cy - 4, 8, 8, 4, active ? 0xFF593145 : 0xA0593145);
+            }
+            PhoneShapes.fillRoundedRect(graphics, cx - 3, cy - 3, 6, 6, 3, active ? 0xFFFFFFFF : 0x88FFFFFF);
+            PhoneShapes.fillRoundedRect(graphics, cx - 1, cy - 1, 2, 2, 1, active ? 0xFFDE7E7E : 0x66DE7E7E);
+        } finally {
+            graphics.pose().popPose();
+        }
+    }
+
+    private static void drawImageCursor(GuiGraphics g, int cx, int cy, int right, boolean active,
+                                        CursorThemes.Theme theme) {
+        boolean pressed = active && cursorPressing && !dragIsScroll;
+        int w = theme.width(pressed), h = theme.height(pressed);
+        int tipX = Math.round(w * theme.hotspotX()), tipY = Math.round(h * theme.hotspotY());
+        g.flush();
+        g.pose().translate(cx, cy, 0);
+        boolean mirror = theme.mirror() && cx + w - tipX > right && tipX < w - tipX;
+        RenderSystem.enableBlend();
+        RenderSystem.defaultBlendFunc();
+        RenderSystem.setShaderColor(1, 1, 1, active ? 1f : .62f);
+        try {
+            g.blit(theme.texture(), mirror ? tipX - w : -tipX, -tipY, w, h,
+                    mirror ? (float) w : 0f, 0f, mirror ? -w : w, h, w, h);
+        } finally {
+            RenderSystem.setShaderColor(1, 1, 1, 1);
+            RenderSystem.disableBlend();
+        }
     }
 
     // ==================== 访问器 ====================
@@ -1025,6 +1059,7 @@ public class PhoneOverlay {
     public static int getStatusBarHeight() { return PhoneText.px(STATUSBAR_H); }
     /** 底部导航（胶囊）高度 */
     private static int bottomNavH() {
+        if (HuhuTalkClientSettings.isModernChat()) return PhoneText.px(24);
         return Math.round(Minecraft.getInstance().font.lineHeight * PhoneText.scale(1.5f));
     }
     /** 底部导航上抬量：0.25 倍默认字体高，使其浮在水印栏上方留出空隙 */
@@ -1737,11 +1772,26 @@ public class PhoneOverlay {
     public static boolean isInChatApp() { return inChatApp; }
 
     /** 切换到某个底部 tab（仅 HuhuTalk App 内有效）。Dock 切 tab 不走盖层转场（瞬时切换） */
+    private static AnimTween tabTween;
+    private static float tabStart;
+
+    private static float tabPosition() {
+        if (tabTween == null) return activeTab.ordinal();
+        if (!uiAnimEnabled() || tabTween.finished()) {
+            tabTween = null;
+            return activeTab.ordinal();
+        }
+        requestRedraw();
+        return tabStart + (activeTab.ordinal() - tabStart) * AnimEasing.easeOut(tabTween.raw());
+    }
+
     public static void switchTab(Tab tab) {
         if (!inChatApp) return;
         if (activeTab == tab && pageStack.size() == 1) {
             return;
         }
+        tabStart = tabPosition();
+        tabTween = HuhuTalkClientSettings.isModernChat() && uiAnimEnabled() ? new AnimTween(.16f) : null;
         activeTab = tab;
         clearPageStack();
         pushTop(createTopPage(tab));
@@ -2458,7 +2508,7 @@ public class PhoneOverlay {
             page.render(graphics, phoneX, ry, partialTick);
         } else {
             // 统一状态栏（圆角顶）
-            renderStatusBar(graphics, phoneX, ry, phoneWidth);
+            renderStatusBar(graphics, phoneX, ry, phoneWidth, page);
 
             // 当前页面内容区：从状态栏下方开始，到水印栏上方结束。
             // 转场中同时绘制退场页(向右滑出+淡出)与进场页(自右滑入+淡入)，否则只绘制当前顶页。
@@ -2572,14 +2622,18 @@ public class PhoneOverlay {
         //   —— 实机表现正是"相机页直接画了个黑底"。
         //   非相机页面没有 (0,0,0,0) 的空白区域，所以那里的 alpha 钉底依然要做。
         if (external && !cameraTransparent) {
-            RenderSystem.colorMask(false, false, false, true);
-            RenderSystem.enableBlend();
-            RenderSystem.defaultBlendFunc();
-            graphics.flush();   // 先把上面所有绘制的批处理落盘，免得被下面的 alpha 写影响
-            fillRoundedRect(graphics, phoneX, ry, phoneWidth, totalHeight,
-                    PhoneText.px(STATUSBAR_H), PhoneText.px(WATERMARK_H), 0xFFFFFFFF);
+            // Submit queued UI (including SmoothRect cursors) while RGB writes are still enabled.
             graphics.flush();
-            RenderSystem.colorMask(true, true, true, true);
+            RenderSystem.colorMask(false, false, false, true);
+            try {
+                RenderSystem.enableBlend();
+                RenderSystem.defaultBlendFunc();
+                fillRoundedRect(graphics, phoneX, ry, phoneWidth, totalHeight,
+                        PhoneText.px(STATUSBAR_H), PhoneText.px(WATERMARK_H), 0xFFFFFFFF);
+                graphics.flush();
+            } finally {
+                RenderSystem.colorMask(true, true, true, true);
+            }
         }
     }
 
@@ -2607,7 +2661,8 @@ public class PhoneOverlay {
      * 省掉绝大部分 GPU/CPU 开销）。
      */
     public static boolean hasActiveAnimation() {
-        if (dragging || VoiceCallHud.hasIncomingCall() || PhoneMessageNotificationHud.hasActiveAnimation()) {
+        if (dragging || VoiceCallHud.hasIncomingCall() || PhoneMessageNotificationHud.hasActiveAnimation()
+                || com.huhutalk.phone.pages.ChatPop.active()) {
             return true;
         }
         // 气泡有淡入/淡出：让它期间逐帧重绘，否则只按 MAX_IDLE_MS 空转刷新（约 10fps）会显得一顿一顿
@@ -2655,7 +2710,7 @@ public class PhoneOverlay {
             RenderSystem.setShaderColor(1f, 1f, 1f, 1f);
             RenderSystem.disableBlend();
         } else {
-            renderStatusBar(g, x, y, phoneWidth);
+            renderStatusBar(g, x, y, phoneWidth, page);
             renderPageTranslated(g, page, x, y + PhoneText.px(STATUSBAR_H), alpha);
             if (inChatApp && !pageStack.isEmpty() && page == pageStack.firstElement()) {
                 renderBottomNav(g, x, y + height - PhoneText.px(WATERMARK_H) - bottomNavH() - navRaise(), phoneWidth);
@@ -2665,7 +2720,17 @@ public class PhoneOverlay {
     }
 
     /** 统一状态栏：时间 / 信号 / 电源 / 关闭（圆角顶；内容 0.75 倍×全局倍率、离开圆角范围） */
-    private static void renderStatusBar(GuiGraphics graphics, int baseX, int baseY, int w) {
+    private static void renderStatusBar(GuiGraphics graphics, int baseX, int baseY, int w, IPhonePage page) {
+        if (HuhuTalkClientSettings.isModernChat() && (!(page instanceof PhoneCameraHost camera && camera.isCameraMode())
+                || page instanceof com.huhutalk.api.phone.camera.PhoneCameraPage)
+                && !isFullSurfacePage(page)) {
+            int h = PhoneText.px(STATUSBAR_H);
+            fillRoundedRect(graphics, baseX, baseY, w, h, h, 0, 0xFF000000);
+            ResourceKey<Level> dim = signalDimension();
+            ChatPage.drawStatusDetails(graphics, baseX, baseY, w, h, gameTimeString(),
+                    signalBarColor(dim, 0), signalBarColor(dim, 1), signalBarColor(dim, 2));
+            return;
+        }
         Font font = Minecraft.getInstance().font;
         fillRoundedRect(graphics, baseX, baseY, w, PhoneText.px(STATUSBAR_H), PhoneText.px(STATUSBAR_H), 0, 0xFF222222);
         // 时间（跟随世界内部时间，向左留出圆角，往中间移一点）
@@ -2712,10 +2777,20 @@ public class PhoneOverlay {
     /** 底部水印栏：深蓝底 + 白色加粗版本文字（圆角底；文字 0.75 倍、用空格分隔，过宽时缩放适配） */
     private static void renderWatermark(GuiGraphics graphics, int baseX, int baseY, int w, int h) {
         Font font = Minecraft.getInstance().font;
-        fillRoundedRect(graphics, baseX, baseY, w, h, 0, PhoneText.px(WATERMARK_H), WATERMARK_BG);
+        IPhonePage watermarkPage = getCurrentPage();
+        boolean gallery = watermarkPage instanceof com.huhutalk.phone.pages.GalleryPage;
+        boolean viewer = watermarkPage instanceof com.huhutalk.phone.pages.GalleryViewerPage;
+        boolean camera = watermarkPage instanceof com.huhutalk.api.phone.camera.PhoneCameraPage;
+        boolean modernMedia = HuhuTalkClientSettings.isModernChat() && (gallery || viewer || camera);
+        int watermarkBg = gallery ? 0xFF171717 : viewer ? 0xFF101010 : 0xFF151515;
+        fillRoundedRect(graphics, baseX, baseY, w, h, 0, PhoneText.px(WATERMARK_H), modernMedia ? watermarkBg : WATERMARK_BG);
         String version = ModList.get().getModContainerById(HuhuTalk.MOD_ID)
                 .map(c -> c.getModInfo().getVersion().toString())
                 .orElse("1.1.1");
+        if (modernMedia) {
+            com.huhutalk.phone.pages.ModernCameraControls.watermark(graphics, font, "HUHUTALK  VISION " + version, baseX, baseY, w, h, 0xFF777777);
+            return;
+        }
         Component comp = Component.literal("HUHUTALK  VISION " + version)
                 .withStyle(s -> s.withBold(true));
         FormattedCharSequence seq = comp.getVisualOrderText();
@@ -2798,12 +2873,17 @@ public class PhoneOverlay {
         int margin = 8;
         int cx = baseX + margin;
         int cw = w - margin * 2;
+        String[] labels = {"gui.huhutalk.nav.messages", "gui.huhutalk.contacts.title", "gui.huhutalk.feed.title"};
+        if (HuhuTalkClientSettings.isModernChat()) {
+            ModernInbox.navigation(graphics, cx, baseY, cw, h, activeTab.ordinal(), tabPosition(), labels);
+            return;
+        }
         fillRoundedRect(graphics, cx - 1, baseY - 1, cw + 2, h + 2, r + 1, r + 1, 0xB3FFFFFF);   // 白描边 70%
         fillRoundedRect(graphics, cx, baseY, cw, h, r, r, 0xB3D9C3D4);                          // #d9c3d4 70%
 
         String[] emojis = {"✉", "🦊", "✦"};
         // 语言键在渲染时解析，切语言下一帧即生效；绝不缓存静态译文
-        String[] labels = {"gui.huhutalk.nav.messages", "gui.huhutalk.contacts.title", "gui.huhutalk.feed.title"};
+
         int slotW = cw / 3;
         int activeIdx = activeTab.ordinal();
         float ts = PhoneText.scale(0.75f); // 文字/图标缩放（随全局倍率）

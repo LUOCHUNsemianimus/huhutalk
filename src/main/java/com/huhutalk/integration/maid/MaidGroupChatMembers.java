@@ -5,6 +5,7 @@ import com.github.tartaricacid.touhoulittlemaid.config.subconfig.AIConfig;
 import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
 import com.github.tartaricacid.touhoulittlemaid.entity.chatbubble.implement.TextChatBubbleData;
 import com.huhutalk.common.MaidStableIdHelper;
+import com.huhutalk.core.load.LoadedMaidIndex;
 import com.huhutalk.common.StableIdProvider;
 import com.huhutalk.common.PhoneHelper;
 import com.huhutalk.common.chat.GroupChat;
@@ -59,13 +60,12 @@ public final class MaidGroupChatMembers {
 
     public static Map<Actor, Member> owned(ServerPlayer owner) {
         var members = new LinkedHashMap<Actor, Member>();
-        for (var level : owner.getServer().getAllLevels()) {
-            for (Entity entity : level.getAllEntities()) {
-                if (entity instanceof EntityMaid maid && owner.getUUID().equals(maid.getOwnerUUID())) {
-                    Member member = identity(owner.getServer(), maid);
-                    if (member != null) members.put(member.actor(), member);
-                }
-            }
+        var server = owner.getServer();
+        var ownerId = owner.getUUID();
+        for (var maid : LoadedMaidIndex.inLevelOrder(server)) {
+            if (!ownerId.equals(maid.getOwnerUUID())) continue;
+            Member member = identity(server, maid);
+            if (member != null) members.put(member.actor(), member);
         }
         return members;
     }

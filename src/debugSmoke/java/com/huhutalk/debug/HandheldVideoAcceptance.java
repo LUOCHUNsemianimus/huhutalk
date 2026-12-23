@@ -62,7 +62,7 @@ import java.util.function.BooleanSupplier;
 final class HandheldVideoAcceptance {
     static final String CHECK = "handheld-video-cameras";
     static final String FULL_SURFACE_CHECK = "handheld-video-full-surface";
-    private static final int MODEL_FRAME_LIMIT = 20;
+    private static final int MODEL_DRAW_LIMIT = 20;
     private static final List<FrontScene> FRONT_SCENES = List.of(
             new FrontScene("frontDefault", HumanoidArm.RIGHT, InteractionHand.MAIN_HAND, false, false),
             new FrontScene("frontOffhand", HumanoidArm.RIGHT, InteractionHand.OFF_HAND, false, false),
@@ -103,6 +103,8 @@ final class HandheldVideoAcceptance {
     private List<Map<String, Object>> holderObservations;
     private Map<String, Object> modelSample;
     private int modelFrames;
+    private int captureStartTick;
+    private int settledDraws;
     private int frameNumber;
     private int modelPassed;
     private SurfaceDraw surfaceDraw;
@@ -606,6 +608,8 @@ final class HandheldVideoAcceptance {
                     if (PhoneOverlay.getRenderMode() == PhoneOverlay.RenderMode.MODEL && PhoneOverlay.isVisible()) {
                         observeHolder(mc, "natural-model");
                         holderStage = HolderStage.CAPTURE;
+                        captureStartTick = tick;
+                        settledDraws = 0;
                         captureModelFrame(mc, output);
                     }
                 }
@@ -660,9 +664,21 @@ final class HandheldVideoAcceptance {
     private void captureModelFrame(Minecraft mc, Path output) throws Exception {
         modelFrames++;
         FrontScene scene = FRONT_SCENES.get(step);
-        String rejection = modelFrameRejection(mc, scene);
+        // A held screen can reuse its texture for several frames. Wait for the equip
+        // transition and a fresh page draw, without forcing a repaint or reusing evidence.
+        int ticks = mc.player.tickCount - captureStartTick;
+        boolean settled = matchesFirstPerson(mc, scene);
+        if (settled && modelDraws > 0) settledDraws++;
+        modelSample.put("captureTicks", ticks);
+        modelSample.put("settledDraws", settledDraws);
+        String rejection = settled ? modelFrameRejection(mc, scene) : "waiting for first-person equipment";
         if (rejection != null) {
-            if (modelFrames >= MODEL_FRAME_LIMIT) {
+            modelSample.put("lastRejectedFrame", Map.of(
+                    "frame", modelFrames, "tick", ticks,
+                    "reason", rejection, "modelDraws", modelDraws, "screenDraws", screenDraws,
+                    "hands", hands.toString(), "modelScreen", PhoneOverlay.hasModelScreen(),
+                    "operating", PhoneOverlay.isOperatingPhone()));
+            if (ticks >= HOLDER_TRANSITION_TICKS || settledDraws >= MODEL_DRAW_LIMIT) {
                 failHolder(mc, rejection);
                 modelSample.put("framesWaited", modelFrames);
                 returnToFloating(mc);

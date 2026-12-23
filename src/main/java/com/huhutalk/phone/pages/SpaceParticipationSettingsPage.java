@@ -68,7 +68,7 @@ final class SpaceParticipationSettingsPage extends SpacePhonePage {
     }
 
     @Override protected String title() { return PhoneText.tr(TITLE_KEY); }
-    @Override protected int pageBackground() { return colors().pageBgList(); }
+    @Override protected int pageBackground() { return ChatPage.modern() ? ModernProfile.background() : colors().pageBgList(); }
     @Override boolean survivesSessionChange() { return true; }
 
     @Override void notice(SpaceClient.Update update) {
@@ -361,7 +361,7 @@ final class SpaceParticipationSettingsPage extends SpacePhonePage {
     }
 
     private SpaceSettingsLayout.Layout settingsLayout() {
-        return SpaceSettingsLayout.layout(font(), width(), scrollOffset(), groups());
+        return SpaceSettingsLayout.groupLayout(font(), width(), scrollOffset(), groups());
     }
 
     // ==================== PhonePage ====================

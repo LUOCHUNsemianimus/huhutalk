@@ -1,4 +1,4 @@
-# 狐狐 Talk 1.2.3 · NeoForge 1.21.1
+# 狐狐 Talk 1.2.4 · NeoForge 1.21.1
 
 [English](README.en.md) · [更新日志](CHANGELOG.md) · [全部发行版](https://github.com/LUOCHUNsemianimus/huhutalk/releases)
 
@@ -10,8 +10,10 @@
 
 | Minecraft | 加载器 | Java | 直接下载 JAR | 详情 |
 | --- | --- | --- | --- | --- |
-| 1.21.1 | NeoForge 21.1.243+ (21.1.x) | 21 | [huhutalk-1.2.3.jar](https://github.com/LUOCHUNsemianimus/huhutalk/releases/download/v1.2.3/huhutalk-1.2.3.jar) | [发布说明](https://github.com/LUOCHUNsemianimus/huhutalk/releases/tag/v1.2.3) |
+| 1.21.1 | NeoForge 21.1.243+ (21.1.x) | 21 | [huhutalk-1.2.4.jar](https://github.com/LUOCHUNsemianimus/huhutalk/releases/download/v1.2.4/huhutalk-1.2.4.jar) | [发布说明](https://github.com/LUOCHUNsemianimus/huhutalk/releases/tag/v1.2.4) |
 | 1.20.1 | Forge 47.4.16+ (47.x) | 17 | [huhutalk-1.2.2-forge1.20.1.jar](https://github.com/LUOCHUNsemianimus/huhutalk/releases/download/v1.2.2-forge1.20.1/huhutalk-1.2.2-forge1.20.1.jar) | [发布说明](https://github.com/LUOCHUNsemianimus/huhutalk/releases/tag/v1.2.2-forge1.20.1) |
+
+打开手机「问问 AI」→「本次更新」查看更新内容。
 
 1. 升级前请备份存档和配置。
 2. 将对应的 HuhuTalk JAR 放入实例的 `mods` 文件夹，移除旧版 HuhuTalk。联机时，服务端和所有客户端请使用同一版本。

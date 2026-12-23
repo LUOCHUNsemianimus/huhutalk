@@ -10,7 +10,9 @@ import com.huhutalk.core.archive.ArchiveRole;
 import com.huhutalk.core.archive.ArchiveSource;
 import com.github.tartaricacid.touhoulittlemaid.ai.service.llm.LLMSite;
 import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
+import com.huhutalk.common.MaidStableIdHelper;
 import com.huhutalk.common.MaidStatus;
+import com.huhutalk.core.load.LoadedMaidIndex;
 import com.huhutalk.common.PhoneHelper;
 import com.huhutalk.common.StableIdProvider;
 import com.huhutalk.common.SystemText;
@@ -34,9 +36,7 @@ import com.huhutalk.network.S2CMaidChatErrorPacket;
 import com.huhutalk.network.S2CMaidChatInfoPacket;
 import com.huhutalk.network.S2CSpacePacket;
 import net.minecraft.server.MinecraftServer;
-import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
-import net.minecraft.world.entity.Entity;
 import net.neoforged.neoforge.network.PacketDistributor;
 import org.jetbrains.annotations.Nullable;
 
@@ -1025,18 +1025,12 @@ public class MaidChatHandler {
 
     /** 所有已加载维度里按稳定 ID 查找活着的女仆；语音通话服务也复用该唯一实现。 */
     public static EntityMaid findMaidByStableId(MinecraftServer server, String stableId) {
-        if (server == null || stableId == null) {
-            return null;
-        }
-        for (ServerLevel level : server.getAllLevels()) {
-            for (Entity entity : level.getAllEntities()) {
-                if (entity instanceof EntityMaid maid
-                        && maid instanceof StableIdProvider provider
-                        && stableId.equals(provider.getStableId())
-                        && maid.isAlive()) {
-                    return maid;
-                }
-            }
+        var hit = MaidStableIdHelper.findMaid(server, stableId);
+        if (hit == null || hit.isAlive()) return hit;
+        // 复活交接时，旧实例可能尚未移除，不能让它遮住同 ID 的存活实例。
+        for (var maid : LoadedMaidIndex.inLevelOrder(server)) {
+            if (maid.isAlive() && maid instanceof StableIdProvider provider
+                    && stableId.equals(provider.getStableId())) return maid;
         }
         return null;
     }

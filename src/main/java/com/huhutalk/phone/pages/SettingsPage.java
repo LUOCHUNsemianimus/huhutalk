@@ -20,6 +20,7 @@ import com.huhutalk.event.ClientModEvents;
 import com.huhutalk.integration.maid.MaidModPresence;
 import com.huhutalk.network.C2SSOSPacket;
 import com.huhutalk.phone.PhoneOverlay;
+import com.huhutalk.phone.CursorThemes;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphics;
@@ -169,9 +170,17 @@ public class SettingsPage extends PhonePage {
 
     /** 分组（标题 + 行）。构造时建好，之后每帧只重新 layout。 */
     private final List<Section> sections;
+    private final java.util.Map<PhoneRow, Runnable> modernRowLayout = new java.util.IdentityHashMap<>();
 
     /** 一个分组：标题键 + 若干「标签 + 控件」行。 */
     private record Section(String titleKey, List<PhoneRow> rows) {
+    }
+
+    private int targetSection = -1;
+
+    SettingsPage(int section) {
+        this();
+        targetSection = section;
     }
 
     public SettingsPage() {
@@ -187,6 +196,11 @@ public class SettingsPage extends PhonePage {
      */
     @Override
     public void onOpen() {
+        if (targetSection >= 0 && targetSection < sections.size()) {
+            setScrollOffset(0);
+            setScrollOffset(layout().titleYs.get(targetSection));
+            targetSection = -1;
+        }
         ClientModEvents.pushPotionRescueSetting();
         ClientModEvents.pushRemoteSupplyReplySetting();
     }
@@ -210,7 +224,7 @@ public class SettingsPage extends PhonePage {
 
     @Override
     protected int pageBackground() {
-        return colors().pageBgList();
+        return ChatPage.modern() ? ModernProfile.background() : colors().pageBgList();
     }
 
     /**
@@ -235,10 +249,20 @@ public class SettingsPage extends PhonePage {
     }
 
     @Override
+    protected void renderTopBar(GuiGraphics g, int x, int y, int w) {
+        if (ChatPage.modern() && !PhoneOverlay.isSettingsDrawer(this)) {
+            int h = topBarHeight();
+            g.fill(x, y, x + w, y + h, ModernInbox.paper());
+            g.fill(x, y + h - 1, x + w, y + h, com.huhutalk.client.theme.ThemeManager.modern(0xFFF1E8ED));
+            renderTopBarExtras(g, x, y, w, h, y + (h - topBarLineHeight()) / 2);
+        } else super.renderTopBar(g, x, y, w);
+    }
+
+    @Override
     protected void renderTopBarExtras(GuiGraphics graphics, int baseX, int baseY, int w, int barH, int textY) {
         if (!PhoneOverlay.isSettingsDrawer(this)) {
             PhoneText.draw(graphics, font(), PhoneText.tr(TITLE_KEY), baseX + PhoneText.px(10), textY,
-                    colors().topBarText(), PhoneText.scale(1.0f));
+                    ChatPage.modern() ? ModernInbox.ink() : colors().topBarText(), PhoneText.scale(1.0f));
         }
     }
 
@@ -305,11 +329,11 @@ public class SettingsPage extends PhonePage {
         List<Section> out = new ArrayList<>();
 
         out.add(new Section(GroupDialoguePaymentPage.PREFIX + "personal", List.of(
-                row(GroupDialoguePaymentPage.PREFIX + "personal", new CapsuleButton(
+                row(GroupDialoguePaymentPage.PREFIX + "personal", capsule(
                         GroupDialoguePaymentPage.PREFIX + "open", () -> GroupDialoguePaymentPage.open(null))))));
 
         out.add(new Section("gui.huhutalk.space.privacy.section", List.of(
-                row(SpacePrivacySettingsPage.TITLE_KEY, new CapsuleButton(
+                row(SpacePrivacySettingsPage.TITLE_KEY, capsule(
                         "gui.huhutalk.space.privacy.open", SpacePrivacySettingsPage::open)))));
 
         out.add(new Section("gui.huhutalk.phone_settings.section.message", List.of(
@@ -318,7 +342,7 @@ public class SettingsPage extends PhonePage {
                 row("gui.huhutalk.phone_settings.row.immersive", immersiveSwitch),
                 row(() -> PhoneText.tr("gui.huhutalk.call.video.setting",
                                 PhoneText.tr(videoQualityLabelKey())),
-                        new CapsuleButton("gui.huhutalk.phone_settings.button.switch",
+                        capsule("gui.huhutalk.phone_settings.button.switch",
                                 SettingsPage::cycleVideoQuality)),
                 // 极高性能只用于女仆前摄；后摄仍走真实世界视角，说明清楚不误导。
                 PhoneRow.of(() -> PhoneText.tr("gui.huhutalk.call.video.rear_note"))
@@ -371,18 +395,28 @@ public class SettingsPage extends PhonePage {
         //    SettingsAppPage = 桌面 App 级的设置（AI 识图、桌面图标管理…）。
         //    新增条目时先问一句"玩家会在哪一页找它"，两边不要重复。
         out.add(new Section("gui.huhutalk.phone_settings.section.theme", List.of(
+                row(() -> PhoneText.tr("gui.huhutalk.phone_settings.row.style",
+                                PhoneText.tr(HuhuTalkClientSettings.isModernChat()
+                                        ? "gui.huhutalk.style.modern" : "gui.huhutalk.style.pixel")),
+                        capsule("gui.huhutalk.phone_settings.button.switch", () -> {
+                            HuhuTalkClientSettings.setModernChat(!HuhuTalkClientSettings.isModernChat());
+                            PhoneOverlay.requestRedraw();
+                        })),
+                row(() -> PhoneText.tr("gui.huhutalk.phone_settings.row.cursor",
+                                CursorThemes.label()),
+                        capsule("gui.huhutalk.phone_settings.button.switch", CursorThemes::cycle)),
                 row(() -> PhoneText.tr("gui.huhutalk.phone_settings.row.theme",
                                 ThemeManager.displayNameOf(ThemeManager.getActive())),
-                        new CapsuleButton("gui.huhutalk.phone_settings.button.switch", ThemeManager::cycleNext)),
+                        capsule("gui.huhutalk.palette.choose", () -> { if (ChatPage.modern()) PhoneOverlay.pushPage(new ModernPalettePage()); else ThemeManager.cycleNext(); })),
                 row(this::phoneCaseLabel,
-                        new CapsuleButton("gui.huhutalk.phone_settings.button.choose_case",
+                        capsule("gui.huhutalk.phone_settings.button.choose_case",
                                 () -> PhoneOverlay.pushPage(new PhoneCasePickerPage()))))));
 
         // 显示类的其余四项（屏幕比例 / 屏幕大小 / 字体倍率 / 屏幕亮度）已迁到桌面
         // 「设置」App 的 DisplayRenderSettingsPage；本页只保留 HuhuTalk 图标风格。
         out.add(new Section("gui.huhutalk.phone_settings.section.display", List.of(
                 row(() -> PhoneText.tr("gui.huhutalk.phone_settings.row.icon_style", iconStyleLabel()),
-                        new CapsuleButton("gui.huhutalk.phone_settings.button.switch", this::cycleIconStyle)))));
+                        capsule("gui.huhutalk.phone_settings.button.switch", this::cycleIconStyle)))));
 
         return List.copyOf(out);
     }
@@ -399,7 +433,17 @@ public class SettingsPage extends PhonePage {
 
     /** 动态标签行（标签里带当前值）。 */
     private PhoneRow row(java.util.function.Supplier<String> label, PhoneWidget widget) {
-        return PhoneRow.of(() -> fitRowLabel(label.get(), widget), widget).pad(ROW_PAD).rowHeight(ROW_H);
+        float[] scale = {1.0f};
+        PhoneRow row = PhoneRow.of(() -> fitRowLabel(label.get(), widget, scale[0]), widget)
+                .pad(ROW_PAD).rowHeight(ROW_H);
+        modernRowLayout.put(row, () -> {
+            scale[0] = ChatPage.modern() ? rowLabelScale(label.get(), widget) : 1.0f;
+            row.labelScale(scale[0]);
+            if (widget == microphoneThreshold || widget == microphoneSilence) {
+                row.rowHeight(ChatPage.modern() ? 0 : ROW_H);
+            }
+        });
+        return row;
     }
 
     /**
@@ -410,7 +454,15 @@ public class SettingsPage extends PhonePage {
      * 预留出位置：{@code INLINE_RIGHT} 控件（开关、stepper、按钮）扣掉控件宽 + 间距，
      * {@code STACKED} 控件（滑块、下拉）标签独占一行，交给 PhoneRow 自己按整行宽截断。
      */
-    private String fitRowLabel(String text, PhoneWidget widget) {
+    private float rowLabelScale(String text, PhoneWidget widget) {
+        if (widget.layoutHint() == PhoneWidget.LayoutHint.STACKED) return 1.0f;
+        int available = width() - PhoneText.px(CARD_PAD * 2 + ROW_PAD * 2 + 6) - widget.preferredWidth(font());
+        int textWidth = PhoneText.width(font(), text, PhoneText.scale(1.0f));
+        return textWidth <= available || textWidth == 0 ? 1.0f
+                : Math.max(0.68f, (float) Math.max(0, available) / textWidth);
+    }
+
+    private String fitRowLabel(String text, PhoneWidget widget, float scale) {
         if (widget == null || widget.layoutHint() == PhoneWidget.LayoutHint.STACKED) {
             return text;
         }
@@ -421,7 +473,16 @@ public class SettingsPage extends PhonePage {
         }
         int rowW = width() - PhoneText.px(CARD_PAD) * 2;
         int avail = rowW - PhoneText.px(ROW_PAD) * 2 - pw - PhoneText.px(6);
-        return PhoneText.truncate(font, text, Math.max(0, avail), PhoneText.scale(1.0f));
+        if (ChatPage.modern() && PhoneText.width(font, text, PhoneText.scale(scale)) > avail) {
+            int split = Math.max(text.lastIndexOf('：'), text.lastIndexOf(':'));
+            if (split >= 0) {
+                String suffix = text.substring(split);
+                int suffixWidth = PhoneText.width(font, suffix, PhoneText.scale(scale));
+                if (suffixWidth < avail) return PhoneText.truncate(font, text.substring(0, split),
+                        avail - suffixWidth, PhoneText.scale(scale)) + suffix;
+            }
+        }
+        return PhoneText.truncate(font, text, Math.max(0, avail), PhoneText.scale(scale));
     }
 
     // ==================== 布局 ====================
@@ -458,6 +519,8 @@ public class SettingsPage extends PhonePage {
 
             int cardTop = y;
             for (PhoneRow row : section.rows()) {
+                Runnable update = modernRowLayout.get(row);
+                if (update != null) update.run();
                 row.layout(font, cardX, scrollY(y), cardW);
                 y += row.height();
             }
@@ -505,19 +568,28 @@ public class SettingsPage extends PhonePage {
 
         // SOS 紧急呼叫胶囊（页面顶部首位）
         PhoneShapes.fillRoundedRect(g, originX + sosX(), originY + scrollY(sosY()),
-                sosW(), sosH(), sosH() / 2, c.sosBg());
-        PhoneText.drawLeftIn(g, font, PhoneText.tr("gui.huhutalk.phone_settings.sos"),
+                sosW(), sosH(), sosH() / 2, ChatPage.modern() ? 0xFFFFE8EE : c.sosBg());
+        String sos = PhoneText.tr("gui.huhutalk.phone_settings.sos");
+        if (ChatPage.modern()) {
+            int ix = originX + sosX() + PhoneText.px(ROW_PAD);
+            int iy = originY + scrollY(sosY()) + sosH() / 2;
+            PhoneText.draw(g, font, "🚨", ix, iy - PhoneText.height(font, PhoneText.scale(1.0f)) / 2,
+                    0xFFA63058, PhoneText.scale(1.0f));
+            sos = sos.replace("🚨", "").strip();
+        }
+        PhoneText.drawLeftIn(g, font, sos,
                 originX + sosX(), originY + scrollY(sosY()), sosW(), sosH(),
-                PhoneText.px(ROW_PAD), c.sosText(), PhoneText.scale(1.0f));
+                PhoneText.px(ROW_PAD + (ChatPage.modern() ? 15 : 0)), ChatPage.modern() ? 0xFFA63058 : c.sosText(), PhoneText.scale(1.0f));
 
         for (int i = 0; i < sections.size(); i++) {
             Section section = sections.get(i);
             PhoneText.draw(g, font, PhoneText.tr(section.titleKey()),
                     originX + PhoneText.px(TITLE_PAD), originY + L.titleYs.get(i),
-                    c.textMuted(), PhoneText.scale(GROUP_SCALE));
+                    ChatPage.modern() ? ModernInbox.rose() : c.textMuted(), PhoneText.scale(GROUP_SCALE));
 
             int[] card = L.cards.get(i);
-            PhoneShapes.fillRoundedRect(g, originX + card[0], originY + card[1],
+            if (ChatPage.modern()) ModernProfile.card(g, originX + card[0], originY + card[1], card[2], card[3]);
+            else PhoneShapes.fillRoundedRect(g, originX + card[0], originY + card[1],
                     card[2], card[3], PhoneText.px(CARD_R), c.cardBg());
 
             List<PhoneRow> rows = section.rows();
@@ -527,7 +599,7 @@ public class SettingsPage extends PhonePage {
                     int dy = originY + row.y() + row.height();
                     g.fill(originX + card[0] + PhoneText.px(DIVIDER_PAD), dy,
                             originX + card[0] + card[2] - PhoneText.px(DIVIDER_PAD), dy + 1,
-                            c.divider());
+                            ChatPage.modern() ? com.huhutalk.client.theme.ThemeManager.modern(0xFFF1E8ED) : c.divider());
                 }
                 row.render(g, originX, originY);
             }
@@ -723,6 +795,10 @@ public class SettingsPage extends PhonePage {
      * 包内可见（而非 private）：{@link DisplayRenderSettingsPage} 的屏幕比例行复用同一套
      * 胶囊按钮，避免在新页再实现第二套按钮控件。
      */
+    private static CapsuleButton capsule(String textKey, Runnable action) {
+        return new CapsuleButton(textKey, action, true);
+    }
+
     static final class CapsuleButton extends PhoneWidget {
 
         /** 按钮文字相对字号（与旧实现 {@code BTN_TEXT_SCALE} 一致） */
@@ -734,21 +810,31 @@ public class SettingsPage extends PhonePage {
 
         private final String textKey;
         private final Runnable action;
+        private final boolean settingsPage;
 
         CapsuleButton(String textKey, Runnable action) {
+            this(textKey, action, false);
+        }
+
+        private CapsuleButton(String textKey, Runnable action, boolean settingsPage) {
             this.textKey = textKey;
             this.action = action;
+            this.settingsPage = settingsPage;
+        }
+
+        private boolean modernSettings() {
+            return settingsPage && ChatPage.modern();
         }
 
         @Override
         public int preferredWidth(Font font) {
-            return PhoneText.width(font, PhoneText.tr(textKey), PhoneText.scale(TEXT_SCALE))
+            return PhoneText.width(font, PhoneText.tr(textKey.equals("gui.huhutalk.palette.choose") && !ChatPage.modern() ? "gui.huhutalk.phone_settings.button.switch" : textKey), PhoneText.scale(modernSettings() ? 0.85f : TEXT_SCALE))
                     + PhoneText.px(PAD_PX);
         }
 
         @Override
         public int preferredHeight(Font font) {
-            return Math.max(1, PhoneText.height(font, PhoneText.scale(BOX_SCALE)));
+            return Math.max(1, PhoneText.height(font, PhoneText.scale(modernSettings() ? 1.4f : BOX_SCALE)));
         }
 
         @Override
@@ -761,9 +847,9 @@ public class SettingsPage extends PhonePage {
             int x = originX + x();
             int y = originY + y();
             // 取主题强调色（与旧实现硬编码的 #de7e7e 同值），换配色方案时会跟着变
-            PhoneShapes.fillRoundedRect(g, x, y, w, h, h / 2, ThemeManager.getActive().accent());
-            PhoneText.drawCenteredIn(g, Minecraft.getInstance().font, PhoneText.tr(textKey), x, y, w, h,
-                    0xFFFFFFFF, PhoneText.scale(TEXT_SCALE));
+            PhoneShapes.fillRoundedRect(g, x, y, w, h, h / 2, ChatPage.modern() ? ModernInbox.rose() : ThemeManager.getActive().accent());
+            PhoneText.drawCenteredIn(g, Minecraft.getInstance().font, PhoneText.tr(textKey.equals("gui.huhutalk.palette.choose") && !ChatPage.modern() ? "gui.huhutalk.phone_settings.button.switch" : textKey), x, y, w, h,
+                    0xFFFFFFFF, PhoneText.scale(modernSettings() ? 0.85f : TEXT_SCALE));
         }
 
         @Override

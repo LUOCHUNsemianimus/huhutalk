@@ -114,6 +114,13 @@ public final class GroupDialogueScheduler {
         return !closed && !room.busy() && pendingCount == 0;
     }
 
+    /** Reads the running timer without starting or resetting it. */
+    long remainingQuietSeconds(long through, long interval) {
+        if (closed || openingThrough != through || openingThrough < 0) return -1;
+        long remaining = Math.max(0L, interval - (clock.getAsLong() - openingSince));
+        return (remaining + 999_999_999L) / 1_000_000_000L;
+    }
+
     boolean openingDue(long through, long interval, RoomState room) {
         long now = clock.getAsLong();
         if (openingThrough != through) {

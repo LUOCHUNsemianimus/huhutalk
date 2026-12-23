@@ -47,12 +47,24 @@ public final class MaidLifeDecision {
             and more means lean toward sharing observations. For outlet, lean toward the named outlet when
             available. A value of personality leaves that choice to the original personality. These are
             preferences only and never expand the available outlets.
+            When space is available, consider making one interesting short post in your own voice,
+            grounded in your own observed details and personality. Even an ordinary moment can invite
+            a distinctive feeling. Respect the player's preferences and private conversation; do not
+            speak for the owner, reveal private information, or invent details. Silence remains welcome.
             A photo is optional. Select an offered photo only for its matching outlet. The
             private_group_capture option requests a new photo together at farmland if feasible.
             It does not establish that the owner is nearby or that a photo already exists.
             Return only a JSON object with outlet and, for private or space, body (up to 280 characters).
             Optional fields are photo (an offered ID) and reason (a short note, up to 160 characters).
             Silence needs no explanation.
+            """;
+
+    private static final String SPACE_MEMORY_INSTRUCTION = """
+            Recent posts are background, not current facts. Write naturally in character; avoid repeating
+            their angles and stock phrases. A real change can continue a topic. Never invent details,
+            expose the owner, or present possibilities as certain. Respect preferences and silence.
+            For a space post only, optionally include angle: achievement, feeling, humor, plan,
+            reflection, or invitation.
             """;
 
     private static final String STORAGE_INSTRUCTION = """
@@ -69,7 +81,11 @@ public final class MaidLifeDecision {
 
     public record Options(boolean privateChat, boolean space, boolean spacePhoto, boolean groupCapture) {}
 
-    public record Decision(Outlet outlet, String body, String reason, String photo) {}
+    public record Decision(Outlet outlet, String body, String reason, String photo, String angle) {
+        public Decision(Outlet outlet, String body, String reason, String photo) {
+            this(outlet, body, reason, photo, "unknown");
+        }
+    }
 
     public record Delivery(UUID id, String result) {}
 
@@ -88,6 +104,17 @@ public final class MaidLifeDecision {
         boolean allows() throws IOException;
     }
 
+    private static final String PRIVATE_INSTRUCTION = """
+            This is a private conversation with one owner: address one person, never a plural you.
+            Being alone nearby does not mean the owner left. Combine the original character setting,
+            personality and observations naturally; do not invent the owner's actions. Silence is welcome.
+            """;
+    private static final String FANTASY_INSTRUCTION = """
+            For this one message, make a whimsical, absurd thought inspired only by personality and
+            preferences. Do not repeat the prior material, mention photos, relationships or inventory,
+            or invent player actions. You may remain silent.
+            """;
+    private final PrivateMemory privateMemory = new PrivateMemory();
     private final SocialPolicyStore policy;
     private final Set<String> active = new HashSet<>();
 
@@ -96,8 +123,12 @@ public final class MaidLifeDecision {
     }
 
     public boolean ready(Scope scope, UUID batch, long now) {
+        return ready(scope, batch, now, false);
+    }
+
+    public boolean ready(Scope scope, UUID batch, long now, boolean spaceEligible) {
         if (active.size() >= MAX_PENDING || active.contains(scope.maidId())) return false;
-        var admission = policy.lifeFactsAdmission(scope, batch, now);
+        var admission = policy.lifeFactsAdmission(scope, batch, now, spaceEligible);
         return admission == SocialPolicyStore.Admission.RESERVED || admission == SocialPolicyStore.Admission.DUPLICATE;
     }
 
@@ -105,8 +136,35 @@ public final class MaidLifeDecision {
                          SocialPersona persona, String language, Supplier<Optional<SocialModel>> model,
                          Executor server, BooleanSupplier worldActive, LongSupplier clock,
                          Current current, Deliver delivery) throws IOException {
+        consider(store, scope, batch, options, setting, persona, language, model, server, worldActive,
+                clock, current, delivery, List.of());
+    }
+
+    public void consider(MaidLifeStore store, Scope scope, Batch batch, Options options, String setting,
+                         SocialPersona persona, String language, Supplier<Optional<SocialModel>> model,
+                         Executor server, BooleanSupplier worldActive, LongSupplier clock,
+                         Current current, Deliver delivery, List<LifePostHint.Recent> recent) throws IOException {
+        considerInternal(null, null, store, scope, batch, options, setting, persona, language, model, server,
+                worldActive, clock, current, delivery, recent);
+    }
+
+    public void considerPrivate(String provider, String modelName, MaidLifeStore store, Scope scope, Batch batch,
+                                Options options, String setting, SocialPersona persona, String language,
+                                Supplier<Optional<SocialModel>> model, Executor server, BooleanSupplier worldActive,
+                                LongSupplier clock, Current current, Deliver delivery,
+                                List<LifePostHint.Recent> recent) throws IOException {
+        considerInternal(provider, modelName, store, scope, batch, options, setting, persona, language, model,
+                server, worldActive, clock, current, delivery, recent);
+    }
+
+    private void considerInternal(String provider, String modelName, MaidLifeStore store, Scope scope, Batch batch,
+                                  Options options, String setting, SocialPersona persona, String language,
+                                  Supplier<Optional<SocialModel>> model, Executor server, BooleanSupplier worldActive,
+                                  LongSupplier clock, Current current, Deliver delivery,
+                                  List<LifePostHint.Recent> recent) throws IOException {
         long now = clock.getAsLong();
-        if ((!options.space() && !options.privateChat()) || !ready(scope, batch.id(), now)) return;
+        if ((!options.space() && !options.privateChat()) || !ready(scope, batch.id(), now,
+                options.space() && shareable(batch, options.spacePhoto()))) return;
         var latest = store.currentSample(scope);
         var situation = currentSituation(latest, options);
         var facts = facts(batch, options);
@@ -122,19 +180,43 @@ public final class MaidLifeDecision {
         if (setting == null || persona == null) return;
         var available = model.get();
         if (available.isEmpty()) return;
-        String input = input(options, setting, persona, language, facts, preferences);
         var privatePermission = policy.channelPermission(scope, Channel.PRIVATE_CHAT);
+        long preferenceRevision = policy.preferenceRevision(scope);
+        boolean privateOnly = options.privateChat() && !options.space();
+        boolean memoryEnabled = privateOnly && !options.groupCapture() && provider != null && modelName != null;
+        var memoryKey = memoryEnabled ? new PrivateMemory.Key(scope, privatePermission,
+                SocialPersona.fingerprint(setting + "\0" + GSON.toJson(persona)), provider, modelName) : null;
+        var history = memoryEnabled ? privateMemory.recent(memoryKey, now) : List.<String>of();
+        String topic = memoryEnabled ? PrivateMemory.topic(batch) : null;
+        boolean fantasy = memoryEnabled && PrivateMemory.repeat(history, topic, 3);
+        String input = input(options, setting, persona, language, fantasy ? Map.of() : facts, preferences, recent);
+        if (memoryEnabled && !fantasy && PrivateMemory.repeat(history, topic, 2)) {
+            input = input.substring(0, input.length() - 1) + ",\"private_topic_guidance\":\"Try a different angle; avoid repeating recent shares.\"}";
+        }
+        String instruction = options.space() ? INSTRUCTION + SPACE_MEMORY_INSTRUCTION : INSTRUCTION;
+        if (privateOnly) instruction += PRIVATE_INSTRUCTION;
+        if (fantasy) instruction = FANTASY_INSTRUCTION + PRIVATE_INSTRUCTION
+                + " Return only JSON with outlet private and body up to 280 characters, or outlet silent.";
         var spacePermission = policy.channelPermission(scope, Channel.SPACE_POST);
         SocialModel selected = available.get();
-        var claim = store.claim(scope, batch.id(), now, policy, selected instanceof SocialModel.Tracked).orElse(null);
+        var claim = store.claim(scope, batch.id(), now, policy, selected instanceof SocialModel.Tracked,
+                options.space(), options.spacePhoto()).orElse(null);
         if (claim == null) return;
         var request = claim.request();
         active.add(scope.maidId());
         try {
-            request(selected, INSTRUCTION, input, request, server, worldActive, clock,
+            if (privateOnly && (!worldActive.getAsBoolean() || policy.preferenceRevision(scope) != preferenceRevision
+                    || !policy.preferences(scope).equals(preferences)
+                    || !policy.canDeliver(scope, Channel.PRIVATE_CHAT, privatePermission))) {
+                active.remove(scope.maidId());
+                policy.settleLifeFacts(request, Status.FAILED, "eligibility_changed", null, null);
+                return;
+            }
+            request(selected, instruction, input, request, server, worldActive, clock, memoryEnabled ? provider : null, memoryEnabled ? modelName : null,
                     () -> store.consumed(scope, claim.batch())
                             && java.util.Objects.equals(latest, store.currentSample(scope))
                             && policy.preferences(scope).equals(preferences)
+                            && (!privateOnly || policy.preferenceRevision(scope) == preferenceRevision)
                             && (!options.privateChat()
                                 || (policy.canDeliver(scope, Channel.PRIVATE_CHAT, privatePermission)
                                     && current.allows(new Decision(Outlet.PRIVATE, null, null,
@@ -162,6 +244,7 @@ public final class MaidLifeDecision {
                             || !policy.canDeliverLifeDispatch(request, clock.getAsLong())
                             || !outletAllowed(scope, options, decision.outlet(), privatePermission, spacePermission)
                             || !policy.preferences(scope).equals(preferences)
+                            || (privateOnly && policy.preferenceRevision(scope) != preferenceRevision)
                             || (decision.outlet() != Outlet.SILENT
                                     && !situation.equals(currentSituation(store.currentSample(scope), options)))
                             || !current.allows(decision)) {
@@ -171,8 +254,11 @@ public final class MaidLifeDecision {
                                 ? new Delivery(null, "silent") : delivery.send(batch.id(), decision);
                         var outcome = new LifeResult(saved, decision.outlet().name(), decision.body(),
                                 decision.reason(), decision.photo(), result.id());
-                        policy.settleLifeFacts(request, decision.outlet() == Outlet.SILENT || result.id() != null
+                        boolean settled = policy.settleLifeFacts(request, decision.outlet() == Outlet.SILENT || result.id() != null
                                 ? Status.SUCCEEDED : Status.FAILED, result.result(), reply.usage(), outcome);
+                        if (memoryEnabled && settled && decision.outlet() == Outlet.PRIVATE && result.id() != null) {
+                            privateMemory.delivered(memoryKey, topic, clock.getAsLong(), fantasy);
+                        }
                     }
                 } catch (IOException | RuntimeException error) {
                     HuhuTalk.LOGGER.warn("Could not complete life decision {}", request.id());
@@ -211,7 +297,7 @@ public final class MaidLifeDecision {
         var request = reservation.request();
         active.add(scope.maidId());
         try {
-            request(model, STORAGE_INSTRUCTION, input, request, server, worldActive, clock,
+            request(model, STORAGE_INSTRUCTION, input, request, server, worldActive, clock, null, null,
                     () -> policy.canDeliver(scope, Channel.PRIVATE_CHAT, permission) && current.getAsBoolean())
                     .whenCompleteAsync((reply, failure) -> {
                 try {
@@ -261,12 +347,12 @@ public final class MaidLifeDecision {
 
     private java.util.concurrent.CompletableFuture<SocialModel.Reply> request(
             SocialModel model, String instruction, String input, SocialPolicyStore.Request frozen,
-            Executor server, BooleanSupplier worldActive, LongSupplier clock, Preflight preflight) {
+            Executor server, BooleanSupplier worldActive, LongSupplier clock, String expectedProvider, String expectedModel, Preflight preflight) {
         if (!(model instanceof SocialModel.Tracked tracked)) return model.request(instruction, input);
         return tracked.request(instruction, input, new SocialModel.DispatchObserver() {
             @Override
             public boolean beforeSend(String provider, String modelName) throws IOException {
-                return worldActive.getAsBoolean() && preflight.allows()
+                return worldActive.getAsBoolean() && (expectedProvider == null || (expectedProvider.equals(provider) && expectedModel.equals(modelName))) && preflight.allows()
                         && policy.beginLifeDispatch(frozen, clock.getAsLong(), provider, modelName);
             }
 
@@ -342,18 +428,27 @@ public final class MaidLifeDecision {
         return context;
     }
 
-    private static String input(Options options, String setting, SocialPersona persona, String language,
-                                Map<String, Object> facts, SocialPolicyStore.Preferences preferences) {
+    static String input(Options options, String setting, SocialPersona persona, String language,
+                        Map<String, Object> facts, SocialPolicyStore.Preferences preferences,
+                        List<LifePostHint.Recent> recent) {
         var outlets = new java.util.ArrayList<>(List.of("silent"));
         if (options.privateChat()) outlets.add("private");
         if (options.space()) outlets.add("space");
         Map<String, String> photos = new LinkedHashMap<>();
         if (options.spacePhoto()) photos.put("space_photo", "space");
         if (options.groupCapture()) photos.put("private_group_capture", "private");
-        return GSON.toJson(Map.of("character_setting", setting, "personality", persona, "language", language,
-                "available_outlets", outlets, "optional_photos", photos, "observations", facts,
-                "sharing_preference", List.of("less", "personality", "more").get(preferences.sharing() + 1),
-                "outlet_preference", List.of("private", "personality", "space").get(preferences.outlet() + 1)));
+        Map<String, Object> input = new LinkedHashMap<>();
+        input.put("character_setting", setting);
+        input.put("personality", persona);
+        input.put("language", language);
+        input.put("available_outlets", outlets);
+        input.put("optional_photos", photos);
+        input.put("observations", facts);
+        input.put("sharing_preference", List.of("less", "personality", "more").get(preferences.sharing() + 1));
+        input.put("outlet_preference", List.of("private", "personality", "space").get(preferences.outlet() + 1));
+        if (options.space() && recent != null) input.put("recent_space_posts", recent.stream()
+                .filter(java.util.Objects::nonNull).limit(3).toList());
+        return GSON.toJson(input);
     }
 
     static Decision parse(String raw, Options options) {
@@ -365,7 +460,8 @@ public final class MaidLifeDecision {
             var element = JsonParser.parseString(json);
             if (!element.isJsonObject()) return null;
             var object = element.getAsJsonObject();
-            if (!Set.of("outlet", "body", "reason", "photo").containsAll(object.keySet())) return null;
+            if (!(options.space() ? Set.of("outlet", "body", "reason", "photo", "angle")
+                    : Set.of("outlet", "body", "reason", "photo")).containsAll(object.keySet())) return null;
             String channel = string(object.get("outlet"));
             String body = string(object.get("body"));
             String reason = string(object.get("reason"));
@@ -386,7 +482,14 @@ public final class MaidLifeDecision {
             if (photo != null && !(outlet == Outlet.SPACE && options.spacePhoto() && photo.equals("space_photo"))
                     && !(outlet == Outlet.PRIVATE && options.groupCapture()
                             && photo.equals("private_group_capture"))) return null;
-            return new Decision(outlet, body, reason, photo);
+            String angle = "unknown";
+            if (outlet == Outlet.SPACE && object.has("angle")) {
+                var value = object.get("angle");
+                if (value.isJsonPrimitive() && value.getAsJsonPrimitive().isString()) {
+                    angle = LifePostHint.normalizeAngle(value.getAsString());
+                }
+            }
+            return new Decision(outlet, body, reason, photo, angle);
         } catch (JsonParseException | IllegalArgumentException malformed) {
             return null;
         }

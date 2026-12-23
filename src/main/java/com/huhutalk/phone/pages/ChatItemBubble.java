@@ -20,7 +20,7 @@ final class ChatItemBubble {
 
     static Metrics measure(Font font, int x, int width, boolean own, int count, int total,
                            String status, int captionWidth) {
-        int maxWidth = width - ChatPage.AVATAR * 2 - ChatPage.MARGIN * 2;
+        int maxWidth = Math.max(1, width - ChatPage.messageInset() * 2);
         int box = itemBox();
         int step = box + 6;
         int shown = Math.min(count, Math.clamp((maxWidth - 12 + step) / step, 1, 3));

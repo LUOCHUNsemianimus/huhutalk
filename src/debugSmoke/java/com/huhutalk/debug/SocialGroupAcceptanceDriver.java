@@ -20,6 +20,7 @@ import com.huhutalk.common.contact.PlayerIdentity;
 import com.huhutalk.core.chat.PlayerTextMessageStore;
 import com.huhutalk.core.contact.PlayerContactBook;
 import com.huhutalk.core.social.GroupChatScheduler;
+import com.huhutalk.core.social.FinalDirectorFixtureAccess;
 import com.huhutalk.core.social.GroupChatService;
 import com.huhutalk.core.social.GroupChatService.OrdinaryMode;
 import com.huhutalk.core.social.groupdialogue.GroupPaymentService;
@@ -129,6 +130,98 @@ public final class SocialGroupAcceptanceDriver {
     private static volatile boolean stopClient;
     private static boolean done;
     private static Run run;
+    private static volatile FinalShot finalShot;
+    private static volatile FinalPrivate finalPrivate;
+
+    private static final class FinalPrivate {
+        final String stable;
+        ChatPage page;
+        int frames;
+        int stage;
+        S2CMaidChatResponsePacket reply;
+        final String detailed = "酒狐，先打个招呼，再用一个完整气泡详细说说如何在温室里布置水渠。";
+        final String reaction = "今天真开心！请只发一张捧腹大笑的表情包。";
+        final Map<String, Object> evidence = new LinkedHashMap<>();
+        long sentAt;
+
+        FinalPrivate(String stable) { this.stable = stable; }
+
+        void advance(Minecraft mc) throws IOException, ReflectiveOperationException {
+            if (!PhoneOverlay.isVisible()) PhoneOverlay.toggle();
+            if (PhoneOverlay.hasActiveAnimation()) return;
+            if (page == null) {
+                PHONE_REPLIES.clear();
+                page = new ChatPage(stable, "酒狐");
+                PhoneOverlay.pushPage(page);
+                return;
+            }
+            if (stage == 0 || stage == 2) {
+                String prompt = stage == 0 ? detailed : reaction;
+                sentAt = System.currentTimeMillis();
+                page.onInputFinished(prompt, true);
+                stage++;
+                return;
+            }
+            if (reply == null) reply = PHONE_REPLIES.poll();
+            if (reply == null) return;
+            if (!stable.equals(reply.stableId())) { reply = null; return; }
+            var waiting = ChatPage.class.getDeclaredField("waitingResponse");
+            waiting.setAccessible(true);
+            if (waiting.getBoolean(page) || ++frames < 12) return;
+            boolean text = stage == 1;
+            String id = text ? "private-long" : "private-reaction";
+            var screenshot = "S09-" + id + ".png";
+            OrderedPreview.capture(mc, screenshot);
+            evidence.put(id, Map.of("input", text ? detailed : reaction,
+                    "reply", reply, "screenshot", screenshot, "sentAt", sentAt,
+                    "committedHistory", com.huhutalk.client.ChatHistoryStorage.getMessages(stable)));
+            write("S09-private.json", evidence);
+            if (text) {
+                stage = 2;
+                reply = null;
+                frames = 0;
+            } else {
+                finalPrivate = null;
+            }
+        }
+    }
+    private static final java.util.concurrent.ConcurrentHashMap<UUID, Long> receivedAt = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static boolean finalSuite() { return Boolean.getBoolean("huhutalk.acceptanceFinalDirector"); }
+
+    private static final class FinalShot {
+        final Group group;
+        final String file;
+        volatile boolean done;
+        int frames;
+        GroupChatPage page;
+
+        FinalShot(Group group, String file) {
+            this.group = group;
+            this.file = file;
+        }
+
+        void capture(Minecraft mc) throws ReflectiveOperationException, IOException {
+            if (!PhoneOverlay.isVisible()) PhoneOverlay.toggle();
+            if (PhoneOverlay.hasActiveAnimation()) return;
+            if (page == null) {
+                if (PhoneOverlay.getCurrentPage() instanceof GroupChatPage && PhoneOverlay.isVisible()) {
+                    PhoneOverlay.popPage();
+                    return;
+                }
+                var factory = GroupChatPage.class.getDeclaredMethod("chat", Group.class);
+                factory.setAccessible(true);
+                page = (GroupChatPage) factory.invoke(null, group);
+                PhoneOverlay.pushPage(page);
+                return;
+            }
+            var loaded = GroupChatPage.class.getDeclaredField("historyLoaded");
+            loaded.setAccessible(true);
+            if (!loaded.getBoolean(page) || ++frames < 15) return;
+            OrderedPreview.capture(mc, file);
+            done = true;
+        }
+    }
 
     private SocialGroupAcceptanceDriver() {}
 
@@ -144,7 +237,9 @@ public final class SocialGroupAcceptanceDriver {
                 || !(event.getEntity() instanceof EntityMaid maid)) return;
         var server = level.getServer();
         if (!server.isDedicatedServer() && world(server).equals(expectedWorld())
-                && (run == null || (maid != run.wineFox && maid != run.seedling))) event.setCanceled(true);
+                && (run == null || (maid != run.wineFox && maid != run.seedling && !run.finalMaids.contains(maid)))) {
+            event.setCanceled(true);
+        }
     }
 
     @SubscribeEvent
@@ -163,12 +258,39 @@ public final class SocialGroupAcceptanceDriver {
                 @Override
                 public void channelRead(ChannelHandlerContext ctx, Object data) throws Exception {
                     if (data instanceof ClientboundCustomPayloadPacket wrapper) {
-                        if (wrapper.payload() instanceof Response response) CLIENT_RECEIPTS.add(response);
-                        if (ordered() && wrapper.payload() instanceof S2CMaidChatResponsePacket reply) PHONE_REPLIES.add(reply);
+                        if (wrapper.payload() instanceof Response response) {
+                            if (finalSuite() && response.request() == null) {
+                                long now = System.currentTimeMillis();
+                                for (var row : response.messages()) {
+                                    if (row.replyTurn() != null) receivedAt.putIfAbsent(row.replyTurn(), now);
+                                }
+                            }
+                            CLIENT_RECEIPTS.add(response);
+                        }
+                        if ((ordered() || finalSuite()) && wrapper.payload() instanceof S2CMaidChatResponsePacket reply) PHONE_REPLIES.add(reply);
+                        if (wrapper.payload() instanceof com.huhutalk.network.GroupChatPayloads.Reminder reminder) {
+                            com.huhutalk.core.social.ReleaseSafetyFixture.observe(reminder);
+                        }
                     }
+                    VideoDirectorAcceptance.inbound(data);
                     super.channelRead(ctx, data);
                 }
             });
+        }
+        VideoDirectorAcceptance.tickClient(mc);
+        SpaceDirectorAcceptance.tickClient(mc);
+        GroupFeedbackAcceptance.tickClient(mc);
+        if (finalPrivate != null) {
+            try { finalPrivate.advance(mc); }
+            catch (ReflectiveOperationException | RuntimeException | IOException failure) { previewFailure = failure; }
+        }
+        var shot = finalShot;
+        if (shot != null && !shot.done) {
+            try {
+                shot.capture(mc);
+            } catch (ReflectiveOperationException | RuntimeException | IOException failure) {
+                previewFailure = failure;
+            }
         }
         if (orderedPreview != null) {
             try {
@@ -229,7 +351,8 @@ public final class SocialGroupAcceptanceDriver {
         FOLLOW_UP_TURN, UNREACHABLE_FOLLOW_UP, UNREACHABLE_TURN, ORDINARY_TURN,
         DISCUSSION_COOLDOWN, DISCUSSION_TURNS,
         CREATE_OPENING_GROUP, OPENING_COOLDOWN, OPENING_SETTINGS, OPENING_TURN, OPENING_HISTORY,
-        IMAGE_COOLDOWN, IMAGE_TURN }
+        IMAGE_COOLDOWN, IMAGE_TURN, FINAL_CREATE_FIRST, FINAL_CREATE_SECOND,
+        FINAL_SEND, FINAL_COLLECT, FINAL_SHOT, FINAL_PRIVATE, FINAL_SEED, FINAL_AUTONOMY }
 
     private static boolean ordered() {
         return Boolean.getBoolean("huhutalk.acceptanceOrderedChat");
@@ -419,6 +542,39 @@ public final class SocialGroupAcceptanceDriver {
         long autonomyStartedAt;
         long autonomyQuietSince;
         int autonomyPaidCalls;
+        final List<EntityMaid> finalMaids = new ArrayList<>();
+        final List<FinalCase> cases = new ArrayList<>();
+        final Map<String, Object> finalResults = new LinkedHashMap<>();
+        long caseAt;
+        long caseStart;
+        long lastActivity;
+        int caseIndex;
+        long autoStarted;
+        long autoQuiet;
+        UUID lastAutoOperation;
+        boolean relatedInterrupt;
+        boolean unrelatedInterrupt;
+        boolean sharedBudgetReached;
+        boolean budgetSecondEnabled;
+        long enableSecondaryAt;
+        long seedAt;
+        int seedCount;
+        final List<Response> seedReceipts = new ArrayList<>();
+        long lastAutonomySample;
+        Group invitingGroup;
+        long waitingSince;
+        boolean waitingReplied;
+        long lastAutoCalls;
+        VideoDirectorAcceptance videoDirector;
+        SpaceDirectorAcceptance spaceDirector;
+        GroupFeedbackAcceptance groupFeedback;
+        com.huhutalk.core.social.ReleaseSafetyFixture releaseSafety;
+        long unrelatedSentAt;
+        boolean mainAutoShot;
+        boolean secondaryAutoShot;
+        final List<Response> interruptReceipts = new ArrayList<>();
+
+        record FinalCase(String id, String input, boolean mention, boolean changePermission) {}
 
         Run(MinecraftServer server, ServerPlayer owner) throws IOException {
             this.server = server;
@@ -438,7 +594,12 @@ public final class SocialGroupAcceptanceDriver {
             if (peer != null) peer.drain();
             updateTrace();
             switch (phase) {
-                case SETUP -> setup();
+                case SETUP -> {
+                    if (finalSuite()) finalSetup();
+                    else setup();
+                }
+                case FINAL_CREATE_FIRST, FINAL_CREATE_SECOND, FINAL_SEND, FINAL_COLLECT, FINAL_SHOT, FINAL_PRIVATE, FINAL_SEED, FINAL_AUTONOMY ->
+                        advanceFinal();
                 case CREATE_PLAYER_GROUP -> {
                     var answer = takeClient();
                     if (answer == null) return;
@@ -743,6 +904,456 @@ public final class SocialGroupAcceptanceDriver {
             }
         }
 
+        void finalSetup() throws IOException {
+            server.setDifficulty(Difficulty.PEACEFUL, true);
+            policy.setWorld(new WorldPolicy(Activity.ACTIVE, 64)
+                    .withFreeWorld(true).withActivityPermissions(new SocialPolicyStore.ActivityPermissions(true, false)));
+            Files.writeString(root.resolve("huhutalk_group_scheduling.json"), JSON.toJson(Map.of(
+                    "autonomousEnabled", false, "playerRounds", 2, "autonomousRounds", 2,
+                    "autonomousGroups", Set.of(), "disabledMaids", Set.of(), "disabledGroups", Set.of())));
+            var level = owner.serverLevel();
+            var origin = owner.blockPosition().atY(Math.max(96, owner.blockPosition().getY() + 6));
+            for (var pos : net.minecraft.core.BlockPos.betweenClosed(origin.offset(-12, -1, -12), origin.offset(12, -1, 12))) {
+                level.setBlockAndUpdate(pos, Blocks.GRASS_BLOCK.defaultBlockState());
+            }
+            owner.teleportTo(origin.getX() + .5, origin.getY(), origin.getZ() + .5);
+            var names = List.of("酒狐", "禾苗", "铃兰", "小满");
+            var roles = List.of("性格直爽，喜欢新的点子，尊重大家的意愿。",
+                    "说话认真，熟悉作物，喜欢核对实际情况。",
+                    "轻快好奇，经常接同伴的话，也能提出不同意见。",
+                    "谨慎但爱开玩笑，不把推测当成事实。");
+            for (int index = 0; index < names.size(); index++) {
+                var maid = maid(level, owner, names.get(index), roles.get(index));
+                finalMaids.add(maid);
+                maid.setNoAi(false);
+                var pos = origin.offset(index == 2 ? 8 : index - 2, 0, index + 2);
+                maid.setPos(pos.getX() + .5, pos.getY(), pos.getZ() + .5);
+                maid.setOrderedToSit(false);
+                require(level.addFreshEntity(maid), "final_maid_spawn_failed");
+                var ai = maid.getAiChatManager();
+                require(ai.getLLMSite() instanceof LLMOpenAISite site && official(site)
+                        && MODEL.equals(ai.getLLMModel()), "final_real_provider_unavailable");
+                if (index == 1) {
+                    maid.setTask(com.github.tartaricacid.touhoulittlemaid.entity.task.TaskManager.findTask(
+                            net.minecraft.resources.ResourceLocation.parse("touhou_little_maid:farm")).orElseThrow());
+                    maid.setHomeModeEnable(true);
+                    maid.getSchedulePos().setHomeModeEnable(maid, pos);
+                    for (var plot : net.minecraft.core.BlockPos.betweenClosed(pos.offset(-2, 0, -2), pos.offset(2, 0, -1))) {
+                        level.setBlockAndUpdate(plot.below(), Blocks.FARMLAND.defaultBlockState());
+                        level.setBlockAndUpdate(plot, Blocks.WHEAT.defaultBlockState().setValue(
+                                net.minecraft.world.level.block.CropBlock.AGE, 7));
+                    }
+                }
+                setFinalOuting(index, index != 3);
+            }
+            wineFox = finalMaids.getFirst();
+            seedling = finalMaids.get(1);
+            wineFoxActor = actor(wineFox);
+            seedlingActor = actor(seedling);
+            sendClient(request(Action.CREATE, null, "东边试验田", finalMaids.stream().map(SocialGroupAcceptanceDriver::actor).toList()));
+            moveTo(Phase.FINAL_CREATE_FIRST, 35);
+        }
+
+        void setFinalOuting(int index, boolean allow) throws IOException {
+            var maid = finalMaids.get(index);
+            var scope = new SocialPolicyStore.Scope(owner.getUUID(), actor(maid).id().toString());
+            policy.setMaidRestrictions(scope, policy.maidRestrictions(scope).withActivityPermissions(
+                    new SocialPolicyStore.ActivityPermissions(allow, false)));
+        }
+
+        void tuneFinalGroup(Group group) throws IOException {
+            GroupChatScheduler.payments(server).enableSponsor(owner, group.id(), 80);
+            var settings = GroupChatService.readOrdinaryParticipation(owner, group.id());
+            var result = GroupChatService.updateOrdinaryParticipation(owner, group.id(),
+                    settings.version(), OrdinaryMode.SMART, List.of());
+            require(result.mode() == OrdinaryMode.SMART, "final_smart_not_enabled");
+        }
+
+        void advanceFinal() throws IOException {
+            switch (phase) {
+                case FINAL_CREATE_FIRST -> {
+                    var reply = takeClient();
+                    if (reply == null) return;
+                    require(ok(reply) && reply.groups().getFirst().members().size() == 5, "final_main_group_not_four_maids");
+                    playerGroup = reply.groups().getFirst();
+                    if (Boolean.getBoolean("huhutalk.acceptanceReleaseSafety")) {
+                        tuneFinalGroup(playerGroup);
+                        releaseSafety = new com.huhutalk.core.social.ReleaseSafetyFixture(owner, playerGroup,
+                                wineFoxActor, output(), text -> sendClient(request(Action.SEND, playerGroup.id(),
+                                        text, List.of())));
+                        moveTo(Phase.FINAL_SEND, 120);
+                        return;
+                    }
+                    if (GroupFeedbackAcceptance.enabled()) {
+                        tuneFinalGroup(playerGroup);
+                        groupFeedback = new GroupFeedbackAcceptance(playerGroup, wineFoxActor, output());
+                        moveTo(Phase.FINAL_SEND, 110);
+                        return;
+                    }
+                    if (SpaceDirectorAcceptance.enabled()) {
+                        spaceDirector = new SpaceDirectorAcceptance(server, owner, finalMaids, output());
+                        moveTo(Phase.FINAL_SEND, 230);
+                        return;
+                    }
+                    if (VideoDirectorAcceptance.enabled()) {
+                        videoDirector = new VideoDirectorAcceptance(server, owner, playerGroup, output());
+                        tuneFinalGroup(playerGroup);
+                        moveTo(Phase.FINAL_SEND, 380);
+                        return;
+                    }
+                    tuneFinalGroup(playerGroup);
+                    sendClient(request(Action.CREATE, null, "谷仓闲聊", List.of(wineFoxActor, seedlingActor)));
+                    moveTo(Phase.FINAL_CREATE_SECOND, 35);
+                }
+                case FINAL_CREATE_SECOND -> {
+                    var reply = takeClient();
+                    if (reply == null) return;
+                    require(ok(reply), "final_second_group_rejected");
+                    openingGroup = reply.groups().getFirst();
+                    tuneFinalGroup(openingGroup);
+                    write("final-world.json", Map.of("main", playerGroup, "secondary", openingGroup, "world", policy.world(),
+                            "actors", FinalDirectorFixtureAccess.actors(server, playerGroup, finalMaids)));
+                    if (Boolean.getBoolean("huhutalk.acceptanceFinalBudget")
+                            || Boolean.getBoolean("huhutalk.acceptanceFinalAutonomy")) {
+                        for (var group : List.of(playerGroup, openingGroup)) {
+                            var settings = GroupChatService.readOrdinaryParticipation(owner, group.id());
+                            GroupChatService.updateOrdinaryParticipation(owner, group.id(), settings.version(),
+                                    OrdinaryMode.SELECTED, List.of());
+                        }
+                        seedAt = System.currentTimeMillis() + 1300;
+                        moveTo(Phase.FINAL_SEED, 30);
+                        return;
+                    }
+                    if (Boolean.getBoolean("huhutalk.acceptanceDirectorReviewR1")) {
+                        cases.addAll(List.of(
+                                new FinalCase("R1-state", "你们都在干嘛呢？", false, false),
+                                new FinalCase("R1-picnic", "你们要不要自己组织一次野餐？", false, false),
+                                new FinalCase("R1-switch", "我刚挖到钻石了！帮我想个给第一块钻石取的名字。", false, false),
+                                new FinalCase("R1-simple", "一加一等于几？", false, false)));
+                        moveTo(Phase.FINAL_SEND, 30);
+                        return;
+                    }
+                    cases.addAll(List.of(
+                            new FinalCase("S01", "你们都在干嘛呢？", false, false),
+                            new FinalCase("S02a", "@酒狐 今天你想先喝水还是喝茶？", true, false),
+                            new FinalCase("S02b", "@酒狐 一加一等于几？", true, false),
+                            new FinalCase("S02c", "@酒狐 给我想一个麦田的名字。", true, false),
+                            new FinalCase("S03a", "你们要不要自己组织一次野餐？", false, false),
+                            new FinalCase("S03b", "现在呢？你们谁能自己组织野餐？说说此刻的情况。", false, true),
+                            new FinalCase("S07a", "Minecraft 里普通小麦种子可以种在耕地上吗？", false, false),
+                            new FinalCase("S07b", "种田时你们更喜欢一大片全种小麦，还是留几块种别的？可以不同意。", false, false),
+                            new FinalCase("S07c", "我们想把谷仓旁的空地做成大家都愿意来的地方，要能歇脚、做工，也保留种田。你们各有什么折中办法？", false, false)));
+                    moveTo(Phase.FINAL_SEND, 30);
+                }
+                case FINAL_SEED -> seedAutonomyHistory();
+                case FINAL_SEND -> {
+                    if (releaseSafety != null) {
+                        takeClient();
+                        if (releaseSafety.sample()) {
+                            finalResults.put("releaseSafety", "release-safety.json");
+                            checks.put("group-final-evidence", true);
+                            finish(null);
+                        }
+                    } else if (groupFeedback != null) {
+                        if (groupFeedback.sample()) {
+                            finalResults.put("groupFeedback", "foreground and outside audio, maid typing animation");
+                            checks.put("group-final-evidence", true);
+                            finish(null);
+                        }
+                    } else if (spaceDirector != null) {
+                        if (spaceDirector.sample()) {
+                            finalResults.put("spaceDirector", "actual social model and phone-space evidence recorded");
+                            checks.put("group-final-evidence", true);
+                            finish(null);
+                        }
+                    } else if (videoDirector == null) startFinalCase();
+                    else if (videoDirector.sample()) {
+                        finalResults.put("videoDirector", "actual client, provider and group-video evidence recorded");
+                        checks.put("group-final-evidence", true);
+                        finish(null);
+                    }
+                }
+                case FINAL_COLLECT -> collectFinalCase();
+                case FINAL_SHOT -> {
+                    if (finalShot == null || !finalShot.done) return;
+                    finalShot = null;
+                    caseIndex++;
+                    if (caseIndex < cases.size()) moveTo(Phase.FINAL_SEND, 30);
+                    else if (Boolean.getBoolean("huhutalk.acceptanceDirectorReviewR1")) endFinal();
+                    else {
+                        finalPrivate = new FinalPrivate(wineFoxActor.id().toString());
+                        moveTo(Phase.FINAL_PRIVATE, 110);
+                    }
+                }
+                case FINAL_PRIVATE -> {
+                    if (finalPrivate != null) return;
+                    write("S09-budget-after-private.json", FinalDirectorFixtureAccess.balance(server));
+                    if (sharedBudgetReached) endFinal();
+                    else startFinalAuto(6);
+                }
+                case FINAL_AUTONOMY -> watchFinalAuto();
+                default -> throw new IllegalStateException("unexpected final phase");
+            }
+        }
+
+        void startFinalCase() throws IOException {
+            var item = cases.get(caseIndex);
+            if (item.changePermission()) setFinalOuting(3, true);
+            caseAt = System.currentTimeMillis();
+            caseStart = clientRows(playerGroup).stream().mapToLong(Message::sequence).max().orElse(0);
+            lastActivity = caseAt;
+            var receipt = new LinkedHashMap<String, Object>();
+            receipt.put("input", item.input());
+            receipt.put("group", playerGroup.id());
+            receipt.put("sentAt", caseAt);
+            receipt.put("beforeEventBudget", FinalDirectorFixtureAccess.balance(server));
+            receipt.put("beforeSponsor", GroupChatScheduler.payments(server).sponsorStatus(owner, playerGroup.id(), true));
+            receipt.put("beforeActors", FinalDirectorFixtureAccess.actors(server, playerGroup, finalMaids));
+            finalResults.put(item.id(), receipt);
+            var payload = item.mention()
+                    ? new Request(UUID.randomUUID(), Action.SEND_MENTIONS, playerGroup.id(), 0, item.input(),
+                            List.of(), null, null, List.of(new Mention(wineFoxActor, 0)))
+                    : request(Action.SEND, playerGroup.id(), item.input(), List.of());
+            receipt.put("playerRequest", payload.id());
+            sendClient(payload);
+            moveTo(Phase.FINAL_COLLECT, 115);
+        }
+
+        List<Message> clientRows(Group group) {
+            return clientPushes.stream().filter(response -> response.groups().stream().anyMatch(row -> row.id().equals(group.id())))
+                    .flatMap(response -> response.messages().stream()).distinct()
+                    .sorted(java.util.Comparator.comparingLong(Message::sequence)).toList();
+        }
+
+        List<GroupPaymentService.Entry> finalLedger(Group group, long start) throws IOException {
+            return GroupChatScheduler.payments(server).ledger().stream()
+                    .filter(row -> row.group().equals(group.id()) && row.reservedAt() >= start)
+                    .sorted(java.util.Comparator.comparingLong(GroupPaymentService.Entry::reservedAt)).toList();
+        }
+
+        @SuppressWarnings("unchecked")
+        void collectFinalCase() throws IOException {
+            var item = cases.get(caseIndex);
+            var receipt = (Map<String, Object>) finalResults.get(item.id());
+            var response = takeClient();
+            if (response != null) receipt.put("clientSend", response);
+            var ledger = finalLedger(playerGroup, caseAt);
+            var rows = clientRows(playerGroup).stream().filter(row -> row.sequence() > caseStart).toList();
+            String cycle = FinalDirectorFixtureAccess.state(server, playerGroup);
+            long now = System.currentTimeMillis();
+            long mostRecent = ledger.stream().mapToLong(row -> row.settledAt() == null ? row.reservedAt() : row.settledAt())
+                    .max().orElse(caseAt);
+            mostRecent = Math.max(mostRecent, rows.stream().mapToLong(Message::timestampMillis).max().orElse(caseAt));
+            lastActivity = Math.max(lastActivity, mostRecent);
+            boolean pending = ledger.stream().anyMatch(row -> row.status() == GroupPaymentService.Status.RESERVED
+                    || row.status() == GroupPaymentService.Status.UNKNOWN);
+            if (waitRequest != null || now - caseAt < 4000 || pending && now - caseAt < 65000 || now - lastActivity < 1800) return;
+            if (cycle.equals("CONTINUING") && now - caseAt < 55000) return;
+            if (rows.stream().noneMatch(row -> row.sender().kind() == com.huhutalk.common.chat.GroupChat.Kind.MAID)
+                    && now - caseAt < 16000) return;
+            var first = rows.stream().filter(row -> row.sender().kind() == com.huhutalk.common.chat.GroupChat.Kind.MAID)
+                    .findFirst().orElse(null);
+            receipt.put("firstReplyDelayMs", first == null ? null :
+                    Math.max(0L, (first.replyTurn() == null ? first.timestampMillis()
+                    : receivedAt.getOrDefault(first.replyTurn(), first.timestampMillis())) - caseAt));
+            receipt.put("clientRows", rows);
+            receipt.put("ledger", ledger);
+            receipt.put("cycle", FinalDirectorFixtureAccess.cycle(server, playerGroup));
+            receipt.put("state", cycle);
+            receipt.put("afterEventBudget", FinalDirectorFixtureAccess.balance(server));
+            receipt.put("afterSponsor", GroupChatScheduler.payments(server).sponsorStatus(owner, playerGroup.id(), true));
+            receipt.put("screenshot", item.id() + ".png");
+            write("final-cases.json", finalResults);
+            if (item.id().startsWith("S02") && !item.id().equals("S02c")) {
+                receipt.remove("screenshot"); // Send the next point-name prompt without UI navigation delay.
+                caseIndex++;
+                moveTo(Phase.FINAL_SEND, 30);
+                return;
+            }
+            finalShot = new FinalShot(playerGroup, item.id() + ".png");
+            moveTo(Phase.FINAL_SHOT, 25);
+        }
+
+        void seedAutonomyHistory() throws IOException {
+            var result = takeClient();
+            if (result != null) {
+                require(ok(result), "autonomy_seed_rejected_" + result.status());
+                seedReceipts.add(result);
+                write("final-player-seeds.json", seedReceipts);
+            }
+            if (waitRequest != null || System.currentTimeMillis() < seedAt) return;
+            if (seedCount == 0) {
+                sendClient(request(Action.SEND, playerGroup.id(),
+                        "试验田的小麦熟了，禾苗负责农田。我先去忙一会儿，晚点再回来听你们聊麦田或午饭。", List.of()));
+            } else if (seedCount == 1) {
+                sendClient(request(Action.SEND, openingGroup.id(),
+                        "我先离开一下。今晚想做点吃的，晚点再回来听听你们想吃什么。", List.of()));
+            } else {
+                tuneFinalGroup(playerGroup);
+                tuneFinalGroup(openingGroup);
+                startFinalAuto(Boolean.getBoolean("huhutalk.acceptanceFinalBudget") ? 2 : 6);
+                return;
+            }
+            seedCount++;
+            seedAt = System.currentTimeMillis() + 2200;
+        }
+
+        void startFinalAuto(int slots) throws IOException {
+            FinalDirectorFixtureAccess.setLimit(server, slots);
+            enableFinalOpening(playerGroup);
+            autoStarted = System.currentTimeMillis();
+            if (slots != 2) enableSecondaryAt = autoStarted + 3000;
+            autoQuiet = 0;
+            moveTo(Phase.FINAL_AUTONOMY, 420);
+        }
+
+        void enableFinalOpening(Group group) throws IOException {
+            var read = GroupChatService.autonomy(owner, new com.huhutalk.network.GroupAutonomyPayloads.Request(
+                    UUID.randomUUID(), group.id(), null, null));
+            GroupChatService.autonomy(owner, new com.huhutalk.network.GroupAutonomyPayloads.Request(
+                    UUID.randomUUID(), group.id(), read.snapshot(), new com.huhutalk.common.chat.GroupChat.AutonomyProfile(20, false, 0)));
+            GroupChatService.handle(owner, updateScheduling(group, new Scheduling(false, 2, 2), new Scheduling(true, 2, 2)));
+        }
+
+        void watchFinalAuto() throws IOException {
+            if (finalShot != null && finalShot.done) finalShot = null;
+            var first = finalLedger(playerGroup, autoStarted);
+            var second = finalLedger(openingGroup, autoStarted);
+            var now = System.currentTimeMillis();
+            if (enableSecondaryAt > 0 && now >= enableSecondaryAt) {
+                enableFinalOpening(openingGroup);
+                enableSecondaryAt = 0;
+            }
+            var file = root.resolve("huhutalk-group-event-budget.json");
+            var events = Files.exists(file) ? JsonParser.parseString(Files.readString(file)) : null;
+            var trace = new LinkedHashMap<String, Object>();
+            trace.put("budget", FinalDirectorFixtureAccess.balance(server));
+            trace.put("events", events);
+            trace.put("mainLedger", first);
+            trace.put("secondaryLedger", second);
+            trace.put("mainClientRows", clientRows(playerGroup));
+            trace.put("secondaryClientRows", clientRows(openingGroup));
+            trace.put("mainCycle", FinalDirectorFixtureAccess.cycle(server, playerGroup));
+            trace.put("secondaryCycle", FinalDirectorFixtureAccess.cycle(server, openingGroup));
+            trace.put("at", now);
+            if (now - lastAutonomySample >= 1000) {
+                lastAutonomySample = now;
+                write("final-autonomy.json", trace);
+                Files.writeString(output().resolve("final-autonomy-timeline.jsonl"),
+                        new Gson().toJson(Map.of("time", now, "budget", FinalDirectorFixtureAccess.balance(server),
+                                "mainState", FinalDirectorFixtureAccess.state(server, playerGroup),
+                                "secondaryState", FinalDirectorFixtureAccess.state(server, openingGroup),
+                                "mainCalls", first.size(), "secondaryCalls", second.size())) + "\n",
+                        java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
+            }
+            if (events == null) return;
+            if (finalShot == null && !mainAutoShot && clientRows(playerGroup).stream().anyMatch(row ->
+                    row.timestampMillis() >= autoStarted && row.sender().kind() == com.huhutalk.common.chat.GroupChat.Kind.MAID)) {
+                finalShot = new FinalShot(playerGroup, "S04-main.png");
+                mainAutoShot = true;
+            }
+            if (finalShot == null && !secondaryAutoShot && clientRows(openingGroup).stream().anyMatch(row ->
+                    row.timestampMillis() >= autoStarted && row.sender().kind() == com.huhutalk.common.chat.GroupChat.Kind.MAID)) {
+                finalShot = new FinalShot(openingGroup, "S04-secondary.png");
+                secondaryAutoShot = true;
+            }
+            var records = events.getAsJsonObject().getAsJsonObject("entries").asMap();
+            long settled = records.values().stream().filter(v -> v.getAsJsonObject().get("status").getAsString().equals("USED")).count();
+            boolean busy = first.stream().anyMatch(row -> row.status() == GroupPaymentService.Status.RESERVED || row.status() == GroupPaymentService.Status.UNKNOWN)
+                    || second.stream().anyMatch(row -> row.status() == GroupPaymentService.Status.RESERVED || row.status() == GroupPaymentService.Status.UNKNOWN);
+            if (Boolean.getBoolean("huhutalk.acceptanceFinalBudget")) {
+                if (!budgetSecondEnabled && settled == 1 && !busy) {
+                    GroupChatService.handle(owner, updateScheduling(playerGroup,
+                            new Scheduling(true, 2, 2), new Scheduling(false, 2, 2)));
+                    enableSecondaryAt = now + 3000;
+                    budgetSecondEnabled = true;
+                }
+                if (settled < 2 || busy) { autoQuiet = 0; return; }
+                if (autoQuiet == 0) autoQuiet = now;
+                if (now - autoQuiet < 23000) return;
+                sharedBudgetReached = true;
+                cases.add(new FinalCase("S08-open", "试验田里大家有什么想补充的？", false, false));
+                cases.add(new FinalCase("S08-mention", "@酒狐 你现在方便说句话吗？", true, false));
+                moveTo(Phase.FINAL_SEND, 30);
+                return;
+            }
+            if (!waitingReplied) {
+                if (invitingGroup == null) {
+                    for (var group : List.of(playerGroup, openingGroup)) {
+                        if (FinalDirectorFixtureAccess.waitingAutonomous(server, group)) {
+                            invitingGroup = group;
+                            waitingSince = now;
+                            lastAutoCalls = finalLedger(group, autoStarted).size();
+                            write("S06-invited.json", Map.of("at", now, "group", group.id(),
+                                    "cycle", FinalDirectorFixtureAccess.cycle(server, group), "clientRows", clientRows(group)));
+                            if (finalShot == null) finalShot = new FinalShot(group, "S06-invited.png");
+                            break;
+                        }
+                    }
+                }
+                if (invitingGroup != null && waitRequest == null && now - waitingSince >= 45_000) {
+                    var request = request(Action.SEND, invitingGroup.id(), "刚才忙完了，你们想到什么了？", List.of());
+                    write("S06-resume.json", Map.of("waitedMillis", now - waitingSince, "callsAtInvitation", lastAutoCalls,
+                            "callsBeforeResume", finalLedger(invitingGroup, autoStarted).size(),
+                            "input", request.text(), "request", request.id(), "group", invitingGroup.id()));
+                    sendClient(request);
+                    waitingReplied = true;
+                }
+            }
+            boolean interruptFocused = Boolean.getBoolean("huhutalk.acceptanceFinalUnrelated");
+            if (settled >= (interruptFocused ? 1 : 3) && (interruptFocused || !busy) && autoQuiet == 0) autoQuiet = now;
+            if (unrelatedSentAt > 0 && now - unrelatedSentAt >= 16000 && !busy) {
+                endFinal();
+                return;
+            }
+            if (autoQuiet > 0 && !relatedInterrupt && now - autoQuiet > 6000 && !busy && settled >= 5) {
+                endFinal();
+                return;
+            }
+            if (autoQuiet > 0 && waitRequest == null) {
+                boolean partialRequired = Boolean.getBoolean("huhutalk.acceptanceDirectorPartialInterrupt");
+                var active = java.util.stream.Stream.concat(first.stream(), second.stream()).filter(row -> row.trigger() == com.huhutalk.core.social.GroupDialogueScheduler.Trigger.IDLE
+                        && row.stage() == GroupPaymentService.Stage.REPLY && row.status() == GroupPaymentService.Status.UNKNOWN
+                        && !row.operationId().equals(lastAutoOperation)
+                        && (!partialRequired || row.event().source() == com.huhutalk.core.social.GroupDialogueScheduler.Source.IDLE_EPOCH
+                            && clientRows(row.group().equals(playerGroup.id()) ? playerGroup : openingGroup).stream()
+                                .anyMatch(message -> message.replyTurn() != null
+                                        && message.sequence() >= row.event().sequence())))
+                        .findFirst().orElse(null);
+                if (active != null && (!relatedInterrupt || !unrelatedInterrupt) && unrelatedSentAt == 0) {
+                    var target = active.group().equals(playerGroup.id()) ? playerGroup : openingGroup;
+                    lastAutoOperation = active.operationId();
+                    boolean unrelated = interruptFocused || relatedInterrupt;
+                    String text = unrelated ? "我挖到钻石了！！！" : "顺着你们刚才的话，我想先听听大家各自的理由。";
+                    var request = request(Action.SEND, target.id(), text, List.of());
+                    String id = unrelated ? "S05-unrelated" : "S05-related";
+                    if (finalShot == null) finalShot = new FinalShot(target, id + ".png");
+                    finalResults.put(id, Map.of("input", text, "oldInFlight", active, "submittedAt", now,
+                            "request", request.id(), "knownClientRows", clientRows(target)));
+                    write("final-cases.json", finalResults);
+                    if (unrelated) {
+                        unrelatedInterrupt = true;
+                        if (interruptFocused) unrelatedSentAt = now;
+                    } else {
+                        relatedInterrupt = true;
+                    }
+                    sendClient(request);
+                }
+            }
+            var acknowledged = takeClient();
+            if (acknowledged != null) {
+                interruptReceipts.add(acknowledged);
+                write("final-interrupt-receipts.json", interruptReceipts);
+            }
+            if (autoQuiet > 0 && now - autoQuiet > 135_000 && !busy) endFinal();
+        }
+
+        void endFinal() throws IOException {
+            write("final-cases.json", finalResults);
+            checks.put("group-final-evidence", true);
+            finish(null);
+        }
+
         void setup() throws IOException, ReflectiveOperationException {
             server.setDifficulty(Difficulty.PEACEFUL, true);
             policy.setWorld(worldPolicy(0));
@@ -1044,6 +1655,13 @@ public final class SocialGroupAcceptanceDriver {
         void finish(String failure) throws IOException {
             try {
                 updateTrace();
+                if (videoDirector != null) videoDirector.finish();
+                if (spaceDirector != null) spaceDirector.finish();
+                if (finalSuite()) {
+                    write("final-cases.json", finalResults);
+                    write("group-final-evidence.json", Map.of("checksRecorded", finalResults.keySet(),
+                            "failure", failure == null ? "" : failure));
+                }
                 if (playerGroup != null) snapshotPartial("player", playerGroup);
                 if (openingGroup != null) snapshotPartial("autonomous", openingGroup);
                 transport.put("actualClientPushes", clientPushes);
@@ -1186,7 +1804,7 @@ public final class SocialGroupAcceptanceDriver {
 
     private static void report(Map<String, Boolean> results, String failure) throws IOException {
         var checks = new LinkedHashMap<String, Object>();
-        var expected = ordered() ? List.of("group-director-live", "ordered-group-private")
+        var expected = finalSuite() ? List.of("group-final-evidence") : ordered() ? List.of("group-director-live", "ordered-group-private")
                 : Boolean.getBoolean("huhutalk.acceptanceDirectorAutonomous")
                 ? List.of("group-director-live", "group-director-autonomous")
                 : Boolean.getBoolean("huhutalk.acceptanceDirectorOnly") ? List.of("group-director-live") : CHECKS;

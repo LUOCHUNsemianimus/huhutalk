@@ -114,6 +114,7 @@ final class GroupVideoPagerAcceptance {
         }
         require(PhoneOverlay.getCurrentPage() == page && modeReady(), "fixture page or mode lost");
         require(before.equals(media()), "media state or counters changed");
+        if (index == 0 && stepStarted && StyleProbe.sampleCall(held ? "group-held" : "group-floating")) return;
         Geometry geometry = geometry();
         if (fixed == null) fixed = geometry;
         require(fixed.equals(geometry), "fixed controls, title or grid geometry moved");

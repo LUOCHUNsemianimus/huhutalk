@@ -89,7 +89,7 @@ final class SpaceLikeSettingsPage extends SpacePhonePage {
     });
 
     @Override protected String title() { return label("title"); }
-    @Override protected int pageBackground() { return colors().pageBgList(); }
+    @Override protected int pageBackground() { return ChatPage.modern() ? ModernProfile.background() : colors().pageBgList(); }
     @Override boolean survivesSessionChange() { return true; }
 
     @Override void clear() {
@@ -283,7 +283,7 @@ final class SpaceLikeSettingsPage extends SpacePhonePage {
     }
 
     private SpaceSettingsLayout.Layout layout() {
-        return SpaceSettingsLayout.layout(font(), width(), scrollOffset(), groups());
+        return SpaceSettingsLayout.groupLayout(font(), width(), scrollOffset(), groups());
     }
 
     @Override protected int contentHeight() {
@@ -304,7 +304,7 @@ final class SpaceLikeSettingsPage extends SpacePhonePage {
         } finally {
             g.disableScissor();
         }
-        SpaceSettingsLayout.renderActions(g, font(), x, y, width(), view, colors(),
+        SpaceSettingsLayout.renderGroupActions(g, font(), x, y, width(), view, colors(),
                 label("cancel"), label("save"), pending == null,
                 editable() && SpaceClient.likeSettingsAvailable());
     }

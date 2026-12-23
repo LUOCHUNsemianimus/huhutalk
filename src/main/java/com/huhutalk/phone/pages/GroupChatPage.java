@@ -298,6 +298,10 @@ public final class GroupChatPage extends PhonePage {
     private final PhoneSwitch scheduleSwitch = new PhoneSwitch();
     private final List<ScheduleSwitch> scheduleSwitches = new ArrayList<>();
     private final List<PhoneDropdown> scheduleMenus = new ArrayList<>();
+    private boolean scheduleAdvanced;
+    private boolean confirmLeave;
+    private boolean customScene;
+    private final PhoneDropdown sceneMenu = new PhoneDropdown().onChange(this::selectScene);
     private final PhoneDropdown ordinaryMenu = new PhoneDropdown().onChange(index -> ordinaryMode = OrdinaryMode.values()[index]);
     private final PhoneDropdown idleMenu = new PhoneDropdown().onChange(index -> idleRosterMode =
             index == 0 ? OrdinaryMode.ALL : OrdinaryMode.SELECTED);
@@ -339,7 +343,8 @@ public final class GroupChatPage extends PhonePage {
     private final GroupMentionDraft mentions = new GroupMentionDraft();
     private final GroupMentionEditBox.Clipboard mentionClipboard = new GroupMentionEditBox.Clipboard();
     private final Map<Actor, Member> former = new LinkedHashMap<>();
-    private record MessageBubble(Message message, ChatPage.TextBubbleMetrics metrics, int part, boolean last) {}
+    private record MessageBubble(Message message, ChatPage.TextBubbleMetrics metrics, int part, boolean last, boolean continuation) {}
+    private final ChatPop pop = new ChatPop();
     private List<MessageBubble> wraps;
     private long latestSequence;
     private long clearedThrough;
@@ -347,6 +352,7 @@ public final class GroupChatPage extends PhonePage {
     private boolean optionsLoaded;
     private boolean removed;
     private int mentionStart = -1;
+    private boolean mentionFromButton;
     private int mentionOffset;
     private Member memberMenu;
     private final AnchoredMenuMotion memberMenuMotion = new AnchoredMenuMotion();
@@ -381,8 +387,10 @@ public final class GroupChatPage extends PhonePage {
     private Action editingName;
     private int wrapWidth;
     private float wrapScale;
+    private boolean wrapModern;
 
     private final boolean selectForScheduling;
+    private boolean managementPicker;
     private UUID forwardPost;
     private final Map<UUID, UUID> forwardRequests = new java.util.HashMap<>();
     private Object forwardAttempt;
@@ -428,7 +436,13 @@ public final class GroupChatPage extends PhonePage {
     public GroupChatPage() { this(View.GROUPS, null); }
 
     static void openSchedulingPicker() {
-        PhoneOverlay.pushPage(new GroupChatPage(View.GROUPS, null, true));
+        var picker = new GroupChatPage(View.GROUPS, null, true);
+        picker.managementPicker = true;
+        PhoneOverlay.pushPage(picker);
+    }
+
+    static void openAssistantSchedulingPicker() {
+        openSchedulingPicker();
     }
 
     static void openQuickSetupPicker(String question) {
@@ -437,9 +451,71 @@ public final class GroupChatPage extends PhonePage {
         PhoneOverlay.pushPage(picker);
     }
 
+    private boolean assistantPicker;
+    private com.huhutalk.network.GroupRepairPayloads.Topic repairTopic;
+
+    private String traceQuery;
+    static void openTracePicker(String query) {
+        var picker = new GroupChatPage(View.GROUPS,null,true);
+        picker.traceQuery = query;
+        PhoneOverlay.pushPage(picker);
+    }
+
+    static void openRepairPicker(com.huhutalk.network.GroupRepairPayloads.Topic topic) {
+        openRepairPicker(topic, false);
+    }
+
+    static void openRepairPicker(com.huhutalk.network.GroupRepairPayloads.Topic topic, boolean assistant) {
+        var picker = new GroupChatPage(View.GROUPS,null,true);
+        picker.assistantPicker = assistant;
+        picker.repairTopic = topic;
+        PhoneOverlay.pushPage(picker);
+    }
+
+    static void repairSettings(Group group, com.huhutalk.network.GroupRepairPayloads.Topic topic) {
+        openSchedulingForm(group,topic == com.huhutalk.network.GroupRepairPayloads.Topic.OPENING
+                ? SchedulingForm.OPENING : SchedulingForm.ORDINARY);
+    }
+
+    private SettingsGuide.Request guideRequest;
+
+    static void openGuidePicker(SettingsGuide.Request request) {
+        var picker = new GroupChatPage(View.GROUPS, null, true);
+        picker.guideRequest = request;
+        PhoneOverlay.pushPage(picker);
+    }
+
     private String quickSetupQuestion;
 
+    boolean settingsText() { return view == View.MEMBERS || view == View.SCHEDULING || view == View.GROUPS || picker(); }
+
+    GroupPlanPage quickPlan;
+    GroupPlanPanel panel;
+
+    private boolean inlinePlan() {
+        return panel != null && !removed && settingsView == SettingsView.OVERVIEW
+                && group.members().stream().anyMatch(m -> m.actor().kind() == GroupChat.Kind.MAID);
+    }
+    private int panelTop() {
+        var first = settingsSections().getFirst();
+        return sectionsY() + sectionTitleHeight(first) + first.rows().size() * settingsRowHeight();
+    }
+    private boolean panelBack() { return inlinePlan() && panel.back(); }
+
+
     private static void openScheduling(Group group) {
+        if (GroupPlanPage.supported(com.huhutalk.client.social.SocialSettingsClient.Session.current()))
+            PhoneOverlay.pushPage(new GroupPlanPage(group));
+        else openLegacyOverview(group);
+    }
+
+    private static void openLegacyOverview(Group group) {
+        if (GroupBudgetPage.supported(com.huhutalk.client.social.SocialSettingsClient.Session.current()))
+            PhoneOverlay.pushPage(new GroupBudgetPage(group));
+        else openAdvancedScheduling(group);
+    }
+
+    static void openAdvancedScheduling(Group group) {
         var settings = new GroupChatPage(View.SCHEDULING, group);
         var session = Minecraft.getInstance().getConnection();
         settings.session = session;
@@ -463,7 +539,7 @@ public final class GroupChatPage extends PhonePage {
                 new GroupSchedulingHomePage.Section("other", List.of(
                         new GroupSchedulingHomePage.Entry("payment",
                                 GroupDialoguePaymentClient.available(session) && GroupDialoguePaymentClient.secure(session)
-                                        ? () -> GroupDialoguePaymentPage.open(group.id()) : null,
+                                        ? () -> GroupPlanPage.openModel(group) : null,
                                 GroupDialoguePaymentClient.available(session)
                                         ? "payment.help.insecure" : "payment.help.outdated")
                                 .withValue(home::sponsorValue),
@@ -482,6 +558,15 @@ public final class GroupChatPage extends PhonePage {
         var page = new GroupChatPage(View.MEMBERS, group);
         page.settingsView = SettingsView.ALL_MEMBERS;
         page.standaloneMembers = true;
+        PhoneOverlay.pushPage(page);
+    }
+
+    private BudgetPreset suggestedScene;
+
+    static void reviewOpening(Group group, BudgetPreset plan) {
+        var page = new GroupChatPage(View.SCHEDULING, group);
+        page.schedulingForm = SchedulingForm.OPENING;
+        page.suggestedScene = plan;
         PhoneOverlay.pushPage(page);
     }
 
@@ -514,6 +599,8 @@ public final class GroupChatPage extends PhonePage {
         extensions = null;
         media = new GroupChatMedia(this, demo.definition().id(), demo::image);
     }
+
+    public boolean isConversation() { return view == View.CHAT; }
 
     public boolean isDemo() {
         return demo != null;
@@ -554,12 +641,13 @@ public final class GroupChatPage extends PhonePage {
                     case CHAT -> group.members().stream().anyMatch(member -> member.actor().kind() == GroupChat.Kind.MAID)
                             ? "picnic.placeholder" : "text_or_resolve";
                     case CONTACT_CREATE -> "search_contacts";
+                    case GROUPS -> "search_groups";
                     case MEMBERS -> "search_members";
                     case NEARBY -> "nearby_code";
                     default -> "name";
                 }))
                 .onCommit(ignored -> {
-                    if (view == View.CONTACT_CREATE) setScrollOffset(0);
+                    if (view == View.CONTACT_CREATE || view == View.GROUPS) setScrollOffset(0);
                     if (view == View.MEMBERS) setScrollOffset(0);
                     dirty();
                 });
@@ -576,6 +664,7 @@ public final class GroupChatPage extends PhonePage {
     }
 
     @Override public void onOpen() {
+        pop.reset();
         if (demo != null) {
             demoOwner.ownGroupMedia(media);
             return;
@@ -634,6 +723,16 @@ public final class GroupChatPage extends PhonePage {
             }
             case MEMBERS -> {
                 GroupAvatar.refreshStickers();
+                quickPlan = null;
+                panel = null;
+                if (GroupPlanPage.supported(com.huhutalk.client.social.SocialSettingsClient.Session.current())) {
+                    quickPlan = new GroupPlanPage(group);
+                    if (GroupPlanPanel.supported(com.huhutalk.client.social.SocialSettingsClient.Session.current())
+                            && group.members().stream().anyMatch(m -> m.actor().kind() == GroupChat.Kind.MAID)) {
+                        panel = new GroupPlanPanel(this,group);
+                        panel.refresh();
+                    } else quickPlan.refresh();
+                }
                 optionsLoaded = false;
                 if (supportsOptions()) request(Action.OPTIONS, group.id(), 0, "", List.of(), false);
             }
@@ -668,6 +767,7 @@ public final class GroupChatPage extends PhonePage {
     }
 
     @Override public void onClose() {
+        panel = null;
         scheduleMenus.forEach(menu -> menu.setExpanded(false).finishExpansion());
         scheduleMenus.clear();
         scheduleSwitches.clear();
@@ -759,6 +859,8 @@ public final class GroupChatPage extends PhonePage {
 
     @SubscribeEvent
     public static void tick(ClientTickEvent.Post event) {
+        AskAiSession.tick();
+        GroupFollowUp.tick();
         GroupInboxClient.tick();
         GroupMediaClient.tick();
         GroupAvatar.syncConnection();
@@ -766,6 +868,14 @@ public final class GroupChatPage extends PhonePage {
         GroupOutingPage.tick();
         if (PhoneOverlay.getCurrentPage() instanceof GroupDialoguePaymentPage payment) payment.tickReadRetry();
         if (PhoneOverlay.getCurrentPage() instanceof GroupSchedulingHomePage manage) manage.tick();
+        if (PhoneOverlay.getCurrentPage() instanceof GroupTracePage trace) trace.tick();
+        if (PhoneOverlay.getCurrentPage() instanceof GroupRepairPage repair) repair.tick();
+        if (PhoneOverlay.getCurrentPage() instanceof GroupBudgetPage budget) budget.tick();
+        if (PhoneOverlay.getCurrentPage() instanceof GroupPlanPage plan) plan.tick();
+        if (PhoneOverlay.getCurrentPage() instanceof GroupChatPage members && members.quickPlan != null)
+            members.quickPlan.tick();
+        if (PhoneOverlay.getCurrentPage() instanceof GroupChatPage members && members.panel != null)
+            members.panel.tick();
         // 群问问 AI 的只读回执由本页路由；超时和页面打开后的会话变化也复用客户端 tick。
         if (PhoneOverlay.getCurrentPage() instanceof AskAiPage ask) {
             ask.tickGroupRead();
@@ -1414,6 +1524,7 @@ public final class GroupChatPage extends PhonePage {
 
     private void mergeMessages(List<Message> additions, boolean latest, boolean older, boolean live) {
         if (additions.isEmpty()) return;
+        if (!live || older) pop.reset();
         boolean atEnd = scrollOffset() >= maxScroll();
         int oldRows = older ? chatRowsHeight() : 0;
         int oldGap = older ? firstBubbleY(contentViewHeight()) + scrollOffset() - historyTop() : 0;
@@ -1564,7 +1675,7 @@ public final class GroupChatPage extends PhonePage {
     }
 
     private int createGreetingY() {
-        return rowsTop() - pad() - rowHeight();
+        return rowsTop() - pad() - headerHeight();
     }
 
     private void request(Action action, UUID id, long cursor, String text, List<Actor> members, boolean mutation) {
@@ -2077,15 +2188,19 @@ public final class GroupChatPage extends PhonePage {
             people.add(SpaceSettingsLayout.note(tr("directory.disconnected")));
         } else {
             ordinaryPeopleRows(people);
-            ordinaryQuotaRows(quota);
+            if (ChatPage.modern()) {
+                people.add(advancedControl());
+            }
+            if (!ChatPage.modern() || scheduleAdvanced) ordinaryQuotaRows(quota);
         }
         var groups = new ArrayList<SpaceSettingsLayout.Group>();
-        groups.add(SpaceSettingsLayout.group(tr("ordinary_page.people"), people, List.of()));
+        groups.add(SpaceSettingsLayout.group(sectionTitle(tr("ordinary_page.people"),
+                ordinarySnapshot != null && ordinarySelectionChanged(ordinarySnapshot)), people, List.of()));
         if (!quota.isEmpty()) {
-            groups.add(SpaceSettingsLayout.group(tr(editingSmartReplies()
-                    ? "ordinary_page.mode_smart" : "ordinary_page.quota"), quota, List.of()));
+            groups.add(SpaceSettingsLayout.group(sectionTitle(tr(editingSmartReplies()
+                    ? "ordinary_page.mode_smart" : "ordinary_page.quota"), replyLimitsChanged() || canSaveScheduling()), quota, List.of()));
         }
-        return SpaceSettingsLayout.layout(font(), width(), scrollOffset(), groups);
+        return SpaceSettingsLayout.groupLayout(font(), width(), scrollOffset(), groups);
     }
 
     private void ordinaryPeopleRows(List<SpaceSettingsLayout.Row> rows) {
@@ -2096,7 +2211,7 @@ public final class GroupChatPage extends PhonePage {
         var state = ordinarySnapshot;
         if (state == null) {
             rows.add(SpaceSettingsLayout.note(ordinaryStatus));
-            rows.add(SpaceSettingsLayout.action(tr("refresh"), () -> sendOrdinaryParticipation(null))
+            rows.add(scheduleAction("refresh", () -> sendOrdinaryParticipation(null))
                     .enabled(pendingOrdinary == null));
             return;
         }
@@ -2105,24 +2220,36 @@ public final class GroupChatPage extends PhonePage {
                 .map(mode -> tr("ordinary_page.mode_" + mode.name().toLowerCase(Locale.ROOT)))
                 .toArray(String[]::new)).selected(ordinaryMode.ordinal());
         ordinaryMenu.setEnabled(editable);
-        rows.add(editable ? SpaceSettingsLayout.control(tr("ordinary_page.mode"), ordinaryMenu)
-                : SpaceSettingsLayout.control(tr("ordinary_page.mode"),
+        rows.add(editable ? SpaceSettingsLayout.control(scheduleLabel("ordinary_page.mode"), ordinaryMenu)
+                : SpaceSettingsLayout.control(scheduleLabel("ordinary_page.mode"),
                         tr("ordinary_page.mode_" + state.mode().name().toLowerCase(Locale.ROOT)), null));
+        if (ChatPage.modern()) {
+            String preview = switch (ordinaryMode) {
+                case SMART -> scheduleLabel("ordinary_page.smart_limits");
+                case ALL -> tr("scene.all");
+                case SELECTED -> tr("scene.selected", ordinarySelection().size());
+            };
+            rows.add(SpaceSettingsLayout.note(preview));
+        }
         if (state.mode() != OrdinaryMode.SMART) {
             rows.add(SpaceSettingsLayout.note(tr("ordinary_page.capacity", state.capacity())));
         }
         if (!editable) rows.add(SpaceSettingsLayout.note(tr("scheduling_read_only")));
-        if (state.version() == 0) rows.add(SpaceSettingsLayout.note(tr("ordinary_page.fallback")));
+        if (state.version() == 0) rows.add(SpaceSettingsLayout.note(scheduleLabel("ordinary_page.fallback")));
         if (state.reason() != null) {
             rows.add(SpaceSettingsLayout.note(tr(switch (state.reason()) {
                 case DISABLED -> "ordinary_disabled";
                 case NO_ELIGIBLE -> "ordinary_no_eligible";
-                case MISSING_CREDENTIAL -> "ordinary_missing_credential";
+                case MISSING_CREDENTIAL -> ChatPage.modern() ? "scene.missing" : "ordinary_missing_credential";
                 case SPONSOR_DISABLED -> "ordinary_sponsor_disabled";
                 case SPONSOR_REVOKED -> "ordinary_sponsor_revoked";
                 case DAILY_LIMIT -> "ordinary_daily_limit";
                 case UNAVAILABLE -> "ordinary_unavailable";
             })));
+        }
+        if (ChatPage.modern() && state.reason() == GroupOrdinaryParticipationPayloads.Reason.MISSING_CREDENTIAL
+                && GroupDialoguePaymentClient.available(session) && GroupDialoguePaymentClient.secure(session)) {
+            rows.add(SpaceSettingsLayout.nav(tr("scene.configure"), () -> GroupPlanPage.openModel(group)));
         }
         if (ordinaryMode == OrdinaryMode.SELECTED) {
             if (ordinarySelection().isEmpty()) rows.add(SpaceSettingsLayout.note(tr("ordinary_page.empty")));
@@ -2144,16 +2271,16 @@ public final class GroupChatPage extends PhonePage {
         if (!ordinaryStatus.isEmpty()) rows.add(SpaceSettingsLayout.note(ordinaryStatus));
         if (editable) {
             boolean changed = ordinarySelectionChanged(state);
-            rows.add(SpaceSettingsLayout.action(tr("ordinary_page.save_people"), () -> sendOrdinaryParticipation(
+            rows.add(scheduleAction("ordinary_page.save_people", () -> sendOrdinaryParticipation(
                     new GroupOrdinaryParticipationPayloads.Change(state.version(), ordinaryMode, ordinarySelection())))
                     .enabled(changed || state.version() == 0));
-            rows.add(SpaceSettingsLayout.action(tr("cancel"), () -> {
+            rows.add(scheduleAction("cancel", () -> {
                 ordinaryMode = state.mode();
                 ordinarySelected = new LinkedHashSet<>(state.selected());
                 ordinaryMenu.setExpanded(false);
             }).enabled(changed));
         }
-        rows.add(SpaceSettingsLayout.action(tr("refresh"), () -> {
+        rows.add(scheduleAction("refresh", () -> {
             if (ordinarySelectionChanged(state)) {
                 refreshingOrdinaryDraft = new OrdinaryDraft(state.version(), ordinaryMode, ordinarySelection());
             }
@@ -2163,14 +2290,18 @@ public final class GroupChatPage extends PhonePage {
 
     private void ordinaryQuotaRows(List<SpaceSettingsLayout.Row> rows) {
         if (editingSmartReplies()) {
-            rows.add(SpaceSettingsLayout.note(tr("ordinary_page.smart_limits")));
+            if (ChatPage.modern()) {
+                rows.add(SpaceSettingsLayout.note(tr("scene.smart")));
+                return;
+            }
+            rows.add(SpaceSettingsLayout.note(scheduleLabel("ordinary_page.smart_limits")));
             return;
         }
         if (!showsLegacyGroupControls()) return;
         if (supportsTextScheduling()) {
             if (textSnapshot == null) {
                 rows.add(SpaceSettingsLayout.note(textStatus.isEmpty() ? tr("loading") : textStatus));
-                rows.add(SpaceSettingsLayout.action(tr("refresh"), () -> sendTextProfile(null, null))
+                rows.add(scheduleAction("refresh", () -> sendTextProfile(null, null))
                         .enabled(pendingTextScheduling == null));
                 return;
             }
@@ -2188,17 +2319,17 @@ public final class GroupChatPage extends PhonePage {
             if (!editable) rows.add(SpaceSettingsLayout.note(tr("scheduling_read_only")));
             if (!textStatus.isEmpty()) rows.add(SpaceSettingsLayout.note(textStatus));
             if (editable) {
-                rows.add(SpaceSettingsLayout.action(tr("ordinary_page.save_quota"),
+                rows.add(scheduleAction("ordinary_page.save_quota",
                         () -> sendTextProfile(textSnapshot, textDraft)).enabled(canSaveTextProfile()));
-                rows.add(SpaceSettingsLayout.action(tr("cancel"),
+                rows.add(scheduleAction("cancel",
                         () -> textDraft = textSnapshot.profile()).enabled(!textDraft.equals(textSnapshot.profile())));
-                rows.add(SpaceSettingsLayout.action(tr("ordinary_page.use_default"),
+                rows.add(scheduleAction("ordinary_page.use_default",
                         () -> sendTextProfile(textSnapshot, null)).enabled(canRestoreTextProfile()));
             }
         } else if (supportsScheduling()) {
             if (draftScheduling == null) {
                 rows.add(SpaceSettingsLayout.note(status.isEmpty() ? tr("loading") : status));
-                rows.add(SpaceSettingsLayout.action(tr("refresh"),
+                rows.add(scheduleAction("refresh",
                         () -> request(Action.SCHEDULING, group.id(), 0, "", List.of(), false)).enabled(idle()));
                 return;
             }
@@ -2209,10 +2340,10 @@ public final class GroupChatPage extends PhonePage {
             if (!editable) rows.add(SpaceSettingsLayout.note(tr("scheduling_read_only")));
             if (!status.isEmpty()) rows.add(SpaceSettingsLayout.note(status));
             if (editable) {
-                rows.add(SpaceSettingsLayout.action(tr("ordinary_page.save_quota"), () -> send(new Request(
+                rows.add(scheduleAction("ordinary_page.save_quota", () -> send(new Request(
                         UUID.randomUUID(), Action.UPDATE_SCHEDULING, group.id(), 0, "", List.of(),
                         savedScheduling, draftScheduling))).enabled(canSaveScheduling()));
-                rows.add(SpaceSettingsLayout.action(tr("cancel"), () -> draftScheduling = savedScheduling)
+                rows.add(scheduleAction("cancel", () -> draftScheduling = savedScheduling)
                         .enabled(canSaveScheduling()));
             }
         } else {
@@ -2220,7 +2351,7 @@ public final class GroupChatPage extends PhonePage {
         }
     }
 
-    private static SpaceSettingsLayout.Row ordinaryNumber(String label, int value, int min, int max,
+    private SpaceSettingsLayout.Row ordinaryNumber(String label, int value, int min, int max,
                                                            boolean editable, java.util.function.IntConsumer change) {
         if (!editable) return SpaceSettingsLayout.control(label, Integer.toString(value), null);
         double[] steps;
@@ -2229,7 +2360,35 @@ public final class GroupChatPage extends PhonePage {
         else steps = new double[]{value - 1, value, value + 1};
         var stepper = new PhoneStepper().steps(steps).setValue(value)
                 .onChange(next -> change.accept(next.intValue()));
-        return SpaceSettingsLayout.control(label, Integer.toString(value), stepper);
+        var row = SpaceSettingsLayout.control(label, Integer.toString(value), stepper).largeStepper();
+        if (!ChatPage.modern() || !hasSchedulingForm()) return row;
+        return row.numberEditor(() -> {
+            var timing = autonomyDraft;
+            var scheduling = draftScheduling;
+            var replies = textDraft;
+            var quota = idleQuotaDraft;
+            var history = historyDraft;
+            Minecraft.getInstance().setScreen(new ScheduleNumberScreen(label, value, min, max, next -> {
+                if (PhoneOverlay.getCurrentPage() != this || !current() || removed || !canEditScheduling()
+                        || timing != autonomyDraft || scheduling != draftScheduling || replies != textDraft
+                        || quota != idleQuotaDraft || history != historyDraft) return;
+                change.accept(next);
+                dirty();
+            }));
+        });
+    }
+
+    static String scheduleLabel(String key) {
+        return tr(ChatPage.modern() ? "compact." + key : key);
+    }
+
+    private static SpaceSettingsLayout.Row scheduleAction(String key, Runnable action) {
+        if (!ChatPage.modern()) return SpaceSettingsLayout.action(tr(key), action);
+        return switch (key) {
+            case "cancel", "refresh" -> SpaceSettingsLayout.formButton(tr(key), action, false);
+            case "ordinary_page.use_default" -> SpaceSettingsLayout.formButton(tr("compact.default"), action, false);
+            default -> SpaceSettingsLayout.formButton(tr("compact.save"), action, true);
+        };
     }
 
     private boolean clickSchedulingForm(double x, double y, int button, int action) {
@@ -2237,6 +2396,7 @@ public final class GroupChatPage extends PhonePage {
                 || !current() || removed || y < 0 || y >= contentViewHeight()) return false;
         var layout = schedulingFormLayout();
         for (var row : layout.rows()) {
+            if (row.editAt(x, y)) return true;
             if (row.widget() != null && row.widget().mousePressed(x, y, button)) {
                 dirty();
                 return true;
@@ -2253,7 +2413,7 @@ public final class GroupChatPage extends PhonePage {
     private SpaceSettingsLayout.Layout advancedSettingsLayout(List<SpaceSettingsLayout.Row> rows) {
         var visible = !current() || !available() || removed
                 ? List.of(SpaceSettingsLayout.note(tr("directory.disconnected"))) : rows;
-        return SpaceSettingsLayout.layout(font(), width(), scrollOffset(),
+        return SpaceSettingsLayout.groupLayout(font(), width(), scrollOffset(),
                 List.of(SpaceSettingsLayout.group("", visible, List.of())));
     }
 
@@ -2324,7 +2484,87 @@ public final class GroupChatPage extends PhonePage {
         return schedulingForm != SchedulingForm.LEGACY;
     }
 
+    private boolean rosterChanged() {
+        return idleRoster != null && (idleRosterMode != idleRoster.mode()
+                || !Set.copyOf(openingSelection()).equals(Set.copyOf(idleRoster.selected())));
+    }
+
+    private boolean replyLimitsChanged() {
+        return textSnapshot != null && textDraft != null && !textDraft.equals(textSnapshot.profile());
+    }
+
+    private boolean hasDraftChanges() {
+        if (!ChatPage.modern() || !hasSchedulingForm() || removed) return false;
+        boolean schedule = draftScheduling != null && !draftScheduling.equals(savedScheduling);
+        return switch (schedulingForm) {
+            case OPENING -> schedule || rosterChanged() || openingQuotaChanged()
+                    || autonomySnapshot != null && autonomyDraft != null && !autonomyDraft.equals(autonomySnapshot.profile());
+            case HISTORY -> historyDraft != null && historySnapshot != null && !historyDraft.equals(historySnapshot.profile());
+            case ORDINARY -> schedule || replyLimitsChanged()
+                    || ordinarySnapshot != null && ordinarySelectionChanged(ordinarySnapshot);
+            default -> false;
+        };
+    }
+
+    private boolean interceptScheduleBack() {
+        if (!hasDraftChanges()) return false;
+        confirmLeave = !confirmLeave;
+        setScrollOffset(0);
+        dirty();
+        return true;
+    }
+
+    private String sectionTitle(String title, boolean changed) {
+        return ChatPage.modern() && changed ? tr("scene.unsaved", title) : title;
+    }
+
+    private SpaceSettingsLayout.Row advancedControl() {
+        return SpaceSettingsLayout.nav(tr("scene.advanced"),
+                () -> tr(scheduleAdvanced ? "scene.less" : "scene.more"), () -> {
+                    scheduleAdvanced = !scheduleAdvanced;
+                    setScrollOffset(scrollOffset());
+                });
+    }
+
+    private int sceneIndex() {
+        if (customScene) return 3;
+        if (!draftScheduling.opening()) return 0;
+        return switch (autonomyDraft.openingIdleSeconds()) {
+            case 120 -> 1;
+            case 30 -> 2;
+            default -> 3;
+        };
+    }
+
+    private void selectScene(int index) {
+        if (!idle() || !canEditAutonomy() || draftScheduling == null || autonomyDraft == null
+                || index < 0 || index >= BudgetPreset.values().length) return;
+        customScene = index == 3;
+        if (customScene) return;
+        if (draftScheduling.opening() != (index != 0)) toggleLegacyOpening();
+        if (index != 0) autonomyDraft = new AutonomyProfile(BudgetPreset.values()[index].idleSeconds(autonomyDraft.openingIdleSeconds()),
+                autonomyDraft.greeting(), autonomyDraft.existingMembers());
+        dirty();
+    }
+
+    private String openingPreview() {
+        if (!draftScheduling.opening()) return tr("scene.off");
+        if (showsLegacyGroupControls() && draftScheduling.autonomousRounds() == 0) return tr("opening_page.rounds_help");
+        if (idleRosterMode == OrdinaryMode.SELECTED && openingSelection().isEmpty()) return tr("opening_page.empty");
+        return tr("scene.preview", autonomyDraft.openingIdleSeconds());
+    }
+
     private SpaceSettingsLayout.Layout schedulingFormLayout() {
+        if (confirmLeave && hasDraftChanges()) {
+            var rows = List.of(SpaceSettingsLayout.note(tr("scene.leave_note")),
+                    SpaceSettingsLayout.formButton(tr("scene.stay"), () -> {
+                        confirmLeave = false;
+                        setScrollOffset(0);
+                    }, true),
+                    SpaceSettingsLayout.formButton(tr("scene.discard"), PhoneOverlay::popPage, false));
+            return SpaceSettingsLayout.groupLayout(font(), width(), scrollOffset(),
+                    List.of(SpaceSettingsLayout.group(tr("scene.leave"), rows, List.of())));
+        }
         return switch (schedulingForm) {
             case ORDINARY -> ordinaryReplyLayout();
             case OPENING -> openingSettingsLayout();
@@ -2348,14 +2588,14 @@ public final class GroupChatPage extends PhonePage {
         if (!current() || !available() || removed) {
             groups.add(SpaceSettingsLayout.group("", List.of(SpaceSettingsLayout.note(tr("directory.disconnected"))), List.of()));
         } else {
-            groups.add(SpaceSettingsLayout.group(tr("opening_page.enable"), openingToggleRows(), List.of()));
-            groups.add(SpaceSettingsLayout.group(tr("opening_page.timing"), openingTimingRows(), List.of()));
-            groups.add(SpaceSettingsLayout.group(tr("opening_page.people"), openingPeopleRows(), List.of()));
-            if (showsLegacyGroupControls()) {
-                groups.add(SpaceSettingsLayout.group(tr("opening_page.quota"), openingQuotaRows(), List.of()));
+            groups.add(SpaceSettingsLayout.group(sectionTitle(tr("opening_page.enable"), canSaveScheduling()), openingToggleRows(), List.of()));
+            groups.add(SpaceSettingsLayout.group(sectionTitle(ChatPage.modern() && !scheduleAdvanced ? tr("scene.wait") : scheduleLabel("opening_page.timing"), canSaveAutonomy()), openingTimingRows(), List.of()));
+            groups.add(SpaceSettingsLayout.group(sectionTitle(tr("opening_page.people"), rosterChanged()), openingPeopleRows(), List.of()));
+            if (showsLegacyGroupControls() && (!ChatPage.modern() || scheduleAdvanced || autonomySnapshot == null)) {
+                groups.add(SpaceSettingsLayout.group(sectionTitle(tr("opening_page.quota"), openingQuotaChanged()), openingQuotaRows(), List.of()));
             }
         }
-        return SpaceSettingsLayout.layout(font(), width(), scrollOffset(), groups);
+        return SpaceSettingsLayout.groupLayout(font(), width(), scrollOffset(), groups);
     }
 
     private void loadContinuationSettings() {
@@ -2375,17 +2615,18 @@ public final class GroupChatPage extends PhonePage {
         if (!current() || !available() || removed) {
             groups.add(SpaceSettingsLayout.group("", List.of(SpaceSettingsLayout.note(tr("directory.disconnected"))), List.of()));
         } else if (smartGroupControls()) {
-            groups.add(SpaceSettingsLayout.group(tr("directory.continuation"),
+            groups.add(SpaceSettingsLayout.group(scheduleLabel("directory.continuation"),
                     continuationCadenceRows(), List.of(SpaceSettingsLayout.note(tr("continuation_page.smart_help")))));
         } else if (showsLegacyGroupControls()) {
-            groups.add(SpaceSettingsLayout.group(tr("directory.continuation"), continuationToggleRows(),
+            groups.add(SpaceSettingsLayout.group(scheduleLabel("directory.continuation"), continuationToggleRows(),
                     List.of(SpaceSettingsLayout.note(tr("continuation_page.help")))));
             groups.add(SpaceSettingsLayout.group(tr("continuation_page.interval"), continuationCadenceRows(), List.of()));
-            groups.add(SpaceSettingsLayout.group(tr("continuation_page.wait"), continuationPolicyRows(), List.of()));
+            if (!ChatPage.modern() || scheduleAdvanced || cadenceSnapshot == null)
+                groups.add(SpaceSettingsLayout.group(tr("continuation_page.wait"), continuationPolicyRows(), List.of()));
         } else {
             groups.add(SpaceSettingsLayout.group("", groupModeRows(), List.of()));
         }
-        return SpaceSettingsLayout.layout(font(), width(), scrollOffset(), groups);
+        return SpaceSettingsLayout.groupLayout(font(), width(), scrollOffset(), groups);
     }
 
     private List<SpaceSettingsLayout.Row> continuationToggleRows() {
@@ -2422,14 +2663,19 @@ public final class GroupChatPage extends PhonePage {
         var rows = new ArrayList<SpaceSettingsLayout.Row>();
         boolean editable = cadenceCanEdit && pendingCadence == null && canEditScheduling();
         String value = tr("continuation_page.seconds", cadenceSnapshot.seconds());
-        String label = tr(smartGroupControls() ? "continuation_page.smart_interval" : "continuation_page.minimum");
+        String label = smartGroupControls() ? scheduleLabel("continuation_page.smart_interval") : tr("continuation_page.minimum");
         rows.add(editable ? SpaceSettingsLayout.nav(label, () -> value, this::editCadence)
                 : SpaceSettingsLayout.control(label, value, null));
         if (!cadenceStatus.isEmpty()) rows.add(SpaceSettingsLayout.note(cadenceStatus));
-        if (editable) rows.add(SpaceSettingsLayout.action(tr("ordinary_page.use_default"),
+        if (ChatPage.modern()) {
+            rows.add(SpaceSettingsLayout.note(tr("scene.cadence", cadenceSnapshot.seconds())));
+            rows.add(advancedControl());
+            if (!scheduleAdvanced) return rows;
+        }
+        if (editable) rows.add(scheduleAction("ordinary_page.use_default",
                 () -> sendCadence(cadenceSnapshot, null))
                 .enabled(cadenceSnapshot.source() == GroupAutonomyPayloads.CadenceSource.GROUP));
-        rows.add(SpaceSettingsLayout.action(tr("refresh"), () -> sendCadence(null, null)).enabled(pendingCadence == null));
+        rows.add(scheduleAction("refresh", () -> sendCadence(null, null)).enabled(pendingCadence == null));
         return rows;
     }
 
@@ -2449,7 +2695,7 @@ public final class GroupChatPage extends PhonePage {
             rows.add(SpaceSettingsLayout.note(tr("continuation_page.same_payer_help")));
         }
         if (!waitPolicyStatus.isEmpty()) rows.add(SpaceSettingsLayout.note(waitPolicyStatus));
-        rows.add(SpaceSettingsLayout.action(tr("refresh"), () -> sendWaitPolicy(null)).enabled(pendingWaitPolicy == null));
+        rows.add(scheduleAction("refresh", () -> sendWaitPolicy(null)).enabled(pendingWaitPolicy == null));
         return rows;
     }
 
@@ -2463,10 +2709,28 @@ public final class GroupChatPage extends PhonePage {
                 request(Action.SCHEDULING, group.id(), 0, "", List.of(), false), pending != null);
         var rows = new ArrayList<SpaceSettingsLayout.Row>();
         boolean editable = idle() && canEditScheduling();
-        rows.add(settingsToggle(tr("opening_page.allow"), draftScheduling.opening(), editable,
+        boolean preview = autonomyDraft != null;
+        if (preview && editable && canEditAutonomy()) {
+            if (suggestedScene != null && suggestedScene != BudgetPreset.CUSTOM) {
+                rows.add(SpaceSettingsLayout.formButton(GroupBudgetPage.tr("fill",
+                        GroupBudgetPage.tr(suggestedScene.name())), () -> {
+                    selectScene(suggestedScene.ordinal());
+                    suggestedScene = null;
+                }, true));
+            }
+            sceneMenu.options(GroupBudgetPage.tr("SAVE"), GroupBudgetPage.tr("DAILY"),
+                    GroupBudgetPage.tr("ACTIVE"), GroupBudgetPage.tr("CUSTOM"))
+                    .selected(sceneIndex());
+            rows.add(SpaceSettingsLayout.control(tr("scene.preset"), sceneMenu));
+        }
+        rows.add(settingsToggle(scheduleLabel("opening_page.allow"), draftScheduling.opening(), editable,
                 this::toggleLegacyOpening));
+        if (preview) {
+            rows.add(SpaceSettingsLayout.note(openingPreview()));
+            if (canSaveScheduling() && canSaveAutonomy()) rows.add(SpaceSettingsLayout.note(tr("scene.both")));
+        }
         if (smartGroupControls()) {
-            rows.add(SpaceSettingsLayout.note(tr("opening_page.smart_help")));
+            if (!preview || scheduleAdvanced) rows.add(SpaceSettingsLayout.note(scheduleLabel("opening_page.smart_help")));
         } else if (showsLegacyGroupControls()) {
             rows.add(ordinaryNumber(tr("opening_page.rounds"), draftScheduling.autonomousRounds(),
                     0, GroupChat.MAX_ROUNDS, editable, value -> setLegacyRounds(false, value)));
@@ -2475,10 +2739,10 @@ public final class GroupChatPage extends PhonePage {
             rows.addAll(groupModeRows());
         }
         if (editable) {
-            rows.add(SpaceSettingsLayout.action(tr("opening_page.save_open"), () -> send(new Request(
+            rows.add(scheduleAction("opening_page.save_open", () -> send(new Request(
                     UUID.randomUUID(), Action.UPDATE_SCHEDULING, group.id(), 0, "", List.of(),
                     savedScheduling, draftScheduling))).enabled(canSaveScheduling()));
-            rows.add(SpaceSettingsLayout.action(tr("cancel"), () -> draftScheduling = savedScheduling)
+            rows.add(scheduleAction("cancel", () -> draftScheduling = savedScheduling)
                     .enabled(canSaveScheduling()));
         } else if (pending == null) rows.add(SpaceSettingsLayout.note(tr("scheduling_read_only")));
         if (!status.isEmpty()) rows.add(SpaceSettingsLayout.note(status));
@@ -2491,21 +2755,27 @@ public final class GroupChatPage extends PhonePage {
                 sendAutonomy(null, null), pendingAutonomy != null);
         var rows = new ArrayList<SpaceSettingsLayout.Row>();
         boolean editable = canEditAutonomy();
-        rows.add(ordinaryNumber(tr("opening_page.wait_seconds"), autonomyDraft.openingIdleSeconds(),
+        rows.add(ordinaryNumber(scheduleLabel("opening_page.wait_seconds"), autonomyDraft.openingIdleSeconds(),
                 1, Integer.MAX_VALUE, editable, value -> autonomyDraft = new AutonomyProfile(
                         value, autonomyDraft.greeting(), autonomyDraft.existingMembers())));
-        rows.add(settingsToggle(tr("opening_page.greeting"), autonomyDraft.greeting(), editable, () ->
-                autonomyDraft = new AutonomyProfile(autonomyDraft.openingIdleSeconds(),
-                        !autonomyDraft.greeting(), autonomyDraft.existingMembers())));
-        rows.add(ordinaryNumber(tr("opening_page.greeting_count"), autonomyDraft.existingMembers(),
-                0, GroupChat.MAX_MEMBERS, editable, value -> autonomyDraft = new AutonomyProfile(
-                        autonomyDraft.openingIdleSeconds(), autonomyDraft.greeting(), value)));
+        if (ChatPage.modern()) {
+            rows.add(advancedControl());
+            if (scheduleAdvanced && editable) rows.add(SpaceSettingsLayout.note(tr("scene.number")));
+        }
+        if (!ChatPage.modern() || scheduleAdvanced) {
+            rows.add(settingsToggle(scheduleLabel("opening_page.greeting"), autonomyDraft.greeting(), editable, () ->
+                    autonomyDraft = new AutonomyProfile(autonomyDraft.openingIdleSeconds(),
+                            !autonomyDraft.greeting(), autonomyDraft.existingMembers())));
+            rows.add(ordinaryNumber(scheduleLabel("opening_page.greeting_count"), autonomyDraft.existingMembers(),
+                    0, GroupChat.MAX_MEMBERS, editable, value -> autonomyDraft = new AutonomyProfile(
+                            autonomyDraft.openingIdleSeconds(), autonomyDraft.greeting(), value)));
+        }
         if (editable) {
-            rows.add(SpaceSettingsLayout.action(tr("opening_page.save_timing"),
+            rows.add(scheduleAction("opening_page.save_timing",
                     () -> sendAutonomy(autonomySnapshot, autonomyDraft)).enabled(canSaveAutonomy()));
-            rows.add(SpaceSettingsLayout.action(tr("cancel"),
+            rows.add(scheduleAction("cancel",
                     () -> autonomyDraft = autonomySnapshot.profile()).enabled(canSaveAutonomy()));
-            rows.add(SpaceSettingsLayout.action(tr("ordinary_page.use_default"),
+            rows.add(scheduleAction("ordinary_page.use_default",
                     () -> sendAutonomy(autonomySnapshot, null)).enabled(canRestoreAutonomy()));
         } else if (pendingAutonomy == null) rows.add(SpaceSettingsLayout.note(tr("scheduling_read_only")));
         if (!autonomyStatus.isEmpty()) rows.add(SpaceSettingsLayout.note(autonomyStatus));
@@ -2528,8 +2798,8 @@ public final class GroupChatPage extends PhonePage {
         String picked = tr("ordinary_page.mode_selected");
         idleMenu.options(all, picked).selected(idleRosterMode == OrdinaryMode.ALL ? 0 : 1);
         idleMenu.setEnabled(editable);
-        rows.add(editable ? SpaceSettingsLayout.control(tr("opening_page.mode"), idleMenu)
-                : SpaceSettingsLayout.control(tr("opening_page.mode"),
+        rows.add(editable ? SpaceSettingsLayout.control(scheduleLabel("opening_page.mode"), idleMenu)
+                : SpaceSettingsLayout.control(scheduleLabel("opening_page.mode"),
                         idleRoster.mode() == OrdinaryMode.ALL ? all : picked, null));
         if (idleRosterMode == OrdinaryMode.SELECTED) {
             if (openingSelection().isEmpty()) rows.add(SpaceSettingsLayout.note(tr("opening_page.empty")));
@@ -2549,17 +2819,17 @@ public final class GroupChatPage extends PhonePage {
         if (editable) {
             boolean changed = idleRosterMode != idleRoster.mode()
                     || !Set.copyOf(openingSelection()).equals(Set.copyOf(idleRoster.selected()));
-            rows.add(SpaceSettingsLayout.action(tr("opening_page.save_people"), () -> sendIdleRoster(
+            rows.add(scheduleAction("opening_page.save_people", () -> sendIdleRoster(
                     new GroupOrdinaryParticipationPayloads.Change(idleRoster.version(), idleRosterMode,
                             openingSelection()))).enabled(changed));
-            rows.add(SpaceSettingsLayout.action(tr("cancel"), () -> {
+            rows.add(scheduleAction("cancel", () -> {
                 idleRosterMode = idleRoster.mode();
                 idleRosterSelected.clear();
                 idleRosterSelected.addAll(idleRoster.selected());
                 idleMenu.setExpanded(false);
             }).enabled(changed));
         } else if (pendingIdleRoster == null) rows.add(SpaceSettingsLayout.note(tr("scheduling_read_only")));
-        rows.add(SpaceSettingsLayout.action(tr("refresh"), () -> sendIdleRoster(null)).enabled(pendingIdleRoster == null));
+        rows.add(scheduleAction("refresh", () -> sendIdleRoster(null)).enabled(pendingIdleRoster == null));
         return rows;
     }
 
@@ -2592,11 +2862,11 @@ public final class GroupChatPage extends PhonePage {
         })));
         if (!idleQuotaStatus.isEmpty()) rows.add(SpaceSettingsLayout.note(idleQuotaStatus));
         if (editable) {
-            rows.add(SpaceSettingsLayout.action(tr("ordinary_page.save_quota"),
+            rows.add(scheduleAction("ordinary_page.save_quota",
                     () -> sendIdleQuota(idleQuotaSnapshot, idleQuotaDraft)).enabled(canSaveIdleQuota()));
-            rows.add(SpaceSettingsLayout.action(tr("cancel"),
+            rows.add(scheduleAction("cancel",
                     () -> idleQuotaDraft = openingQuotaInitial()).enabled(openingQuotaChanged()));
-            rows.add(SpaceSettingsLayout.action(tr("ordinary_page.use_default"),
+            rows.add(scheduleAction("ordinary_page.use_default",
                     () -> sendIdleQuota(idleQuotaSnapshot, null)).enabled(idleQuotaHasOverride()));
         } else rows.add(SpaceSettingsLayout.note(tr("scheduling_read_only")));
         return rows;
@@ -2604,7 +2874,7 @@ public final class GroupChatPage extends PhonePage {
 
     private static List<SpaceSettingsLayout.Row> loadingSchedulingRows(String status, Runnable refresh, boolean busy) {
         return List.of(SpaceSettingsLayout.note(status.isEmpty() ? tr("loading") : status),
-                SpaceSettingsLayout.action(tr("refresh"), refresh).enabled(!busy));
+                scheduleAction("refresh", refresh).enabled(!busy));
     }
 
     private boolean smartGroupControls() {
@@ -3150,13 +3420,24 @@ public final class GroupChatPage extends PhonePage {
     }
 
     private boolean picker() { return view == View.CREATE || view == View.CONTACT_CREATE || view == View.ADD_MAIDS || view == View.INVITE; }
-    private boolean editing() { return view == View.CREATE || view == View.CONTACT_CREATE || view == View.CHAT || view == View.NEARBY; }
+    private boolean groupSearch() { return view == View.GROUPS && ChatPage.modern(); }
+    private boolean editing() { return groupSearch() || view == View.CREATE || view == View.CONTACT_CREATE || view == View.CHAT || view == View.NEARBY; }
     private int pad() { return PhoneText.px(5); }
-    private int rowHeight() { return topBarLineHeight() + 2 * pad(); }
+    private int rowHeight() {
+        int base = topBarLineHeight() + 2 * pad();
+        return ChatPage.modern() && (view == View.GROUPS || picker()) ? Math.max(base, PhoneText.px(38)) : base;
+    }
+    private int headerHeight() { return topBarLineHeight() + 2 * pad(); }
     private int inputHeight() { return editing() ? input.preferredHeight(font()) + pad() : 0; }
-    private int rowsTop() { return pad() + inputHeight() + (view == View.CONTACT_CREATE ? 1 : 2) * rowHeight() + pad()
-            + (supportsCreateGreeting() ? rowHeight() : 0); }
+    private int rowsTop() { return pad() + inputHeight() + (view == View.CONTACT_CREATE ? 1 : 2) * headerHeight() + pad()
+            + (supportsCreateGreeting() ? headerHeight() : 0); }
     private int rowWidth() { return Math.max(1, width() - 2 * pad()); }
+
+    private List<Group> visibleGroups() {
+        String search = groupSearch() ? input.value().strip().toLowerCase(Locale.ROOT) : "";
+        return search.isEmpty() ? List.copyOf(groups.values())
+                : groups.values().stream().filter(g -> g.name().toLowerCase(Locale.ROOT).contains(search)).toList();
+    }
 
     private List<Member> visibleCandidates() {
         String search = view == View.CONTACT_CREATE ? input.value().strip().toLowerCase(Locale.ROOT) : "";
@@ -3168,7 +3449,7 @@ public final class GroupChatPage extends PhonePage {
     @Override protected String title() {
         return switch (view) {
             case GROUPS -> forwardPost != null ? SpacePhonePage.tr("forward_group")
-                    : tr(quickSetupQuestion != null ? "quick_setup_select" : selectForScheduling ? "scheduling_select" : "title");
+                    : tr(managementPicker ? "management_title" : quickSetupQuestion != null ? "quick_setup_select" : selectForScheduling ? "scheduling_select" : "title");
             case CREATE, CONTACT_CREATE -> tr("create");
             case NEARBY -> tr("nearby");
             case ADD_MAIDS -> tr("add_maids");
@@ -3180,9 +3461,9 @@ public final class GroupChatPage extends PhonePage {
             });
             case SCHEDULING -> switch (schedulingForm) {
                 case LEGACY -> group.name();
-                case ORDINARY -> tr("directory.ordinary");
-                case OPENING -> tr("directory.opening");
-                case CONTINUATION -> tr("directory.continuation");
+                case ORDINARY -> scheduleLabel("directory.ordinary");
+                case OPENING -> scheduleLabel("directory.opening");
+                case CONTINUATION -> scheduleLabel("directory.continuation");
                 case HISTORY -> tr("directory.history");
                 case ASK -> tr("directory.ask");
             };
@@ -3192,6 +3473,7 @@ public final class GroupChatPage extends PhonePage {
     @Override protected int topBarBackground() { return BRAND_TOPBAR_BG; }
 
     @Override protected int pageBackground() {
+        if ((view == View.MEMBERS || hasSchedulingForm() || view == View.GROUPS || picker()) && ChatPage.modern()) return com.huhutalk.client.theme.ThemeManager.modern(0xFFF7F2F5);
         return view == View.MEMBERS || hasSchedulingForm() ? colors().pageBgList() : super.pageBackground();
     }
 
@@ -3199,7 +3481,26 @@ public final class GroupChatPage extends PhonePage {
         return view == View.MEMBERS || hasSchedulingForm() ? SettingsPage.SCROLL_SPEED : super.scrollSpeed();
     }
 
+    @Override protected int topBarHeight() {
+        return view == View.CHAT && ChatPage.modern() ? ChatPage.modernNavHeight() : super.topBarHeight();
+    }
+
     @Override protected void renderTopBar(GuiGraphics g, int x, int y, int w) {
+        if ((view == View.MEMBERS || hasSchedulingForm()) && ChatPage.modern()) {
+            ChatPage.drawModernNav(g, font(), x, y, w, topBarHeight(), title(), "", 0, 0);
+            return;
+        }
+        if (view == View.CHAT && ChatPage.modern()) {
+            int count = demo == null ? group.members().size() : demo.definition().memberIds().size();
+            int avatar = ChatPage.avatarSize();
+            boolean portrait = demo == null && w >= avatar + PhoneText.px(142);
+            ChatPage.drawModernNav(g, font(), x, y, w, topBarHeight(), title(), tr("member_count", count),
+                    portrait ? avatar + PhoneText.px(7) : 0, demo == null ? rowHeight() : 0);
+            if (portrait) {
+                GroupAvatar.draw(g, group, x + PhoneText.px(27), y + (topBarHeight() - avatar) / 2, avatar);
+            }
+            return;
+        }
         if (demo != null || view != View.CHAT) {
             super.renderTopBar(g, x, y, w);
             return;
@@ -3213,11 +3514,11 @@ public final class GroupChatPage extends PhonePage {
     }
 
     @Override protected void onBack() {
-        if (!dismissOverlay()) super.onBack();
+        if (!dismissOverlay() && !panelBack() && !interceptScheduleBack()) super.onBack();
     }
 
     @Override public boolean onBackPressed() {
-        return dismissOverlay();
+        return dismissOverlay() || panelBack() || interceptScheduleBack();
     }
 
     public boolean dismissMentionPicker() {
@@ -3282,7 +3583,7 @@ public final class GroupChatPage extends PhonePage {
 
     private int rowCount() {
         return switch (view) {
-            case GROUPS -> groups.size() + (more ? 1 : 0);
+            case GROUPS -> visibleGroups().size() + (more ? 1 : 0);
             case CREATE, CONTACT_CREATE, ADD_MAIDS, INVITE -> visibleCandidates().size() + (more ? 1 : 0);
             case NEARBY -> 0;
             case MEMBERS -> group.members().size();
@@ -3303,7 +3604,7 @@ public final class GroupChatPage extends PhonePage {
             int top = !statusHint().isEmpty() || hasOlderHint() && rows <= bottom ? rowHeight() : 0;
             return rows + top + h - bottom;
         }
-        if (view == View.CONTACT_CREATE) return rowsTop() + rowCount() * rowHeight() + rowHeight() + pad();
+        if (view == View.CONTACT_CREATE) return rowsTop() + rowCount() * rowHeight() + headerHeight() + pad();
         if (view == View.MEMBERS) return settingsHeight();
         int dropdownExtra = view == View.SCHEDULING
                 ? scheduleMenus.stream().mapToInt(PhoneDropdown::expandedHeight).max().orElse(0) : 0;
@@ -3345,19 +3646,26 @@ public final class GroupChatPage extends PhonePage {
         }
         if (editing()) {
             input.setEnabled((pending == null || view == View.CONTACT_CREATE) && roomExpires == 0);
-            input.bounds(pad(), pad(), rowWidth(), input.preferredHeight(font()));
+            input.bounds(pad(), pad(), rowWidth() - (groupSearch() ? headerHeight() + pad() : 0), input.preferredHeight(font()));
             input.render(g, x, y);
+            if (groupSearch()) {
+                int left = x + pad() + rowWidth() - headerHeight(), height = input.preferredHeight(font());
+                PhoneShapes.fillRoundedRect(g, left, y + pad(), headerHeight(), height, pad(), 0xFFFFFFFF);
+                PhoneText.drawCenteredIn(g, font(), tr("clear_search"), left, y + pad(), headerHeight(), height,
+                        colors().textPrimary(), PhoneText.scale(0.75f));
+            }
         }
-        int controls = view == View.CONTACT_CREATE ? h - rowHeight() - pad() : pad() + inputHeight();
+        int controls = view == View.CONTACT_CREATE ? h - headerHeight() - pad() : pad() + inputHeight();
         renderControls(g, x + pad(), y + controls);
         String info = pending != null && view != View.CONTACT_CREATE ? tr("loading") : status;
+        if (info.isEmpty() && groupSearch() && !input.value().isBlank() && visibleGroups().isEmpty()) info = tr("no_group_results");
         if (info.isEmpty() && view == View.GROUPS && groups.isEmpty() && !more) info = tr("empty");
         if (info.isEmpty() && picker() && visibleCandidates().isEmpty() && !more) info = tr("no_candidates");
         if (info.isEmpty() && view == View.NEARBY) info = tr("nearby_help");
         if (info.isEmpty() && view == View.CHAT && historyLoaded && messages.isEmpty()) info = tr("no_messages");
         if (info.isEmpty() && view == View.SCHEDULING && !canEditScheduling()) info = tr("scheduling_read_only");
         if (view == View.SCHEDULING && !hasScheduling()) info = tr("scheduling_channel_unavailable");
-        int infoY = pad() + inputHeight() + (view == View.CONTACT_CREATE ? 0 : rowHeight());
+        int infoY = pad() + inputHeight() + (view == View.CONTACT_CREATE ? 0 : headerHeight());
         if (view == View.NEARBY) {
             float scale = PhoneText.scale(0.85f);
             var lines = font().split(Component.literal(info), Math.max(1, (int) ((rowWidth() - pad()) / scale)));
@@ -3367,9 +3675,9 @@ public final class GroupChatPage extends PhonePage {
             }
             return;
         }
-        label(g, info, x + pad(), y + infoY, rowWidth(), rowHeight());
-        if (supportsCreateGreeting() && createGreetingY() + rowHeight() <= (view == View.CONTACT_CREATE ? controls : h)) {
-            button(g, tr(createGreeting ? "create_greeting_on" : "create_greeting_off"),
+        label(g, info, x + pad(), y + infoY, rowWidth(), headerHeight());
+        if (supportsCreateGreeting() && createGreetingY() + headerHeight() <= (view == View.CONTACT_CREATE ? controls : h)) {
+            headerButton(g, tr(createGreeting ? "create_greeting_on" : "create_greeting_off"),
                     x + pad(), y + createGreetingY(), rowWidth(), pending == null);
         }
         int rowsBottom = view == View.CONTACT_CREATE ? controls : h;
@@ -3387,27 +3695,27 @@ public final class GroupChatPage extends PhonePage {
         switch (view) {
             case GROUPS -> {
                 if (selectForScheduling || forwardPost != null) {
-                    button(g, tr("refresh"), x, y, rowWidth(), idle());
+                    headerButton(g, tr("refresh"), x, y, rowWidth(), idle());
                 } else {
-                    button(g, tr("create"), x, y, half, idle());
-                    button(g, tr("refresh"), x + half, y, rowWidth() - half, idle());
+                    headerButton(g, tr("create"), x, y, half, idle());
+                    headerButton(g, tr("refresh"), x + half, y, rowWidth() - half, idle());
                 }
             }
-            case CREATE, ADD_MAIDS, INVITE -> button(g, tr("confirm", selected.size()), x, y, rowWidth(), canCommit());
-            case CONTACT_CREATE -> button(g, tr("create_now", selected.size()), x, y, rowWidth(), canCommit());
+            case CREATE, ADD_MAIDS, INVITE -> headerButton(g, tr("confirm", selected.size()), x, y, rowWidth(), canCommit());
+            case CONTACT_CREATE -> headerButton(g, tr("create_now", selected.size()), x, y, rowWidth(), canCommit());
             case NEARBY -> {
-                if (roomExpires != 0) button(g, tr("nearby_finish"), x, y, rowWidth(), canCommit());
+                if (roomExpires != 0) headerButton(g, tr("nearby_finish"), x, y, rowWidth(), canCommit());
                 else {
-                    button(g, tr("nearby_open"), x, y, half, canCommit());
-                    button(g, tr("nearby_join"), x + half, y, rowWidth() - half, canCommit());
+                    headerButton(g, tr("nearby_open"), x, y, half, canCommit());
+                    headerButton(g, tr("nearby_join"), x + half, y, rowWidth() - half, canCommit());
                 }
             }
             case SCHEDULING -> {
                 if (canEditScheduling()) {
-                    button(g, tr("refresh"), x, y, half, idle());
-                    button(g, tr("legacy_scheduling_save"), x + half, y, rowWidth() - half, canSaveScheduling());
+                    headerButton(g, tr("refresh"), x, y, half, idle());
+                    headerButton(g, tr("legacy_scheduling_save"), x + half, y, rowWidth() - half, canSaveScheduling());
                 } else {
-                    button(g, tr("refresh"), x, y, rowWidth(), idle());
+                    headerButton(g, tr("refresh"), x, y, rowWidth(), idle());
                 }
             }
             case CHAT, MEMBERS -> { }
@@ -3419,14 +3727,17 @@ public final class GroupChatPage extends PhonePage {
         if (view == View.SCHEDULING) scheduleSwitches.clear();
         switch (view) {
             case GROUPS -> {
-                for (Group listed : groups.values()) {
-                    label(g, listed.name(), x, y + top, rowWidth(), rowHeight());
+                for (Group listed : visibleGroups()) {
+                    if (top + rowHeight() > rowsTop() && top < h) {
+                        if (ChatPage.modern()) drawGroupChoice(g, listed, x, y + top);
+                        else label(g, listed.name(), x, y + top, rowWidth(), rowHeight());
+                    }
                     top += rowHeight();
                 }
             }
             case CREATE, CONTACT_CREATE, ADD_MAIDS, INVITE -> {
                 for (Member member : visibleCandidates()) {
-                    if (view == View.CONTACT_CREATE || view == View.INVITE) {
+                    if (ChatPage.modern() || view == View.CONTACT_CREATE || view == View.INVITE) {
                         if (top + rowHeight() > rowsTop() && top < h) drawContact(g, member, x, y + top);
                         top += rowHeight();
                         continue;
@@ -3515,7 +3826,35 @@ public final class GroupChatPage extends PhonePage {
         if ((view == View.GROUPS || picker()) && more) button(g, tr("more"), x, y + top, rowWidth(), idle());
     }
 
+    private void drawGroupChoice(GuiGraphics g, Group listed, int x, int y) {
+        int h = rowHeight(), gap = PhoneText.px(3), size = h - PhoneText.px(9);
+        ModernProfile.card(g, x, y, rowWidth(), h - gap);
+        GroupAvatar.draw(g, listed, x + pad(), y + (h - gap - size) / 2, size);
+        int left = x + size + 2 * pad(), available = Math.max(1, rowWidth() - size - 4 * pad() - PhoneText.px(10));
+        int cy = y + (h - gap) / 2;
+        long maids = listed.members().stream().filter(m -> m.actor().kind() == GroupChat.Kind.MAID).count();
+        ModernInbox.line(g, listed.name(), left, cy - PhoneText.px(7), available, .95f, ModernInbox.ink());
+        ModernInbox.line(g, tr("group_counts", listed.members().size(), maids), left, cy + PhoneText.px(7), available, .72f, ModernInbox.muted());
+        ModernInbox.icon(g, 15, x + rowWidth() - pad() - PhoneText.px(5), cy, PhoneText.px(10), ModernInbox.muted(), "›");
+    }
+
     private void drawContact(GuiGraphics g, Member member, int x, int y) {
+        if (ChatPage.modern()) {
+            int h = rowHeight(), box = PhoneText.px(14), by = y + (h - box) / 2;
+            boolean checked = selected.contains(member.actor());
+            PhoneShapes.fillRoundedRect(g, x, by, box, box, PhoneText.px(4), checked ? ModernInbox.rose() : 0xFFBCAEB7);
+            if (!checked) PhoneShapes.fillRoundedRect(g, x + 1, by + 1, box - 2, box - 2, PhoneText.px(3), 0xFFFFFFFF);
+            else if (!ModernInk.icon(g, 20, x + box / 2f, by + box / 2f, box, 0xFFFFFFFF)) {
+                int step = Math.max(1, box / 7);
+                for (int i = 0; i < box / 4; i++) g.fill(x + box / 4 + i, by + box / 2 + i, x + box / 4 + i + step, by + box / 2 + i + step, 0xFFFFFFFF);
+                for (int i = 0; i < box / 2; i++) g.fill(x + box / 2 + i, by + 3 * box / 4 - i, x + box / 2 + i + step, by + 3 * box / 4 - i + step, 0xFFFFFFFF);
+            }
+            int size = h - PhoneText.px(8), ax = x + box + pad();
+            GroupAvatar.drawRoundMember(g, member, ax, y + (h - size) / 2, size);
+            int left = ax + size + pad();
+            ModernInbox.line(g, memberLabel(member), left, y + h / 2, x + rowWidth() - left, .95f, ModernInbox.ink());
+            return;
+        }
         int size = Math.max(1, rowHeight() - 2);
         int ring = Math.max(4, (rowHeight() - 2 * pad()) * 2 / 3);
         int ringY = y + (rowHeight() - ring) / 2;
@@ -3531,15 +3870,22 @@ public final class GroupChatPage extends PhonePage {
     }
 
     private int sendWidth() {
-        int standard = Math.max(40, width() / 4);
+        int standard = Math.max(40, width() / (ChatPage.modern() ? 5 : 4));
         if (!imageVisionChoice()) return standard;
         return Math.max(standard, Math.min(rowWidth() / 2,
                 PhoneText.width(font(), tr("media.show_maids"), PhoneText.scale(0.85f)) + 2 * pad()));
     }
     private int toolsWidth() { return !GroupMediaClient.available() && GroupItemPage.available() ? rowHeight() : 0; }
     private int extensionHeight() { return GroupMediaClient.available() ? extensions.extensionHeight() : 0; }
-    private int composerLeft() { return pad() + toolsWidth(); }
-    private int composerWidth() { return Math.max(1, rowWidth() - sendWidth() - pad() - toolsWidth()); }
+    private int mentionButtonWidth() {
+        if (!ChatPage.modern() || group == null || group.members().size() <= 1 || !supportsOptions()) return 0;
+        int space = rowWidth() - sendWidth() - pad() - toolsWidth();
+        int slot = Math.clamp(PhoneText.px(26), 18, 34);
+        return space >= slot + Math.max(36, PhoneText.px(32)) ? slot : 0;
+    }
+
+    private int composerLeft() { return pad() + toolsWidth() + mentionButtonWidth(); }
+    private int composerWidth() { return Math.max(1, width() - 2 * pad() - sendWidth() - composerLeft()); }
 
     private String wrappedDraft;
     private int wrappedDraftWidth;
@@ -3589,7 +3935,8 @@ public final class GroupChatPage extends PhonePage {
     private List<MessageBubble> bubbles() {
         int width = Math.max(40, width());
         float scale = PhoneText.scale(1.0f);
-        if (wraps == null || wrapWidth != width || wrapScale != scale) {
+        if (wraps == null || wrapWidth != width || wrapScale != scale || wrapModern != ChatPage.modern()) {
+            wrapModern = ChatPage.modern();
             wrapWidth = width;
             wrapScale = scale;
             wraps = new ArrayList<>();
@@ -3598,7 +3945,7 @@ public final class GroupChatPage extends PhonePage {
                     var metrics = GroupChatMedia.isImage(message) && message.text().isBlank()
                             ? new ChatPage.TextBubbleMetrics(List.of(), 0, 0, 0)
                             : ChatPage.measureTextBubble(font(), message.text(), width, false);
-                    wraps.add(new MessageBubble(message, metrics, 0, true));
+                    addBubble(message, metrics, 0, true);
                 }
                 return wraps;
             }
@@ -3608,11 +3955,11 @@ public final class GroupChatPage extends PhonePage {
                     var caption = message.text().isBlank()
                             ? new ChatPage.TextBubbleMetrics(List.of(), 0, 0, 0)
                             : ChatPage.measureTextBubble(font(), message.text(), width, false);
-                    wraps.add(new MessageBubble(message, caption, 0, true));
+                    addBubble(message, caption, 0, true);
                     continue;
                 }
                 if (message.type() == MessageType.SPACE_POST) {
-                    wraps.add(new MessageBubble(message, new ChatPage.TextBubbleMetrics(List.of(), 0, 0, 0), 0, true));
+                    addBubble(message, new ChatPage.TextBubbleMetrics(List.of(), 0, 0, 0), 0, true);
                     continue;
                 }
                 var parts = playback.visibleParts(message.sequence(), displayMessage(message));
@@ -3621,12 +3968,27 @@ public final class GroupChatPage extends PhonePage {
                     var metrics = GroupChatMedia.isImage(message) && parts.get(part).isBlank() && !quote
                             ? new ChatPage.TextBubbleMetrics(List.of(), 0, 0, 0)
                             : ChatPage.measureTextBubble(font(), parts.get(part), width, quote);
-                    wraps.add(new MessageBubble(message, metrics, part,
-                            playback.complete(message.sequence()) && part == parts.size() - 1));
+                    addBubble(message, metrics, part,
+                            playback.complete(message.sequence()) && part == parts.size() - 1);
                 }
             }
         }
         return wraps;
+    }
+
+    private void addBubble(Message message, ChatPage.TextBubbleMetrics metrics, int part, boolean last) {
+        boolean continuation = wrapModern && !wraps.isEmpty()
+                && continuesText(wraps.getLast().message(), message);
+        wraps.add(new MessageBubble(message, metrics, part, last, continuation));
+    }
+
+    // Only adjacent plain text shares an author header. Quoted messages and media stand alone.
+    static boolean continuesText(Message previous, Message current) {
+        if (previous.type() != MessageType.TEXT || current.type() != MessageType.TEXT
+                || previous.quote() != null || current.quote() != null
+                || !previous.sender().equals(current.sender())) return false;
+        long elapsed = current.timestampMillis() - previous.timestampMillis();
+        return elapsed >= 0 && elapsed <= 60_000L;
     }
 
     static String displayMessage(Message message) {
@@ -3643,12 +4005,29 @@ public final class GroupChatPage extends PhonePage {
     }
 
     private int authorHeight() { return PhoneText.height(font(), PhoneText.scale(0.78f)) + PhoneText.px(2); }
+    private float senderScale() { return PhoneText.scale(ChatPage.modern() ? 0.86f : 0.78f); }
+
+    private int headerHeight(MessageBubble row) {
+        if (!ChatPage.modern() || row.message().type() == MessageType.CALL_RECORD) return authorHeight();
+        return row.continuation() ? 0 : PhoneText.px(4) + PhoneText.height(font(), senderScale()) + PhoneText.px(4);
+    }
+
+    private int bubbleGap() { return ChatPage.modern() ? PhoneText.px(5) : 4; }
+
+    // Keep one avatar reachable when its header has scrolled above the viewport.
+    private int avatarTop(MessageBubble row, int top, int clipTop) {
+        if (!ChatPage.modern()) return top + authorHeight();
+        int start = row.continuation() ? top : top + PhoneText.px(4);
+        if (start >= clipTop) return start;
+        return Math.min(clipTop, top + bubbleRowHeight(row) - bubbleGap() - ChatPage.avatarSize());
+    }
+
     private int bubbleRowHeight(MessageBubble bubble) {
         if (bubble.message().type() == MessageType.CALL_RECORD) return authorHeight() + PhoneText.px(8);
-        return authorHeight() + Math.max(ChatPage.AVATAR,
+        return headerHeight(bubble) + Math.max(ChatPage.avatarSize(),
                 bubble.message().type() == MessageType.SPACE_POST ? SpaceForwardBubble.height()
                         : fileRow(bubble) ? fileHeight(bubble)
-                        : imageOffset(bubble) + GroupChatMedia.height(bubble.message())) + 4;
+                        : imageOffset(bubble) + GroupChatMedia.height(bubble.message())) + bubbleGap();
     }
 
     private int imageOffset(MessageBubble row) {
@@ -3695,7 +4074,7 @@ public final class GroupChatPage extends PhonePage {
             return;
         }
         int historyBottom = historyBottom(h);
-        g.fill(x, y, x + w, y + h, ChatPage.CHAT_BACKGROUND);
+        g.fill(x, y, x + w, y + h, ChatPage.chatBackground());
         if (centerFocus) {
             int historyTop = historyTop();
             int top = Math.max(historyTop, historyBottom - chatRowsHeight());
@@ -3711,6 +4090,9 @@ public final class GroupChatPage extends PhonePage {
         }
         int historyTop = historyTop();
         int top = firstBubbleY(h);
+        var rows = bubbles();
+        pop.observe(rows.size(), rows.isEmpty() ? null : rows.getLast(),
+                historyLoaded && !windowNewer && scrollOffset() >= maxScroll() && PhoneOverlay.getCurrentPage() == this);
         if (historyBottom > historyTop) {
             g.enableScissor(x, y + historyTop, x + w, y + historyBottom);
             try {
@@ -3718,8 +4100,8 @@ public final class GroupChatPage extends PhonePage {
                     int height = bubbleRowHeight(bubble);
                     if (top + height > historyTop && top < historyBottom) {
                         drawBubble(g, bubble, x, y + top, w, y + historyTop, y + historyBottom);
-                        if (demo == null && historyLoaded && bubble.last() && top + authorHeight() >= historyTop
-                                && top + authorHeight() < historyBottom && PhoneOverlay.isPhoneEntered()
+                        if (demo == null && historyLoaded && bubble.last() && top + headerHeight(bubble) >= historyTop
+                                && top + headerHeight(bubble) < historyBottom && PhoneOverlay.isPhoneEntered()
                                 && PhoneOverlay.getCurrentPage() == this && mentionStart < 0) {
                             renderedThrough = Math.max(renderedThrough, bubble.message().sequence());
                         }
@@ -3735,7 +4117,9 @@ public final class GroupChatPage extends PhonePage {
         int composer = composerY(h);
         String info = showOlderHint() ? tr("older") : statusHint();
         if (historyTop > 0) {
-            PhoneText.drawCenteredIn(g, font(), info, x + pad(), y, rowWidth(), historyTop,
+            if (ChatPage.modern()) ModernProfile.center(g, info, x + pad(), y + historyTop / 2,
+                    rowWidth(), .85f, ModernInbox.muted());
+            else PhoneText.drawCenteredIn(g, font(), info, x + pad(), y, rowWidth(), historyTop,
                     0xFF6D5963, PhoneText.scale(0.85f));
         }
 
@@ -3744,15 +4128,32 @@ public final class GroupChatPage extends PhonePage {
         String placeholder = group.members().stream().anyMatch(member -> member.actor().kind() == GroupChat.Kind.MAID)
                 ? tr("picnic.placeholder") : tr("text_or_resolve");
         int tools = toolsWidth();
+        if (ChatPage.modern()) {
+            if (composerWidth() < PhoneText.px(106)) placeholder = tr("compose_short");
+            int edge = y + composer - pad();
+            g.fill(x, edge, x + w, y + h, ModernInbox.paper());
+            g.fill(x, edge, x + w, edge + 1, com.huhutalk.client.theme.ThemeManager.modern(0xFFE8DDE3));
+        }
         goalControls.render(g, font(), x, y + historyBottom, w);
         if (draftQuote != null) ChatPage.drawQuoteDock(g, font(), x, y + quoteY(h), w, draftQuote);
         if (tools > 0) {
             PhoneText.drawCenteredIn(g, font(), "+", x + pad(), y + composer, tools, composerHeight(),
                     0xFF503C51, PhoneText.scale(1.1f));
         }
+        int mention = mentionButtonWidth();
+        if (mention > 0) {
+            int side = Math.min(mention - 3, composerHeight());
+            int left = x + pad() + tools;
+            int cy = y + composer + composerHeight() / 2;
+            boolean selected = mentionStart >= 0;
+            PhoneShapes.fillRoundedRect(g, left, cy - side / 2, side, side, side / 2,
+                    selected ? ModernInbox.rose() : com.huhutalk.client.theme.ThemeManager.modern(0xFFF9E4EC));
+            ModernProfile.center(g, "@", left, cy, side, 1.15f, selected ? -1 : ModernInbox.rose());
+        }
         ChatPage.drawComposer(g, font(), x + composerLeft(), y + composer, composerWidth(), composerHeight(), input.value(),
                 placeholder, lines, draftStart, input.focused(), mentions.cursor());
-        int sendHeight = Math.min(composerHeight(), authorHeight() + 2 * pad());
+        int sendHeight = ChatPage.modern() ? Math.min(composerHeight(), ChatPage.composerHeight(List.of("")))
+                : Math.min(composerHeight(), authorHeight() + 2 * pad());
         if (imageVisionChoice()) {
             int left = x + w - pad() - sendWidth();
             int half = composerHeight() / 2;
@@ -3760,7 +4161,7 @@ public final class GroupChatPage extends PhonePage {
             button(g, tr("media.show_maids"), left, y + composer + half, sendWidth(), canCommit());
         } else {
             ChatPage.drawSendButton(g, font(), x + w - pad() - sendWidth(), y + composer + (composerHeight() - sendHeight) / 2,
-                    sendWidth(), sendHeight, canCommit());
+                    sendWidth(), sendHeight, canCommit(), ChatPage.chatTextFill(true));
         }
         if (GroupMediaClient.available()) extensions.renderGroupExtensions(g, font(), x, y + h, w);
         if (mentionStart >= 0) renderMentionPicker(g, x, y, composer);
@@ -3778,7 +4179,7 @@ public final class GroupChatPage extends PhonePage {
         var file = fileRow(row) ? fileMetrics(row, x, w, own) : null;
         int bodyWidth = file == null ? bubble.bubbleWidth() : file.width();
         int bodyHeight = file == null ? bubble.bubbleHeight() : fileHeight(row);
-        int bodyY = y + authorHeight();
+        int bodyY = y + headerHeight(row);
         var post = message.type() == MessageType.SPACE_POST
                 ? SpaceForwardBubble.bounds(x, bodyY + SpaceForwardBubble.height(), w, own) : null;
         if (post != null) {
@@ -3788,12 +4189,18 @@ public final class GroupChatPage extends PhonePage {
         int left = ChatPage.textBubbleLeft(x, w, bodyWidth, own);
         Member author = demo == null ? messageAuthor(message) : null;
         var subject = demo == null ? null : demoOwner.source.subject(message.sender().id());
-        String name = demo != null ? demoOwner.name(subject) : author == null ? tr("unknown") : memberLabel(author);
-        float scale = PhoneText.scale(0.78f);
-        int nameWidth = Math.max(1, w / 2);
-        name = PhoneText.truncate(font(), name, nameWidth, scale);
-        int nameLeft = own ? left + bodyWidth - Math.round(font().width(name) * scale) : left;
-        PhoneText.draw(g, font(), name, nameLeft, y, 0xFF6D5963, scale);
+        boolean modern = ChatPage.modern();
+        if (!row.continuation()) {
+            String name = demo != null ? demoOwner.name(subject) : author == null ? tr("unknown") : memberLabel(author);
+            float scale = senderScale();
+            int edge = own ? left + bodyWidth : left;
+            int nameWidth = Math.max(1, modern ? (own ? edge - x : x + w - edge) - ChatPage.messageInset() : w / 2);
+            name = PhoneText.truncate(font(), name, nameWidth, scale);
+            int inset = modern ? PhoneText.px(2) : 0;
+            int nameLeft = own ? edge - inset - Math.round(font().width(name) * scale) : edge + inset;
+            int ink = !modern ? 0xFF6D5963 : own ? (com.huhutalk.client.settings.HuhuTalkClientSettings.getModernPaletteId().equals("pearl_pink") ? 0xFF9D4165 : com.huhutalk.client.theme.ThemeManager.getActive().accent()) : 0xFF745467;
+            ModernInk.draw(g, font(), name, nameLeft, y + (modern ? PhoneText.px(4) : 0), ink, scale);
+        }
         if (message.sequence() == focusedSequence && bodyHeight > 0) {
             PhoneShapes.fillRoundedRect(g, left - 2, bodyY - 2, bodyWidth + 4,
                     bodyHeight + 4, 4, ChatPage.FOCUS_COLOR);
@@ -3809,28 +4216,44 @@ public final class GroupChatPage extends PhonePage {
                     i -> fileStack(result.previews().get(i)));
             if (bubble.bubbleHeight() > 0) {
                 int captionY = bodyY + ChatItemBubble.height();
-                ChatPage.drawTextBubbleBackground(g, left, captionY, bubble, ChatPage.textBubbleColor(own));
-                ChatPage.drawTextBubbleLines(g, font(), left, captionY + PhoneText.px(2), bubble, 0xFFFFFFFF);
+                ChatPage.drawTextBubbleBackground(g, left, captionY, bubble, ChatPage.chatTextFill(own));
+                ChatPage.drawTextBubbleLines(g, font(), left, captionY + ChatPage.textPadY(), bubble, ChatPage.bubbleInk(own));
             }
         } else if (bubble.bubbleHeight() > 0) {
-            ChatPage.drawTextBubbleBackground(g, left, bodyY, bubble, ChatPage.textBubbleColor(own));
-            int textY = bodyY + PhoneText.px(2);
-            if (row.part() == 0 && message.quote() != null) {
-                textY = ChatPage.drawConversationQuote(g, font(), message.quote(), left, bubble.bubbleWidth(), textY);
+            boolean animated = pop.begin(g, row, own, left, bodyY, bubble.bubbleWidth(), bubble.bubbleHeight());
+            try {
+                ChatPage.drawTextBubbleBackground(g, left, bodyY, bubble, ChatPage.chatTextFill(own));
+                int textY = bodyY + ChatPage.textPadY();
+                if (row.part() == 0 && message.quote() != null) {
+                    textY = ChatPage.drawConversationQuote(g, font(), message.quote(), left, bubble.bubbleWidth(), textY, own);
+                }
+                ChatPage.drawTextBubbleLines(g, font(), left, textY, bubble, ChatPage.bubbleInk(own));
+            } finally {
+                if (animated) g.pose().popPose();
             }
-            ChatPage.drawTextBubbleLines(g, font(), left, textY, bubble, 0xFFFFFFFF);
         }
         int avatarX = ChatPage.textAvatarLeft(x, w, own);
         media.draw(g, font(), message, x, bodyY + imageOffset(row), w, own, clipTop, clipBottom);
-        if (demo != null) {
-            demoOwner.avatar(g, subject, avatarX, bodyY, ChatPage.AVATAR, 0xFFB0BEC5);
-            return;
-        }
-        if (author != null) {
-            avatarX += avatarShake(new MemberTarget(author, message.sequence(), row.part()));
-            GroupAvatar.drawMember(g, author, avatarX, bodyY, ChatPage.AVATAR);
-        }
-        else g.fill(avatarX, bodyY, avatarX + ChatPage.AVATAR, bodyY + ChatPage.AVATAR, 0xFFB0BEC5);
+        if (row.continuation() && y > clipTop) return;
+        int avatarY = avatarTop(row, y, clipTop);
+        int size = ChatPage.avatarSize();
+        if (author != null) avatarX += avatarShake(new MemberTarget(author, message.sequence(), row.part()));
+        if (modern) {
+            PhoneShapes.fillRoundedRect(g, avatarX - 1, avatarY - 1, size + 2, size + 2, size / 2 + 1, 0xFFFFFFFF);
+            if (author != null) {
+                g.flush();
+                GroupAvatar.drawRoundMember(g, author, avatarX, avatarY, size);
+            } else if (subject != null && subject.kind() == SpaceSubject.Kind.PLAYER) {
+                int leftX = avatarX;
+                ModernInbox.round(g, leftX, avatarY, size, () -> demoOwner.avatar(g, subject, leftX, avatarY, size, 0xFFB0BEC5));
+            } else {
+                ModernInbox.initial(g, avatarX, avatarY, size, subject == null ? "?" : demoOwner.name(subject));
+            }
+        } else if (demo != null) {
+            demoOwner.avatar(g, subject, avatarX, avatarY, size, 0xFFB0BEC5);
+        } else if (author != null) {
+            GroupAvatar.drawMember(g, author, avatarX, avatarY, ChatPage.AVATAR);
+        } else g.fill(avatarX, avatarY, avatarX + size, avatarY + size, 0xFFB0BEC5);
     }
 
     private Member messageAuthor(Message message) {
@@ -3868,7 +4291,10 @@ public final class GroupChatPage extends PhonePage {
                     else if (localY >= lower && localY < lower + rowHeight()) sendMessage(true);
                 }
             }
-            else if (toolsWidth() > 0 && x >= pad() && x < composerLeft() && idle()) openItemPicker();
+            else if (toolsWidth() > 0 && x >= pad() && x < pad() + toolsWidth() && idle()) openItemPicker();
+            else if (isMentionButtonHit(x, y)) {
+                openMentionPicker(mentions.cursor(), true);
+            }
             else if (isComposerHit(x, y)) editMessage(composerCursorAt(x, y));
             return true;
         }
@@ -3881,7 +4307,7 @@ public final class GroupChatPage extends PhonePage {
                 var message = row.message();
                 var bubble = row.metrics();
                 int left = ChatPage.textBubbleLeft(0, width(), bubble.bubbleWidth(), message.sender().equals(self()));
-                int bodyY = top + authorHeight();
+                int bodyY = top + headerHeight(row);
                 boolean body = y >= bodyY && y < bodyY + bubble.bubbleHeight()
                         && x >= left && x < left + bubble.bubbleWidth();
                 if (message.type() == MessageType.SPACE_POST && !removed
@@ -4049,6 +4475,17 @@ public final class GroupChatPage extends PhonePage {
         return x >= right - sendWidth() && x < right && isComposerY(y);
     }
 
+    private boolean isMentionButtonHit(double x, double y) {
+        return idle() && x >= pad() + toolsWidth() && x < composerLeft() && isComposerY(y);
+    }
+
+    private void openMentionPicker(int cursor, boolean fromButton) {
+        mentionFromButton = fromButton;
+        mentionStart = cursor;
+        mentionOffset = 0;
+        dirty();
+    }
+
     private boolean isComposerHit(double x, double y) {
         return x >= composerLeft() && x < composerLeft() + composerWidth() && isComposerY(y);
     }
@@ -4116,6 +4553,11 @@ public final class GroupChatPage extends PhonePage {
                         confirmEditing();
                         return true;
                     }
+                    if (isMentionButtonHit(x, y)) {
+                        onClose();
+                        openMentionPicker(mentions.cursor(), true);
+                        return true;
+                    }
                     if (isComposerHit(x, y)) {
                         int position = composerCursorAt(x, y);
                         moveCursor(mentions.snap(position, position));
@@ -4131,10 +4573,8 @@ public final class GroupChatPage extends PhonePage {
                 if (handled && supportsOptions() && (codePoint == '@' || codePoint == '＠')
                         && !before.equals(input.value()) && mentions.cursor() > 0
                         && input.value().charAt(mentions.cursor() - 1) == codePoint && !mentionChoices().isEmpty()) {
-                    mentionStart = mentions.cursor() - 1;
-                    mentionOffset = 0;
+                    openMentionPicker(mentions.cursor() - 1, false);
                     onClose();
-                    dirty();
                 }
                 return handled;
             }
@@ -4145,12 +4585,21 @@ public final class GroupChatPage extends PhonePage {
         return group.members().stream().filter(member -> !member.actor().equals(self())).toList();
     }
 
+    private int mentionRowHeight() {
+        return ChatPage.modern() ? Math.max(rowHeight(), ChatPage.avatarSize() + PhoneText.px(9)) : rowHeight();
+    }
+
+    private int mentionHeader(int composer) {
+        return composer >= mentionRowHeight() + rowHeight() * 2 + pad() ? rowHeight() : 0;
+    }
+
     private int mentionRows(int composer) {
-        return Math.clamp(composer / rowHeight() - 2, 1, 5);
+        if (!ChatPage.modern()) return Math.clamp(composer / rowHeight() - 2, 1, 5);
+        return Math.clamp((composer - rowHeight() - mentionHeader(composer) - pad()) / mentionRowHeight(), 1, 5);
     }
 
     private int mentionPickerTop(int composer, int count) {
-        return composer - (Math.min(mentionRows(composer), count) + 1) * rowHeight();
+        return composer - rowHeight() - Math.min(mentionRows(composer), count) * mentionRowHeight();
     }
 
     private void renderMentionPicker(GuiGraphics g, int x, int y, int composer) {
@@ -4159,6 +4608,10 @@ public final class GroupChatPage extends PhonePage {
         mentionOffset = Math.clamp(mentionOffset, 0, choices.size() - rows);
         int top = mentionPickerTop(composer, choices.size());
         int left = x + pad();
+        if (ChatPage.modern()) {
+            drawMentionSheet(g, left, y, composer, top, choices, rows);
+            return;
+        }
         g.fill(left, y + top, left + rowWidth(), y + composer, colors().cardBg());
         for (int row = 0; row < rows; row++) {
             drawMemberRow(g, choices.get(mentionOffset + row), left, y + top + row * rowHeight());
@@ -4170,17 +4623,67 @@ public final class GroupChatPage extends PhonePage {
         button(g, "↓", left + third * 2, controls, rowWidth() - third * 2, mentionOffset + rows < choices.size());
     }
 
+    private void drawMentionSheet(GuiGraphics g, int left, int y, int composer, int top, List<Member> choices, int rows) {
+        int w = rowWidth();
+        int header = mentionHeader(composer);
+        int h = mentionRowHeight();
+        int inset = pad();
+        int start = y + top - header;
+        int height = composer - top + header;
+        int radius = Math.min(PhoneText.px(10), height / 3);
+        PhoneShapes.fillRoundedRect(g, left - 1, start - 1, w + 2, height + 1, radius + 1, 0xFFE5D9E0);
+        PhoneShapes.fillRoundedRect(g, left, start, w, height - 1, radius, ModernInbox.paper());
+        if (header > 0) {
+            String label = "@  " + tr("media.choose_member");
+            String count = Integer.toString(choices.size());
+            int badge = Math.max(header, PhoneText.width(font(), count, PhoneText.scale(.78f)) + inset * 2);
+            int cy = start + header / 2;
+            ModernInbox.line(g, label, left + 2 * inset, cy, w - badge - 4 * inset, .9f, ModernInbox.rose());
+            ModernProfile.center(g, count, left + w - inset - badge, cy, badge, .8f, ModernInbox.muted());
+        }
+        for (int i = 0; i < rows; i++) {
+            Member member = choices.get(mentionOffset + i);
+            int rowY = y + top + i * h;
+            int cy = rowY + h / 2;
+            int size = ChatPage.avatarSize();
+            int avatarX = left + inset;
+            int nameX = avatarX + size + inset;
+            int icon = Math.min(size, PhoneText.px(16));
+            int right = left + w - inset;
+            if (i != 0) g.fill(nameX, rowY, right, rowY + 1, 0xFFF0E8ED);
+            g.flush();
+            GroupAvatar.drawRoundMember(g, member, avatarX, cy - size / 2, size);
+            ModernInbox.line(g, memberLabel(member), nameX, cy, right - nameX - icon - inset, .92f, ModernInbox.ink());
+            PhoneShapes.fillRoundedRect(g, right - icon, cy - icon / 2, icon, icon, icon / 2, com.huhutalk.client.theme.ThemeManager.modern(0xFFF9E4EC));
+            ModernProfile.center(g, "@", right - icon, cy, icon, .85f, ModernInbox.rose());
+        }
+        int controls = y + composer - rowHeight();
+        int third = w / 3;
+        mentionAction(g, left, controls, third, "↑", mentionOffset > 0);
+        mentionAction(g, left + third, controls, third, tr("cancel"), true);
+        mentionAction(g, left + 2 * third, controls, w - 2 * third, "↓", mentionOffset + rows < choices.size());
+    }
+
+    private void mentionAction(GuiGraphics g, int x, int y, int w, String text, boolean enabled) {
+        int h = rowHeight();
+        int inset = Math.max(1, PhoneText.px(2));
+        PhoneShapes.fillRoundedRect(g, x + inset, y + inset, w - inset * 2, h - inset * 2,
+                Math.min(PhoneText.px(6), h / 3), enabled ? com.huhutalk.client.theme.ThemeManager.modern(0xFFF9E4EC) : 0xFFF3EFF1);
+        float scale = Math.min(.85f, (w - inset * 3f) / Math.max(1, PhoneText.width(font(), text, PhoneText.scale(1f))));
+        ModernProfile.center(g, text, x, y + h / 2, w, scale, enabled ? ModernInbox.rose() : 0xFFAA9CA6);
+    }
+
     private void clickMentionPicker(double x, double y, int composer) {
         var choices = mentionChoices();
         int rows = Math.min(mentionRows(composer), choices.size());
         mentionOffset = Math.clamp(mentionOffset, 0, choices.size() - rows);
         int top = mentionPickerTop(composer, choices.size());
-        if (y < top || y >= composer) {
+        if (y < top || y >= composer || (ChatPage.modern() && (x < pad() || x >= pad() + rowWidth()))) {
             mentionStart = -1;
         } else {
-            int row = ((int) y - top) / rowHeight();
+            int row = ((int) y - top) / mentionRowHeight();
             if (row < rows) {
-                insertMention(choices.get(mentionOffset + row), mentionStart, mentionStart + 1);
+                insertMention(choices.get(mentionOffset + row), mentionStart, mentionFromButton ? mentionStart : mentionStart + 1);
                 mentionStart = -1;
             } else if (x - pad() < rowWidth() / 3) {
                 mentionOffset = Math.max(0, mentionOffset - 1);
@@ -4207,7 +4710,7 @@ public final class GroupChatPage extends PhonePage {
         return player == null ? null : Actor.player(player.getUUID());
     }
 
-    private record SettingRow(String label, String value, boolean toggle, boolean enabled, boolean danger,
+    private record SettingRow(String symbol, String label, String value, boolean toggle, boolean enabled, boolean danger,
                               Runnable activate) {}
     private record SettingSection(String title, List<SettingRow> rows) {}
 
@@ -4217,7 +4720,10 @@ public final class GroupChatPage extends PhonePage {
     private int settingsTop() { return PhoneText.px(SettingsPage.TOP_PAD); }
     private int settingsGap() { return PhoneText.px(SettingsPage.SECTION_GAP); }
     private int gridColumns() { return 4; }
-    private int gridCellHeight() { return Math.max(rowHeight() + pad(), settingsRowHeight()); }
+    private int gridCellHeight() {
+        int height = Math.max(rowHeight() + pad(), settingsRowHeight());
+        return ChatPage.modern() ? Math.max(height, PhoneText.px(38)) : height;
+    }
     private int avatarSize() { return PhoneText.px(30); }
     private int avatarY() { return settingsTop() + pad(); }
     private int avatarX() { return settingsInset() + pad(); }
@@ -4262,19 +4768,25 @@ public final class GroupChatPage extends PhonePage {
             case "clear_history", "leave" -> "!";
             default -> "";
         };
-        return new SettingRow(icon.isEmpty() ? tr(key) : icon + "  " + tr(key), value, false, enabled,
+        return new SettingRow(icon, tr(key), value, false, enabled,
                 key.equals("clear_history") || key.equals("leave"), activate);
     }
 
     private List<SettingSection> settingsSections() {
         var info = new ArrayList<SettingRow>();
-        info.add(settingsLink("manage", "", idle() && !removed, () -> openScheduling(group)));
+        if (quickPlan == null) info.add(settingsLink("manage", "", idle() && !removed, () -> openAdvancedScheduling(group)));
+        else info.add(new SettingRow("⚙", GroupPlanPage.tr("advanced"), "", false, idle() && !removed,
+                false, () -> openAdvancedScheduling(group)));
+        boolean budgetSupported = GroupBudgetPage.supported(com.huhutalk.client.social.SocialSettingsClient.Session.current());
+        info.add(new SettingRow("⚙", GroupBudgetPage.tr("hubTitle"), budgetSupported ? "" : tr("directory.unsupported"),
+                false, idle() && !removed && budgetSupported, false,
+                () -> PhoneOverlay.pushPage(new GroupBudgetPage(group.id()))));
         info.add(settingsLink("group_name", group.name(), idle() && supportsNames() && canEditScheduling(),
                 () -> editName(Action.RENAME, group.name())));
         info.add(settingsLink("my_nickname", ownNickname(), idle() && supportsNames() && group.member(self()) != null,
                 () -> editName(Action.SET_NICKNAME, ownNickname())));
         if (ConversationArchivePage.available()) {
-            info.add(new SettingRow("\u2261  " + ConversationArchivePage.tr("title"), "", false, idle() && !removed, false, () -> {
+            info.add(new SettingRow("\u2261", ConversationArchivePage.tr("title"), "", false, idle() && !removed, false, () -> {
                 var scope = new ConversationArchive.Scope(ConversationArchive.Kind.GROUP, group.id().toString());
                 PhoneOverlay.pushPage(new ConversationArchivePage(scope, group.name(), chatPage == null ? null : quote -> {
                     chatPage.setDraftQuote(quote);
@@ -4283,10 +4795,22 @@ public final class GroupChatPage extends PhonePage {
             }));
         }
         var sections = new ArrayList<SettingSection>();
+        if (quickPlan != null && group.members().stream().anyMatch(m -> m.actor().kind() == GroupChat.Kind.MAID)) {
+            var quick = new ArrayList<SettingRow>();
+            if (GroupPlanPage.showsSponsor(group)) {
+                boolean secure = GroupDialoguePaymentClient.available(session) && GroupDialoguePaymentClient.secure(session);
+                quick.add(new SettingRow("", GroupPlanPage.tr("sponsor"), secure ? (inlinePlan() ? panel.sponsor() : quickPlan.sponsor())
+                        : GroupPlanPage.tr("insecure"), false, idle() && !removed && secure, false,
+                        () -> GroupPlanPage.openModel(group)));
+            }
+            if (!inlinePlan()) quick.add(new SettingRow("", GroupPlanPage.tr("title"), quickPlan.summary(), false,
+                    idle() && !removed, false, () -> openScheduling(group)));
+            sections.add(new SettingSection(GroupPlanPage.tr("experience"), quick));
+        }
         sections.add(new SettingSection(tr("group_info"), info));
         if (supportsOptions()) {
             sections.add(new SettingSection(tr("conversation"), List.of(
-                    new SettingRow("\u266a  " + tr("mute_switch"), "", true, idle() && optionsLoaded, false,
+                    new SettingRow("\u266a", tr("mute_switch"), "", true, idle() && optionsLoaded, false,
                             () -> request(Action.SET_MUTED, group.id(), muted ? 0 : 1, "", List.of(), false)))));
             sections.add(new SettingSection(tr("other"), List.of(
                     settingsLink("clear_history", "", idle() && optionsLoaded, () -> confirmation = Action.CLEAR_HISTORY),
@@ -4308,7 +4832,7 @@ public final class GroupChatPage extends PhonePage {
         if (settingsView == SettingsView.ALL_MEMBERS) {
             return settingsListY() + Math.max(1, matchingMembers().size()) * settingsRowHeight() + pad();
         }
-        int bottom = sectionsY();
+        int bottom = sectionsY() + (inlinePlan() ? panel.height() : 0);
         for (var section : settingsSections()) {
             bottom += sectionTitleHeight(section) + section.rows().size() * settingsRowHeight() + settingsGap();
         }
@@ -4340,15 +4864,29 @@ public final class GroupChatPage extends PhonePage {
         } else {
             if (settingsView == SettingsView.OVERVIEW) renderMemberCard(g, x, y);
             int top = scrollY(sectionsY());
+            boolean addPlan = inlinePlan();
             for (var section : settingsSections()) {
-                PhoneText.draw(g, font(), section.title(), x + PhoneText.px(SettingsPage.TITLE_PAD), y + top,
-                        colors().textMuted(), PhoneText.scale(SettingsPage.GROUP_SCALE));
+                int titleX = x + PhoneText.px(SettingsPage.TITLE_PAD);
+                if (ChatPage.modern()) {
+                    ModernInbox.line(g, section.title(), titleX, y + top + sectionTitleHeight(section) / 2 - 1,
+                            settingsWidth(), .83f, ModernInbox.muted());
+                } else {
+                    PhoneText.draw(g, font(), section.title(), titleX, y + top,
+                            colors().textMuted(), PhoneText.scale(SettingsPage.GROUP_SCALE));
+                }
                 top += sectionTitleHeight(section);
-                drawSettingsCard(g, x, y + top, section.rows().size() * settingsRowHeight());
+                drawSettingsCard(g, x, y + top, section.rows().size() * settingsRowHeight()
+                        + (addPlan ? panel.height() : 0));
                 for (int i = 0; i < section.rows().size(); i++) {
                     if (i > 0) settingsDivider(g, x, y + top);
                     drawSettingRow(g, section.rows().get(i), x, y, top);
                     top += settingsRowHeight();
+                }
+                if (addPlan) {
+                    if (!section.rows().isEmpty()) settingsDivider(g,x,y+top);
+                    panel.render(g,x+settingsInset(),y+top,settingsWidth(),colors());
+                    top += panel.height();
+                    addPlan = false;
                 }
                 top += settingsGap();
             }
@@ -4368,16 +4906,24 @@ public final class GroupChatPage extends PhonePage {
     }
 
     private void drawSettingsCard(GuiGraphics g, int x, int y, int h) {
+        if (h > 0 && ChatPage.modern()) {
+            ModernProfile.card(g, x + settingsInset(), y, settingsWidth(), h);
+            return;
+        }
         if (h > 0) PhoneShapes.fillRoundedRect(g, x + settingsInset(), y, settingsWidth(), h,
                 PhoneText.px(SettingsPage.CARD_R), colors().cardBg());
     }
 
     private void settingsDivider(GuiGraphics g, int x, int y) {
         int inset = settingsInset() + PhoneText.px(SettingsPage.DIVIDER_PAD);
-        g.fill(x + inset, y, x + width() - inset, y + 1, colors().divider());
+        g.fill(x + inset, y, x + width() - inset, y + 1, ChatPage.modern() ? 0xFFF0E8ED : colors().divider());
     }
 
     private void drawSettingRow(GuiGraphics g, SettingRow row, int x, int y, int top) {
+        if (ChatPage.modern()) {
+            drawModernSetting(g, row, x, y, top);
+            return;
+        }
         int inset = PhoneText.px(SettingsPage.ROW_PAD);
         int color = row.danger() ? colors().dangerBg()
                 : row.enabled() ? colors().textPrimary() : colors().textMuted();
@@ -4387,7 +4933,8 @@ public final class GroupChatPage extends PhonePage {
                 : row.value() + (row.enabled() ? "  \u203a" : "");
         value = PhoneText.truncate(font(), value, available / 2, scale);
         int controlWidth = row.toggle() ? muteSwitch.preferredWidth(font()) : PhoneText.width(font(), value, scale);
-        String label = PhoneText.truncate(font(), row.label(), Math.max(1, available - controlWidth - pad()), scale);
+        String title = row.symbol().isEmpty() ? row.label() : row.symbol() + "  " + row.label();
+        String label = PhoneText.truncate(font(), title, Math.max(1, available - controlWidth - pad()), scale);
         int left = settingsInset() + inset;
         int right = left + available - controlWidth;
         int baseline = MaidInfoPage.settingTextY(font(), y + top, settingsRowHeight(), scale);
@@ -4401,6 +4948,52 @@ public final class GroupChatPage extends PhonePage {
             PhoneText.draw(g, font(), value, x + right, baseline,
                     row.danger() ? color : colors().textSecondary(), scale);
         }
+    }
+
+    private void drawModernSetting(GuiGraphics g, SettingRow row, int x, int y, int top) {
+        int h = settingsRowHeight(), cy = y + top + h / 2;
+        int left = settingsInset() + PhoneText.px(8), right = width() - left;
+        int color = !row.enabled() ? 0xFF968993 : row.danger() ? 0xFFBA3047 : ModernInbox.ink();
+        int badge = PhoneText.px(16);
+        int control = row.toggle() ? muteSwitch.preferredWidth(font()) : PhoneText.px(11);
+        int labelSpace = PhoneText.width(font(), row.label(), PhoneText.scale(.85f));
+        int valueSpace = row.value().isEmpty() ? 0 : PhoneText.px(38);
+        if (!row.symbol().isEmpty() && right - left >= badge + 2 * pad() + control + labelSpace + valueSpace) {
+            String symbol = row.symbol();
+            int tint = row.enabled() ? row.danger() ? color : ModernInbox.rose() : color;
+            PhoneShapes.fillRoundedRect(g, x + left, cy - badge / 2, badge, badge, PhoneText.px(5),
+                    row.danger() ? 0xFFFFE9EA : com.huhutalk.client.theme.ThemeManager.modern(0xFFF9EAF0));
+            int icon = switch (symbol) {
+                case "⚙" -> 6;
+                case "≡" -> 18;
+                default -> -1;
+            };
+            if (icon >= 0) ModernInbox.icon(g, icon, x + left + badge / 2, cy, badge - 3, tint, symbol);
+            else ModernProfile.center(g, symbol, x + left, cy, badge, .9f, tint);
+            left += badge + pad();
+        }
+        if (row.toggle()) {
+            int sw = muteSwitch.preferredWidth(font()), sh = muteSwitch.preferredHeight(font());
+            right -= sw;
+            muteSwitch.setValue(muted);
+            muteSwitch.bounds(right, top + (h - sh) / 2, sw, sh);
+            muteSwitch.render(g, x, y);
+        } else if (row.enabled()) {
+            int arrow = PhoneText.px(11);
+            right -= arrow;
+            ModernInbox.icon(g, 15, x + right + arrow / 2, cy, arrow, row.danger() ? color : ModernInbox.muted(), "›");
+        }
+        if (!row.value().isEmpty()) {
+            int max = Math.clamp(right - left - pad() - labelSpace - 2, Math.max(1, (right - left) / 4),
+                    Math.max(1, (right - left) / 2));
+            float scale = PhoneText.scale(.82f);
+            String value = PhoneText.truncate(font(), row.value(), max, scale);
+            right -= PhoneText.width(font(), value, scale) + 2;
+            ModernInk.draw(g, font(), value, x + right, cy - PhoneText.height(font(), scale) / 2f, ModernInbox.muted(), scale);
+        }
+        int available = right - left - pad();
+        float scale = PhoneText.width(font(), row.label(), PhoneText.scale(.9f)) <= available ? .9f : .79f;
+        ModernInbox.line(g, row.label(), x + left, cy, available, scale, color);
     }
 
     private boolean canEditAvatar() {
@@ -4463,6 +5056,10 @@ public final class GroupChatPage extends PhonePage {
         GroupAvatar.draw(g, group, ax, ay, sizeOfGroup);
         int nameLeft = ax + sizeOfGroup + pad();
         int nameWidth = width() - (nameLeft - x) - 2 * pad();
+        if (ChatPage.modern()) {
+            drawModernMemberCard(g, x, y, nameLeft, ay, nameWidth);
+            return;
+        }
         float nameScale = PhoneText.scale(1.0f);
         PhoneText.drawLeftIn(g, font(), PhoneText.truncate(font(), group.name(), nameWidth, nameScale), nameLeft,
                 ay, nameWidth, sizeOfGroup, 0, colors().textPrimary(), nameScale);
@@ -4501,6 +5098,50 @@ public final class GroupChatPage extends PhonePage {
 
     private boolean settingsEnabledInvite() { return idle() && group.members().size() < GroupChat.MAX_MEMBERS; }
 
+    private void drawModernMemberCard(GuiGraphics g, int x, int y, int nameLeft, int ay, int nameWidth) {
+        ModernInbox.line(g, group.name(), nameLeft + 2, ay + avatarSize() / 2, nameWidth - 2, 1.05f, ModernInbox.ink());
+        int left = x + settingsInset(), link = x + memberLinkX();
+        int cy = y + scrollY(memberHeaderY()) + settingsRowHeight() / 2;
+        settingsDivider(g, x, y + scrollY(memberHeaderY()));
+
+        int end = left + settingsWidth() - pad();
+        int h = settingsRowHeight() - 2 * pad();
+        int arrow = PhoneText.px(10);
+        String view = tr("view_members", group.members().size());
+        String title = tr("settings_members");
+        int labelWidth = PhoneText.width(font(), title, PhoneText.scale(.81f));
+        int extra = arrow + 2 * pad();
+        int maxWidth = Math.min(end - link, end - left - labelWidth - 2 * pad());
+        if (PhoneText.width(font(), view, PhoneText.scale(.79f)) + extra > maxWidth)
+            view = Integer.toString(group.members().size());
+        int w = Math.min(end - link, PhoneText.width(font(), view, PhoneText.scale(.79f)) + extra);
+        ModernInbox.line(g, title, left + pad(), cy, end - w - left - 2 * pad(), .81f, ModernInbox.muted());
+        PhoneShapes.fillRoundedRect(g, end - w, cy - h / 2, w, h, h / 3, com.huhutalk.client.theme.ThemeManager.modern(0xFFF9E6EF));
+        ModernInbox.line(g, view, end - w + pad(), cy, w - arrow - pad(), .79f, ModernInbox.rose());
+        ModernInbox.icon(g, 15, end - arrow / 2 - 1, cy, arrow, ModernInbox.rose(), "›");
+
+        int cell = settingsWidth() / gridColumns();
+        int size = Math.min(cell - 2, gridCellHeight() - PhoneText.px(14));
+        for (int i = 0; size > 0 && i <= previewCount(); i++) {
+            int top = y + scrollY(memberGridY()) + i / gridColumns() * gridCellHeight();
+            int start = left + i % gridColumns() * cell;
+            int ax = start + (cell - size) / 2;
+            boolean invite = i == previewCount();
+            Member member = invite ? null : group.members().get(i);
+            int color = invite ? settingsEnabledInvite() ? ModernInbox.rose() : ModernInbox.muted() : ModernInbox.ink();
+            if (invite) {
+                PhoneShapes.fillRoundedRect(g, ax, top, size, size, size / 2,
+                        settingsEnabledInvite() ? com.huhutalk.client.theme.ThemeManager.modern(0xFFF9E6EF) : 0xFFECE8EB);
+                ModernInbox.icon(g, 4, ax + size / 2, top + size / 2, size * 2 / 3, color, "+");
+            } else {
+                g.flush();
+                GroupAvatar.drawRoundMember(g, member, ax + avatarShake(settingsTarget(member)), top, size);
+            }
+            ModernProfile.center(g, invite ? tr("invite_short") : member.name(), start + 1,
+                    top + (gridCellHeight() + size) / 2, cell - 2, .74f, color);
+        }
+    }
+
     private void renderAllMembers(GuiGraphics g, int x, int y, int w, int h) {
         int listY = settingsListY();
         input.bounds(settingsInset(), settingsTop(), settingsWidth(), input.preferredHeight(font()));
@@ -4530,6 +5171,27 @@ public final class GroupChatPage extends PhonePage {
 
     private void drawMemberRow(GuiGraphics g, Member member, int x, int y) {
         int height = settingsRowHeight();
+        if (ChatPage.modern() && view == View.MEMBERS && callOrigin == null) {
+            int size = height - PhoneText.px(6);
+            int cy = y + height / 2;
+            g.flush();
+            GroupAvatar.drawRoundMember(g, member, x + pad() + avatarShake(settingsTarget(member)), cy - size / 2, size);
+            int start = x + size + 2 * pad();
+            int end = x + settingsWidth() - pad();
+            String role = PhoneText.tr(member.actor().kind() == GroupChat.Kind.MAID
+                    ? "gui.huhutalk.space.maid" : "gui.huhutalk.space.player");
+            int badge = PhoneText.width(font(), role, PhoneText.scale(.74f)) + 2 * pad();
+            if (end - start > badge + PhoneText.px(40)) {
+                int h = PhoneText.px(15);
+                end -= badge;
+                PhoneShapes.fillRoundedRect(g, end, cy - h / 2, badge, h, h / 3, 0xFFF5ECF2);
+                ModernProfile.center(g, role, end, cy, badge, .74f, ModernInbox.muted());
+                ModernInbox.line(g, member.name(), start, cy, end - start - pad(), .94f, ModernInbox.ink());
+            } else {
+                ModernInbox.line(g, memberLabel(member), start, cy, end - start, .85f, ModernInbox.ink());
+            }
+            return;
+        }
         int size = Math.min(height, Math.max(ChatPage.AVATAR, height - 2 * pad()));
         GroupAvatar.drawRoundMember(g, member, x + pad() + avatarShake(settingsTarget(member)),
                 y + (height - size) / 2, size);
@@ -4612,6 +5274,7 @@ public final class GroupChatPage extends PhonePage {
             }
         }
         int top = sectionsY();
+        boolean addPlan = inlinePlan();
         for (var section : settingsSections()) {
             top += sectionTitleHeight(section);
             for (var row : section.rows()) {
@@ -4622,10 +5285,36 @@ public final class GroupChatPage extends PhonePage {
                 }
                 top += settingsRowHeight();
             }
+            if (addPlan) {
+                if (logical >= top && logical < top+panel.height()) {
+                    if (idle() && button == GLFW.GLFW_MOUSE_BUTTON_LEFT) {
+                        panel.click((int)x-settingsInset(),logical-top,settingsWidth());
+                        setScrollOffset(scrollOffset());
+                        dirty();
+                    }
+                    return true;
+                }
+                top += panel.height();
+                addPlan = false;
+            }
             top += settingsGap();
         }
         return false;
     }
+
+    @Override protected boolean onDragReorderStart(double x,double y) {
+        return inlinePlan() && idle() && y >= 0 && y < contentViewHeight() && !avatarSources
+                && !groupAvatarDrawer.active() && !memberMenuMotion.active() && confirmation == null && editingName == null
+                && panel.startDrag((int)x-settingsInset(),logicalY(y)-panelTop(),settingsWidth());
+    }
+    @Override protected void onDragReorderMove(double x,double y) {
+        if (inlinePlan()) panel.move((int)x-settingsInset(),settingsWidth());
+    }
+    @Override protected void onDragReorderEnd(double x,double y) {
+        onDragReorderMove(x,y);
+        onDragReorderCancel();
+    }
+    @Override protected void onDragReorderCancel() { if (panel != null) panel.stop(); }
 
     private int memberGridIndex(double x, int logical) {
         int cell = settingsWidth() / gridColumns();
@@ -4731,16 +5420,24 @@ public final class GroupChatPage extends PhonePage {
         if (!idle() || removed || x < 0 || x >= width() || y < 0 || y >= contentViewHeight()) return null;
         if (view == View.CHAT && mentionStart < 0 && inHistory(y)) {
             int top = firstBubbleY(contentViewHeight());
+            int clipTop = historyTop();
             for (var bubble : bubbles()) {
+                int next = top + bubbleRowHeight(bubble);
+                if (y >= next) {
+                    top = next;
+                    continue;
+                }
                 var message = bubble.message();
                 int avatarLeft = ChatPage.textAvatarLeft(0, width(), message.sender().equals(self()));
-                int body = top + authorHeight();
-                if (y >= body && y < body + ChatPage.AVATAR && x >= avatarLeft && x < avatarLeft + ChatPage.AVATAR) {
+                int body = avatarTop(bubble, top, clipTop);
+                if ((!bubble.continuation() || top <= clipTop)
+                        && (!ChatPage.modern() || message.type() != MessageType.CALL_RECORD)
+                        && y >= body && y < body + ChatPage.avatarSize()
+                        && x >= avatarLeft && x < avatarLeft + ChatPage.avatarSize()) {
                     var author = messageAuthor(message);
                     return author == null ? null : new MemberTarget(author, message.sequence(), bubble.part());
                 }
-                top += bubbleRowHeight(bubble);
-                if (top > y) break;
+                break;
             }
         } else if (view == View.MEMBERS && !avatarSources && !groupAvatarDrawer.active()
                 && !memberMenuMotion.open() && confirmation == null && editingName == null) {
@@ -4756,7 +5453,7 @@ public final class GroupChatPage extends PhonePage {
         int top = firstBubbleY(contentViewHeight());
         for (var row : bubbles()) {
             var message = row.message();
-            int body = top + authorHeight();
+            int body = top + headerHeight(row);
             int left = ChatPage.textBubbleLeft(0, width(), row.metrics().bubbleWidth(), message.sender().equals(self()));
             boolean text = y >= body && y < body + row.metrics().bubbleHeight()
                     && x >= left && x < left + row.metrics().bubbleWidth();
@@ -4849,8 +5546,6 @@ public final class GroupChatPage extends PhonePage {
     }
 
     private void drawSettingsOptions(GuiGraphics g, int left, int top) {
-        PhoneShapes.fillRoundedRect(g, left, top, rowWidth(), menuRows() * rowHeight(),
-                PhoneText.px(SettingsPage.CARD_R), colors().cardBg());
         String name = confirmation == null ? memberLabel(memberMenu) : switch (confirmation) {
             case CLEAR_HISTORY -> tr("confirm_clear");
             case LEAVE -> tr("confirm_leave");
@@ -4858,6 +5553,21 @@ public final class GroupChatPage extends PhonePage {
                     ? tr("unknown") : group.member(confirmTarget).name());
             default -> throw new IllegalStateException("Invalid confirmation");
         };
+        if (ChatPage.modern()) {
+            int h = rowHeight(), w = rowWidth();
+            ModernProfile.card(g, left, top, w, menuRows() * h);
+            ModernProfile.center(g, name, left + pad(), top + h / 2, w - 2 * pad(), .85f, ModernInbox.ink());
+            if (confirmation != null) {
+                modernMenuButton(g, left, top + h, tr("confirm_action"), true, false);
+            } else {
+                modernMenuButton(g, left, top + h, tr("private_chat"), false, false);
+                if (canKick()) modernMenuButton(g, left, top + 2 * h, tr("kick"), true, false);
+            }
+            modernMenuButton(g, left, top + (menuRows() - 1) * h, tr("cancel"), false, true);
+            return;
+        }
+        PhoneShapes.fillRoundedRect(g, left, top, rowWidth(), menuRows() * rowHeight(),
+                PhoneText.px(SettingsPage.CARD_R), colors().cardBg());
         label(g, PhoneText.truncate(font(), name, rowWidth() - 2 * pad(), PhoneText.scale(0.85f)),
                 left, top, rowWidth(), rowHeight());
         if (confirmation != null) {
@@ -4867,6 +5577,14 @@ public final class GroupChatPage extends PhonePage {
             if (canKick()) button(g, tr("kick"), left, top + 2 * rowHeight(), rowWidth(), true);
         }
         button(g, tr("cancel"), left, top + (menuRows() - 1) * rowHeight(), rowWidth(), true);
+    }
+
+    private void modernMenuButton(GuiGraphics g, int x, int y, String label, boolean danger, boolean cancel) {
+        int h = rowHeight(), w = rowWidth() - 2 * pad();
+        int bg = cancel ? 0xFFF1EDF1 : danger ? 0xFFFFE7E8 : com.huhutalk.client.theme.ThemeManager.modern(0xFFF9E3ED);
+        int ink = cancel ? ModernInbox.muted() : danger ? 0xFFB52640 : ModernInbox.rose();
+        PhoneShapes.fillRoundedRect(g, x + pad(), y + 1, w, h - 3, Math.min(h / 3, PhoneText.px(5)), bg);
+        ModernProfile.center(g, label, x + pad(), y + h / 2, w, .88f, ink);
     }
 
     private boolean canKick() { return supportsOptions() && canEditScheduling(); }
@@ -4955,11 +5673,19 @@ public final class GroupChatPage extends PhonePage {
         PhoneText.drawLeftIn(g, font(), text, x, y, w, h, pad(), colors().textPrimary(), PhoneText.scale(0.85f));
     }
 
+    private void headerButton(GuiGraphics g, String text, int x, int y, int w, boolean enabled) {
+        button(g, text, x, y, w, enabled, headerHeight());
+    }
+
     private void button(GuiGraphics g, String text, int x, int y, int w, boolean enabled) {
-        PhoneShapes.fillRoundedRect(g, x, y, w - 1, rowHeight() - 1, pad(), colors().cardBg());
+        button(g, text, x, y, w, enabled, rowHeight());
+    }
+
+    private void button(GuiGraphics g, String text, int x, int y, int w, boolean enabled, int height) {
+        PhoneShapes.fillRoundedRect(g, x, y, w - 1, height - 1, pad(), ChatPage.modern() && (view == View.GROUPS || picker()) ? 0xFFFFFFFF : colors().cardBg());
         float scale = PhoneText.scale(0.85f);
         String visible = PhoneText.truncate(font(), text, Math.max(1, w - pad()), scale);
-        PhoneText.drawCenteredIn(g, font(), visible, x, y, w, rowHeight(),
+        PhoneText.drawCenteredIn(g, font(), visible, x, y, w, height,
                 enabled ? colors().textPrimary() : colors().textMuted(), scale);
     }
 
@@ -4985,35 +5711,54 @@ public final class GroupChatPage extends PhonePage {
                 || x < pad() || x >= pad() + rowWidth()) return false;
         if (view == View.CHAT) return clickChat(x, y);
         if (view == View.MEMBERS) return clickSettings(x, y, button);
+        if (groupSearch() && y >= pad() && y < pad() + input.preferredHeight(font())
+                && x >= pad() + rowWidth() - headerHeight()) {
+            input.value(""); setScrollOffset(0); dirty(); return true;
+        }
         if (editing() && input.mousePressed(x, y, button)) return true;
-        int controls = view == View.CONTACT_CREATE ? contentViewHeight() - rowHeight() - pad() : pad() + inputHeight();
-        if (y >= controls && y < controls + rowHeight()) {
+        int controls = view == View.CONTACT_CREATE ? contentViewHeight() - headerHeight() - pad() : pad() + inputHeight();
+        if (y >= controls && y < controls + headerHeight()) {
             clickControls(x - pad());
             return true;
         }
         if (supportsCreateGreeting() && pending == null && y >= createGreetingY()
-                && y < createGreetingY() + rowHeight()
-                && createGreetingY() + rowHeight() <= (view == View.CONTACT_CREATE ? controls : contentViewHeight())) {
+                && y < createGreetingY() + headerHeight()
+                && createGreetingY() + headerHeight() <= (view == View.CONTACT_CREATE ? controls : contentViewHeight())) {
             createGreeting = !createGreeting;
             dirty();
             return true;
         }
         if (y < rowsTop() || y >= (view == View.CONTACT_CREATE ? controls : contentViewHeight())) return false;
         if (view == View.SCHEDULING && clickScheduleControl(x, y, button)) return true;
-        int row = (logicalY(y) - rowsTop()) / rowHeight();
+        int offset = logicalY(y) - rowsTop();
+        if (offset < 0) return false;
+        int row = offset / rowHeight();
+        if (ChatPage.modern() && view == View.GROUPS && offset % rowHeight() >= rowHeight() - PhoneText.px(3)) return false;
         if (view == View.GROUPS) {
-            if (row < groups.size()) {
-                Group selectedGroup = new ArrayList<>(groups.values()).get(row);
+            var visible = visibleGroups();
+            if (row < visible.size()) {
+                Group selectedGroup = visible.get(row);
                 if (forwardPost != null) {
                     forwardTo(selectedGroup);
+                } else if (traceQuery != null) {
+                    PhoneOverlay.pushPage(new GroupTracePage(selectedGroup.id(),selectedGroup,traceQuery));
+                } else if (repairTopic != null) {
+                    if (assistantPicker && AskAiPage.inlineEnabled())
+                        PhoneOverlay.pushPage(AskAiPage.diagnose(selectedGroup.id(),repairTopic));
+                    else PhoneOverlay.pushPage(new GroupRepairPage(selectedGroup.id(),selectedGroup,repairTopic));
+                } else if (guideRequest != null) {
+                    if (guideRequest.item() == SettingsGuide.PAYER) GroupPlanPage.openModel(selectedGroup);
+                    else if (guideRequest.value() == null || guideRequest.budget() == null) PhoneOverlay.pushPage(new GroupBudgetPage(selectedGroup.id()));
+                    else PhoneOverlay.pushPage(new GroupBudgetPage(selectedGroup.id(),guideRequest,selectedGroup.name()));
                 } else if (quickSetupQuestion != null) {
                     PhoneOverlay.pushPage(AskAiPage.forGroup(selectedGroup.id().toString(), quickSetupQuestion));
                 } else if (selectForScheduling) {
-                    openScheduling(selectedGroup);
+                    if (managementPicker && supportsOptions()) PhoneOverlay.pushPage(new GroupChatPage(View.MEMBERS, selectedGroup));
+                    else openScheduling(selectedGroup);
                 } else {
                     PhoneOverlay.pushPage(chat(selectedGroup));
                 }
-            } else if (more && row == groups.size() && forwardAttempt == null) loadGroups();
+            } else if (more && row == visible.size() && forwardAttempt == null) loadGroups();
         } else if (picker()) {
             var visible = visibleCandidates();
             if (row < visible.size()) toggle(visible.get(row).actor());
@@ -5066,7 +5811,7 @@ public final class GroupChatPage extends PhonePage {
                 int sourceRow = cadenceRow - cadenceRows();
                 if (sourceRow < SPONSOR_SOURCE_ROWS) {
                     if (sourceRow == SPONSOR_SOURCE_ROWS - 1 && canOpenSponsorConfiguration())
-                        GroupDialoguePaymentPage.open(group.id());
+                        GroupPlanPage.openModel(group);
                     return true;
                 }
                 int idleRow = sourceRow - SPONSOR_SOURCE_ROWS;
@@ -5105,7 +5850,7 @@ public final class GroupChatPage extends PhonePage {
         int top = firstBubbleY(contentViewHeight());
         for (var row : bubbles()) {
             var message = row.message();
-            int imageY = top + authorHeight() + imageOffset(row);
+            int imageY = top + headerHeight(row) + imageOffset(row);
             if (media.hitImage(message, x, y - imageY, width(), message.sender().id().equals(demo.self()))) {
                 media.open(message);
                 return true;

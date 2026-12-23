@@ -22,6 +22,7 @@ public final class LandscapePhoneViewfinder {
         int left = x + (w - viewW) / 2;
         int top = y + (h - viewH) / 2;
         g.fill(left, top, left + viewW, top + viewH, 0xFF000000);
+        g.flush();
         if (SelfieCameraTarget.isReady()) {
             SelfieCameraTarget.renderPreview(g, left, top, viewW, viewH);
         } else {
@@ -60,6 +61,29 @@ public final class LandscapePhoneViewfinder {
                 ClientModEvents.PHONE_CAMERA_FACING.getTranslatedKeyMessage().getString()), right, y + h / 5, controls);
         label(g, font, PhoneText.tr("gui.huhutalk.camera.landscape",
                 ClientModEvents.PHONE_CAMERA_ORIENTATION.getTranslatedKeyMessage().getString()), right, y + h * 4 / 5, controls);
+    }
+
+    public static void renderModern(GuiGraphics g, Font font, int x, int y, int w, int h,
+                                    boolean front, String thumbnail, boolean pressed) {
+        g.fill(x, y, x + w, y + h, 0xFF151515);
+        int rail = w / 7;
+        int viewW = Math.min(w - 2 * rail, Math.round((h - 4) * 1.5F));
+        int viewH = Math.round(viewW / 1.5F);
+        if (viewW <= 0 || viewH <= 0) return;
+        int left = x + (w - viewW) / 2;
+        int top = y + (h - viewH) / 2;
+        g.fill(left, top, left + viewW, top + viewH, 0xFF000000);
+        g.flush();
+        if (SelfieCameraTarget.isReady()) {
+            SelfieCameraTarget.renderPreview(g, left, top, viewW, viewH);
+        } else {
+            String hint = PhoneText.tr(SelfieCameraTarget.isFailed()
+                    ? (front ? "gui.huhutalk.camera.front_unavailable" : "gui.huhutalk.camera.rear_unavailable")
+                    : (front ? "gui.huhutalk.camera.front_preparing" : "gui.huhutalk.camera.rear_preparing"));
+            label(g, font, hint, left, top + viewH / 2, viewW);
+        }
+        com.huhutalk.phone.pages.ModernCameraControls.landscape(g, font, x, y, w, h,
+                left, top, viewW, viewH, front, thumbnail, pressed);
     }
 
     private static void label(GuiGraphics g, Font font, String text, int x, int centerY, int width) {

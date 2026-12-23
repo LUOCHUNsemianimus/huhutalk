@@ -95,6 +95,15 @@ public final class NoMaidPlayerLiveMediaAcceptanceDriver {
                 String name = role.equals("Alice") ? "HuhuBob" : "HuhuAlice";
                 var info = mc.getConnection().getOnlinePlayers().stream().filter(p -> p.getProfile().getName().equals(name)).findFirst();
                 if (info.isEmpty()) return;
+                // The incoming route is chosen when the first ringing snapshot arrives.
+                if (role.equals("Bob")) {
+                    if (mc.screen != null || !PlayerCallClient.available() || !PlayerCallMediaClient.available()) return;
+                    if (!PhoneOverlay.isFloatingScreen()) {
+                        PhoneOverlay.toggle();
+                        return;
+                    }
+                    if (!NoMaidPlayerCallAcceptanceDriver.phoneReady(mc)) return;
+                }
                 peer = info.get().getProfile().getId();
                 mc.options.fov().set(100);
                 if (role.equals("Alice")) {
@@ -229,9 +238,57 @@ public final class NoMaidPlayerLiveMediaAcceptanceDriver {
                     && field(PlayerCallVideoCapture.class, "target") == null && field(PlayerCallVideoCapture.class, "selfieTarget") == null) {
                 released = true; signal(role + "-released", "ok"); next("ended and media resources released");
             }
-            if (phase == 10 && exists(other() + "-released") && (!role.equals("Alice") || resetCaptured)) finish(mc, "completed");
+            if (phase == 10 && exists(other() + "-released") && (!role.equals("Alice") || resetCaptured)) {
+                if ("1".equals(System.getenv("HUHUTALK_FIXTURE_IDLE_SCREEN")) && !idleScreen(mc)) return;
+                finish(mc, "completed");
+            }
         } catch (Throwable e) { trace.add("failure phase=" + phase + " " + e); finish(mc, e.toString()); }
     }
+    // Opt-in only, after both sides have completed the existing call and release checks.
+    private static int idleStep, screenId;
+    private static long idleStart, redrawBefore;
+    private static boolean idleScreen(Minecraft mc) throws Exception {
+        if (!role.equals("Alice")) return exists("idle-screen-complete");
+        Class<?> screen = com.huhutalk.client.render.PhoneScreenTarget.class;
+        var target = (com.mojang.blaze3d.pipeline.TextureTarget) field(screen, "fbo");
+        long now = System.nanoTime();
+        if (idleStep == 0) {
+            mc.player.setItemInHand(InteractionHand.MAIN_HAND, ItemStack.EMPTY);
+            if (PhoneOverlay.isFloatingScreen()) PhoneOverlay.toggle();
+            idleStart = now;
+            idleStep++;
+        } else if ((idleStep & 1) == 1) {
+            long wait = idleStep == 5 ? 32_000_000_000L : 1_500_000_000L;
+            if (now - idleStart < wait || PhoneOverlay.isVisible()) return false;
+            trace.add("idle step=" + idleStep + " ms=" + (now - idleStart) / 1_000_000
+                    + " target=" + (target != null) + " oldTextureLive="
+                    + (screenId != 0 && org.lwjgl.opengl.GL11.glIsTexture(screenId)));
+            if (idleStep == 3) require(target != null && target.getColorTextureId() == screenId, "short idle lost screen");
+            redrawBefore = number(screen, "lastRedrawAt");
+            mc.player.setItemInHand(InteractionHand.MAIN_HAND, new ItemStack(HuhuTalkItems.PHONE_SMART.get()));
+            mc.player.setXRot(60);
+            mc.player.xRotO = 60;
+            idleStart = now;
+            idleStep++;
+        } else if (PhoneOverlay.hasModelScreen() && target != null && number(screen, "lastRedrawAt") > redrawBefore
+                && now - idleStart >= 1_000_000_000L) {
+            screenId = target.getColorTextureId();
+            require(org.lwjgl.opengl.GL11.glIsTexture(screenId), "missing reopened texture");
+            trace.add("opened step=" + idleStep + " size=" + target.width + "x" + target.height + " id=" + screenId);
+            try (var pixels = Screenshot.takeScreenshot(target)) {
+                pixels.writeToFile(output().resolve("screen-" + idleStep + ".png"));
+            }
+            if (idleStep == 6) {
+                signal("idle-screen-complete", "ok");
+                return true;
+            }
+            mc.player.setItemInHand(InteractionHand.MAIN_HAND, ItemStack.EMPTY);
+            idleStart = now;
+            idleStep++;
+        }
+        return false;
+    }
+
     private static boolean sampleCadences() throws Exception {
         if (cadenceStep == CADENCE_STEPS.length) return true;
         int step = CADENCE_STEPS[cadenceStep];
@@ -256,8 +313,14 @@ public final class NoMaidPlayerLiveMediaAcceptanceDriver {
             double seconds = (now - measureFrom) / 1e9;
             require(outbound > 0 && installedFrames > 0, "missing video during FPS sample " + fps);
             require(fps == 0 || installedFrames <= fps * seconds + 2, "display exceeded local cadence setting " + fps);
-            if (step == 15) require(changing ? outbound > 18 * seconds : installedFrames > 18 * seconds,
-                    "Alice's 15 FPS setting unexpectedly limited Alice's outgoing video");
+            int sendLimit = fps == 0 ? 60 : fps;
+            require(outbound <= sendLimit * seconds + 2, "send exceeded local cadence setting " + fps);
+            if (step == 15) {
+                double aliceFrames = changing ? outbound : installedFrames;
+                require(aliceFrames >= 10 * seconds && aliceFrames <= 15 * seconds + 2,
+                        "Alice's outgoing video did not follow the 15 FPS setting: " + aliceFrames / seconds);
+                if (!changing) require(outbound > 18 * seconds, "Alice's setting limited Bob's outgoing video");
+            }
             trace.add(String.format(Locale.ROOT,
                     "Alice setting %s / local %s: sent %.2f fps, displayed %.2f fps (%d received frames in %.2f s)",
                     step == 0 ? "unlimited" : Integer.toString(step),
@@ -455,11 +518,15 @@ public final class NoMaidPlayerLiveMediaAcceptanceDriver {
             NoMaidPlayerCallAcceptanceDriver.clickFullscreenAccept();
             return true;
         }
-        if (!id.equals(field(VoiceCallHud.class, "identity"))
-                || System.nanoTime() - number(VoiceCallHud.class, "started") < 250_000_000L) return false;
+        Object banner = field(VoiceCallHud.class, "realBanner");
+        if (!id.equals(field(VoiceCallHud.class, "renderedIncoming"))
+                || !id.equals(NoMaidPlayerCallAcceptanceDriver.field(banner, "identity"))
+                || System.nanoTime() - (long) NoMaidPlayerCallAcceptanceDriver.field(banner, "started") < 250_000_000L) return false;
+        int top = (int) NoMaidPlayerCallAcceptanceDriver.field(banner, "y");
+        if (top != PhoneStatusBanner.margin()) return false;
         double x = PhoneOverlay.getPhoneWidth() - 2 * PhoneStatusBanner.margin()
                 - PhoneStatusBanner.button() * 1.5 - PhoneStatusBanner.gap();
-        click(x, (int) field(VoiceCallHud.class, "visibleY") + PhoneStatusBanner.height() / 2.0);
+        click(x, top + PhoneStatusBanner.height() / 2.0);
         return true;
     }
     private static void click(double x, double y) { PhoneOverlay.handlePhoneLocalMouse(x, y, GLFW.GLFW_MOUSE_BUTTON_LEFT, GLFW.GLFW_PRESS); PhoneOverlay.handlePhoneLocalMouse(x, y, GLFW.GLFW_MOUSE_BUTTON_LEFT, GLFW.GLFW_RELEASE); }
