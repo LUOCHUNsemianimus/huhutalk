@@ -19,6 +19,7 @@ import com.google.gson.JsonParseException;
 import com.huhutalk.common.PhoneHelper;
 import com.huhutalk.core.archive.ArchiveService;
 import com.huhutalk.core.chat.HuhuTalkChatCallback;
+import com.huhutalk.core.chat.MaidLanguage;
 import com.huhutalk.core.chat.PhoneChatSourceController;
 import com.huhutalk.core.chat.SignalDelayManager;
 import com.huhutalk.core.social.OutingService.Why;
@@ -98,7 +99,15 @@ public final class MaidSocialModel {
 
     public static String chatLanguage(Entity entity) {
         if (!(entity instanceof EntityMaid maid)) throw new IllegalArgumentException("Expected maid");
-        return maid.getAiChatManager().getChatLanguage();
+        String configured = maid.getAiChatManager().chatLanguage;
+        if (MaidLanguage.isValid(configured)) return MaidLanguage.resolve(configured, null);
+        MinecraftServer server = maid.getServer();
+        UUID ownerId = maid.getOwnerUUID();
+        if (server == null || !server.isSameThread() || ownerId == null) {
+            return MaidLanguage.resolve(configured, null);
+        }
+        ServerPlayer owner = server.getPlayerList().getPlayer(ownerId);
+        return MaidLanguage.resolve(configured, owner == null ? null : owner.clientInformation().language());
     }
 
     public static boolean archiveOuting(ServerPlayer owner, Entity entity, String maidId, UUID episode, String body) {

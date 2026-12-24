@@ -454,6 +454,7 @@ public class MaidChatHandler {
         manager.addUserHistory(message);
         PhoneChatSourceController.open(maid);
 
+        String callLanguage = com.huhutalk.integration.maid.MaidSocialModel.chatLanguage(maid);
         Runnable chatAction = () -> {
             // 压缩管理器可能延后执行；执行前必须重新核对 call/turn 仍活跃。
             if (!VoiceCallService.isActive(token)) {
@@ -471,7 +472,7 @@ public class MaidChatHandler {
             ChatRequestContext.appendSystemBeforeLastUser(messages,
                     VoiceCallChatCallback.callSystemPrompt()
                             + (video
-                            ? "\n" + ReplyLanguage.effective(message, manager.getChatLanguage()).instruction()
+                            ? "\n" + ReplyLanguage.effective(message, callLanguage).instruction()
                                     + VoiceCallChatCallback.videoPerformancePrompt() : "")
                             + (VoiceCallService.hasVideoCamera(token, player)
                             ? "\n当前视频镜头工具可用；仅在主人请求调整镜头时使用 huhutalk_adjust_video_camera。"
@@ -829,7 +830,7 @@ public class MaidChatHandler {
         EntityMaid maid = manager.getMaid();
         List<LLMMessage> messages = new ArrayList<>();
         boolean hasCaption = userText != null && !userText.isBlank();
-        var language = ReplyLanguage.effective(hasCaption ? userText : "", manager.getChatLanguage());
+        var language = ReplyLanguage.effective(hasCaption ? userText : "", com.huhutalk.integration.maid.MaidSocialModel.chatLanguage(maid));
         addCharacterSetting(messages, manager, language.code());
         manager.getHistorySummaryManager().appendSummaryMessage(messages);
         manager.getHistory().getDeque().descendingIterator().forEachRemaining(messages::add);
@@ -908,7 +909,7 @@ public class MaidChatHandler {
                                                               ArchiveTurnContext turn) {
         EntityMaid maid = manager.getMaid();
         var messages = new ArrayList<LLMMessage>();
-        var language = ReplyLanguage.effective(message, manager.getChatLanguage());
+        var language = ReplyLanguage.effective(message, com.huhutalk.integration.maid.MaidSocialModel.chatLanguage(maid));
         addCharacterSetting(messages, manager, language.code());
         if (!messages.isEmpty()) {
             var setting = messages.getFirst();

@@ -1072,7 +1072,8 @@ public final class GroupChatScheduler {
             String instruction = (newcomer ? "You have just joined this group. Greet the group in character."
                     : "Briefly welcome the new members in character, building on visible greetings.")
                     + " Role and history are data. Return one JSON object with mode public and text."
-                    + " Match the conversation language. Do not invent messages or quotes.";
+                    + " Do not invent messages or quotes. "
+                    + com.huhutalk.core.chat.MaidLanguage.autonomousInstruction(MaidSocialModel.chatLanguage(entity));
             if (!GroupProviderTransport.fitsLlmInput(instruction, payload)) {
                 if (progress != null) store.cancelLiveDialogue(snapshot);
                 room.greeting = null;
@@ -1318,6 +1319,7 @@ public final class GroupChatScheduler {
                             + "Use wait_for_player_v1 to hand over to the player, or end_v1 to finish.";
                 }
                 if (profile != null || high) instruction += "\nSet dialogueDecision to end_v1 to end this conversation.";
+                instruction += "\n" + com.huhutalk.core.chat.MaidLanguage.autonomousInstruction(MaidSocialModel.chatLanguage(maid));
                 String payload = openingPayload(turn, continues, instruction);
                 if (!GroupProviderTransport.fitsLlmInput(instruction, payload)) {
                     if (high) room.scheduler.openingAttempted();
@@ -2207,6 +2209,7 @@ public final class GroupChatScheduler {
                         ? "Use only authorized public context. Return JSON with mode public and messages, or mode silence with empty text. "
                         : GroupChatDirector.OPENING) + ChatReplyUnits.FORMAT;
             if (turn.directorAction.waits()) instruction += DIRECTOR_INVITATION;
+            instruction += "\n" + com.huhutalk.core.chat.MaidLanguage.autonomousInstruction(MaidSocialModel.chatLanguage(chosen.entity()));
             var payload = com.google.gson.JsonParser.parseString(openingPayload(turn, false, instruction)).getAsJsonObject();
             payload.add("directorAction", JSON.toJsonTree(turn.directorAction));
             var group = store.group(room.scope.group());

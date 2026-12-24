@@ -6,11 +6,13 @@
 - 问问 AI 新增更新红点、本地更新助手和设置直达。普通本机设置可确认、取消或撤销本次修改。
 - 群聊与互动支持自动额度。额度和付款需分别确认，活跃节奏不保证发言。
 - 优化视频渲染与常加载性能。
+- 修复女仆主动私聊、空间发帖、群聊自主发言和任务汇报偶尔使用英文的问题。未设置语言时跟随在线主人的游戏语言，保留已有语言设置。
 
 - Classic UI remains the default, with an optional modern UI and color palettes. The camera, gallery, and Space feed pages have been redesigned.
 - Ask AI adds an update indicator, a local update assistant, and direct links to settings. You can confirm, cancel, or undo an ordinary local settings change.
 - Group chat and interactions support automatic quotas. Quotas and payments require separate confirmation, and an active pace does not guarantee a reply.
 - Improved video rendering and performance for constantly loaded areas.
+- Fixed maids occasionally using English in initiated private chats, Space posts, autonomous group chat messages, and task reports. When no language is set, the online owner's game language is used; existing language settings are preserved.
 
 ## 1.2.3 — 2026-12-13
 
