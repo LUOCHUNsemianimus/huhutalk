@@ -56,7 +56,7 @@ public final class SpaceRound {
                 || !c.provider().equals(first.provider()) || !c.modelName().equals(first.modelName()))
             throw new IllegalArgumentException("duplicate, owner or model mismatch");
         int cost = candidates.size() == 1 ? 1 : 2;
-        SpaceDirector.Due due = director.begin(pace, true, policy.remainingAutomatic(clock.getAsLong()), cost);
+        SpaceDirector.Due due = director.begin(pace, policy.controls().spaceMinutes(), true, policy.remainingAutomatic(clock.getAsLong()), cost);
         if (due == SpaceDirector.Due.NONE) return CompletableFuture.completedFuture(false);
         var result = new CompletableFuture<Boolean>();
         try {

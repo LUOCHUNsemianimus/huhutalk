@@ -18,6 +18,7 @@ final class GroupEventBudget {
     private static final Gson JSON = new Gson();
     private final Path file;
     private State state;
+    private final java.util.function.Supplier<SocialPolicyStore.Controls> controls;
 
     record Ticket(UUID event, UUID group, String day) {}
     enum Status { HELD, USED, ENDED }
@@ -26,6 +27,11 @@ final class GroupEventBudget {
     record Balance(int limit, long used, long remaining) {}
 
     GroupEventBudget(Path world) {
+        this(world, () -> SocialPolicyStore.Controls.DEFAULT);
+    }
+
+    GroupEventBudget(Path world, java.util.function.Supplier<SocialPolicyStore.Controls> controls) {
+        this.controls = Objects.requireNonNull(controls);
         file = world.resolve("huhutalk-group-event-budget.json");
     }
 
@@ -70,11 +76,28 @@ final class GroupEventBudget {
             if (entry.status() == Status.USED) used++;
             if (entry.status() == Status.HELD) held++;
         }
-        return new Balance(current.limit(), used, Math.max(0, current.limit() - used - held));
+        var c = controls.get();
+        long net = Math.max(0, used - (c.resetDay() == Math.floorDiv(now, 86_400_000L) ? c.eventBase() : 0));
+        long remaining = current.limit() > 0 && c.unlimited() ? Long.MAX_VALUE : Math.max(0, current.limit() - net - held);
+        return new Balance(current.limit(), net, remaining);
+    }
+
+    synchronized boolean resetEligible() throws IOException {
+        return state().limit() > 0 && state().entries().values().stream().noneMatch(e -> e.status() == Status.HELD);
+    }
+
+    synchronized boolean hasPending() throws IOException {
+        return state().entries().values().stream().anyMatch(e -> e.status() == Status.HELD);
+    }
+
+    synchronized long grossUsed(long now) throws IOException {
+        String day = utcDay(now);
+        return state().entries().values().stream().filter(e -> e.status() == Status.USED && e.ticket().day().equals(day)).count();
     }
 
     synchronized void setLimit(int limit) throws IOException {
         if (limit < 0) throw new IllegalArgumentException("Negative event limit");
+        if (controls.get().unlimited()) throw new IllegalStateException("Restore world limits before editing them");
         save(new State(limit, state().entries()));
     }
 

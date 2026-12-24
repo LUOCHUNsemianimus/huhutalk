@@ -96,21 +96,24 @@ public final class SpaceDirector {
     }
 
     /** Cheap, side-effect-free time gate before preparing candidate material. */
-    public synchronized boolean mayPoll(Pace pace) {
+    public synchronized boolean mayPoll(Pace pace) { return mayPoll(pace, 0); }
+    public synchronized boolean mayPoll(Pace pace, int minutes) {
         Objects.requireNonNull(pace);
         if (pace == Pace.OFF || active) return false;
         if (firstEligible == null) return true;
         long now = clock.getAsLong();
         long base = lastSuccess == null ? firstEligible : lastSuccess;
         if (now < base || (lastAttempt != null && now < lastAttempt)) return false;
-        boolean fallback = now - base >= pace.maximum;
-        if (lastAttempt != null && now - lastAttempt < pace.ordinary
-                && (!fallback || lastAttemptWasFallback)) return false;
-        return fallback || lastAttempt == null && lastSuccess == null || now - base >= pace.ordinary;
+        long ordinary = ordinary(pace, minutes), maximum = maximum(pace, minutes);
+        boolean fallback = now - base >= maximum;
+        if (lastAttempt != null && now - lastAttempt < ordinary
+                && (minutes > 0 || !fallback || lastAttemptWasFallback)) return false;
+        return fallback || lastAttempt == null && lastSuccess == null || now - base >= ordinary;
     }
 
     /** Establishes the first eligible instant even when an attempt cannot yet be afforded. */
-    public synchronized Due due(Pace pace, boolean hasCandidates, long remaining, int cost) {
+    public synchronized Due due(Pace pace, boolean hasCandidates, long remaining, int cost) { return due(pace, 0, hasCandidates, remaining, cost); }
+    public synchronized Due due(Pace pace, int minutes, boolean hasCandidates, long remaining, int cost) {
         Objects.requireNonNull(pace);
         if (cost < 1 || cost > 2 || remaining < 0) throw new IllegalArgumentException("quota/cost");
         if (pace == Pace.OFF || !hasCandidates) return Due.NONE;
@@ -118,14 +121,20 @@ public final class SpaceDirector {
         if (firstEligible == null || Math.floorDiv(now, 86_400_000L) > Math.floorDiv(firstEligible, 86_400_000L)) firstEligible = now;
         if (active) return Due.NONE;
         long base = lastSuccess == null ? firstEligible : lastSuccess;
-        boolean fallback = now >= base && now - base >= pace.maximum;
+        long ordinaryInterval = ordinary(pace, minutes), maximumInterval = maximum(pace, minutes);
+        if (now < base || lastAttempt != null && now < lastAttempt) return Due.NONE;
+        boolean fallback = now - base >= maximumInterval;
         // A failed or silent attempt is throttled without postponing the fallback deadline.
-        if (lastAttempt != null && now >= lastAttempt && now - lastAttempt < pace.ordinary
-                && (!fallback || lastAttemptWasFallback)) return Due.NONE;
+        if (lastAttempt != null && now >= lastAttempt && now - lastAttempt < ordinaryInterval
+                && (minutes > 0 || !fallback || lastAttemptWasFallback)) return Due.NONE;
         if (remaining < cost) return Due.NONE;
         if (fallback) return Due.FALLBACK;
-        boolean ordinary = lastAttempt == null && lastSuccess == null || now >= base && now - base >= pace.ordinary;
-        return ordinary && remaining - cost >= protectedCalls(pace, now, cost) ? Due.ORDINARY : Due.NONE;
+        boolean ordinary = lastAttempt == null && lastSuccess == null || now >= base && now - base >= ordinaryInterval;
+        return ordinary && remaining - cost >= (minutes > 0 ? 0 : protectedCalls(pace, now, cost)) ? Due.ORDINARY : Due.NONE;
+    }
+    private static long ordinary(Pace pace, int minutes) { return minutes > 0 ? minutes * MINUTE : pace.ordinary; }
+    private static long maximum(Pace pace, int minutes) {
+        return minutes > 0 ? Math.max(minutes * MINUTE, minutes * MINUTE * pace.maximum / pace.ordinary) : pace.maximum;
     }
     /** Future longest-interval publications strictly before the first-eligibility four-hour boundary. */
     public synchronized long protectedCalls(Pace pace, long hypotheticalSuccess, int cost) {
@@ -138,14 +147,28 @@ public final class SpaceDirector {
         return ((WINDOW - elapsed - 1) / pace.maximum) * cost;
     }
     /** Used for ordinary posts and automatic comments/follow-ups against the same actual remaining quota. */
-    public synchronized boolean canSpend(Pace pace, long remaining, int currentCost, int futurePostCost) {
+    public synchronized boolean canSpend(Pace pace, long remaining, int currentCost, int futurePostCost) { return canSpend(pace, 0, remaining, currentCost, futurePostCost); }
+    public synchronized boolean canSpend(Pace pace, int minutes, long remaining, int currentCost, int futurePostCost) {
         if (remaining < 0 || currentCost < 0) throw new IllegalArgumentException("quota/cost");
-        long reserve = protectedCalls(pace, clock.getAsLong(), futurePostCost);
+        long now = clock.getAsLong();
+        long reserve;
+        if (minutes > 0) {
+            if (futurePostCost < 1 || futurePostCost > 2) throw new IllegalArgumentException("cost");
+            long base = lastSuccess == null ? firstEligible == null ? now : firstEligible : lastSuccess;
+            boolean withinWindow = firstEligible != null && now >= firstEligible
+                    && Math.floorDiv(now, 86_400_000L) == Math.floorDiv(firstEligible, 86_400_000L)
+                    && now - firstEligible < WINDOW;
+            long elapsed = withinWindow ? now - firstEligible : WINDOW;
+            long untilNext = now >= base ? Math.max(0, maximum(pace, minutes) - (now - base)) : Long.MAX_VALUE;
+            reserve = pace != Pace.OFF && (firstEligible == null
+                    || withinWindow && untilNext < WINDOW - elapsed) ? futurePostCost : 0;
+        } else reserve = protectedCalls(pace, now, futurePostCost);
         return remaining >= currentCost && remaining - currentCost >= reserve;
     }
     /** Atomically claims a due attempt. Finish once on success, silence, or failure. */
-    public synchronized Due begin(Pace pace, boolean hasCandidates, long remaining, int cost) {
-        Due result = due(pace, hasCandidates, remaining, cost);
+    public synchronized Due begin(Pace pace, boolean hasCandidates, long remaining, int cost) { return begin(pace, 0, hasCandidates, remaining, cost); }
+    public synchronized Due begin(Pace pace, int minutes, boolean hasCandidates, long remaining, int cost) {
+        Due result = due(pace, minutes, hasCandidates, remaining, cost);
         if (result != Due.NONE) { active = true; lastAttempt = clock.getAsLong(); lastAttemptWasFallback = result == Due.FALLBACK; }
         return result;
     }

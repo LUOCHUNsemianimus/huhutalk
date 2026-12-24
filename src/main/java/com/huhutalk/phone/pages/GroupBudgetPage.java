@@ -1,6 +1,7 @@
 package com.huhutalk.phone.pages;
 
 import com.huhutalk.api.phone.ui.PhonePage;
+import com.huhutalk.core.social.AutonomyService.Action;
 import com.huhutalk.api.phone.ui.PhoneText;
 import com.huhutalk.client.chat.GroupDialoguePaymentClient;
 import com.huhutalk.client.social.SocialSettingsClient.Session;
@@ -137,6 +138,11 @@ public final class GroupBudgetPage extends PhonePage {
     private void pick(BudgetPreset option) {
         if (simpleGroup != null) plan = option;
         else {
+            if (snapshot.remaining() == Long.MAX_VALUE) {
+                if (!AutonomyClient.supportsUnified()) AutonomyPage.open(groupId);
+                else if (snapshot.admin()) AutonomyPage.openConfirm(groupId,Action.RESTORE_WORLD);
+                return;
+            }
             if (!snapshot.admin() || !pairAvailable() || inlineParent != null && !inlineParent.inlineCanEdit()) return;
             details = inlineParent != null || option == BudgetPreset.CUSTOM;
             previewRecommended = recommendedAvailable();
@@ -460,11 +466,32 @@ public final class GroupBudgetPage extends PhonePage {
         groups.add(group(context(),rows,List.of()));
     }
 
+    private void autonomyButtons(List<Row> rows, boolean mine) {
+        if (!AutonomyClient.available()) return;
+        if (!AutonomyClient.supportsUnified()) {
+            rows.add(formButton(AutonomyPage.tr(mine ? "openMine" : "open"), () -> AutonomyPage.open(groupId),false));
+            return;
+        }
+        var m=snapshot.model();
+        if (mine && (m==null || !m.configured() || !m.editable()) || !mine && !snapshot.admin()) return;
+        boolean unlimited=mine ? m.limit()==-1 : snapshot.remaining()==Long.MAX_VALUE;
+        boolean enabled=pending==null && !(mine ? m.paused() : snapshot.paused());
+        if (!unlimited) {
+            boolean used=mine ? m.used()>0 : snapshot.callUsed()>0 || snapshot.eventUsed()>0;
+            rows.add(formButton(AutonomyPage.tr("reset"),()->AutonomyPage.openConfirm(groupId,
+                    mine ? Action.RESET_MINE : Action.RESET_WORLD),false).enabled(enabled && used));
+        }
+        var change=mine ? (unlimited ? Action.RESTORE_MINE : Action.UNLIMIT_MINE)
+                        : (unlimited ? Action.RESTORE_WORLD : Action.UNLIMIT_WORLD);
+        rows.add(formButton(AutonomyPage.tr(unlimited ? "restore" : "unlimit"),
+                ()->AutonomyPage.openConfirm(groupId,change),false).enabled(enabled || unlimited && !mine));
+    }
     private void overview(List<Group> groups) {
         var s = snapshot;
         var rows = new ArrayList<Row>();
         var current = worldMatch(s.events(),s.calls());
-        boolean canPair = s.admin() && pairAvailable() && (inlineParent == null || inlineParent.inlineAuthorized());
+        boolean unlimitedAll = s.remaining() == Long.MAX_VALUE;
+        boolean canPair = !unlimitedAll && s.admin() && pairAvailable() && (inlineParent == null || inlineParent.inlineAuthorized());
         if (worldPreview != null && (canPair || inlineParent != null)) {
             var wanted = worldPreview;
             rows.add(text(tr("pendingPlan",tr(wanted.name()))));
@@ -478,10 +505,11 @@ public final class GroupBudgetPage extends PhonePage {
             rows.add(formButton(tr("pairSave"),this::applyWorld,true).enabled(canPair && (inlineParent == null || inlineParent.inlineCanEdit())));
             rows.add(formButton(tr("cancel"),() -> { if (inlineParent != null) inlineBack(); else { worldPreview=null; if (worldOnly) refresh(); else PhoneOverlay.requestRedraw(); } },false));
         } else {
-            boolean editLimits = s.admin() && (inlineParent == null || inlineParent.inlineCanEdit()) && (!canPair || details);
-            rows.add(setting(Field.EVENTS, s.eventUsed() + " / " + s.events(), editLimits).usage(s.eventUsed(), s.events()));
-            rows.add(setting(Field.CALLS, s.callUsed() + " / " + format(Field.CALLS, s.calls()), editLimits)
+            boolean editLimits = !unlimitedAll && s.admin() && (inlineParent == null || inlineParent.inlineCanEdit()) && (!canPair || details);
+            rows.add(setting(Field.EVENTS, s.eventUsed() + " / " + (unlimitedAll ? tr("unlimited") : s.events()), editLimits).usage(s.eventUsed(), unlimitedAll ? -1 : s.events()));
+            rows.add(setting(Field.CALLS, s.callUsed() + " / " + (unlimitedAll ? tr("unlimited") : format(Field.CALLS, s.calls())), editLimits)
                     .usage(s.callUsed(), s.calls()));
+            autonomyButtons(rows,false);
             if (!s.admin() || inlineParent != null && !inlineParent.inlineCanEdit()) rows.add(note(tr("admin")));
             if (canPair && inlineParent == null) rows.add(formButton(tr(details ? "less" : "more"),() -> {
                 details = !details;
@@ -496,6 +524,7 @@ public final class GroupBudgetPage extends PhonePage {
         if (worldOnly || worldPreview != null) { groups.add(world); return; }
         rows = new ArrayList<>();
         var m = s.model();
+        autonomyButtons(rows,true);
         if (m != null && m.configured()) {
             rows.add(setting(Field.GROUP, m.used() + " / " + format(Field.GROUP, m.limit()), groupAvailable()).usage(m.used(),m.limit()));
             rows.add(note(tr(m.funding() == com.huhutalk.core.social.groupdialogue.GroupPaymentService.Funding.SOLE
@@ -654,6 +683,7 @@ public final class GroupBudgetPage extends PhonePage {
                             ? null : groupId)));
         groups.add(group(tr("funds"), rows, List.of()));
         rows = new ArrayList<>();
+        autonomyButtons(rows,true);
         boolean owner = session.player() != null && !simpleGroup.members().isEmpty()
                 && simpleGroup.members().getFirst().actor().equals(
                 com.huhutalk.common.chat.GroupChat.Actor.player(session.player().getUUID()));
@@ -664,6 +694,7 @@ public final class GroupBudgetPage extends PhonePage {
         rows.add(planLimit(Field.CALLS, s.admin()));
         rows.add(note(tr(s.admin() ? "globalChange" : "admin")));
         if (s.paused()) rows.add(note(tr("worldPaused")));
+        if (AutonomyClient.supportsUnified()) autonomyButtons(rows,false);
         groups.add(group(tr("shared"), rows, List.of()));
     }
 
@@ -710,7 +741,9 @@ public final class GroupBudgetPage extends PhonePage {
                 }
                 int worldTop = top + (worldOnly ? 0 : px(32));
                 PlanBar.text(g,tr("worldQuota"),x+inset,worldTop,labelWidth,px(26),ink,.75f,false);
-                WorldQuotaBar.draw(g,barLeft,worldTop,barWidth,colors(),snapshot.events(),snapshot.calls(),
+                if (snapshot.remaining() == Long.MAX_VALUE)
+                    PlanBar.text(g,AutonomyPage.tr("unlimitedAll"),barLeft,worldTop,barWidth,px(26),ink,.75f,true);
+                else WorldQuotaBar.draw(g,barLeft,worldTop,barWidth,colors(),snapshot.events(),snapshot.calls(),
                         worldPreview,snapshot.admin() && pairAvailable(),recommendedAvailable());
             }
         }

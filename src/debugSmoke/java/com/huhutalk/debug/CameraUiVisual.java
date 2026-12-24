@@ -76,6 +76,7 @@ final class CameraUiVisual {
         try {
             return frameImpl(settled);
         } catch (Exception | Error e) {
+            if (rhythm39 != null) rhythm39.failure(e);
             close();
             throw e;
         }
@@ -83,6 +84,10 @@ final class CameraUiVisual {
 
     private boolean frameImpl(boolean settled) throws Exception {
         require(elapsed() < 60_000_000_000L, "camera visual timeout at " + step);
+        if ("1".equals(System.getenv("HUHUTALK_UNIFY40")) || "1".equals(System.getenv("HUHUTALK_RHYTHM39"))) {
+            if (rhythm39 == null) rhythm39 = new Rhythm39();
+            return rhythm39.run(settled);
+        }
         if ("1".equals(System.getenv("HUHUTALK_UPDATES33"))) {
             if (updates33 == null) updates33 = new Updates33();
             return updates33.run(settled);
@@ -585,6 +590,213 @@ final class CameraUiVisual {
     private void language(String code) {
         var manager = mc.getLanguageManager();
         if (!code.equals(manager.getSelected())) { manager.setSelected(code); manager.onResourceManagerReload(mc.getResourceManager()); }
+    }
+    private Rhythm39 rhythm39;
+    private final class Rhythm39 {
+        private final net.minecraft.client.server.IntegratedServer server = mc.getSingleplayerServer();
+        private final java.nio.file.Path log = ChatCallUiAcceptanceDriver.outputDirectory().resolve("unify40.txt");
+        private IPhonePage page;
+        private Object editor;
+        private int units; private int px(int n){return com.huhutalk.api.phone.ui.PhoneText.px(n);}
+        private int originY() throws Exception { return (int)field(page,"rhythmTop") - base("scrollOffset"); }
+        private Object panel() throws Exception { return field(origin,"panel"); }
+        private boolean loaded() throws Exception {
+            var p=panel();
+            return p!=null && field(p,"snapshot")!=null && field(p,"rhythm")!=null && field(p,"pending")==null;
+        }
+        private void groupClick(double fraction, int local) throws Exception {
+            int top=(int)invoke(origin,"panelTop");
+            scroll(Math.max(0,top-px(8)));
+            click((int)invoke(origin,"settingsInset")+(int)invoke(origin,"settingsWidth")*fraction,
+                    top-base("scrollOffset")+px(local));
+        }
+        private void verifyGroup(int minutes) throws Exception {
+            var p=panel();
+            var value=(com.huhutalk.network.GroupPlanPayloads.RhythmResult)field(p,"rhythm");
+            var active=(com.huhutalk.network.GroupPlanPayloads.Values)field(p,"active");
+            require(value.minutes()==minutes && active.units()==units,"group minutes or quota changed "+value);
+            note("group="+minutes+" floor="+value.floor()+" units="+units);
+        }
+        private int phase, frames;
+        private long due;
+        private java.util.concurrent.CompletableFuture<Snapshot> future;
+        private Snapshot baseline;
+        private record Snapshot(com.huhutalk.core.social.SocialPolicyStore.WorldPolicy world,
+                com.huhutalk.core.social.SocialPolicyStore.Controls controls, int calls, long gross,
+                Object events, long eventGross) {}
+        private void note(String s) throws Exception {
+            Files.writeString(log, s + "\n", java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
+        }
+        private void failure(Throwable e) {
+            try { note("FAIL phase=" + phase + " " + e); } catch (java.io.IOException ignored) { }
+            catch (Exception ignored) { }
+        }
+        private Object invoke(Object target, String name) throws Exception {
+            var m = target.getClass().getDeclaredMethod(name); m.setAccessible(true); return m.invoke(target);
+        }
+        private Snapshot snapshot(boolean seed) throws Exception {
+            var players = server.getPlayerList();
+            var player = players.getPlayer(mc.player.getUUID());
+            require(!server.isPublished() && players.getPlayerCount() == 1 && player != null
+                    && server.isSingleplayerOwner(player.getGameProfile()), "isolated owner required");
+            var store = com.huhutalk.core.space.SpaceService.socialPolicy(server);
+            long now = System.currentTimeMillis();
+            Object budget = invoke(store, "groupEvents");
+            var balance = budget.getClass().getDeclaredMethod("balance", long.class); balance.setAccessible(true);
+            var gross = budget.getClass().getDeclaredMethod("grossUsed", long.class); gross.setAccessible(true);
+            Snapshot before = new Snapshot(store.world(), store.controls(), store.usedToday(now), store.grossToday(now),
+                    balance.invoke(budget, now), ((Number) gross.invoke(budget, now)).longValue());
+            if (seed) store.setIntervals(22, 50, 35);
+            return before;
+        }
+        private void request(boolean seed) {
+            future = server.submit(() -> { try { return snapshot(seed); } catch (Exception e) { throw new IllegalStateException(e); } });
+        }
+        private Snapshot result() { return future.join(); }
+        private void check(Snapshot s, int g, int d, int sp, String tag) throws Exception {
+            var c = s.controls(); var b = baseline.controls();
+            require(s.world().equals(baseline.world()) && s.calls() == baseline.calls() && s.gross() == baseline.gross()
+                    && s.events().equals(baseline.events()) && s.eventGross() == baseline.eventGross()
+                    && c.unlimited() == b.unlimited() && c.resetDay() == b.resetDay()
+                    && c.callBase() == b.callBase() && c.eventBase() == b.eventBase(), tag + " quota changed");
+            require(c.groupMinutes() == g && c.privateMinutes() == d && c.spaceMinutes() == sp, tag + " intervals " + c);
+            note(tag + " world=" + s.world() + " controls=" + c + " calls=" + s.calls() + " gross=" + s.gross()
+                    + " events=" + s.events() + " eventGross=" + s.eventGross());
+        }
+        private int base(String name, int... args) throws Exception {
+            Class<?>[] types = new Class<?>[args.length]; Object[] values = new Object[args.length];
+            for (int i = 0; i < args.length; i++) { types[i] = int.class; values[i] = args[i]; }
+            var m = PhonePage.class.getDeclaredMethod(name, types); m.setAccessible(true); return (int)m.invoke(page, values);
+        }
+        private void scroll(int offset) throws Exception {
+            var m = PhonePage.class.getDeclaredMethod("setScrollOffset", int.class); m.setAccessible(true); m.invoke(page, offset);
+            PhoneOverlay.requestRedraw();
+        }
+        private void click(double x, double y) throws Exception {
+            require(y >= 0 && y < base("contentViewHeight"), "control outside viewport at phase " + phase);
+            var m = page.getClass().getDeclaredMethod("onContentClick", double.class, double.class, int.class, int.class);
+            m.setAccessible(true); require((boolean)m.invoke(page, x, y, 0, 1), "control not hit at phase " + phase);
+        }
+        private void bar(int index) throws Exception {
+            scroll(0); invoke(page, "layout"); Object row = field(editor, "rhythmBar");
+            require(row != null, "rhythm bar missing");
+            double x = ((Number)invoke(row,"x")).doubleValue(), w = ((Number)invoke(row,"width")).doubleValue();
+            double y = ((Number)invoke(row,"y")).doubleValue(), h = ((Number)invoke(row,"height")).doubleValue();
+            click(x + w * (index * 2 + 1) / 8, originY()+y + h / 2);
+        }
+        private Object row(String key) throws Exception {
+            Object layout = invoke(editor, "layout");
+            String label = com.huhutalk.api.phone.ui.PhoneText.tr("gui.huhutalk.autonomy." + key);
+            for (Object row : (java.util.List<?>)invoke(layout, "rows")) {
+                if (label.equals(((java.util.function.Supplier<?>)field(row,"label")).get())) return row;
+            }
+            throw new IllegalStateException("missing button " + key + " phase=" + phase);
+        }
+        private void button(String key) throws Exception {
+            Object r = row(key);
+            int y = ((Number)invoke(r,"actionY")).intValue(), h = ((Number)invoke(r,"actionHeight")).intValue();
+            scroll((int)field(page,"rhythmTop") + y + h / 2 - base("contentViewHeight") / 2);
+            r = row(key);
+            click(((Number)invoke(r,"actionX")).doubleValue() + ((Number)invoke(r,"actionWidth")).doubleValue()/2,
+                    originY()+((Number)invoke(r,"actionY")).doubleValue() + ((Number)invoke(r,"actionHeight")).doubleValue()/2);
+        }
+        private void custom() throws Exception {
+            require((boolean)field(editor,"customExpanded") && (int)field(editor,"groupMinutes")==22
+                    && (int)field(editor,"privateMinutes")==50 && (int)field(editor,"spaceMinutes")==35, "saved custom values");
+        }
+        private boolean ready() throws Exception {
+            var state = com.huhutalk.phone.pages.AutonomyClient.state();
+            return state != null && state.status() == com.huhutalk.core.social.AutonomyService.Status.OK
+                    && state.canManageWorld() && state.minutes() != null && !com.huhutalk.phone.pages.AutonomyClient.pending()
+                    && (boolean)field(editor,"initialized") && !(boolean)field(editor,"waitingWrite");
+        }
+        private void preview() throws Exception { require(field(editor,"preview") != null && (boolean)field(editor,"previewDrawn"), "preview not rendered"); }
+        private boolean run(boolean settled) throws Exception {
+            if (phase == 0 && !settled) return false;
+            if (phase > 0 && (System.nanoTime() < due || ++frames < 3)) return false;
+            if (phase > 1) require(PhoneOverlay.hasModelScreen() && ProPhoneHandRenderer.isActive(), "held screen lost");
+            switch (phase) {
+                case 0 -> {
+                    require(server != null && mc.player != null && !server.isPublished() && PhoneOverlay.getCurrentPage()==origin
+                            && PhoneOverlay.hasModelScreen() && mc.options.getCameraType().isFirstPerson(), "isolated held client required");
+                    language = mc.getLanguageManager().getSelected(); modern = HuhuTalkClientSettings.isModernChat();
+                    language("zh_cn"); style(true); request(true);
+                }
+                case 1 -> { if (!future.isDone()) return false; baseline=result(); note("original " + baseline);
+                    require(com.huhutalk.phone.pages.AutonomyClient.supportsRhythm(), "v3 unavailable");
+                    com.huhutalk.phone.pages.AutonomyPage.open(com.huhutalk.core.social.AutonomyService.WORLD);
+                    page=PhoneOverlay.getCurrentPage(); require(page.getClass().getSimpleName().equals("SocialSettingsPage"), "page did not open"); }
+                case 2 -> { editor=field(page,"rhythm"); if (editor==null || !ready()) return false; note("loaded OK canManageWorld=true " + com.huhutalk.phone.pages.AutonomyClient.state()); request(false); }
+                case 3 -> { if (!future.isDone()) return false; check(result(),22,50,35,"initial custom"); shot("unify40-modern-initial"); bar(1); }
+                case 4 -> { preview(); shot("unify40-modern-daily-confirm"); button("cancel"); request(false); }
+                case 5 -> { if (!future.isDone()) return false; check(result(),22,50,35,"cancel"); if (!ready()) return false; bar(1); }
+                case 6 -> { preview(); button("confirm"); }
+                case 7 -> { if (!ready()) return false; require(com.huhutalk.phone.pages.AutonomyClient.writeStatus(com.huhutalk.core.social.AutonomyService.WORLD)==com.huhutalk.core.social.AutonomyService.Status.OK,"daily write failed"); request(false); }
+                case 8 -> { if (!future.isDone()) return false; check(result(),30,65,25,"daily"); shot("unify40-modern-daily"); bar(3); }
+                case 9 -> { custom(); shot("unify40-modern-custom-expanded"); style(false); }
+                case 10 -> { custom(); shot("unify40-classic-custom-expanded"); button("fold40"); }
+                case 11 -> { shot("unify40-classic-daily"); bar(3); }
+                case 12 -> { custom(); button("save"); }
+                case 13 -> { preview(); shot("unify40-classic-custom-confirm"); button("confirm"); }
+                case 14 -> { if (!ready()) return false; require(com.huhutalk.phone.pages.AutonomyClient.writeStatus(com.huhutalk.core.social.AutonomyService.WORLD)==com.huhutalk.core.social.AutonomyService.Status.OK,"custom write failed"); request(false); }
+                case 15 -> { if (!future.isDone()) return false; check(result(),22,50,35,"custom saved"); restore(); style(true); page=origin; }
+                case 16 -> {
+                    if (!loaded()) return false;
+                    units=((com.huhutalk.network.GroupPlanPayloads.Values)field(panel(),"active")).units();
+                    note("before units="+units); groupClick(.625,32);
+                    require((boolean)field(panel(),"confirming"),"active consent");
+                }
+                case 17 -> { shot("unify40-group-confirm"); groupClick(.25,169); require(field(panel(),"draft")==null,"cancel"); }
+                case 18 -> { groupClick(.625,32); }
+                case 19 -> { groupClick(.75,169); }
+                case 20 -> { if(!loaded()) return false; verifyGroup(15); request(false); scroll(0); }
+                case 21 -> {
+                    if (!future.isDone()) return false;
+                    Snapshot after=result();
+                    require(after.world().activity()==com.huhutalk.core.social.SocialPolicyStore.Activity.ACTIVE,"global raise");
+                    require(after.world().withActivity(baseline.world().activity()).equals(baseline.world()),"world permission or cap changed");
+                    check(new Snapshot(baseline.world(),after.controls(),after.calls(),after.gross(),after.events(),after.eventGross()),15,50,35,"sync");
+                    note("global activity="+after.world().activity()); shot("unify40-group-active"); groupClick(.50,86);
+                }
+                case 22 -> { shot("unify40-group-details"); style(false); }
+                case 23 -> { shot("unify40-group-classic"); style(true); groupClick(.875,32); }
+                case 24 -> {
+                    int x0=(int)invoke(origin,"settingsInset"), w=(int)invoke(origin,"settingsWidth");
+                    int effectiveWidth=Math.max(1,w-px(20));
+                    double x=x0+px(10)+Math.round(effectiveWidth*40.0/235);
+                    long mappedMinutes=5+Math.round((x-x0-px(10))*235.0/effectiveWidth);
+                    double y=(int)invoke(origin,"panelTop")-base("scrollOffset")+px(148);
+                    for (String fn: new String[]{"onDragReorderStart","onDragReorderEnd"}) {
+                        var m=origin.getClass().getDeclaredMethod(fn,double.class,double.class);
+                        m.setAccessible(true); var ok=m.invoke(origin,x,y);
+                        if (fn.endsWith("Start")) require(Boolean.TRUE.equals(ok),"drag target");
+                    }
+                    note("slider w="+w+" x="+x+" effectiveWidth="+effectiveWidth+" mappedMinutes="+mappedMinutes+" draftMinutes="+field(panel(),"draftMinutes"));
+                    require((int)field(panel(),"draftMinutes")==45,"45 minute draft");
+                }
+                case 25 -> { shot("unify40-group-manual"); groupClick(.75,169); }
+                case 26 -> { if ((boolean)field(panel(),"confirming")) groupClick(.75,169); }
+                case 27 -> { if(!loaded())return false; verifyGroup(45); groupClick(.375,32); }
+                case 28 -> { if ((boolean)field(panel(),"confirming")) groupClick(.75,169); }
+                case 29 -> { if(!loaded())return false; verifyGroup(30); groupClick(.875,32); }
+                case 30 -> {
+                    require((int)field(panel(),"draftMinutes")==45,"restored group minutes");
+                    while (field(panel(),"draft")!=null || (boolean)field(panel(),"expanded"))
+                        require(Boolean.TRUE.equals(invoke(panel(),"back")),"panel cleanup blocked");
+                    scroll(0);
+                }
+                case 31 -> {
+                    require(field(panel(),"draft")==null && !(boolean)field(panel(),"expanded")
+                            && base("scrollOffset")==0,"panel cleanup or scroll reset failed");
+                    note("PASS"); page=null; close(); return true;
+                }
+                default -> throw new IllegalStateException("rhythm39 phase " + phase);
+            }
+            phase++; frames=0; due=System.nanoTime()+600_000_000L; PhoneOverlay.requestRedraw(); return false;
+        }
+        private void restore() {
+            if (page != null && page != origin && PhoneOverlay.getCurrentPage() == page) { PhoneOverlay.popPage(); page=null; }
+        }
     }
     private Updates33 updates33;
     private final class Updates33 {
@@ -1207,6 +1419,7 @@ final class CameraUiVisual {
 
 
     void close() {
+        if (rhythm39 != null) rhythm39.restore();
         if (updates33 != null) updates33.restore();
         if (palette24 != null) palette24.restore();
         if (admin!=null) {

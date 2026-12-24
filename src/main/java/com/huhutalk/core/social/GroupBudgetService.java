@@ -128,7 +128,8 @@ public final class GroupBudgetService {
 
     static boolean worldUnchanged(SocialPolicyStore policy, Snapshot before) throws IOException {
         var world = policy.world();
-        return policy.groupEvents().balance(System.currentTimeMillis()).limit() == before.events()
+        return (policy.controls().unlimited() == (before.remaining() == Long.MAX_VALUE))
+                && policy.groupEvents().balance(System.currentTimeMillis()).limit() == before.events()
                 && (world.unlimited() ? -1 : world.dailyLimit()) == before.calls()
                 && world.budgetPaused() == before.paused();
     }
@@ -199,21 +200,24 @@ public final class GroupBudgetService {
                              boolean paced, boolean recommended) throws IOException {
         if (!admin || !before.admin()) return Status.FORBIDDEN;
         if (preset == WorldBudgetPreset.CUSTOM) return Status.INVALID;
+        if (policy.controls().unlimited() || before.remaining() == Long.MAX_VALUE) return Status.STALE;
         var quote = new Quote(before.events(),before.calls(),before.paused(),Access.ADMIN);
         if (!quote.equals(WorldPlanChange.read(policy,Access.ADMIN))) return Status.STALE;
         if (recommended) {
             var target = WorldQuotaRecommendation.valueOf(preset.name());
-            WorldPlanChange.applyLimits(policy, quote, target.events(0), target.calls(0), () -> true);
+            if (!WorldPlanChange.applyLimits(policy, quote, target.events(0), target.calls(0), () -> true)) return Status.STALE;
         } else if (paced) {
             var p=com.huhutalk.common.chat.PaceProfile.valueOf(preset.name());
-            WorldPlanChange.applyLimits(policy,quote,p.events,p.calls,() -> true);
-        } else WorldPlanChange.apply(policy,quote,preset,() -> true);
+            if (!WorldPlanChange.applyLimits(policy,quote,p.events,p.calls,() -> true)) return Status.STALE;
+        } else if (!WorldPlanChange.apply(policy,quote,preset,() -> true)) return Status.STALE;
         return Status.OK;
     }
 
     static Status changeWorld(SocialPolicyStore policy, boolean admin, Snapshot before, Field field, int next)
             throws IOException {
         if (!admin || !before.admin()) return Status.FORBIDDEN;
+        if (policy.controls().unlimited() != (before.remaining() == Long.MAX_VALUE)) return Status.STALE;
+        if (policy.controls().unlimited() && (field == Field.EVENTS || field == Field.CALLS)) return Status.FORBIDDEN;
         if (field == Field.EVENTS) {
             if (next < 0) return Status.INVALID;
             var events = policy.groupEvents();

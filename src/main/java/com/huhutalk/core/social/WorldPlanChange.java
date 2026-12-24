@@ -27,7 +27,7 @@ final class WorldPlanChange {
 
     static Quote read(SocialPolicyStore policy, Access access) throws IOException {
         var w = policy.world();
-        return new Quote(policy.groupEvents().balance(System.currentTimeMillis()).limit(),
+        return new Quote(policy.controls().unlimited() ? -1 : policy.groupEvents().balance(System.currentTimeMillis()).limit(),
                 w.unlimited() ? -1 : w.dailyLimit(), w.budgetPaused(), access);
     }
 
@@ -57,7 +57,7 @@ final class WorldPlanChange {
 
     static boolean applyLimits(SocialPolicyStore policy,Quote before,int eventLimit,int calls,
                                GroupChatSchedulingSettings.LimitCommit finish) throws IOException {
-        if (before.access() == Access.VIEW
+        if (policy.controls().unlimited() || before.access() == Access.VIEW
                 || !before.equals(read(policy,before.access()))) throw new IllegalStateException("World limits changed");
         var events = policy.groupEvents();
         var old = policy.world();

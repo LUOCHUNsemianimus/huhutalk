@@ -167,6 +167,55 @@ final class SocialSettingsPage extends PhonePage {
         if (event) requestEvents(true, value); else send(field, value);
     }
 
+    private AutonomyPage rhythm;
+    private int rhythmTop = -1;
+    private boolean expandOnLoad;
+    static void openRhythm() {
+        var page = new SocialSettingsPage();
+        page.expandOnLoad = true;
+        PhoneOverlay.pushPage(page);
+    }
+    boolean canChangeRhythm() {
+        // A private local owner can manage timing but not the administrator-only world switches.
+        var state = AutonomyClient.state();
+        return current() && snapshot != null && rhythm != null && state != null && state.canManageWorld()
+                && state.status() == com.huhutalk.core.social.AutonomyService.Status.OK
+                && snapshot.world().activity()!=Activity.OFF
+                && pending == null && inlineBudget == null && legacyField == null;
+    }
+    com.huhutalk.core.social.SocialPolicyStore.Rhythm activeRhythm() {
+        if (snapshot == null) return null;
+        return switch (snapshot.world().activity()) {
+            case OFF -> null;
+            case QUIET -> com.huhutalk.core.social.SocialPolicyStore.Rhythm.SAVE;
+            case DAILY -> com.huhutalk.core.social.SocialPolicyStore.Rhythm.DAILY;
+            case ACTIVE -> com.huhutalk.core.social.SocialPolicyStore.Rhythm.ACTIVE;
+        };
+    }
+    void refreshAfterRhythm() { if (current()) send(Field.READ,0); }
+    void showRhythm() { setScrollOffset(0); }
+    private void addQuotaControl(List<Row> rows, String key, com.huhutalk.core.social.AutonomyService.Action action,
+                                 com.huhutalk.core.social.AutonomyService.State s) {
+        boolean enabled = pending==null && !rhythm.busy() && !AutonomyClient.pending()
+                && com.huhutalk.core.social.AutonomyService.eligible(action,s);
+        if (enabled) add(rows,AutonomyPage.tr(key),null,()->AutonomyPage.openConfirm(com.huhutalk.core.social.AutonomyService.WORLD,action));
+    }
+    private void toggleActivity() {
+        int level = Activity.DAILY.ordinal();
+        var s = AutonomyClient.state();
+        var m = s == null ? null : s.minutes();
+        if (m != null && m.rhythm() != null && m.rhythm().ordinal()<3) level=m.rhythm().ordinal()+1;
+        if (rhythm != null) rhythm.refreshInline();
+        send(Field.ACTIVITY,snapshot.world().activity()==Activity.OFF ? level : 0);
+    }
+
+    @Override protected boolean onDragReorderStart(double x,double y) {
+        return rhythm != null && rhythmTop>=0 && canChangeRhythm() && rhythm.dragStart(x,y-scrollY(rhythmTop));
+    }
+    @Override protected void onDragReorderMove(double x,double y) { if (rhythm!=null) rhythm.dragMove(x); }
+    @Override protected void onDragReorderEnd(double x,double y) { if (rhythm!=null) { rhythm.dragMove(x); rhythm.dragEnd(); } }
+    @Override protected void onDragReorderCancel() { if (rhythm!=null) rhythm.dragEnd(); }
+
     SocialSettingsPage() {
         this(Scope.WORLD);
     }
@@ -200,12 +249,18 @@ final class SocialSettingsPage extends PhonePage {
     @Override public void onOpen() {
         if (openedIn == null) openedIn = Session.current();
         session = openedIn;
+        if (scope == Scope.WORLD && AutonomyClient.supportsUnified()) {
+            rhythm=AutonomyPage.inline(this);
+            rhythm.onOpen();
+            if (expandOnLoad) { rhythm.expand(); expandOnLoad=false; }
+        }
         snapshot = null;
         events = null;
         send(Field.READ, 0);
     }
 
     @Override public void onClose() {
+        if (rhythm!=null) { rhythm.onClose(); rhythm=null; }
         closeInline();
         var closing = pending;
         pending = null;
@@ -397,6 +452,7 @@ final class SocialSettingsPage extends PhonePage {
     }
 
     @Override public boolean onBackPressed() {
+        if (rhythm != null && rhythm.backInline()) return true;
         if (activityPending) return true;
         if (inlineBudget == null) return false;
         if (!inlineBusy() && !inlineBudget.inlineWriting() && !inlineBudget.inlineBack()) collapseInline();
@@ -404,6 +460,7 @@ final class SocialSettingsPage extends PhonePage {
     }
 
     @Override protected void onBack() {
+        if (rhythm != null && rhythm.backInline()) return;
         if (activityPending) return;
         if (inlineBudget != null) {
             if (!inlineBusy() && !inlineBudget.inlineWriting() && !inlineBudget.inlineBack()) collapseInline();
@@ -415,6 +472,7 @@ final class SocialSettingsPage extends PhonePage {
 
     private List<Row> layout() {
         var rows = new ArrayList<Row>();
+        rhythmTop = -1;
         activityTop = -1;
         quotaTop = -1;
         inlineTop = -1;
@@ -455,10 +513,25 @@ final class SocialSettingsPage extends PhonePage {
             var activity = snapshot.world().activity();
             boolean editable = snapshot.canEditWorld() && pending == null && inlineBudget == null;
             if (scope == Scope.WORLD) {
-                if (!snapshot.canEditWorld()) add(rows, tr("read_only"), null, null);
-                activityTop = nextTop(rows);
-                rows.add(new Row(List.of(), activityTop, PhoneText.px(26), null, null));
+                if (!snapshot.canEditWorld() && rhythm == null) add(rows, tr("read_only"), null, null);
                 var world = snapshot.world();
+                if (rhythm == null) {
+                    activityTop = nextTop(rows);
+                    rows.add(new Row(List.of(), activityTop, PhoneText.px(26), null, null));
+                    if (AutonomyClient.available()) add(rows, AutonomyPage.tr("open"), null,
+                            () -> AutonomyPage.open(com.huhutalk.core.social.AutonomyService.WORLD));
+                } else {
+                    if (!snapshot.canEditWorld()) add(rows, AutonomyPage.tr("adminSwitch"),null,null);
+                    add(rows,AutonomyPage.tr("master40"),activity!=Activity.OFF,
+                            editable && !rhythm.busy() ? this::toggleActivity : null);
+                    if (activity != Activity.OFF) {
+                        rhythmTop=nextTop(rows);
+                        rows.add(new Row(List.of(),rhythmTop,rhythm.inlineHeight(),null,null));
+                    } else {
+                        rhythm.updateState();
+                        add(rows,tr("need_activity"),null,null);
+                    }
+                }
                 if (worldBudget()) {
                     quotaTop = nextTop(rows);
                     rows.add(new Row(List.of(), quotaTop, PhoneText.px(26), null, null));
@@ -469,6 +542,16 @@ final class SocialSettingsPage extends PhonePage {
                     add(rows, tr(inlineBudget == null ? "quota_open" : "quota_collapse"), null,
                             pending == null && pendingEvents == null && (inlineBudget == null || !inlineBudget.inlineWriting())
                                     ? () -> openInline(null) : null);
+                }
+                if (rhythm!=null && inlineBudget==null) {
+                    var s = AutonomyClient.state();
+                    if (s!=null && s.world()!=null && s.canManageWorld()) {
+                        var w=s.world();
+                        if (!w.unlimited()) addQuotaControl(rows,"reset",com.huhutalk.core.social.AutonomyService.Action.RESET_WORLD,s);
+                        addQuotaControl(rows,w.unlimited()?"restore":"unlimit",w.unlimited()
+                                ? com.huhutalk.core.social.AutonomyService.Action.RESTORE_WORLD
+                                : com.huhutalk.core.social.AutonomyService.Action.UNLIMIT_WORLD,s);
+                    }
                 }
                 if (pending != null) add(rows, tr("saving"), null, null);
                 boolean budget = session.supportsBudget();
@@ -481,13 +564,14 @@ final class SocialSettingsPage extends PhonePage {
                 rows.add(new Row(List.of(), quotaTop, PhoneText.px(26), null, null));
                 if (quotaDetails) {
                     boolean editing = snapshot.canEditWorld();
-                    String eventLabel = events == null ? tr("quota_event_unavailable")
+                    boolean unlimitedAll = events != null && events.remaining() == Long.MAX_VALUE;
+                    String eventLabel = events == null ? tr("quota_event_unavailable") : unlimitedAll ? AutonomyPage.tr("unlimitedAll")
                             : tr("quota_event_used", Math.max(0, events.limit() - events.remaining()), events.limit());
-                    String requestLabel = tr("quota_requests_used", snapshot.usedToday(), world.unlimited() ? "∞" : Integer.toString(world.dailyLimit()));
-                    if (editing && session.supportsEventBudget() && events != null) {
+                    String requestLabel = tr("quota_requests_used", snapshot.usedToday(), unlimitedAll || world.unlimited() ? "∞" : Integer.toString(world.dailyLimit()));
+                    if (editing && session.supportsEventBudget() && events != null && !unlimitedAll) {
                         addLimitRow(rows, tr("quota_event_count", Math.max(0, events.limit() - events.remaining())), eventLimit, editable && pendingEvents == null);
                     } else add(rows, eventLabel, null, null);
-                    if (editing) {
+                    if (editing && !unlimitedAll) {
                         addLimitRow(rows, tr("quota_requests_count", snapshot.usedToday()), limit, editable);
                         if (budget) {
                             addInlineMenu(rows, tr("budget_mode"), budgetMenu, world.unlimited() ? 1 : 0, editable,
@@ -670,6 +754,10 @@ final class SocialSettingsPage extends PhonePage {
         for (Row row : layout()) {
             int top = scrollY(row.top());
             if (top + row.height() <= 0 || top >= h) continue;
+            if (row.top() == rhythmTop && rhythm != null) {
+                rhythm.inlineRender(g,x,y+top);
+                continue;
+            }
             if (row.top() == inlineTop && inlineBudget != null) {
                 inlineBudget.inlineRender(g, x, y + top);
                 continue;
@@ -684,6 +772,11 @@ final class SocialSettingsPage extends PhonePage {
                 int inset = PhoneText.px(12), labelWidth = Math.min(PhoneText.px(64), w / 3);
                 PlanBar.text(g, GroupBudgetPage.tr("worldQuota"), x + inset, y + top, labelWidth,
                         row.height(), colors().textPrimary(), .75f, false);
+                if (events != null && events.remaining() == Long.MAX_VALUE) {
+                    PlanBar.text(g, AutonomyPage.tr("unlimitedAll"), x + inset + labelWidth, y + top,
+                            w - 2 * inset - labelWidth, row.height(), colors().textPrimary(), .75f, true);
+                    continue;
+                }
                 WorldQuotaBar.draw(g, x + inset + labelWidth, y + top, w - 2 * inset - labelWidth, colors(),
                         inlineBudget != null && inlineBudget.inlineHasSnapshot() ? inlineBudget.inlineEvents() : events == null ? -1 : events.limit(),
                         inlineBudget != null && inlineBudget.inlineHasSnapshot() ? inlineBudget.inlineCalls() : world.unlimited() ? -1 : world.dailyLimit(),
@@ -695,6 +788,7 @@ final class SocialSettingsPage extends PhonePage {
             if (row.top() == quotaTop) {
                 var world = snapshot.world();
                 String label = tr("quota_heading");
+                if (events != null && events.remaining() == Long.MAX_VALUE) label += " · " + AutonomyPage.tr("unlimitedAll");
                 if (!quotaDetails && (world.budgetPaused() || world.unlimited()))
                     label += " · " + tr(world.budgetPaused() ? "quota_short_paused" : "quota_short_unlimited");
                 int buttonWidth = quotaButtonWidth();
@@ -823,6 +917,12 @@ final class SocialSettingsPage extends PhonePage {
         var rows = layout();
         for (Row row : rows) {
             int top = scrollY(row.top());
+            if (rhythm != null && row.top()==rhythmTop && hit(0,top,width(),row.height(),x,y)) {
+                if (inlineBudget == null && pending == null) rhythm.inlineClick(x,y-top);
+                PhoneScreenTarget.markDirty();
+                return true;
+            }
+            if (rhythm != null && rhythm.busy() && row.top()>rhythmTop) return true;
             if (row.top() == inlineTop && inlineBudget != null && hit(0, top, width(), row.height(), x, y)) {
                 inlineBudget.inlineClick(x, y - top);
                 PhoneScreenTarget.markDirty();
@@ -837,6 +937,12 @@ final class SocialSettingsPage extends PhonePage {
             }
             int quotaInset = PhoneText.px(12), quotaLabelWidth = Math.min(PhoneText.px(64), width() / 3);
             if (row.top() == quotaTop && worldBudget() && hit(quotaInset + quotaLabelWidth, top, width() - 2 * quotaInset - quotaLabelWidth, row.height(), x, y)) {
+                if (events != null && events.remaining() == Long.MAX_VALUE && AutonomyClient.available()) {
+                    if (rhythm!=null && snapshot.canEditWorld()) AutonomyPage.openConfirm(com.huhutalk.core.social.AutonomyService.WORLD,
+                            com.huhutalk.core.social.AutonomyService.Action.RESTORE_WORLD);
+                    else if (rhythm==null) AutonomyPage.open(com.huhutalk.core.social.AutonomyService.WORLD);
+                    return true;
+                }
                 if (snapshot.canEditWorld() && pending == null && pendingEvents == null && (inlineBudget == null ? events != null : inlineBudget.inlineReady()))
                     openInline(WorldQuotaBar.hit((int)x - quotaInset - quotaLabelWidth, width() - 2 * quotaInset - quotaLabelWidth));
                 return true;

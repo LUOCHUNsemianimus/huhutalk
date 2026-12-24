@@ -50,6 +50,11 @@ final class PlanBar {
         int length = PhoneText.width(font,s,scale);
         if (length > w) scale *= Math.max(.79f,(w-1f)/length);
         String shown = PhoneText.truncate(font,s,w,scale);
+        if (ChatPage.modern()) {
+            int left = center ? x + (w - PhoneText.width(font,shown,scale))/2 : x;
+            ModernInk.draw(g,font,shown,left,y+(h-Math.round(font.lineHeight*scale))/2,color,scale);
+            return;
+        }
         if (center) PhoneText.drawCenteredIn(g, font,shown,x,y,w,h,color,scale);
         else PhoneText.drawLeftIn(g,font,shown,x,y,w,h,0,color,scale);
     }

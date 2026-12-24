@@ -7,12 +7,16 @@
 - 群聊与互动支持自动额度。额度和付款需分别确认，活跃节奏不保证发言。
 - 优化视频渲染与常加载性能。
 - 修复女仆主动私聊、空间发帖、群聊自主发言和任务汇报偶尔使用英文的问题。未设置语言时跟随在线主人的游戏语言，保留已有语言设置。
+- 问问 AI 的更新红点会从桌面延续到右上角菜单和「本次更新」入口，打开更新详情后才消失。
+- 降低智能手机 Pro 的祭坛合成成本。现在需要电话手表、铜锭、红石粉、玻璃各 1 个和末影之眼 2 颗，消耗 1.5 P 点（原为 4.0 P 点）。电话手表配方不变。
 
 - Classic UI remains the default, with an optional modern UI and color palettes. The camera, gallery, and Space feed pages have been redesigned.
 - Ask AI adds an update indicator, a local update assistant, and direct links to settings. You can confirm, cancel, or undo an ordinary local settings change.
 - Group chat and interactions support automatic quotas. Quotas and payments require separate confirmation, and an active pace does not guarantee a reply.
 - Improved video rendering and performance for constantly loaded areas.
 - Fixed maids occasionally using English in initiated private chats, Space posts, autonomous group chat messages, and task reports. When no language is set, the online owner's game language is used; existing language settings are preserved.
+- The Ask AI update badge now stays visible on the home screen, the top-right menu and the update entry until you open the update details.
+- The Smartphone Pro altar recipe now costs 1 phone watch, 1 copper ingot, 1 redstone dust, 1 glass block, 2 eyes of ender and 1.5 P points (down from 4.0). The phone watch recipe is unchanged.
 
 ## 1.2.3 — 2026-12-13
 

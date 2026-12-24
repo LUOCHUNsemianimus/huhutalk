@@ -81,6 +81,8 @@ public final class PrivateDirector {
             lastSource.put(owner, source);
             ArrayList<Queued> selected = new ArrayList<>(groups.get(source));
             long reply = replyVersions.getOrDefault(owner, 0L);
+            var controls = policy.controls();
+            var activity = policy.world().activity();
             if (selected.size() == 1) {
                 try { if (current(selected.getFirst())) selected.getFirst().candidate().start().run(); }
                 catch (IOException | RuntimeException ignored) { }
@@ -98,6 +100,9 @@ public final class PrivateDirector {
                 synchronized (PrivateDirector.this) {
                     try {
                         if (chosen >= 0 && chosen < selected.size() && replyVersions.getOrDefault(owner, 0L) == reply
+                                && policy.controls().equals(controls) && policy.world().activity() == activity
+                                && clock.getAsLong() >= selected.get(chosen).offered()
+                                && clock.getAsLong() - selected.get(chosen).offered() <= 30_000
                                 && current(selected.get(chosen))) selected.get(chosen).candidate().start().run();
                     } catch (IOException | RuntimeException ignored) {
                     } finally { inFlight.remove(owner); }
@@ -132,6 +137,8 @@ public final class PrivateDirector {
             case OFF -> 0;
         };
         long interval = switch (activity) { case QUIET -> 130 * MINUTE; case DAILY -> 65 * MINUTE; case ACTIVE -> 40 * MINUTE; case OFF -> 0; };
+        int customMinutes = policy.controls().privateMinutes();
+        if (customMinutes > 0) interval = customMinutes * MINUTE;
         int rounds = 0, unanswered = 0;
         long last = Long.MIN_VALUE;
         Map<String, List<SocialPolicyStore.Request>> selections = new HashMap<>();
@@ -172,6 +179,6 @@ public final class PrivateDirector {
                 default -> { }
             }
         }
-        return unanswered < 2 && rounds < limit && (last == Long.MIN_VALUE || now - last >= interval);
+        return unanswered < 2 && (customMinutes > 0 || rounds < limit) && (last == Long.MIN_VALUE || now - last >= interval);
     }
 }

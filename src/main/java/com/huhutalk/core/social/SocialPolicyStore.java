@@ -40,6 +40,17 @@ public final class SocialPolicyStore {
         }
     }
 
+    public enum Rhythm {
+        SAVE(60, 130, 60), DAILY(30, 65, 25), ACTIVE(15, 40, 15), CUSTOM(0, 0, 0);
+
+        public final int groupMinutes, privateMinutes, spaceMinutes;
+        Rhythm(int groupMinutes, int privateMinutes, int spaceMinutes) {
+            this.groupMinutes = groupMinutes;
+            this.privateMinutes = privateMinutes;
+            this.spaceMinutes = spaceMinutes;
+        }
+    }
+
     public enum Channel { PRIVATE_CHAT, SPACE_POST, SPACE_INTERACTION }
     public enum WorldContact { GREETING, VOICE, VIDEO }
     public enum Interaction { OFF, COMMENT, COMMENT_AND_REPLY }
@@ -339,12 +350,37 @@ public final class SocialPolicyStore {
 
     public record Reservation(Admission admission, Request request) {}
 
+    public record Controls(boolean unlimited, int groupMinutes, int privateMinutes, int spaceMinutes,
+                           long resetDay, long generation, long callBase, long eventBase,
+                           Rhythm rhythm, int savedGroup, int savedPrivate, int savedSpace, boolean hasSavedCustom) {
+        static final Controls DEFAULT = new Controls(false, 0, 0, 0, Long.MIN_VALUE, 0, 0, 0);
+        public Controls(boolean unlimited, int groupMinutes, int privateMinutes, int spaceMinutes,
+                        long resetDay, long generation, long callBase, long eventBase) {
+            this(unlimited, groupMinutes, privateMinutes, spaceMinutes, resetDay, generation, callBase, eventBase,
+                    null, 0, 0, 0, false);
+        }
+        public Controls {
+            if (!validInterval(groupMinutes) || !validInterval(privateMinutes) || !validInterval(spaceMinutes)
+                    || !validInterval(savedGroup) || !validInterval(savedPrivate) || !validInterval(savedSpace)
+                    || generation < 0 || callBase < 0 || eventBase < 0) throw new IllegalArgumentException("Invalid controls");
+            // Old snapshots have no rhythm field. Nonzero overrides were custom, including any zero followers.
+            if (rhythm == null && (groupMinutes != 0 || privateMinutes != 0 || spaceMinutes != 0)) {
+                rhythm = Rhythm.CUSTOM;
+                savedGroup = groupMinutes;
+                savedPrivate = privateMinutes;
+                savedSpace = spaceMinutes;
+                hasSavedCustom = true;
+            }
+        }
+    }
+    private static boolean validInterval(int n) { return n == 0 || n >= 5 && n <= 240; }
+
     private record PersonaAttempt(int count, long startedAt, UUID requestId, SocialPersona persona) {}
     private record Snapshot(int schema, WorldPolicy world, Map<String, Restrictions> restrictions,
                             Map<UUID, Request> requests, Map<String, PersonaAttempt> personas,
                             Map<String, Long> lastOuting, Map<String, UUID> outings,
                             Map<String, Long> lastLifeFacts, Map<String, Preferences> preferences,
-                            Map<String, Long> lastStorageNotice, long day, int used) {
+                            Map<String, Long> lastStorageNotice, long day, int used, Controls controls) {
         private Snapshot {
             if (schema != SCHEMA || used < 0) throw new IllegalArgumentException("Invalid social state schema");
             Objects.requireNonNull(world);
@@ -356,12 +392,13 @@ public final class SocialPolicyStore {
             if (lastLifeFacts == null) lastLifeFacts = new HashMap<>();
             if (lastStorageNotice == null) lastStorageNotice = new HashMap<>();
             if (preferences == null) preferences = new HashMap<>();
+            if (controls == null) controls = Controls.DEFAULT;
         }
 
         Snapshot copy() {
             return new Snapshot(schema, world, new HashMap<>(restrictions), new HashMap<>(requests),
                     new HashMap<>(personas), new HashMap<>(lastOuting), new HashMap<>(outings),
-                    new HashMap<>(lastLifeFacts), new HashMap<>(preferences), new HashMap<>(lastStorageNotice), day, used);
+                    new HashMap<>(lastLifeFacts), new HashMap<>(preferences), new HashMap<>(lastStorageNotice), day, used, controls);
         }
     }
 
@@ -371,7 +408,7 @@ public final class SocialPolicyStore {
     GroupEventBudget groupEvents() {
         return groupEvents;
     }
-    private Snapshot state;
+    private volatile Snapshot state;
     private final Map<Channel, Long> worldRevisions = new EnumMap<>(Channel.class);
     private final Map<String, Map<Channel, Long>> restrictionRevisions = new HashMap<>();
     private final Map<Scope, Long> preferenceRevisions = new HashMap<>();
@@ -403,7 +440,7 @@ public final class SocialPolicyStore {
     }
 
     public SocialPolicyStore(Path worldRoot) throws IOException {
-        groupEvents = new GroupEventBudget(worldRoot);
+        groupEvents = new GroupEventBudget(worldRoot, () -> state.controls());
         file = worldRoot.resolve("huhutalk_social/policy.json");
         try {
             state = Objects.requireNonNull(GSON.fromJson(Files.readString(file), Snapshot.class));
@@ -411,7 +448,7 @@ public final class SocialPolicyStore {
             state = new Snapshot(SCHEMA, legacyDataExists(worldRoot)
                     ? WorldPolicy.DEFAULT.withDailyLimit(com.huhutalk.common.chat.WorldBudgetPreset.DAILY.calls(0))
                     : WorldPolicy.DEFAULT, new HashMap<>(), new HashMap<>(), new HashMap<>(),
-                    new HashMap<>(), new HashMap<>(), new HashMap<>(), new HashMap<>(), new HashMap<>(), Long.MIN_VALUE, 0);
+                    new HashMap<>(), new HashMap<>(), new HashMap<>(), new HashMap<>(), new HashMap<>(), Long.MIN_VALUE, 0, Controls.DEFAULT);
         } catch (JsonParseException | IllegalArgumentException | NullPointerException invalid) {
             throw new IOException("Unreadable social policy state", invalid);
         }
@@ -450,7 +487,148 @@ public final class SocialPolicyStore {
     }
 
     public synchronized int usedToday(long now) {
+        long gross = grossToday(now);
+        return (int) Math.max(0, gross - (state.controls().resetDay() == Math.floorDiv(now, DAY)
+                ? state.controls().callBase() : 0));
+    }
+
+    public synchronized Controls controls() { return state.controls(); }
+
+    public synchronized boolean hasPendingAutomation(long now) throws IOException {
+        return state.requests().values().stream().anyMatch(r -> r.status() == Status.RESERVED)
+                || pendingReplies.values().stream().anyMatch(expiry -> expiry > now)
+                || groupEvents.hasPending();
+    }
+
+    public synchronized long grossToday(long now) {
         return Math.floorDiv(now, DAY) > state.day() ? 0 : state.used();
+    }
+
+    private static Controls changeUnlimited(Controls c, boolean on) {
+        return new Controls(on, c.groupMinutes(), c.privateMinutes(), c.spaceMinutes(), c.resetDay(),
+                Math.addExact(c.generation(), 1), c.callBase(), c.eventBase(), c.rhythm(),
+                c.savedGroup(), c.savedPrivate(), c.savedSpace(), c.hasSavedCustom());
+    }
+
+    private void commitControls(Controls c) throws IOException {
+        Snapshot s = state;
+        commit(new Snapshot(s.schema(), s.world(), s.restrictions(), s.requests(), s.personas(), s.lastOuting(),
+                s.outings(), s.lastLifeFacts(), s.preferences(), s.lastStorageNotice(), s.day(), s.used(), c));
+    }
+
+    public static int effectiveWorldGroupMinutes(Controls controls, Activity activity) {
+        if (controls.groupMinutes() != 0 || controls.rhythm() != null) return controls.groupMinutes();
+        return switch (activity) { case OFF -> 0; case QUIET -> 60; case DAILY -> 30; case ACTIVE -> 15; };
+    }
+
+    private static Activity rhythmActivity(Rhythm mode) {
+        return switch (mode) {
+            case SAVE -> Activity.QUIET; case DAILY -> Activity.DAILY; case ACTIVE -> Activity.ACTIVE;
+            case CUSTOM -> throw new IllegalArgumentException("Expected preset");
+        };
+    }
+
+    private void commitRhythm(WorldPolicy world, Controls controls) throws IOException {
+        Snapshot s = state;
+        if (s.world().equals(world) && s.controls().equals(controls)) return;
+        commit(new Snapshot(s.schema(), world, s.restrictions(), s.requests(), s.personas(), s.lastOuting(),
+                s.outings(), s.lastLifeFacts(), s.preferences(), s.lastStorageNotice(), s.day(), s.used(), controls));
+        if (s.world().activity() != world.activity())
+            for (Channel channel : Channel.values()) worldRevisions.merge(channel, 1L, Long::sum);
+    }
+
+    public synchronized boolean setUnifiedRhythm(Rhythm mode) throws IOException {
+        Objects.requireNonNull(mode);
+        Activity activity = rhythmActivity(mode);
+        if (state.world().activity() == Activity.OFF) return false;
+        Controls c = state.controls();
+        boolean changed = c.rhythm() != mode || c.groupMinutes() != mode.groupMinutes
+                || c.privateMinutes() != mode.privateMinutes || c.spaceMinutes() != mode.spaceMinutes;
+        Controls next = changed ? new Controls(c.unlimited(), mode.groupMinutes, mode.privateMinutes, mode.spaceMinutes,
+                c.resetDay(), Math.addExact(c.generation(), 1), c.callBase(), c.eventBase(), mode,
+                c.savedGroup(), c.savedPrivate(), c.savedSpace(), c.hasSavedCustom()) : c;
+        commitRhythm(state.world().withActivity(activity), next);
+        return true;
+    }
+
+    public synchronized boolean raiseGroupRhythm(int minutes, Rhythm presetOrCustom) throws IOException {
+        Objects.requireNonNull(presetOrCustom);
+        if (minutes < 5 || minutes > 240 || (presetOrCustom != Rhythm.CUSTOM && minutes != presetOrCustom.groupMinutes))
+            throw new IllegalArgumentException("Invalid group rhythm");
+        WorldPolicy world = state.world(); Controls c = state.controls();
+        if (world.budgetPaused() || world.activity() == Activity.OFF) return false;
+        int current = effectiveWorldGroupMinutes(c, world.activity());
+        if (current == 0 || current <= minutes) return false;
+        Activity required = presetOrCustom == Rhythm.CUSTOM
+                ? (minutes <= 15 ? Activity.ACTIVE : minutes <= 30 ? Activity.DAILY : Activity.QUIET)
+                : rhythmActivity(presetOrCustom);
+        Activity activity = world.activity().ordinal() >= required.ordinal() ? world.activity() : required;
+        Rhythm mode = presetOrCustom;
+        int group = minutes, dm = c.privateMinutes(), space = c.spaceMinutes();
+        if (c.rhythm() != Rhythm.CUSTOM && presetOrCustom != Rhythm.CUSTOM) {
+            mode = switch (activity) { case QUIET -> Rhythm.SAVE; case DAILY -> Rhythm.DAILY; case ACTIVE -> Rhythm.ACTIVE;
+                case OFF -> throw new IllegalStateException("Unexpected off activity"); };
+            group = Math.min(minutes, mode.groupMinutes);
+            dm = c.privateMinutes() == 0 ? mode.privateMinutes : Math.min(c.privateMinutes(), mode.privateMinutes);
+            space = c.spaceMinutes() == 0 ? mode.spaceMinutes : Math.min(c.spaceMinutes(), mode.spaceMinutes);
+            if (group != mode.groupMinutes || dm != mode.privateMinutes || space != mode.spaceMinutes) mode = Rhythm.CUSTOM;
+        } else mode = Rhythm.CUSTOM;
+        Controls next = new Controls(c.unlimited(), group, dm, space, c.resetDay(), Math.addExact(c.generation(), 1),
+                c.callBase(), c.eventBase(), mode, c.savedGroup(), c.savedPrivate(), c.savedSpace(), c.hasSavedCustom());
+        commitRhythm(world.withActivity(activity), next);
+        return true;
+    }
+
+    public synchronized void setIntervals(int group, int dm, int space) throws IOException {
+        setRhythm(Rhythm.CUSTOM, group, dm, space);
+    }
+
+    public synchronized void setRhythm(Rhythm mode, int group, int dm, int space) throws IOException {
+        Objects.requireNonNull(mode);
+        if (mode == Rhythm.CUSTOM) {
+            if (!validInterval(group) || !validInterval(dm) || !validInterval(space))
+                throw new IllegalArgumentException("Invalid interval");
+        } else {
+            if (group != 0 || dm != 0 || space != 0) throw new IllegalArgumentException("Preset takes no intervals");
+            group = mode.groupMinutes;
+            dm = mode.privateMinutes;
+            space = mode.spaceMinutes;
+        }
+        Controls c = controls();
+        int sg = mode == Rhythm.CUSTOM ? group : c.savedGroup();
+        int sd = mode == Rhythm.CUSTOM ? dm : c.savedPrivate();
+        int ss = mode == Rhythm.CUSTOM ? space : c.savedSpace();
+        boolean saved = mode == Rhythm.CUSTOM || c.hasSavedCustom();
+        if (c.rhythm() == mode && c.groupMinutes() == group && c.privateMinutes() == dm
+                && c.spaceMinutes() == space && c.savedGroup() == sg && c.savedPrivate() == sd
+                && c.savedSpace() == ss && c.hasSavedCustom() == saved) return;
+        commitControls(new Controls(c.unlimited(), group, dm, space, c.resetDay(), Math.addExact(c.generation(), 1),
+                c.callBase(), c.eventBase(), mode, sg, sd, ss, saved));
+    }
+
+    public synchronized boolean unlimitedAutomation(boolean on) throws IOException {
+        Controls c = controls();
+        if (c.unlimited() == on) return false;
+        if (on && (state.world().budgetPaused() || state.world().dailyLimit() <= 0
+                || groupEvents.balance(System.currentTimeMillis()).limit() <= 0)) return false;
+        commitControls(changeUnlimited(c, on));
+        return true;
+    }
+
+    public synchronized boolean resetToday(long now) throws IOException {
+        synchronized (groupEvents) {
+            long day = Math.floorDiv(now, DAY);
+            if (day < state.day() || !budgetEnabled() || state.world().dailyLimit() <= 0
+                    || pendingReplies(now) != 0 || state.requests().values().stream().anyMatch(r -> r.status() == Status.RESERVED)
+                    || !groupEvents.resetEligible()) return false;
+            Controls c = controls();
+            long calls = grossToday(now), events = groupEvents.grossUsed(now);
+            if (c.resetDay() == day && c.callBase() == calls && c.eventBase() == events) return false;
+            commitControls(new Controls(c.unlimited(), c.groupMinutes(), c.privateMinutes(), c.spaceMinutes(), day,
+                    Math.addExact(c.generation(), 1), calls, events, c.rhythm(),
+                    c.savedGroup(), c.savedPrivate(), c.savedSpace(), c.hasSavedCustom()));
+            return true;
+        }
     }
 
     public synchronized boolean budgetEnabled() {
@@ -466,7 +644,7 @@ public final class SocialPolicyStore {
     }
 
     synchronized boolean canJudge(long now, boolean opening) {
-        return budgetEnabled() && (world().unlimited() ||
+        return budgetEnabled() && ((world().unlimited() || state.controls().unlimited()) ||
                 com.huhutalk.common.chat.PaceProfile.canJudge((long)usedToday(now)+pendingReplies(now),
                         world().dailyLimit(),opening));
     }
@@ -478,12 +656,12 @@ public final class SocialPolicyStore {
     synchronized void releaseReply(UUID root) { pendingReplies.remove(root); }
 
     public synchronized boolean hasBudgetForNewRequest(long now) {
-        return budgetEnabled() && (state.world().unlimited() || (long)usedToday(now)+pendingReplies(now) < state.world().dailyLimit());
+        return budgetEnabled() && ((state.world().unlimited() || state.controls().unlimited()) || (long)usedToday(now)+pendingReplies(now) < state.world().dailyLimit());
     }
 
     public synchronized int remainingAutomatic(long now) {
         if (!budgetEnabled()) return 0;
-        if (state.world().unlimited()) return Integer.MAX_VALUE;
+        if (state.world().unlimited() || state.controls().unlimited()) return Integer.MAX_VALUE;
         return (int) Math.max(0L, (long) state.world().dailyLimit() - usedToday(now) - pendingReplies(now));
     }
 
@@ -594,9 +772,27 @@ public final class SocialPolicyStore {
 
     public synchronized void setWorld(WorldPolicy world) throws IOException {
         WorldPolicy previous = state.world();
-        if (previous.equals(world)) return;
+        Controls nextControls = state.controls();
+        if (nextControls.unlimited() && (previous.dailyLimit() != world.dailyLimit()
+                || previous.unlimited() != world.unlimited())) {
+            throw new IllegalStateException("Restore world limits before editing them");
+        }
+        if (previous.activity() != Activity.OFF && world.activity() != Activity.OFF
+                && previous.activity() != world.activity() && nextControls.rhythm() != null) {
+            Rhythm mode = switch (world.activity()) {
+                case QUIET -> Rhythm.SAVE;
+                case DAILY -> Rhythm.DAILY;
+                case ACTIVE -> Rhythm.ACTIVE;
+                case OFF -> throw new IllegalStateException("Unexpected off activity");
+            };
+            Controls c = nextControls;
+            nextControls = new Controls(c.unlimited(), mode.groupMinutes, mode.privateMinutes, mode.spaceMinutes,
+                    c.resetDay(), Math.addExact(c.generation(), 1), c.callBase(), c.eventBase(), mode,
+                    c.savedGroup(), c.savedPrivate(), c.savedSpace(), c.hasSavedCustom());
+        }
+        if (previous.equals(world) && nextControls == state.controls()) return;
         commit(new Snapshot(SCHEMA, world, state.restrictions(), state.requests(), state.personas(),
-                state.lastOuting(), state.outings(), state.lastLifeFacts(), state.preferences(), state.lastStorageNotice(), state.day(), state.used()));
+                state.lastOuting(), state.outings(), state.lastLifeFacts(), state.preferences(), state.lastStorageNotice(), state.day(), state.used(), nextControls));
         boolean all = previous.activity() != world.activity() || previous.dailyLimit() != world.dailyLimit()
                 || previous.unlimited() != world.unlimited() || previous.budgetPaused() != world.budgetPaused();
         for (Channel channel : Channel.values()) {
@@ -750,7 +946,7 @@ public final class SocialPolicyStore {
         if (!hasBudgetForNewRequest(now)) return Admission.LIMIT;
         Long previous = state.lastLifeFacts().get(scope.key());
         if (previous != null && now - previous < (spaceEligible && effective(scope).spacePost()
-                && (state.world().unlimited() || (long) usedToday(now) + pendingReplies(now)
+                && ((state.world().unlimited() || state.controls().unlimited()) || (long) usedToday(now) + pendingReplies(now)
                 < com.huhutalk.common.chat.PaceProfile.target(state.world().dailyLimit()))
                 ? LifeSharingSchedule.interval(state.world().activity(), scope, previous)
                 : privateLifeInterval(scope))) return Admission.COOLDOWN;
@@ -760,6 +956,8 @@ public final class SocialPolicyStore {
     private long privateLifeInterval(Scope scope) {
         Preferences preference = preferences(scope);
         Activity activity = state.world().activity();
+        if (activity != Activity.OFF && effective(scope).privateChat() && state.controls().privateMinutes() > 0)
+            return Duration.ofMinutes(state.controls().privateMinutes()).toMillis();
         if (!effective(scope).privateChat() || preference.outlet() != -1 || activity == Activity.OFF) {
             return activity.outingInterval;
         }
@@ -823,7 +1021,7 @@ public final class SocialPolicyStore {
         UUID id = requestId(Stage.AGREEMENT_PROGRESS, scope.key() + "/" + reference, 1);
         if (state.requests().containsKey(id)) return new Reservation(Admission.DUPLICATE, null);
         if (!effective(scope).allows(Stage.AGREEMENT_PROGRESS)) return new Reservation(Admission.DISABLED, null);
-        int used = usedToday(now);
+        int used = (int) grossToday(now);
         if (!hasBudgetForNewRequest(now)) return new Reservation(Admission.LIMIT, null);
         long day = Math.max(state.day(), Math.floorDiv(now, DAY));
         var request = new Request(id, scope, Stage.AGREEMENT_PROGRESS, reference, day, now, Status.RESERVED,
@@ -838,7 +1036,7 @@ public final class SocialPolicyStore {
         next.requests().put(id, request);
         commit(new Snapshot(SCHEMA, next.world(), next.restrictions(), next.requests(), next.personas(),
                 next.lastOuting(), next.outings(), next.lastLifeFacts(), next.preferences(), next.lastStorageNotice(),
-                day, used + 1));
+                day, used + 1, next.controls()));
         return new Reservation(Admission.RESERVED, request);
     }
 
@@ -1159,7 +1357,7 @@ public final class SocialPolicyStore {
 
     private Reservation reserve(Scope scope, Stage stage, String reference, long now, String key, int attempt,
                                 LifeResult input, Dispatch dispatch, UUID id, GroupScope groupScope) throws IOException {
-        int used = usedToday(now);
+        int used = (int) grossToday(now);
         if (!hasBudgetForNewRequest(now)) return new Reservation(Admission.LIMIT, null);
         long day = Math.max(state.day(), Math.floorDiv(now, DAY));
         var request = new Request(id, scope, stage, reference, day, now, Status.RESERVED, "reserved", null, null, input, dispatch, groupScope);
@@ -1180,7 +1378,7 @@ public final class SocialPolicyStore {
                     throw new IllegalArgumentException("Use the dedicated reservation path");
         }
         commit(new Snapshot(SCHEMA, next.world(), next.restrictions(), next.requests(), next.personas(),
-                next.lastOuting(), next.outings(), next.lastLifeFacts(), next.preferences(), next.lastStorageNotice(), day, used + 1));
+                next.lastOuting(), next.outings(), next.lastLifeFacts(), next.preferences(), next.lastStorageNotice(), day, used + 1, next.controls()));
         return new Reservation(Admission.RESERVED, request);
     }
 
@@ -1209,7 +1407,7 @@ public final class SocialPolicyStore {
                 && request.equals(state.requests().get(request.id()))
                 && allowsRequest(request)
                 && (request.stage() == Stage.GROUP_PLAYER || (budgetEnabled()
-                && (state.world().unlimited() || usedToday(now) <= state.world().dailyLimit())));
+                && ((state.world().unlimited() || state.controls().unlimited()) || usedToday(now) <= state.world().dailyLimit())));
     }
 
     private static boolean supersededAgreement(Request previous, Scope scope, UUID agreement) {
@@ -1531,7 +1729,7 @@ public final class SocialPolicyStore {
     private static Snapshot withUsed(Snapshot snapshot, int used) {
         return new Snapshot(SCHEMA, snapshot.world(), snapshot.restrictions(), snapshot.requests(), snapshot.personas(),
                 snapshot.lastOuting(), snapshot.outings(), snapshot.lastLifeFacts(), snapshot.preferences(),
-                snapshot.lastStorageNotice(), snapshot.day(), used);
+                snapshot.lastStorageNotice(), snapshot.day(), used, snapshot.controls());
     }
 
     private static Request finished(Request request, Status status, String result, Usage usage) {

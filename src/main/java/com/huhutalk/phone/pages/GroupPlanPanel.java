@@ -32,6 +32,8 @@ public final class GroupPlanPanel {
     private Snapshot snapshot;
     private Quote world;
     private boolean paced;
+    private int draftMinutes;
+    private boolean unified() { return AutonomyClient.supportsUnified(); }
     private boolean paceChannel() {
         var c=session.connection();
         return linked() && NetworkRegistry.hasChannel(c,PaceRequest.TYPE.id())
@@ -110,7 +112,8 @@ public final class GroupPlanPanel {
         pending = UUID.randomUUID();
         deadline = System.nanoTime() + 8_000_000_000L;
         var read = new PanelRequest(new Request(pending, group.id(), null, Plan.CUSTOM, false, false), null);
-        if (paceChannel()) PacketDistributor.sendToServer(new PaceRequest(new LinkedRequest(read,false)));
+        if (unified()) PacketDistributor.sendToServer(new RhythmRequest(read,0,false));
+        else if (paceChannel()) PacketDistributor.sendToServer(new PaceRequest(new LinkedRequest(read,false)));
         else if (linked()) PacketDistributor.sendToServer(new LinkedRequest(read,false));
         else PacketDistributor.sendToServer(read);
     }
@@ -141,6 +144,7 @@ public final class GroupPlanPanel {
 
     private void clear() {
         snapshot = null;
+        rhythm = null;
         world = null;
         diagnostic = null;
         active = remembered = null;
@@ -148,6 +152,17 @@ public final class GroupPlanPanel {
         retry = 0;
         status = tr("retry");
         cancel();
+    }
+
+    private RhythmResult rhythm;
+    public static void receiveRhythm(RhythmResult data, Player player) {
+        if (!(PhoneOverlay.getCurrentPage() instanceof GroupChatPage host)) return;
+        var p = host.panel;
+        var result = data.pace().linked().panel().result();
+        if (p == null || !p.live() || player != p.session.player() || !result.id().equals(p.pending)
+                || !result.group().equals(p.group.id())) return;
+        p.rhythm = data;
+        receivePaced(data.pace(),player);
     }
 
     public static void receivePaced(PaceResult response,Player player) {
@@ -216,6 +231,7 @@ public final class GroupPlanPanel {
     }
     private Values showing() { return draft == null ? active : draft; }
     private void choose(Plan plan) {
+        if (unified()) { chooseRhythm(plan); return; }
         if (!usable()) return;
         cancel();
         status = "";
@@ -251,6 +267,7 @@ public final class GroupPlanPanel {
     private void submit() { submit(false); }
 
     private void submit(boolean sync) {
+        if (unified()) { submitRhythm(sync); return; }
         if (!usable() || target == null || draft == null || !draft.valid()) return;
         if ((draft.riskComparedTo(active) || limited()) && !confirming) {
             confirming = true;
@@ -287,12 +304,14 @@ public final class GroupPlanPanel {
     // One layout supplies the paint positions, touch targets and content height in both themes.
     static final int BAR = 20, INFO = 49, FOLD = 77, DETAIL = 101, WAIT = 124, CAP = 157, BOTTOM = 190;
     int height() {
+        if (unified() && snapshot != null && rhythm != null) return rhythmHeight();
         if (snapshot == null) return px(37);
         if (confirming) return px(askSync() ? 222 : limited() ? 190 : 159);
         return px(!expanded ? DETAIL + (draft == null ? 0 : 28) : BOTTOM + (draft != null ? 78 : 77));
     }
     private boolean at(int y, int start, int end) { return y >= px(start) && y < px(end); }
     boolean click(int x, int y, int width) {
+        if (unified() && snapshot != null && rhythm != null) return clickRhythm(x,y,width);
         if (pending != null || retry != 0 || !live()) return true;
         if (snapshot == null) { refresh(); return true; }
         int inset = px(6);
@@ -332,6 +351,10 @@ public final class GroupPlanPanel {
         return GroupDialoguePaymentClient.available(session.connection()) && GroupDialoguePaymentClient.secure(session.connection());
     }
     boolean startDrag(int x,int y,int width) {
+        if (unified() && snapshot != null && rhythm != null) {
+            if (!usable() || !expanded || confirming || !schedule() || !at(y,WAIT+18,CAP) || x < px(4) || x > width-px(4)) return false;
+            drag=3; move(x,width); return true;
+        }
         if (!usable() || !expanded || confirming || x < px(4) || x > width-px(4)) return false;
         drag = at(y,WAIT+18,CAP) && schedule() ? 1 : at(y,CAP+18,BOTTOM) && payer() ? 2 : 0;
         if (drag == 0) return false;
@@ -342,6 +365,7 @@ public final class GroupPlanPanel {
         if (drag == 0 || !usable()) return;
         double fraction = Math.clamp((x-px(10))/(double)Math.max(1,width-px(20)),0,1);
         var v = showing();
+        if (drag == 3) { editRhythm(v, Math.max(5,Math.min(240,5+(int)Math.round(fraction*235)))); return; }
         if (drag == 1) edit(new Values(v.opening(),Math.max(1,(int)Math.round(fraction*120)*5),v.units()));
         else edit(new Values(v.opening(),v.seconds(),(int)Math.round(fraction*200)));
     }
@@ -371,6 +395,7 @@ public final class GroupPlanPanel {
     private String timing(Values v) { return v.opening() ? tr("seconds",v.seconds()) : tr("off"); }
 
     void render(GuiGraphics g,int x,int y,int width,ColorScheme colors) {
+        if (unified() && snapshot != null && rhythm != null) { renderRhythm(g,x,y,width,colors); return; }
         boolean modern = ChatPage.modern();
         int ink = modern ? ModernInbox.ink() : colors.textPrimary();
         int muted = modern ? ModernInbox.muted() : colors.textSecondary();
@@ -461,6 +486,113 @@ public final class GroupPlanPanel {
             text(g,tr("help"),left,bottom,w,px(20),muted,.8f,true);
         }
     }
+
+    private int currentMinutes() {
+        if (rhythm.minutes() > 0) return rhythm.minutes();
+        return snapshot.current() == Plan.CUSTOM ? 60 : PaceProfile.valueOf(snapshot.current().name()).window()/60;
+    }
+    private int selectedMinutes() { return draft == null ? currentMinutes() : draftMinutes; }
+    private boolean rhythmLimited() {
+        return draft != null && draft.opening() && !snapshot.paused() && !rhythm.off() && world != null && !world.paused()
+                && rhythm.floor() > draftMinutes;
+    }
+    private boolean rhythmOffer() { return rhythmLimited() && world != null && world.access() != Access.VIEW; }
+    private boolean rhythmAsk() { return rhythmOffer() && world.access() == Access.ADMIN; }
+    private void chooseRhythm(Plan plan) {
+        if (!usable()) return;
+        cancel(); status = "";
+        if (!schedule()) { expanded = true; return; }
+        if (plan == Plan.CUSTOM) {
+            expanded = true;
+            draftMinutes = rhythm.remembered() >= 5 ? rhythm.remembered() : currentMinutes();
+            draft = remembered == null ? active : remembered.restore(active,true,false);
+            target = Plan.CUSTOM;
+            return;
+        }
+        var profile = PaceProfile.valueOf(plan.name());
+        draftMinutes = profile.window()/60;
+        draft = new Values(true,profile.quiet,active.units());
+        target = plan;
+        confirming = !active.opening() || rhythmLimited() || draftMinutes < currentMinutes() || draft.riskComparedTo(active);
+        if (!confirming) submitRhythm(false);
+    }
+    private void editRhythm(Values v, int minutes) {
+        if (!usable() || confirming || !schedule()) return;
+        draft = v; draftMinutes = minutes; target = Plan.CUSTOM; status = "";
+        PhoneOverlay.requestRedraw();
+    }
+    private void submitRhythm(boolean raise) {
+        if (!usable() || target == null || draft == null || !draft.valid() || !schedule()) return;
+        if ((!active.opening() && draft.opening() || draft.opening() && draftMinutes < currentMinutes() || rhythmLimited() || draft.riskComparedTo(active)) && !confirming) {
+            confirming = true; PhoneOverlay.requestRedraw(); return;
+        }
+        if (raise && (!confirming || !rhythmOffer())) return;
+        pending=UUID.randomUUID(); deadline=System.nanoTime()+8_000_000_000L; writing=true;
+        var req=new Request(pending,group.id(),snapshot.token(),target,true,false);
+        PacketDistributor.sendToServer(new RhythmRequest(new PanelRequest(req,target == Plan.CUSTOM ? draft : null),
+                target == Plan.CUSTOM ? draftMinutes : 0,raise));
+        PhoneOverlay.requestRedraw();
+    }
+    private int rhythmHeight() { return px(confirming ? (rhythmAsk() ? 222 : 190) : expanded ? (draft == null ? 245 : 273) : (draft == null ? 101 : 129)); }
+    private boolean clickRhythm(int x,int y,int width) {
+        if (pending != null || retry != 0 || !live()) return true;
+        if (confirming) {
+            if (at(y,158,182)) { if (x < width/2) cancel(); else submitRhythm(rhythmOffer()); }
+            else if (rhythmAsk() && at(y,187,211)) submitRhythm(false);
+        } else if (at(y,BAR,INFO)) choose(Plan.values()[PlanBar.index(x-px(6),width-px(12))]);
+        else if (at(y,FOLD,DETAIL)) { expanded=!expanded; status=""; }
+        else if (!expanded && draft != null && at(y,DETAIL,DETAIL+28)) { if (x<width/2) cancel(); else submitRhythm(false); }
+        else if (expanded) {
+            if (at(y,DETAIL,WAIT) && schedule()) { var v=showing(); editRhythm(new Values(!v.opening(),v.seconds(),v.units()),selectedMinutes()); }
+            else if (at(y,WAIT,WAIT+18) && schedule() && x>=width/2) {
+                var before=snapshot; int value=selectedMinutes();
+                Minecraft.getInstance().setScreen(new ScheduleNumberScreen(tr("rhythm_minutes"),value,5,240,n -> {
+                    if (usable() && snapshot==before && !confirming) editRhythm(showing(),n);
+                }));
+            } else if (draft != null && at(y,157,185)) { if (x<width/2) cancel(); else submitRhythm(false); }
+            else if (draft == null && at(y,190,214) && canManage()) GroupPlanPage.openModel(group);
+            else if (draft == null && at(y,214,242)) GroupChatPage.openAdvancedScheduling(group);
+        }
+        PhoneOverlay.requestRedraw(); return true;
+    }
+    private void renderRhythm(GuiGraphics g,int x,int y,int width,ColorScheme colors) {
+        boolean modern=ChatPage.modern();
+        int ink=modern?ModernInbox.ink():colors.textPrimary(), muted=modern?ModernInbox.muted():colors.textSecondary();
+        int accent=modern?ModernInbox.rose():colors.topBarBg();
+        int tint=modern?com.huhutalk.client.theme.ThemeManager.modern(0xFFF8EAF0):colors.accentSoft();
+        int left=x+px(6), w=width-px(12); var v=showing();
+        text(g,GroupPlanPage.tr("title"),left,y,w/2,px(BAR),ink,.94f,false);
+        text(g,pending!=null?GroupPlanPage.tr(writing?"saving":"loading"):!schedule()?tr("owner40"):status,left+w/2,y,w/2,px(BAR),accent,.8f,true);
+        PlanBar.draw(g,left,y+px(BAR),w,colors,snapshot.current(),target,previous,animation);
+        text(g,!v.opening() ? tr("off") : tr("rhythm_estimate",selectedMinutes(),Math.max(selectedMinutes(),rhythm.floor())),left,y+px(INFO),w,px(14),ink,.8f,true);
+        text(g,rhythm.off()?tr("rhythm_off"):rhythm.floor()==0?tr("follow40"):tr("rhythm_floor",rhythm.floor()),left,y+px(63),w,px(13),muted,.78f,true);
+        if (confirming) {
+            text(g,tr("rhythm_confirm",selectedMinutes()),left,y+px(78),w,px(16),ink,.8f,true);
+            text(g,tr("rhythm_risk"),left,y+px(96),w,px(16),ink,.76f,true);
+            text(g,rhythmLimited()?tr(rhythmAsk()?"rhythm_admin":rhythmOffer()?"rhythm_local":"rhythm_view"):tr("rhythm_scope"),left,y+px(115),w,px(17),accent,.75f,true);
+            text(g,tr("rhythm_quiet",v.seconds()),left,y+px(134),w,px(16),muted,.76f,true);
+            int half=w/2; box(g,left,y+px(158),half-px(2),px(23),tint); box(g,left+half+px(2),y+px(158),w-half-px(2),px(23),accent);
+            text(g,GroupBudgetPage.tr("cancel"),left,y+px(158),half,px(23),ink,.84f,true);
+            text(g,tr(rhythmOffer()?"rhythm_sync":"confirm"),left+half,y+px(158),w-half,px(23),-1,.8f,true);
+            if (rhythmAsk()) { box(g,left,y+px(187),w,px(23),tint); text(g,tr("onlyGroup"),left,y+px(187),w,px(23),ink,.84f,true); }
+            return;
+        }
+        box(g,left,y+px(FOLD+1),w,px(19),tint); text(g,tr(expanded?"fold":"expand"),left,y+px(FOLD+1),w,px(19),ink,.85f,true);
+        if (!expanded) { if (draft!=null) actions(g,left,y+px(DETAIL),w,tint,accent,ink,false); return; }
+        text(g,tr("opening"),left,y+px(DETAIL),w*2/3,px(23),schedule()?ink:muted,.86f,false);
+        int sw=px(28), sh=px(15), sx=left+w-sw, sy=y+px(DETAIL+4), pad=Math.max(1,px(1));
+        box(g,sx,sy,sw,sh,!schedule()?muted:v.opening()?accent:tint); box(g,sx+(v.opening()?sw-sh:0)+pad,sy+pad,sh-2*pad,sh-2*pad,v.opening()||!schedule()?-1:muted);
+        slider(g,left,y+px(WAIT),w,tr("rhythm_minutes"),String.valueOf(selectedMinutes()),(selectedMinutes()-5)/235.0,schedule(),ink,muted,accent,tint);
+        int bottom=y+px(157);
+        if (draft!=null) { actions(g,left,bottom,w,tint,accent,ink,false); bottom+=px(28); }
+        text(g,!schedule()?tr("owner40"):tr("rhythm_quiet",v.seconds()),left,bottom,w,px(16),muted,.78f,true);
+        text(g,forecast(v),left,bottom+px(16),w,px(16),muted,.78f,true);
+        if (draft==null) {
+            box(g,left,y+px(190),w,px(21),tint); text(g,canManage()?GroupBudgetPage.tr("payment")+"  ›":GroupPlanPage.tr("insecure"),left,y+px(190),w,px(21),canManage()?ink:muted,.84f,true);
+            text(g,GroupPlanPage.tr("advanced")+"  ›",left,y+px(214),w,px(20),ink,.84f,true);
+        }
+    }
+
     private void actions(GuiGraphics g,int x,int y,int w,int tint,int accent,int ink,boolean confirm) {
         int half = w/2, h = px(23);
         box(g,x,y,half-px(2),h,tint);

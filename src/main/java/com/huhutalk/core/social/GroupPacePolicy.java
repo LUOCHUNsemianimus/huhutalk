@@ -15,9 +15,13 @@ final class GroupPacePolicy {
             return new Progress(day,0,0,0,0,-1,-1,0,0,0);
         }
         Progress advance(long today,int seconds) {
-            if (today > day) return new Progress(today,0,0,0,0,-1,-1,0,seen,0);
-            return new Progress(day, Math.min(86400,online+Math.max(0,seconds)),windowStart,
+            if (today > day) return new Progress(today,0,0,0,0, carry(lastAttempt, online), carry(lastReply, online),0,seen,0);
+            return new Progress(day, (int)Math.min(Integer.MAX_VALUE, (long)online+Math.max(0,seconds)),windowStart,
                     spent,total,lastAttempt,lastReply,sessions,seen,topics);
+        }
+        private static int carry(int timestamp, int online) {
+            if (timestamp == -1) return -1;
+            return (int)Math.max(Integer.MIN_VALUE, Math.min(-2L, (long)timestamp-online));
         }
         Slot slot(PaceProfile p) {
             return new Slot(day,0,p);
@@ -26,14 +30,23 @@ final class GroupPacePolicy {
             var p=slot.profile();
             return slot.profile().calls-total;
         }
-        boolean due(PaceProfile p) {
-            int gap=p.window();
+        boolean due(PaceProfile p) { return due(p, false, 0); }
+        boolean intervalDue(int minutes) {
+            return minutes<=0 || lastAttempt == -1 || (long)online-lastAttempt >= (long)minutes*60;
+        }
+        Progress attempt() {
+            return new Progress(day,online,windowStart,spent,total,online,lastReply,sessions,seen,topics);
+        }
+        boolean due(PaceProfile p, boolean bypass, int minutes) {
+            int gap=minutes>0 ? minutes*60 : p.window();
+            if (minutes>0) return online>=gap && (lastAttempt == -1 || (long)online-lastAttempt>=Math.max(60,gap/5))
+                    && (lastReply == -1 || (long)online-lastReply>=gap);
             // A fresh signal can bring a chat forward. Missed conversations never form a backlog.
-            return sessions < p.events && left(slot(p))>=2
+            return (bypass || sessions < p.events && left(slot(p))>=2)
                     && online>=Math.max(p.quiet,gap/6)
-                    && online>=sessions*gap+gap/8
-                    && (lastAttempt<0 || online-lastAttempt>=gap/5)
-                    && (lastReply<0 || online-lastReply>=gap*2/3);
+                    && (bypass ? online>=gap/8 : online>=sessions*gap+gap/8)
+                    && (lastAttempt == -1 || (long)online-lastAttempt>=gap/5)
+                    && (lastReply == -1 || (long)online-lastReply>=gap*2/3);
         }
         // Slow down only the next opening when actual conversations run longer than expected.
         // Do not cut an active dialogue or save a fixed number of calls for each window.
@@ -45,7 +58,10 @@ final class GroupPacePolicy {
         }
         boolean available(Topic topic) { return (topics & (1<<topic.ordinal()))==0; }
         Hint select(PaceProfile p,List<Message> visible,long now,boolean working,boolean following) {
-            if (!due(p)) return null;
+            return select(p,visible,now,working,following,false,0);
+        }
+        Hint select(PaceProfile p,List<Message> visible,long now,boolean working,boolean following, boolean bypass,int minutes) {
+            if (!due(p,bypass,minutes)) return null;
             // Only caller-provided public intersection. No message content or identifiers persisted.
             Hint latest=null;
             for (var row:visible) {
@@ -65,13 +81,16 @@ final class GroupPacePolicy {
             if (working && available(Topic.WORKING)) return new Hint(Topic.WORKING,0);
             if (following && available(Topic.FOLLOWING_OWNER)) return new Hint(Topic.FOLLOWING_OWNER,0);
             // With no public signal, let the director look for a topic at a slower cadence.
-            int gap=p.window();
-            return online>=sessions*gap+gap*2/3 && (lastAttempt<0 || online-lastAttempt>=gap*2/3)
+            int gap=minutes>0 ? minutes*60 : p.window();
+            return (minutes>0 || bypass ? online>=gap*2/3 : online>=sessions*gap+gap*2/3) && (lastAttempt == -1 || (long)online-lastAttempt>=gap*2/3)
                     ? new Hint(Topic.QUIET,0):null;
         }
         Progress debit(Slot w,Hint hint,boolean firstDecision,boolean firstReply) {
-            if (!slot(w.profile()).equals(w) || left(w)<(firstDecision?2:1)
-                    || firstDecision && !due(w.profile())) return null;
+            return debit(w,hint,firstDecision,firstReply,false,0);
+        }
+        Progress debit(Slot w,Hint hint,boolean firstDecision,boolean firstReply,boolean bypass,int minutes) {
+            if (!slot(w.profile()).equals(w) || !(bypass || minutes>0) && left(w)<(firstDecision?2:1)
+                    || firstDecision && !due(w.profile(),bypass,minutes)) return null;
             int used=windowStart>=w.start()?spent:0;
             int flags=topics;
             if (firstDecision && hint!=null && hint.sequence()==0) flags|=1<<hint.kind().ordinal();

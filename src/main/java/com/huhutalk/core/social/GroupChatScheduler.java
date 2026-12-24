@@ -1139,7 +1139,7 @@ public final class GroupChatScheduler {
                 openingCursor %= groups.size();
                 UUID group = groups.get(openingCursor++);
                 try {
-                    openIfQuiet(settings, group,cache.pace(group));
+                    openIfQuiet(settings, group,cache.pace(group),cache.rhythm(group));
                 } catch (IOException | SecurityException failure) {
                     HuhuTalk.LOGGER.warn("Could not start group opening for {}", group, failure);
                 }
@@ -1153,22 +1153,35 @@ public final class GroupChatScheduler {
 
         private static long utcDay() { return Math.floorDiv(System.currentTimeMillis(),86_400_000L); }
 
+        private int effectiveMinutes(UUID group, SocialPolicyStore policy) throws IOException {
+            return GroupRhythm.effective(GroupChatSchedulingSettings.rhythm(server.getWorldPath(LevelResource.ROOT), group),
+                    policy.controls(), policy.world().activity());
+        }
+
         private boolean online(Group group) {
             return group.members().stream().anyMatch(m -> m.actor().kind()==Kind.PLAYER
                     && server.getPlayerList().getPlayer(m.actor().id())!=null);
         }
 
-        private void openIfQuiet(GroupChatSchedulingSettings settings, UUID groupId,PaceProfile pace) throws IOException {
+        private void openIfQuiet(GroupChatSchedulingSettings settings, UUID groupId,PaceProfile pace, GroupRhythm rhythm) throws IOException {
             var store = GroupChatService.store(server);
             var group = store.group(groupId);
             var room = rooms.computeIfAbsent(groupId, Room::new);
             boolean smart = group != null && smartOpening(groupId);
+            var socialPolicy = SpaceService.socialPolicy(server);
+            var controls = socialPolicy.controls();
+            int minutes = GroupRhythm.effective(rhythm, controls, socialPolicy.world().activity());
             GroupPacePolicy.Progress progressClock=null;
+            GroupPacePolicy.Progress intervalClock=null;
             if (smart && pace!=null) {
                 boolean present=online(group) && settings.openingEnabled(groupId)
                         && SpaceService.socialPolicy(server).budgetEnabled();
                 progressClock=paceStore.advance(groupId,utcDay(),server.getTickCount(),present);
                 if (!present && room.autonomous==null) return;
+            } else if (group != null && minutes>0) {
+                boolean present=online(group) && settings.openingEnabled(groupId)
+                        && SpaceService.socialPolicy(server).budgetEnabled();
+                intervalClock=paceStore.advance(groupId,utcDay(),server.getTickCount(),present);
             }
             if (room.autonomous != null && room.turn == null) {
                 var input = room.autonomous;
@@ -1236,7 +1249,9 @@ public final class GroupChatScheduler {
             if (resume && (!room.scheduler.greetingReady(room.state())
                     || progress.ready() != 0 && System.nanoTime() - progress.ready() < 0)) return;
 
-            if (progressClock!=null && !progressClock.due(pace)) return;
+            boolean bypass = controls.unlimited() || controls.resetDay()==utcDay();
+            if (progressClock!=null && !progressClock.due(pace,bypass,minutes)) return;
+            if (!resume && intervalClock!=null && !intervalClock.intervalDue(minutes)) return;
             Actor previous = cycle != null && cycle.idleText()
                     ? store.lastIdleTextActor(snapshot) : committedOpeningActor(snapshot);
             var candidates = new ArrayList<Candidate>();
@@ -1263,7 +1278,10 @@ public final class GroupChatScheduler {
             if (smart) {
                 if (!resume) {
                     room.scheduler.openingAttempted();
-                    if (!candidates.isEmpty()) openAutonomous(room, settings, snapshot,progressClock,pace);
+                    if (!candidates.isEmpty()) {
+                        if (intervalClock!=null) paceStore.markAttempt(groupId,utcDay(),server.getTickCount(),online(group));
+                        openAutonomous(room, settings, snapshot,progressClock,pace);
+                    }
                 }
                 return;
             }
@@ -1326,6 +1344,8 @@ public final class GroupChatScheduler {
                     if (resume) store.cancelLiveDialogue(snapshot);
                     return;
                 }
+                if (!resume && intervalClock!=null)
+                    paceStore.markAttempt(groupId,utcDay(),server.getTickCount(),online(group));
                 room.turn = turn;
                 room.scheduler.openingAttempted();
                 boolean submitted = false;
@@ -1707,11 +1727,16 @@ public final class GroupChatScheduler {
                 var id=room.scope.group();
                 var profile=input.paceSlot.profile();
                 var current=GroupChatService.store(server).group(id);
+                var policyNow=SpaceService.socialPolicy(server);
+                var controlsNow=policyNow.controls();
+                boolean bypass=controlsNow.unlimited() || controlsNow.resetDay()==utcDay();
                 if (current==null || !online(current) || System.nanoTime()>=input.deadline
+                        || !smartOpening(id) || !settings(false).openingEnabled(id)
                         || GroupChatSchedulingSettings.pace(server.getWorldPath(LevelResource.ROOT),id)!=profile
                         || input.paceReplies>=profile.replies
                         || !paceStore.charge(id,utcDay(),input.paceSlot,input.topic,input.paceRequests==0,
-                                stage==Stage.REPLY && input.paceReplies==0,stage==Stage.JUDGMENT)) return Optional.empty();
+                                stage==Stage.REPLY && input.paceReplies==0,stage==Stage.JUDGMENT,bypass,
+                                effectiveMinutes(id, policyNow))) return Optional.empty();
                 input.paceRequests++;
                 if (stage==Stage.REPLY) input.paceReplies++;
             }
@@ -1808,9 +1833,10 @@ public final class GroupChatScheduler {
                     || payments.sponsoredTextState(group) != GroupPaymentService.TextState.READY
                     || !payments.canJudgeAutonomously(group,true)) return;
             if (clock!=null) {
-                long worldLeft=policy.world().unlimited() ? Long.MAX_VALUE :
+                long worldLeft=(policy.world().unlimited() || policy.controls().unlimited()) ? Long.MAX_VALUE :
                         (long)PaceProfile.target(policy.world().dailyLimit())-policy.usedToday(System.currentTimeMillis());
-                if (!clock.onPace(pace,Math.min(worldLeft,payments.openingAllowance(group)))) return;
+                boolean bypass=policy.controls().unlimited() || policy.controls().resetDay()==utcDay();
+                if (!bypass && effectiveMinutes(group, policy)==0 && !clock.onPace(pace,Math.min(worldLeft,payments.openingAllowance(group)))) return;
             }
             var budget = policy.groupEvents();
             budget.recover(GroupChatService.store(server));
@@ -2061,7 +2087,9 @@ public final class GroupChatScheduler {
                 if (input.paceRequests==0) {
                     input.topic=input.paceProgress.select(pace,visible,System.currentTimeMillis(),
                             observed.stream().anyMatch(s -> s.behavior()==GroupChatWorldSnapshot.Behavior.WORKING),
-                            observed.stream().anyMatch(s -> s.behavior()==GroupChatWorldSnapshot.Behavior.FOLLOWING_OWNER));
+                            observed.stream().anyMatch(s -> s.behavior()==GroupChatWorldSnapshot.Behavior.FOLLOWING_OWNER),
+                            policy.controls().unlimited() || policy.controls().resetDay()==utcDay(),
+                            effectiveMinutes(groupId, policy));
                     if (input.topic==null) {
                         room.turn=null;
                         closeAutonomous(room);
@@ -3468,6 +3496,7 @@ public final class GroupChatScheduler {
                             stickerId, units);
                     if (autonomous) {
                         input.firstPublicCommitted = true;
+                        if (input.paceSlot!=null) paceStore.markReply(room.scope.group(),utcDay(),server.getTickCount());
                         input.directorExpected = store.dialogueSnapshot(room.scope.group());
                         budget.reconcile(input.eventTicket, store, false);
                         input.directorActions = input.directorActions.subList(1, input.directorActions.size());

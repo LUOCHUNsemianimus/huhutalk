@@ -234,6 +234,7 @@ public class HuhuTalk {
 
     private void setupPackets(RegisterPayloadHandlersEvent event) {
         var registrar = event.registrar(NETWORK_VERSION);
+        com.huhutalk.network.AutonomyPayloads.register(registrar);
         com.huhutalk.network.PhonePosePayloads.register(registrar);
         com.huhutalk.network.PlayerVoiceMessagePayloadRegistration.register(registrar);
         com.huhutalk.network.PlayerImageMessagePayloadRegistration.register(registrar);

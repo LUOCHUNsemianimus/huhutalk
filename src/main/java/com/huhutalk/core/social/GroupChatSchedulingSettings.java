@@ -478,8 +478,41 @@ record GroupChatSchedulingSettings(boolean autonomousEnabled, int playerRounds, 
         if (doc.has(PACES)) doc.getAsJsonObject(PACES).remove(id.toString());
     }
 
+    private static final String RHYTHMS = "groupRhythms";
+    private static final String RHYTHM_HISTORY = "groupRhythmHistory";
+    static GroupRhythm rhythm(Path root, UUID group) throws IOException {
+        return rhythm(read(root.resolve(FILE), false), group);
+    }
+    private static GroupRhythm rhythm(JsonObject doc, UUID group) throws IOException {
+        try {
+            var rows = doc.getAsJsonObject(RHYTHMS);
+            var row = rows == null ? null : rows.get(group.toString());
+            if (row == null) return null;
+            var object = row.getAsJsonObject();
+            var minutes = object.get("minutes");
+            var custom = object.get("custom");
+            if (minutes == null || !minutes.isJsonPrimitive() || !minutes.getAsJsonPrimitive().isNumber()
+                    || custom == null || !custom.isJsonPrimitive() || !custom.getAsJsonPrimitive().isBoolean())
+                throw new IllegalArgumentException("Invalid group rhythm");
+            return new GroupRhythm(minutes.getAsBigDecimal().intValueExact(), custom.getAsBoolean());
+        } catch (RuntimeException invalid) { throw new IOException("Invalid group rhythm", invalid); }
+    }
+    static Integer rememberedMinutes(Path root, UUID group, UUID player) throws IOException {
+        try {
+            var rows = read(root.resolve(FILE), false).getAsJsonObject(RHYTHM_HISTORY);
+            var users = rows == null ? null : rows.getAsJsonObject(group.toString());
+            var value = users == null ? null : users.get(player.toString());
+            if (value == null) return null;
+            if (!value.isJsonPrimitive() || !value.getAsJsonPrimitive().isNumber()) throw new IllegalArgumentException();
+            int minutes = value.getAsBigDecimal().intValueExact();
+            if (minutes < 5 || minutes > 240) throw new IllegalArgumentException();
+            return minutes;
+        } catch (RuntimeException invalid) { throw new IOException("Invalid remembered group rhythm", invalid); }
+    }
+
     static final class ScanCache {
         private JsonObject raw;
+        GroupRhythm rhythm(UUID group) throws IOException { return missing || raw == null ? null : GroupChatSchedulingSettings.rhythm(raw, group); }
         PaceProfile pace(UUID group) throws IOException { return missing || raw==null ? null : GroupChatSchedulingSettings.pace(raw,group); }
         private String source;
         private GroupChatSchedulingSettings settings;
@@ -609,6 +642,16 @@ record GroupChatSchedulingSettings(boolean autonomousEnabled, int playerRounds, 
     static synchronized void applyPlan(Path root, UUID id, Scheduling expected, AutonomySnapshot timing,
                                        boolean greeting, boolean schedule, Values nextValues, UUID player,
                                        Values remember, LimitCommit limit, PaceProfile pace, boolean initialize) throws IOException {
+        applyPlan(root,id,expected,timing,greeting,schedule,nextValues,player,remember,limit,pace,initialize,null,null);
+    }
+
+    /** A null rhythm leaves the existing interval untouched. Remembered minutes require a player. */
+    static synchronized void applyPlan(Path root, UUID id, Scheduling expected, AutonomySnapshot timing,
+                                       boolean greeting, boolean schedule, Values nextValues, UUID player,
+                                       Values remember, LimitCommit limit, PaceProfile pace, boolean initialize,
+                                       GroupRhythm rhythm, Integer rememberedMinutes) throws IOException {
+        if (rememberedMinutes != null && (player == null || rememberedMinutes < 5 || rememberedMinutes > 240))
+            throw new IllegalArgumentException("Invalid remembered interval");
         if (!nextValues.valid()) throw new IllegalArgumentException("Invalid plan");
         Path file = root.resolve(FILE);
         var before = read(file, false);
@@ -625,7 +668,7 @@ record GroupChatSchedulingSettings(boolean autonomousEnabled, int playerRounds, 
                     new OrdinaryScope(1, GroupChatService.OrdinaryMode.SMART, List.of()));
         }
         if (schedule) {
-            clearPace(document,id);
+            if (rhythm == null || pace != null) clearPace(document,id);
             if (pace!=null) {
                 if (!nextValues.opening() || nextValues.seconds()!=pace.quiet) throw new IllegalArgumentException();
                 putOverride(document,PACES,id,pace);
@@ -648,6 +691,14 @@ record GroupChatSchedulingSettings(boolean autonomousEnabled, int playerRounds, 
             users.add(player.toString(), JSON.toJsonTree(remember));
             history.add(id.toString(), users);
             document.add("groupPlanHistory", history);
+        }
+        if (rhythm != null) putOverride(document, RHYTHMS, id, rhythm);
+        if (rememberedMinutes != null) {
+            var history = document.has(RHYTHM_HISTORY) ? document.getAsJsonObject(RHYTHM_HISTORY) : new JsonObject();
+            var users = history.has(id.toString()) ? history.getAsJsonObject(id.toString()) : new JsonObject();
+            users.addProperty(player.toString(), rememberedMinutes);
+            history.add(id.toString(), users);
+            document.add(RHYTHM_HISTORY, history);
         }
         boolean changed = !before.equals(document);
         if (changed) save(root, file, document);

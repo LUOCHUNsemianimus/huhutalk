@@ -47,6 +47,56 @@ public class GroupPaymentServiceTest {
 
     @Rule public TemporaryFolder temporary = new TemporaryFolder();
 
+    @Test public void renewalSurvivesRestartAndPreservesLedgerAndDay() throws Exception {
+        var world = path();
+        try (var service = open(world)) {
+            configure(service, alice);
+            service.enableSponsor(alice, GROUP, 1);
+            var op = service.reserve(request(301, Trigger.CONTEXT, BOB), Stage.REPLY, MAID).orElseThrow();
+            var pending = service.inspectLimit(alice, GROUP, true);
+            assertFalse(service.renewLimit(alice, GROUP, true, pending.key(), pending.used(), service.quotaDay(), false));
+            assertTrue(service.send(op, (provider, secret) -> {}));
+            assertTrue(service.settle(op.operationId(), Status.SUCCEEDED, null));
+            var view = service.inspectLimit(alice, GROUP, true);
+            assertFalse(service.renewLimit(alice, GROUP, true, view.key(), 0, service.quotaDay(), false));
+            assertThrows(SecurityException.class, () -> service.renewLimit(bob, GROUP, true, view.key(), view.used(), service.quotaDay(), false));
+            assertTrue(service.renewLimit(alice, GROUP, true, view.key(), view.used(), service.quotaDay(), false));
+            assertEquals(0, service.inspectLimit(alice, GROUP, true).used());
+            assertEquals(1, service.ledger().size());
+        }
+        try (var service = open(world)) {
+            assertEquals(TextState.READY, service.sponsoredTextState(GROUP));
+            assertEquals(0, service.inspectLimit(alice, GROUP, true).used());
+            var view = service.inspectLimit(alice, GROUP, true);
+            String oldDay = service.quotaDay();
+            time = time.plusSeconds(2);
+            assertFalse(service.renewLimit(alice, GROUP, true, view.key(), view.used(), oldDay, false));
+            assertEquals(0, service.inspectLimit(alice, GROUP, true).used());
+            assertEquals(1, service.ledger().size());
+        }
+    }
+
+    @Test public void unlimitedRestoresSavedLimitAcrossRestartAndRejectsStaleCredentials() throws Exception {
+        var world = path();
+        try (var service = open(world)) {
+            configure(service, alice);
+            service.enableSponsor(alice, GROUP, 7);
+            var view = service.inspectLimit(alice, GROUP, true);
+            assertTrue(service.renewLimit(alice, GROUP, true, view.key(), view.used(), service.quotaDay(), true));
+            assertFalse(service.renewLimit(alice, GROUP, true, view.key(), view.used(), service.quotaDay(), true));
+        }
+        time = time.plusSeconds(2);
+        try (var service = open(world)) {
+            var view = service.inspectLimit(alice, GROUP, true);
+            assertEquals(-1, view.key().limit());
+            assertTrue(service.restoreLimit(alice, GROUP, true, view.key(), view.used(), service.quotaDay()));
+            assertEquals(7, service.inspectLimit(alice, GROUP, true).key().limit());
+            var stale = service.inspectLimit(alice, GROUP, true);
+            service.set(alice, Slot.LLM, Provider.DASHSCOPE_LLM.id(), FAKE + "-changed");
+            assertThrows(SecurityException.class, () -> service.renewLimit(alice, GROUP, true, stale.key(), stale.used(), service.quotaDay(), false));
+        }
+    }
+
     @Test
     public void managementTransportRequiresOnlineEncryptionOrIntegratedOwnerMemory() {
         assertTrue(trustedManagementTransport(false, true, false, false, true, true));

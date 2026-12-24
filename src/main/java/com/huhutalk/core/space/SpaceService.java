@@ -2288,7 +2288,7 @@ public final class SpaceService {
                     return created;
                 });
                 var pace = SpaceDirector.Pace.valueOf(policy.world().activity().name());
-                if (!feed.director.mayPoll(pace) || policy.remainingAutomatic(now) < 1
+                if (!feed.director.mayPoll(pace, policy.controls().spaceMinutes()) || policy.remainingAutomatic(now) < 1
                         || (feed.lastPreparation != null && now >= feed.lastPreparation
                         && now - feed.lastPreparation < 60_000L)) continue;
                 feed.lastPreparation = now;
@@ -2356,7 +2356,7 @@ public final class SpaceService {
         if (groups.isEmpty()) return true;
         var sizes = new ArrayList<>(groups.values());
         int cost = sizes.get(Math.floorMod(feed.sourceIndex, sizes.size())) == 1 ? 1 : 2;
-        return feed.director.canSpend(pace, policy.remainingAutomatic(now), 1, cost);
+        return feed.director.canSpend(pace, policy.controls().spaceMinutes(), policy.remainingAutomatic(now), 1, cost);
     }
 
     private static final class SpaceFeed {

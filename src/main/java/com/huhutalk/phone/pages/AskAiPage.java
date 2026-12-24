@@ -94,6 +94,7 @@ public final class AskAiPage extends PhonePage {
     // Page-local only. Never add reports, setting values or review actions to model history.
     private record LocalCard(int after, String heading, String detail, String button, Runnable review, LocalSettingChange change) {}
     private final List<LocalCard> localCards = new ArrayList<>();
+    private AutonomyGuide.Result autonomyGuide;
 
     static boolean inlineEnabled() { return modernAssistant(); }
 
@@ -384,6 +385,7 @@ public final class AskAiPage extends PhonePage {
     }
 
     @Override public void onClose() {
+        autonomyGuide = null;
         for (var card : localCards) if (card.change() != null) card.change().invalidate();
         stopRequest();
         keyInput.value("");
@@ -486,6 +488,7 @@ public final class AskAiPage extends PhonePage {
         if (question.isBlank()) {
             return;
         }
+        autonomyGuide = null;
         if (AskAiUpdates.intent(question)) {
             composer.value("");
             PhoneOverlay.pushPage(new AskAiUpdates(AskAiUpdates.socialIntent(question)));
@@ -496,6 +499,17 @@ public final class AskAiPage extends PhonePage {
             keyInput.value("");
         }
         if (maidId.isEmpty()) {
+            var autonomy = AutonomyGuide.match(question, !groupId.isEmpty());
+            if (autonomy != null) {
+                autonomyGuide = autonomy;
+                composer.value("");
+                status = pendingQuestion = "";
+                searched = true;
+                topics = List.of();
+                scrollToLatest = true;
+                PhoneOverlay.requestRedraw();
+                return;
+            }
             if (GroupTracePage.intent(question,!groupId.isEmpty())) {
                 composer.value("");
                 openTrace(GroupTraceMatcher.extract(question));
@@ -1658,6 +1672,12 @@ public final class AskAiPage extends PhonePage {
     @Override protected void renderTopBar(GuiGraphics g,int x,int y,int w) {
         if (!inlineEnabled()) { super.renderTopBar(g,x,y,w); return; }
         ChatPage.drawModernNav(g,font(),x,y,w,topBarHeight(),title(),"",0,toolsWidth());
+        if (AskAiUpdates.unread()) {
+            int size = PhoneText.px(5);
+            int gear = x + w - toolsWidth() / 2;
+            updateDot(g, Math.min(gear + PhoneText.px(7), x + w - size - Math.max(1, PhoneText.px(1)) - 1),
+                    Math.max(y + 1, y + topBarHeight() / 2 - PhoneText.px(8)), size, true);
+        }
     }
 
     @Override protected boolean onTopBarClick(double x,double y,int button,int action) {
@@ -1754,8 +1774,15 @@ public final class AskAiPage extends PhonePage {
         int bodyWidth = Math.max(1, w - 2 * pad);
         int next = pad;
 
-        next = rowButton(g, x, y, w, next, AskAiUpdates.unread() ? "updates_unread" : "updates",
+        boolean updatesUnread = AskAiUpdates.unread();
+        int updatesTop = next;
+        next = rowButton(g, x, y, w, next, updatesUnread ? "updates_unread" : "updates",
                 () -> PhoneOverlay.pushPage(new AskAiUpdates(false)));
+        if (updatesUnread) {
+            int size = PhoneText.px(6);
+            updateDot(g, x + w - pad - PhoneText.px(5) - size,
+                    y + scrollY(updatesTop) + (PhoneText.px(19) - size) / 2, size, modernAssistant());
+        }
         boolean inline = inlineEnabled();
         boolean tools = !inline || toolsOpen || editingKey;
         boolean conversation = !history.isEmpty() || !localCards.isEmpty() || !pendingQuestion.isEmpty() || busy();
@@ -1894,6 +1921,27 @@ public final class AskAiPage extends PhonePage {
             next = bubble(g, x + pad, y, bodyWidth, next, turn.question(), true);
             next = bubble(g, x + pad, y, bodyWidth, next, turn.answer(), false);
         }
+        if (autonomyGuide != null) {
+            var guide = autonomyGuide;
+            next = card(g, x + pad, y, bodyWidth, next, tr("autonomy_title"), tr("autonomy_body"), true);
+            if (!AutonomyClient.available()) {
+                next = card(g, x + pad, y, bodyWidth, next, null, tr("autonomy_unavailable"), false);
+            } else if (guide.scope() == AutonomyGuide.Scope.GROUP && groupId.isEmpty()
+                    && !GroupBudgetPage.supported(Session.current())) {
+                next = card(g, x + pad, y, bodyWidth, next, null, tr("autonomy_picker_unavailable"), false);
+            } else {
+                next = rowButton(g, x, y, w, next, "autonomy_open", () -> {
+                    if (!current() || !attached() || busy() || autonomyGuide != guide) return;
+                    if (!AutonomyClient.available()) { status = "autonomy_unavailable"; PhoneOverlay.requestRedraw(); return; }
+                    if (guide.scope() == AutonomyGuide.Scope.WORLD)
+                        AutonomyPage.open(com.huhutalk.core.social.AutonomyService.WORLD);
+                    else if (!groupId.isEmpty()) AutonomyPage.open(UUID.fromString(groupId));
+                    else if (GroupBudgetPage.supported(Session.current()))
+                        GroupChatPage.openGuidePicker(new SettingsGuide.Request(SettingsGuide.BUDGET, null, null));
+                    else { status = "autonomy_picker_unavailable"; PhoneOverlay.requestRedraw(); }
+                });
+            }
+        }
         if (inline && diagnosis != null)
             next = card(g,x+pad,y,bodyWidth,next,null,GroupRepairPage.tr("reading"),false);
         if (!pendingQuestion.isEmpty()) {
@@ -2028,6 +2076,18 @@ public final class AskAiPage extends PhonePage {
     private List<FormattedCharSequence> wrap(String text, int pixelWidth, float scale) {
         int columns = Math.max(1, (int) (pixelWidth / scale));
         return font().split(Component.literal(text == null ? "" : text), columns);
+    }
+
+    private void updateDot(GuiGraphics g, int x, int y, int size, boolean round) {
+        int rim = Math.max(1, PhoneText.px(1));
+        int outer = size + rim * 2;
+        if (round) {
+            PhoneShapes.fillRoundedRect(g, x - rim, y - rim, outer, outer, outer / 2, 0xFFFFF4F4);
+            PhoneShapes.fillRoundedRect(g, x, y, size, size, size / 2, 0xFFE52D3C);
+        } else {
+            g.fill(x - rim, y - rim, x + size + rim, y + size + rim, 0xFFFFF4F4);
+            g.fill(x, y, x + size, y + size, 0xFFE52D3C);
+        }
     }
 
     private int rowButton(GuiGraphics g, int x, int y, int width, int at, String key, Runnable action) {

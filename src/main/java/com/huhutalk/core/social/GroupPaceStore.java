@@ -49,15 +49,34 @@ final class GroupPaceStore {
     }
 
     boolean charge(UUID id,long day,Slot slot,Hint hint,boolean decision,boolean reply,boolean judgment) throws IOException {
+        return charge(id,day,slot,hint,decision,reply,judgment,false,0);
+    }
+
+    boolean charge(UUID id,long day,Slot slot,Hint hint,boolean decision,boolean reply,boolean judgment,boolean bypass,int minutes) throws IOException {
         load();
         var prior=rows.get(id);
-        if (prior==null || slot.day()!=day || judgment && prior.left(slot)<2) return false;
-        var next=prior.debit(slot,hint,decision,reply);
+        if (prior==null || slot.day()!=day || judgment && !(bypass || minutes>0) && prior.left(slot)<2) return false;
+        var next=prior.debit(slot,hint,decision,reply,bypass,minutes);
         if (next==null) return false;
         rows.put(id,next);
         dirty=true;
         flush();
         return true;
+    }
+
+    void markReply(UUID id, long day, int tick) throws IOException {
+        var prior=advance(id,day,tick,true);
+        rows.put(id,new Progress(prior.day(),prior.online(),prior.windowStart(),prior.spent(),prior.total(),
+                prior.lastAttempt(),prior.online(),prior.sessions(),prior.seen(),prior.topics()));
+        dirty=true;
+        flush();
+    }
+
+    void markAttempt(UUID id, long day, int tick, boolean present) throws IOException {
+        var prior=advance(id,day,tick,present);
+        rows.put(id,prior.attempt());
+        dirty=true;
+        flush();
     }
 
     void flush() throws IOException {

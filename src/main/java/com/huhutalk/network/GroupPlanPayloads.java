@@ -162,7 +162,44 @@ public final class GroupPlanPayloads {
         },b -> new PaceResult(LinkedResult.CODEC.decode(b),b.readBoolean()));
         @Override public Type<PaceResult> type() { return TYPE; }
     }
+    /** Frequency edits never carry a payment or quota change. */
+    public record RhythmRequest(PanelRequest panel, int minutes, boolean raise) implements CustomPacketPayload {
+        public static final Type<RhythmRequest> TYPE = new Type<>(ResourceLocation.fromNamespaceAndPath("huhutalk","rhythm_request"));
+        public static final StreamCodec<RegistryFriendlyByteBuf,RhythmRequest> CODEC = StreamCodec.of((b,v) -> {
+            PanelRequest.CODEC.encode(b,v.panel());
+            b.writeInt(v.minutes());
+            b.writeBoolean(v.raise());
+        },b -> new RhythmRequest(PanelRequest.CODEC.decode(b),b.readInt(),b.readBoolean()));
+        @Override public Type<RhythmRequest> type() { return TYPE; }
+    }
+
+    public record RhythmResult(PaceResult pace, int minutes, int remembered, int floor,
+                               boolean off, boolean customWorld) implements CustomPacketPayload {
+        public static final Type<RhythmResult> TYPE = new Type<>(ResourceLocation.fromNamespaceAndPath("huhutalk","rhythm_result"));
+        public static final StreamCodec<RegistryFriendlyByteBuf,RhythmResult> CODEC = StreamCodec.of((b,v) -> {
+            PaceResult.CODEC.encode(b,v.pace());
+            b.writeInt(v.minutes());
+            b.writeInt(v.remembered());
+            b.writeInt(v.floor());
+            b.writeBoolean(v.off());
+            b.writeBoolean(v.customWorld());
+        },b -> new RhythmResult(PaceResult.CODEC.decode(b),b.readInt(),b.readInt(),b.readInt(),b.readBoolean(),b.readBoolean()));
+        @Override public Type<RhythmResult> type() { return TYPE; }
+    }
+
     public static void register(PayloadRegistrar registrar) {
+        var rhythm = registrar.versioned("huhutalk-group-rhythm-v1").optional();
+        rhythm.playToServer(RhythmRequest.TYPE,RhythmRequest.CODEC,(r,ctx) -> ctx.enqueueWork(() -> {
+            if (ctx.player() instanceof ServerPlayer p && NetworkRegistry.hasChannel(p.connection,RhythmRequest.TYPE.id())
+                    && NetworkRegistry.hasChannel(p.connection,RhythmResult.TYPE.id()))
+                PacketDistributor.sendToPlayer(p,GroupPlanService.handleRhythm(p,r));
+        }));
+        rhythm.playToClient(RhythmResult.TYPE,RhythmResult.CODEC,(r,ctx) -> {
+            if (FMLEnvironment.dist == Dist.CLIENT) {
+                var player = ctx.player();
+                ctx.enqueueWork(() -> com.huhutalk.phone.pages.GroupPlanPanel.receiveRhythm(r,player));
+            }
+        });
         var recommended = registrar.versioned("huhutalk-recommended-sync-v1").optional();
         recommended.playToServer(RecommendedSync.TYPE,RecommendedSync.CODEC,(r,ctx) -> ctx.enqueueWork(() -> {
             if (ctx.player() instanceof ServerPlayer p && r.linked().sync()

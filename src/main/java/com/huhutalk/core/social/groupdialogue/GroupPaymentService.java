@@ -116,6 +116,8 @@ public final class GroupPaymentService implements AutoCloseable {
         return clock.instant().atOffset(ZoneOffset.UTC).toLocalDate().toString();
     }
 
+    public synchronized String quotaDay() { return utcDay(); }
+
     public synchronized TextSource personalTextSource(Object connection) throws IOException {
         checkAvailable();
         return textSource(null, authenticate(connection), null, utcDay());
@@ -173,6 +175,13 @@ public final class GroupPaymentService implements AutoCloseable {
                 && (stage == Stage.JUDGMENT || stage == Stage.REPLY);
     }
 
+    /** Read-only, non-sensitive status for an already authorized group. */
+    public synchronized boolean autonomyPaymentEnabled(UUID group) throws IOException {
+        checkAvailable();
+        Binding payer = bindingForSponsor(group);
+        return payer != null && payer.limit() != 0;
+    }
+
     public enum Funding { SOLE, SELF, SHARED, PAUSED, REQUIRED, UNAVAILABLE }
     public record Diagnostic(Funding funding, TextState state) {}
 
@@ -182,8 +191,7 @@ public final class GroupPaymentService implements AutoCloseable {
         var sponsor = effectiveSponsor(group);
         Funding funding = sponsor == null ? (solo ? Funding.UNAVAILABLE : Funding.REQUIRED)
                 : !sponsor.active() ? Funding.PAUSED
-                : sponsor.version() == 0 ? Funding.SOLE
-                : sponsor.owner().equals(viewer) ? Funding.SELF : Funding.SHARED;
+                : sponsor.owner().equals(viewer) ? (sponsor.version() == 0 ? Funding.SOLE : Funding.SELF) : Funding.SHARED;
         return new Diagnostic(funding, textSource(group, null, bindingForSponsor(group), utcDay()).state());
     }
 
@@ -282,8 +290,10 @@ public final class GroupPaymentService implements AutoCloseable {
     private record RecognitionConsent(String workspace, long llmVersion, long version) {}
     // This is a ceiling only, never a grant. It only applies while the same player qualifies as sole payer.
     private record SoloLimit(UUID owner, int limit) {}
+    private record Renewal(UUID owner, long grant, long llm, long tts, String day, long credit, Integer savedLimit) {}
     private record State(int format, Map<String, Credential> credentials, Map<UUID, Sponsor> sponsors,
-                         Map<UUID, Entry> entries, Map<UUID, RecognitionConsent> recognition, Map<UUID, SoloLimit> soloLimits) {}
+                          Map<UUID, Entry> entries, Map<UUID, RecognitionConsent> recognition, Map<UUID, SoloLimit> soloLimits,
+                          Map<UUID, Renewal> renewals) {}
     private static final Gson GSON = new Gson();
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final String KEY_FILE = "key.bin";
@@ -331,11 +341,11 @@ public final class GroupPaymentService implements AutoCloseable {
             }
             if (rawKey.length != 32) throw new IOException("Invalid payment key");
             key = rawKey;
-            state = rawState == null ? new State(1, new HashMap<>(), new HashMap<>(), new HashMap<>(), new HashMap<>(), new HashMap<>())
+            state = rawState == null ? new State(1, new HashMap<>(), new HashMap<>(), new HashMap<>(), new HashMap<>(), new HashMap<>(), new HashMap<>())
                     : GSON.fromJson(new String(rawState, StandardCharsets.UTF_8), State.class);
             if (state.format() != 1 || state.credentials() == null || state.sponsors() == null
                     || state.entries() == null) throw new IOException("Invalid payment state");
-            if (state.recognition() == null || state.soloLimits() == null) state = copy();
+            if (state.recognition() == null || state.soloLimits() == null || state.renewals() == null) state = copy();
             var recovered = copy();
             recovered.entries().replaceAll((id, entry) -> entry.status() == Status.RESERVED
                     ? entry.transition(Status.RELEASED, Failure.NOT_SENT, clock.millis(), null) : entry);
@@ -542,6 +552,11 @@ public final class GroupPaymentService implements AutoCloseable {
     public record LimitKey(UUID owner, long grant, long llm, long tts, int limit, boolean paused) {}
     public record LimitView(LimitKey key, Funding funding, TextState source, long used, boolean editable) {}
 
+    public synchronized boolean hasPending(UUID group) throws IOException {
+        checkAvailable();
+        return state.entries().values().stream().anyMatch(e -> e.group().equals(group) && e.status() == Status.RESERVED);
+    }
+
     public synchronized LimitView inspectLimit(Object connection, UUID group, boolean member) throws IOException {
         checkAvailable();
         UUID viewer = authenticate(connection);
@@ -579,6 +594,57 @@ public final class GroupPaymentService implements AutoCloseable {
                     previous.active(), previous.llmVersion(), previous.ttsVersion());
         }
         return true;
+    }
+
+    public synchronized boolean renewLimit(Object connection, UUID group, boolean member, LimitKey expected,
+                                           long expectedUsed, String expectedDay, boolean unlimited) throws IOException {
+        return changeRenewal(connection, group, member, expected, expectedUsed, expectedDay, unlimited, false);
+    }
+
+    public synchronized boolean restoreLimit(Object connection, UUID group, boolean member, LimitKey expected,
+                                             long expectedUsed, String expectedDay) throws IOException {
+        return changeRenewal(connection, group, member, expected, expectedUsed, expectedDay, false, true);
+    }
+
+    private boolean changeRenewal(Object connection, UUID group, boolean member, LimitKey expected,
+                                  long expectedUsed, String expectedDay, boolean unlimited, boolean restore) throws IOException {
+        if (expected == null || expectedDay == null) throw new IllegalArgumentException("Invalid budget change");
+        var view = inspectLimit(connection, group, member);
+        if (!view.editable()) throw new SecurityException("Only the authorized payer may edit the limit");
+        String day = utcDay();
+        if (!expected.equals(view.key()) || !day.equals(expectedDay) || view.used() != expectedUsed) return false;
+        if (bindingForSponsor(group) == null || expected.paused()
+                || state.entries().values().stream().anyMatch(e -> e.group().equals(group) && e.status() == Status.RESERVED)) return false;
+        if (!restore && !unlimited && (expected.limit() <= 0 || expectedUsed <= 0)) return false;
+        if (restore && expected.limit() != -1) return false;
+        Renewal old = state.renewals().get(group);
+        boolean matches = matchesRenewal(old, expected);
+        long credit = matches && day.equals(old.day()) ? old.credit() : 0;
+        Integer saved = matches ? old.savedLimit() : null;
+        int limit = expected.limit();
+        if (unlimited && limit >= 0) { saved = limit; limit = -1; }
+        if (restore) limit = saved == null ? 50 : saved;
+        if (!restore && !unlimited) credit = Math.addExact(credit, expectedUsed);
+        var next = copy();
+        long grant = expected.grant();
+        if (limit != expected.limit()) {
+            if (view.funding() == Funding.SOLE) next.soloLimits().put(group, new SoloLimit(expected.owner(), limit));
+            else {
+                Sponsor previous = state.sponsors().get(group);
+                grant = Math.incrementExact(previous.version());
+                next.sponsors().put(group, new Sponsor(previous.owner(), grant,
+                        limit == -1 ? previous.dailyLimit() : limit, previous.llmVersion(), previous.ttsVersion(),
+                        previous.enabled(), limit == -1, false));
+            }
+        }
+        next.renewals().put(group, new Renewal(expected.owner(), grant, expected.llm(), expected.tts(), day, credit, saved));
+        persist(next);
+        return true;
+    }
+
+    private boolean matchesRenewal(Renewal renewal, LimitKey key) {
+        return renewal != null && renewal.owner().equals(key.owner()) && renewal.grant() == key.grant()
+                && renewal.llm() == key.llm() && renewal.tts() == key.tts();
     }
 
     public record SponsorStatus(boolean enabled, int dailyLimit, long used, long version,
@@ -619,7 +685,7 @@ public final class GroupPaymentService implements AutoCloseable {
             }
         }
         return new SponsorStatus(binding != null, sponsor == null ? 0 : sponsor.dailyLimit(),
-                confirmed + unknown + reserved, sponsor == null ? 0 : sponsor.version(), canConfigure,
+                used(group, day), sponsor == null ? 0 : sponsor.version(), canConfigure,
                 active && (manager || own), own, textSource(group, null, binding, day), paused,
                 sponsor != null && sponsor.unlimited(), paused && own && canConfigure, confirmed, unknown, reserved);
     }
@@ -998,9 +1064,14 @@ public final class GroupPaymentService implements AutoCloseable {
     }
 
     private long used(UUID group, String day) {
-        return state.entries().values().stream()
+        long raw = state.entries().values().stream()
                 .filter(entry -> entry.group().equals(group) && entry.utcDay().equals(day))
                 .mapToLong(Entry::units).sum();
+        Binding binding = bindingForSponsor(group);
+        if (binding == null) return raw;
+        var key = new LimitKey(binding.owner(), binding.authorization(), binding.llm(), binding.tts(), binding.limit(), false);
+        Renewal renewal = state.renewals().get(group);
+        return matchesRenewal(renewal, key) && day.equals(renewal.day()) ? Math.max(0, raw - renewal.credit()) : raw;
     }
 
     private Binding binding(Request request) {
@@ -1165,7 +1236,8 @@ public final class GroupPaymentService implements AutoCloseable {
         return new State(state.format(), new HashMap<>(state.credentials()), new HashMap<>(state.sponsors()),
                 new HashMap<>(state.entries()),
                 state.recognition() == null ? new HashMap<>() : new HashMap<>(state.recognition()),
-                state.soloLimits() == null ? new HashMap<>() : new HashMap<>(state.soloLimits()));
+                state.soloLimits() == null ? new HashMap<>() : new HashMap<>(state.soloLimits()),
+                state.renewals() == null ? new HashMap<>() : new HashMap<>(state.renewals()));
     }
 
     private void persist(State next) throws IOException {

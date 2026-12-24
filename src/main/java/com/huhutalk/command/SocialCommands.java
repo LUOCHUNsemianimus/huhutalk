@@ -42,17 +42,17 @@ final class SocialCommands {
         world.then(Commands.literal("daily_limit")
                 .executes(withPolicy((context, policy) -> showWorld(context.getSource(), policy)))
                 .then(Commands.argument("calls", IntegerArgumentType.integer(0))
-                        .executes(withPolicy((context, policy) -> changeBudget(context.getSource(), policy,
+                        .executes(withPolicy((context, policy) -> changeBudget(context.getSource(), policy, true,
                                 saved -> saved.withBudget(IntegerArgumentType.getInteger(context, "calls"),
                                         false, saved.budgetPaused())))))
                 .then(Commands.literal("unlimited").executes(withPolicy((context, policy) ->
-                        changeBudget(context.getSource(), policy,
+                        changeBudget(context.getSource(), policy, true,
                                 saved -> saved.withBudget(saved.dailyLimit(), true, saved.budgetPaused())))))
                 .then(Commands.literal("pause").executes(withPolicy((context, policy) ->
-                        changeBudget(context.getSource(), policy,
+                        changeBudget(context.getSource(), policy, false,
                                 saved -> saved.withBudget(saved.dailyLimit(), saved.unlimited(), true)))))
                 .then(Commands.literal("resume").executes(withPolicy((context, policy) ->
-                        changeBudget(context.getSource(), policy,
+                        changeBudget(context.getSource(), policy, false,
                                 saved -> saved.withBudget(saved.dailyLimit(), saved.unlimited(), false))))));
 
         var owner = Commands.literal("owner").requires(source -> source.getEntity() instanceof ServerPlayer);
@@ -122,9 +122,13 @@ final class SocialCommands {
         return Component.translatable(KEY + (enabled ? "allowed" : "blocked"));
     }
 
-    private static int changeBudget(CommandSourceStack source, SocialPolicyStore policy,
+    private static int changeBudget(CommandSourceStack source, SocialPolicyStore policy, boolean editsLimit,
                                     UnaryOperator<WorldPolicy> update) throws IOException {
         synchronized (policy) {
+            if (editsLimit && policy.controls().unlimited()) {
+                source.sendFailure(Component.literal("Restore world limits before changing the call limit."));
+                return 0;
+            }
             policy.setWorld(update.apply(policy.world()));
             return showWorld(source, policy);
         }

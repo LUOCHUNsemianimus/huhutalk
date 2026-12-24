@@ -53,8 +53,13 @@ public final class SocialSettingsService {
                 receipt = eventBudgetError(request, Status.INVALID);
             } else {
                 var server = player.getServer();
-                var budget = SpaceService.socialPolicy(server).groupEvents();
+                var policy = SpaceService.socialPolicy(server);
+                var budget = policy.groupEvents();
                 budget.recover(GroupChatService.store(server));
+                if (request.write() && policy.controls().unlimited()) {
+                    PacketDistributor.sendToPlayer(player, eventBudgetError(request, Status.UNAVAILABLE));
+                    return;
+                }
                 if (request.write()) budget.setLimit(request.limit());
                 var balance = budget.balance(System.currentTimeMillis());
                 receipt = new EventBudgetReceipt(request.exchange(), Status.OK,
@@ -149,6 +154,8 @@ public final class SocialSettingsService {
             Restrictions rules = scope == null ? store.ownerRestrictions(actor) : store.maidRestrictions(scope);
             Preferences preferences = scope == null ? Preferences.DEFAULT : store.preferences(scope);
             int value = request.value();
+            if (store.controls().unlimited() && (request.field() == Field.DAILY_LIMIT
+                    || request.field() == Field.WORLD_UNLIMITED)) return reject(request, Status.UNAVAILABLE);
             switch (request.field()) {
                 case READ -> {}
                 case ACTIVITY -> store.setWorld(world.withActivity(Activity.values()[value]));

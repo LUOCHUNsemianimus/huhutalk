@@ -235,6 +235,8 @@ public final class GroupChatPage extends PhonePage {
     private static final int SPONSOR_SOURCE_ROWS = 7;
     private java.util.function.Consumer<GroupDialoguePaymentPayloads.Receipt> sponsorReceiver;
     private TextSource sponsorSource;
+    private com.huhutalk.core.social.AutonomyService.Notice autonomyNotice;
+    private boolean autonomyShown;
     private String sponsorNotice = "";
     private long sponsorDeadline;
     private long sponsorRetryAt;
@@ -664,6 +666,7 @@ public final class GroupChatPage extends PhonePage {
     }
 
     @Override public void onOpen() {
+        autonomyNotice = null; autonomyShown = false;
         pop.reset();
         if (demo != null) {
             demoOwner.ownGroupMedia(media);
@@ -767,6 +770,7 @@ public final class GroupChatPage extends PhonePage {
     }
 
     @Override public void onClose() {
+        autonomyNotice = null; autonomyShown = false;
         panel = null;
         scheduleMenus.forEach(menu -> menu.setExpanded(false).finishExpansion());
         scheduleMenus.clear();
@@ -900,7 +904,23 @@ public final class GroupChatPage extends PhonePage {
             PhoneOverlay.popPage();
             return;
         }
-        if (page.view == View.CHAT) page.refreshItems();
+        if (page.view == View.CHAT) {
+            page.refreshItems();
+            if (PhoneOverlay.isPhoneEntered() && AutonomyClient.bind(page.group.id())) {
+                AutonomyClient.pending();
+                AutonomyClient.poll();
+                var candidate = AutonomyClient.notice();
+                if (candidate != com.huhutalk.core.social.AutonomyService.Notice.NONE) {
+                    if (page.autonomyNotice != candidate) {
+                        boolean follow = page.autonomyNotice == null && page.scrollOffset() >= page.maxScroll() && !page.windowNewer;
+                        page.autonomyNotice = candidate; page.autonomyShown = false; dirty();
+                        if (follow) page.setScrollOffset(Integer.MAX_VALUE);
+                    }
+                } else if (AutonomyClient.state() != null && page.autonomyNotice != null) {
+                    page.autonomyNotice = null; page.autonomyShown = false; dirty();
+                }
+            } else if (page.autonomyNotice != null) { page.autonomyNotice = null; page.autonomyShown = false; dirty(); }
+        }
         if (page.groupDial != null) {
             var dial = page.groupDial;
             if (!PhoneOverlay.isPhoneEntered() || !dial.group().members().equals(page.group.members())) {
@@ -4037,7 +4057,19 @@ public final class GroupChatPage extends PhonePage {
     private int chatRowsHeight() {
         int height = 0;
         for (var bubble : bubbles()) height += bubbleRowHeight(bubble);
+        if (noticeVisible()) height += AutonomyNotice.height(font(), width(), autonomyNotice, AutonomyClient.state());
         return height;
+    }
+
+    private boolean noticeVisible() {
+        return demo == null && view == View.CHAT && autonomyNotice != null && mentionStart < 0
+                && groupDial == null && (media == null || !media.viewing()) && AutonomyClient.state() != null;
+    }
+
+    private int noticeTop() {
+        int top = firstBubbleY(contentViewHeight());
+        for (var row : bubbles()) top += bubbleRowHeight(row);
+        return top;
     }
 
     private String statusHint() {
@@ -4108,6 +4140,10 @@ public final class GroupChatPage extends PhonePage {
                     }
                     top += height;
                     if (top >= historyBottom) break;
+                }
+                if (noticeVisible() && top < historyBottom && top + AutonomyNotice.height(font(), w, autonomyNotice, AutonomyClient.state()) > historyTop) {
+                    AutonomyNotice.draw(g, font(), x, y + top, w, autonomyNotice, AutonomyClient.state());
+                    autonomyShown = true;
                 }
             } finally {
                 g.disableScissor();
@@ -4267,6 +4303,24 @@ public final class GroupChatPage extends PhonePage {
             return true;
         }
         int composer = composerY(contentViewHeight());
+        if (noticeVisible() && autonomyShown && inHistory(y)) {
+            int top = noticeTop(), height = AutonomyNotice.height(font(), width(), autonomyNotice, AutonomyClient.state());
+            if (y >= top && y < top + height) {
+                int hit = AutonomyNotice.hit(font(), width(), top, x, y, autonomyNotice, AutonomyClient.state());
+                if (hit == 0 || hit > 0 && AutonomyNotice.allowed(AutonomyClient.state(), autonomyNotice, hit)) {
+                    var shown = autonomyNotice;
+                    AutonomyClient.dismissNotice(shown);
+                    autonomyNotice = null; autonomyShown = false; dirty();
+                    if (hit > 0) {
+                        boolean world = AutonomyNotice.world(shown);
+                        var action = world ? (hit == 1 ? com.huhutalk.core.social.AutonomyService.Action.RESET_WORLD : com.huhutalk.core.social.AutonomyService.Action.UNLIMIT_WORLD)
+                                : (hit == 1 ? com.huhutalk.core.social.AutonomyService.Action.RESET_MINE : com.huhutalk.core.social.AutonomyService.Action.UNLIMIT_MINE);
+                        AutonomyPage.openConfirm(group.id(), action);
+                    }
+                }
+                return true;
+            }
+        }
         if (mentionStart >= 0) {
             clickMentionPicker(x, y, composer);
             return true;
@@ -5343,6 +5397,7 @@ public final class GroupChatPage extends PhonePage {
     @Override public boolean beginPrimaryHold(double x, double y) {
         if (demo != null) return false;
         if (media != null && media.viewing()) return false;
+        if (noticeVisible() && y - contentTop() >= noticeTop() && y - contentTop() < noticeTop() + AutonomyNotice.height(font(), width(), autonomyNotice, AutonomyClient.state())) return false;
         if (view == View.CHAT && extensions != null && GroupMediaClient.available() && !mediaSending
                 && mentionStart < 0 && extensions.beginGroupVoiceHold(x, y - contentTop() - contentViewHeight())) {
             return true;

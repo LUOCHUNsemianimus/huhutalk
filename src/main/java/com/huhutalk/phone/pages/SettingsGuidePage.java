@@ -49,6 +49,7 @@ final class SettingsGuidePage extends PhonePage {
         if (item.section == -2) PhoneOverlay.pushPage(new DisplayRenderSettingsPage());
         else if (item.section >= 2) PhoneOverlay.pushPage(new SettingsPage(item.section));
         else switch (item) {
+            case AUTONOMY -> AutonomyPage.open(com.huhutalk.core.social.AutonomyService.WORLD);
             case GROUP -> GroupChatPage.openSchedulingPicker();
             case BUDGET, PAYER -> GroupChatPage.openGuidePicker(request == null ? new Request(item,null,null) : request);
             case PERSONAL -> GroupDialoguePaymentPage.open(null);
@@ -69,10 +70,11 @@ final class SettingsGuidePage extends PhonePage {
         var session = Session.current();
         if (item == VISION && !MaidModPresence.isLoaded()) return tr("needmaid");
         if (switch (item) {
-            case GROUP,BUDGET,PAYER,PERSONAL,WORLD,OWNER,MAID,SPACE,PRIVACY -> true;
+            case AUTONOMY,GROUP,BUDGET,PAYER,PERSONAL,WORLD,OWNER,MAID,SPACE,PRIVACY -> true;
             default -> false;
         } && (session.connection() == null || !session.connection().getConnection().isConnected())) return tr("offline");
         if (item == BUDGET && !GroupBudgetPage.supported(session)) return tr("recheck");
+        if (item == AUTONOMY && !AutonomyClient.available()) return tr("recheck");
         if ((item == PAYER || item == PERSONAL) && (!GroupDialoguePaymentClient.available(session.connection())
                 || !GroupDialoguePaymentClient.secure(session.connection()))) return tr("recheck");
         return "";

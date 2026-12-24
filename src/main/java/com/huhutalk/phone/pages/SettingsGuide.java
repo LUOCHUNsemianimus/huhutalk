@@ -9,6 +9,7 @@ import java.util.Locale;
 import static com.huhutalk.client.settings.HuhuTalkClientSettings.*;
 
 enum SettingsGuide {
+    AUTONOMY("自主额度与互动间隔", "Autonomy limits and intervals", "重置今日额度,不再限制我的额度,恢复限制,互动间隔,群聊间隔,私聊间隔,动态间隔,跟随档位,autonomy limits,reset daily quota,interaction interval,follow activity level", -1),
     BUTTONS("按钮说明","Button guide","授权一次,预览修改,取消按钮,allow once,preview change", -1),
     GROUP("群聊管理", "Group chat", "群聊调度,群聊设置,group management,运行诊断,刷新,群设置,群管理,群聊不回复,不说话,群聊没反应,自主发言,主动开聊,普通回复,群活动,续聊,群诊断,group replies,scheduling,not replying", -1),
     BUDGET("每日额度", "Daily limits", "群聊与额度管理,本群额度,每日群额度,Group chat and quota management,设为0,不限,确认保存,群额度,额度预设,群赞助额度,事件预算,每日调用上限,主动群事件,自动请求上限,节省,日常,活跃,自定义额度,调用次数,budget,quota,limits", -1),
