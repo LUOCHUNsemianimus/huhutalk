@@ -173,6 +173,17 @@ public final class GroupPlanPayloads {
         @Override public Type<RhythmRequest> type() { return TYPE; }
     }
 
+    /** Separate opt-in so v1 frequency-only confirmations can never increase a budget. */
+    public record QuotaRhythmRequest(RhythmRequest edit, int events, int calls) implements CustomPacketPayload {
+        public static final Type<QuotaRhythmRequest> TYPE = new Type<>(ResourceLocation.fromNamespaceAndPath("huhutalk","quota_rhythm_request"));
+        public static final StreamCodec<RegistryFriendlyByteBuf,QuotaRhythmRequest> CODEC = StreamCodec.of((b,v) -> {
+            RhythmRequest.CODEC.encode(b,v.edit());
+            b.writeInt(v.events());
+            b.writeInt(v.calls());
+        }, b -> new QuotaRhythmRequest(RhythmRequest.CODEC.decode(b), b.readInt(), b.readInt()));
+        @Override public Type<QuotaRhythmRequest> type() { return TYPE; }
+    }
+
     public record RhythmResult(PaceResult pace, int minutes, int remembered, int floor,
                                boolean off, boolean customWorld) implements CustomPacketPayload {
         public static final Type<RhythmResult> TYPE = new Type<>(ResourceLocation.fromNamespaceAndPath("huhutalk","rhythm_result"));
@@ -189,6 +200,13 @@ public final class GroupPlanPayloads {
 
     public static void register(PayloadRegistrar registrar) {
         var rhythm = registrar.versioned("huhutalk-group-rhythm-v1").optional();
+        registrar.versioned("huhutalk-quota-rhythm-v1").optional().playToServer(
+                QuotaRhythmRequest.TYPE, QuotaRhythmRequest.CODEC, (r,ctx) -> ctx.enqueueWork(() -> {
+                    if (ctx.player() instanceof ServerPlayer p && NetworkRegistry.hasChannel(p.connection,QuotaRhythmRequest.TYPE.id())
+                            && NetworkRegistry.hasChannel(p.connection,RhythmRequest.TYPE.id())
+                            && NetworkRegistry.hasChannel(p.connection,RhythmResult.TYPE.id()))
+                        PacketDistributor.sendToPlayer(p,GroupPlanService.handleQuotaRhythm(p,r));
+                }));
         rhythm.playToServer(RhythmRequest.TYPE,RhythmRequest.CODEC,(r,ctx) -> ctx.enqueueWork(() -> {
             if (ctx.player() instanceof ServerPlayer p && NetworkRegistry.hasChannel(p.connection,RhythmRequest.TYPE.id())
                     && NetworkRegistry.hasChannel(p.connection,RhythmResult.TYPE.id()))

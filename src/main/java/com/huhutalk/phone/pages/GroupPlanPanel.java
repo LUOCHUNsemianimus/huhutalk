@@ -496,7 +496,26 @@ public final class GroupPlanPanel {
         return draft != null && draft.opening() && !snapshot.paused() && !rhythm.off() && world != null && !world.paused()
                 && rhythm.floor() > draftMinutes;
     }
-    private boolean rhythmOffer() { return rhythmLimited() && world != null && world.access() != Access.VIEW; }
+    private WorldQuotaRecommendation quotaOffer() {
+        if (target == null || target == Plan.CUSTOM || draft == null || !draft.opening()) return null;
+        var preset = WorldQuotaRecommendation.valueOf(target.name());
+        if (!preset.canSync(world, rhythm.off(), snapshot.paused(), currentMinutes())) return null;
+        var connection = Minecraft.getInstance().getConnection();
+        return connection != null && NetworkRegistry.hasChannel(connection, QuotaRhythmRequest.TYPE.id()) ? preset : null;
+    }
+    private boolean rhythmOffer() {
+        return quotaOffer() != null || rhythmLimited() && world.access() != Access.VIEW;
+    }
+    private String rhythmCost() {
+        var quota = quotaOffer();
+        return quota == null ? tr("rhythm_risk") : tr("quota_change", world.events(), quota.events(0), world.calls(), quota.calls(0));
+    }
+    private String rhythmScope() {
+        if (quotaOffer() != null) return tr(rhythmLimited() ? "quota_speed" : "quota_only");
+        if (!rhythmLimited()) return tr("rhythm_scope");
+        return tr(!rhythmOffer() ? "rhythm_view" : world.access() == Access.ADMIN ? "rhythm_admin" : "rhythm_local");
+    }
+    private String syncLabel() { return tr(quotaOffer() == null ? "rhythm_sync" : "quota_sync"); }
     private boolean rhythmAsk() { return rhythmOffer() && world.access() == Access.ADMIN; }
     private void chooseRhythm(Plan plan) {
         if (!usable()) return;
@@ -513,7 +532,7 @@ public final class GroupPlanPanel {
         draftMinutes = profile.window()/60;
         draft = new Values(true,profile.quiet,active.units());
         target = plan;
-        confirming = !active.opening() || rhythmLimited() || draftMinutes < currentMinutes() || draft.riskComparedTo(active);
+        confirming = !active.opening() || rhythmLimited() || quotaOffer() != null || draftMinutes < currentMinutes() || draft.riskComparedTo(active);
         if (!confirming) submitRhythm(false);
     }
     private void editRhythm(Values v, int minutes) {
@@ -523,14 +542,17 @@ public final class GroupPlanPanel {
     }
     private void submitRhythm(boolean raise) {
         if (!usable() || target == null || draft == null || !draft.valid() || !schedule()) return;
-        if ((!active.opening() && draft.opening() || draft.opening() && draftMinutes < currentMinutes() || rhythmLimited() || draft.riskComparedTo(active)) && !confirming) {
+        if ((!active.opening() && draft.opening() || draft.opening() && draftMinutes < currentMinutes() || rhythmLimited() || quotaOffer() != null || draft.riskComparedTo(active)) && !confirming) {
             confirming = true; PhoneOverlay.requestRedraw(); return;
         }
         if (raise && (!confirming || !rhythmOffer())) return;
         pending=UUID.randomUUID(); deadline=System.nanoTime()+8_000_000_000L; writing=true;
         var req=new Request(pending,group.id(),snapshot.token(),target,true,false);
-        PacketDistributor.sendToServer(new RhythmRequest(new PanelRequest(req,target == Plan.CUSTOM ? draft : null),
-                target == Plan.CUSTOM ? draftMinutes : 0,raise));
+        var edit = new RhythmRequest(new PanelRequest(req,target == Plan.CUSTOM ? draft : null),
+                target == Plan.CUSTOM ? draftMinutes : 0,raise);
+        var quota = raise ? quotaOffer() : null;
+        if (quota == null) PacketDistributor.sendToServer(edit);
+        else PacketDistributor.sendToServer(new QuotaRhythmRequest(edit, quota.events(0), quota.calls(0)));
         PhoneOverlay.requestRedraw();
     }
     private int rhythmHeight() { return px(confirming ? (rhythmAsk() ? 222 : 190) : expanded ? (draft == null ? 245 : 273) : (draft == null ? 101 : 129)); }
@@ -564,16 +586,16 @@ public final class GroupPlanPanel {
         text(g,GroupPlanPage.tr("title"),left,y,w/2,px(BAR),ink,.94f,false);
         text(g,pending!=null?GroupPlanPage.tr(writing?"saving":"loading"):!schedule()?tr("owner40"):status,left+w/2,y,w/2,px(BAR),accent,.8f,true);
         PlanBar.draw(g,left,y+px(BAR),w,colors,snapshot.current(),target,previous,animation);
-        text(g,!v.opening() ? tr("off") : tr("rhythm_estimate",selectedMinutes(),Math.max(selectedMinutes(),rhythm.floor())),left,y+px(INFO),w,px(14),ink,.8f,true);
+        text(g,!v.opening() || rhythm.off() ? tr("off") : tr("rhythm_estimate",selectedMinutes(),Math.max(selectedMinutes(),rhythm.floor())),left,y+px(INFO),w,px(14),ink,.8f,true);
         text(g,rhythm.off()?tr("rhythm_off"):rhythm.floor()==0?tr("follow40"):tr("rhythm_floor",rhythm.floor()),left,y+px(63),w,px(13),muted,.78f,true);
         if (confirming) {
             text(g,tr("rhythm_confirm",selectedMinutes()),left,y+px(78),w,px(16),ink,.8f,true);
-            text(g,tr("rhythm_risk"),left,y+px(96),w,px(16),ink,.76f,true);
-            text(g,rhythmLimited()?tr(rhythmAsk()?"rhythm_admin":rhythmOffer()?"rhythm_local":"rhythm_view"):tr("rhythm_scope"),left,y+px(115),w,px(17),accent,.75f,true);
+            text(g,rhythmCost(),left,y+px(96),w,px(16),ink,.76f,true);
+            text(g,rhythmScope(),left,y+px(115),w,px(17),accent,.75f,true);
             text(g,tr("rhythm_quiet",v.seconds()),left,y+px(134),w,px(16),muted,.76f,true);
             int half=w/2; box(g,left,y+px(158),half-px(2),px(23),tint); box(g,left+half+px(2),y+px(158),w-half-px(2),px(23),accent);
             text(g,GroupBudgetPage.tr("cancel"),left,y+px(158),half,px(23),ink,.84f,true);
-            text(g,tr(rhythmOffer()?"rhythm_sync":"confirm"),left+half,y+px(158),w-half,px(23),-1,.8f,true);
+            text(g,rhythmOffer()?syncLabel():tr("confirm"),left+half,y+px(158),w-half,px(23),-1,.8f,true);
             if (rhythmAsk()) { box(g,left,y+px(187),w,px(23),tint); text(g,tr("onlyGroup"),left,y+px(187),w,px(23),ink,.84f,true); }
             return;
         }

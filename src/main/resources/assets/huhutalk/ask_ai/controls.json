@@ -1,0 +1,1887 @@
+[
+  {
+    "id": "ai",
+    "path": [
+      "问问AI→右上角",
+      "Ask AI > top right"
+    ],
+    "requires": [
+      "连接模型前核对服务和费用，不要发送密钥。",
+      "Check provider costs before connecting. Never share keys."
+    ],
+    "terms": [
+      "问问ai",
+      "连接设置",
+      "问答助手",
+      "ask ai",
+      "问问 ai"
+    ],
+    "related": [
+      "buttons",
+      "memory"
+    ],
+    "detail": [
+      "",
+      ""
+    ],
+    "source": ""
+  },
+  {
+    "id": "memory",
+    "path": [
+      "问问AI→右上角",
+      "Ask AI > top right"
+    ],
+    "requires": [
+      "连接模型前核对服务和费用，不要发送密钥。",
+      "Check provider costs before connecting. Never share keys."
+    ],
+    "terms": [
+      "忘掉刚才",
+      "记忆",
+      "新对话",
+      "forget",
+      "new conversation"
+    ],
+    "related": [
+      "ai",
+      "buttons"
+    ],
+    "detail": [
+      "对话记忆：换话题可新建对话。清上下文不会撤销已经保存的设置。",
+      "Memory: start a new conversation for another topic. Clearing context does not roll back saved settings."
+    ],
+    "source": ""
+  },
+  {
+    "id": "buttons",
+    "path": [
+      "问问AI→右上角",
+      "Ask AI > top right"
+    ],
+    "requires": [
+      "连接模型前核对服务和费用，不要发送密钥。",
+      "Check provider costs before connecting. Never share keys."
+    ],
+    "terms": [
+      "授权一次",
+      "预览修改",
+      "取消按钮",
+      "代我改",
+      "allow once",
+      "preview change",
+      "按钮说明",
+      "button guide"
+    ],
+    "related": [
+      "ai",
+      "budget"
+    ],
+    "detail": [
+      "普通本机设置可按卡片授权或取消，涉及付款与额度须进入独立确认页。",
+      "Approve or cancel supported local changes on the card. Payment and quota changes require separate review."
+    ],
+    "source": ""
+  },
+  {
+    "id": "autonomy",
+    "path": [
+      "设置→女仆主动联系与互动",
+      "Settings > proactive interactions"
+    ],
+    "requires": [
+      "全服规则受管理权限限制，个人设置不能绕过上层限制。",
+      "World rules require authority. Local preferences cannot override them."
+    ],
+    "terms": [
+      "主动互动",
+      "互动间隔",
+      "自动调用",
+      "proactive interaction",
+      "自主额度与互动间隔",
+      "autonomy limits and intervals"
+    ],
+    "related": [
+      "group",
+      "world"
+    ],
+    "detail": [
+      "",
+      ""
+    ],
+    "source": ""
+  },
+  {
+    "id": "world",
+    "path": [
+      "设置→女仆主动联系与互动",
+      "Settings > proactive interactions"
+    ],
+    "requires": [
+      "全服规则受管理权限限制，个人设置不能绕过上层限制。",
+      "World rules require authority. Local preferences cannot override them."
+    ],
+    "terms": [
+      "全服规则",
+      "全服设置",
+      "世界自动互动",
+      "world rules",
+      "world activity"
+    ],
+    "related": [
+      "owner",
+      "outing"
+    ],
+    "detail": [
+      "",
+      ""
+    ],
+    "source": ""
+  },
+  {
+    "id": "owner",
+    "path": [
+      "设置→女仆主动联系与互动",
+      "Settings > proactive interactions"
+    ],
+    "requires": [
+      "全服规则受管理权限限制，个人设置不能绕过上层限制。",
+      "World rules require authority. Local preferences cannot override them."
+    ],
+    "terms": [
+      "我的互动偏好",
+      "主人设置",
+      "owner preferences",
+      "my preferences"
+    ],
+    "related": [
+      "maid",
+      "world"
+    ],
+    "detail": [
+      "",
+      ""
+    ],
+    "source": ""
+  },
+  {
+    "id": "maid",
+    "path": [
+      "设置→女仆主动联系与互动",
+      "Settings > proactive interactions"
+    ],
+    "requires": [
+      "全服规则受管理权限限制，个人设置不能绕过上层限制。",
+      "World rules require authority. Local preferences cannot override them."
+    ],
+    "terms": [
+      "女仆互动",
+      "单女仆",
+      "individual maid",
+      "maid activity"
+    ],
+    "related": [
+      "owner",
+      "outing"
+    ],
+    "detail": [
+      "",
+      ""
+    ],
+    "source": ""
+  },
+  {
+    "id": "outing",
+    "path": [
+      "设置→女仆主动联系与互动",
+      "Settings > proactive interactions"
+    ],
+    "requires": [
+      "全服规则受管理权限限制，个人设置不能绕过上层限制。",
+      "World rules require authority. Local preferences cannot override them."
+    ],
+    "terms": [
+      "出去玩",
+      "外出",
+      "组织活动",
+      "带上同伴",
+      "跟同伴",
+      "放下工作",
+      "停下工作",
+      "结伴",
+      "出门玩",
+      "outing",
+      "go out"
+    ],
+    "related": [
+      "world",
+      "maid"
+    ],
+    "detail": [
+      "外出：全服先允许女仆自己组织活动，再允许约同伴外出。主人、单女仆主动互动及她的外出开关都须允许。工作中参加还要全服和她本人都允许暂停工作。灰色时先查上级。",
+      "Outings: enable self-organized activities then companions in world rules. Owner and maid must permit proactive activity and outings. Pausing work also needs both world and maid approval."
+    ],
+    "source": ""
+  },
+  {
+    "id": "group",
+    "path": [
+      "设置→群聊管理→选群",
+      "Settings > Group management > select group"
+    ],
+    "requires": [
+      "须为成员，管理和付款权限分开。",
+      "Membership required. Management and payment authority are separate."
+    ],
+    "terms": [
+      "群聊管理",
+      "群设置",
+      "group management"
+    ],
+    "related": [
+      "autonomy",
+      "budget"
+    ],
+    "detail": [
+      "",
+      ""
+    ],
+    "source": ""
+  },
+  {
+    "id": "budget",
+    "path": [
+      "设置→群聊管理→选群",
+      "Settings > Group management > select group"
+    ],
+    "requires": [
+      "须为成员，管理和付款权限分开。",
+      "Membership required. Management and payment authority are separate."
+    ],
+    "terms": [
+      "每日额度",
+      "群聊额度",
+      "群额度",
+      "group quota",
+      "daily limits"
+    ],
+    "related": [
+      "payer",
+      "autonomy"
+    ],
+    "detail": [
+      "",
+      ""
+    ],
+    "source": ""
+  },
+  {
+    "id": "payer",
+    "path": [
+      "设置→群聊管理→选群",
+      "Settings > Group management > select group"
+    ],
+    "requires": [
+      "须为成员，管理和付款权限分开。",
+      "Membership required. Management and payment authority are separate."
+    ],
+    "terms": [
+      "群赞助",
+      "谁付",
+      "谁扣钱",
+      "sponsor",
+      "模型与付款",
+      "model & payment"
+    ],
+    "related": [
+      "personal",
+      "budget"
+    ],
+    "detail": [
+      "",
+      ""
+    ],
+    "source": ""
+  },
+  {
+    "id": "personal",
+    "path": [
+      "设置→个人模型或识图模型",
+      "Settings > personal or vision model"
+    ],
+    "requires": [
+      "仅在可信配置页输入本人凭据；模型请求可能收费。",
+      "Use your own credentials only in trusted setup screens. Requests may cost money."
+    ],
+    "terms": [
+      "个人模型",
+      "个人密钥",
+      "personal model"
+    ],
+    "related": [
+      "payer",
+      "ai"
+    ],
+    "detail": [
+      "",
+      ""
+    ],
+    "source": ""
+  },
+  {
+    "id": "vision",
+    "path": [
+      "设置→个人模型或识图模型",
+      "Settings > personal or vision model"
+    ],
+    "requires": [
+      "仅在可信配置页输入本人凭据；模型请求可能收费。",
+      "Use your own credentials only in trusted setup screens. Requests may cost money."
+    ],
+    "terms": [
+      "看不懂图",
+      "认不出图",
+      "识图",
+      "看不见照片",
+      "看不懂照片",
+      "看不懂图片",
+      "看懂照片",
+      "vision model",
+      "understand photos",
+      "识图模型"
+    ],
+    "related": [
+      "gallery",
+      "personal"
+    ],
+    "detail": [
+      "给女仆发图后可能需等待识图，图库保存不需要模型。",
+      "Maid replies may wait for image recognition. Saving locally needs no model."
+    ],
+    "source": ""
+  },
+  {
+    "id": "voice",
+    "path": [
+      "设置→语音平台",
+      "Settings > voice service"
+    ],
+    "requires": [
+      "设备录音要有麦克风许可。远程识别、合成和音色服务可能收费。",
+      "Recording requires mic permission. Remote speech and custom voices may cost money."
+    ],
+    "terms": [
+      "语音平台",
+      "语音识别",
+      "语音合成",
+      "转成文字",
+      "转文字",
+      "读出来",
+      "念出来",
+      "朗读",
+      "开口说",
+      "只打字",
+      "只发文字",
+      "只会打字",
+      "听不懂我",
+      "没声音",
+      "speech",
+      "read aloud",
+      "tts",
+      "asr",
+      "voice service"
+    ],
+    "related": [
+      "binding",
+      "mic"
+    ],
+    "detail": [
+      "能听懂玩家靠识别，女仆念出回复靠合成和她绑定的音色，聊天模型单独配置。",
+      "Recognition transcribes you. Synthesis and a bound voice read her replies. Chat uses a separate model."
+    ],
+    "source": ""
+  },
+  {
+    "id": "binding",
+    "path": [
+      "设置→语音平台",
+      "Settings > voice service"
+    ],
+    "requires": [
+      "设备录音要有麦克风许可。远程识别、合成和音色服务可能收费。",
+      "Recording requires mic permission. Remote speech and custom voices may cost money."
+    ],
+    "terms": [
+      "换声音",
+      "音色",
+      "换个声音",
+      "换个嗓子",
+      "声线",
+      "同一个声音",
+      "different voice",
+      "bind voice"
+    ],
+    "related": [
+      "voice",
+      "clone"
+    ],
+    "detail": [
+      "单女仆音色绑定：在该女仆的语音设置中选择可用音色，核对合成平台。",
+      "Bind a supported voice in the individual maid voice settings and check the synthesis provider."
+    ],
+    "source": "voice.maid.bind"
+  },
+  {
+    "id": "clone",
+    "path": [
+      "设置→语音平台",
+      "Settings > voice service"
+    ],
+    "requires": [
+      "设备录音要有麦克风许可。远程识别、合成和音色服务可能收费。",
+      "Recording requires mic permission. Remote speech and custom voices may cost money."
+    ],
+    "terms": [
+      "声音克隆",
+      "复刻声音",
+      "克隆音色",
+      "clone voice"
+    ],
+    "related": [
+      "design",
+      "binding"
+    ],
+    "detail": [
+      "克隆需有权使用的声音样本和支持该功能的平台，发送前核对隐私与费用。",
+      "Cloning needs an authorized sample and supported provider. Review privacy and cost before uploading."
+    ],
+    "source": "voice.clone"
+  },
+  {
+    "id": "design",
+    "path": [
+      "设置→语音平台",
+      "Settings > voice service"
+    ],
+    "requires": [
+      "设备录音要有麦克风许可。远程识别、合成和音色服务可能收费。",
+      "Recording requires mic permission. Remote speech and custom voices may cost money."
+    ],
+    "terms": [
+      "设计音色",
+      "生成音色",
+      "voice design"
+    ],
+    "related": [
+      "clone",
+      "binding"
+    ],
+    "detail": [
+      "设计音色按描述生成，生成后仍需绑定给对应女仆。",
+      "Design generates a voice from a description. Bind it to the intended maid afterwards."
+    ],
+    "source": "voice.design.generate"
+  },
+  {
+    "id": "mic",
+    "path": [
+      "HuhuTalk 设置→通话麦克风",
+      "HuhuTalk settings > Call microphone"
+    ],
+    "requires": [
+      "只在录音获准后测试。自动触发与语音平台分开。",
+      "Test only with permission. Auto trigger is separate from the speech service."
+    ],
+    "terms": [
+      "麦克风",
+      "自动触发",
+      "按着说",
+      "手动说话",
+      "microphone",
+      "push to talk",
+      "麦克风自动触发",
+      "auto mic"
+    ],
+    "related": [
+      "threshold",
+      "silence"
+    ],
+    "detail": [
+      "",
+      ""
+    ],
+    "source": "settings.call.microphone"
+  },
+  {
+    "id": "threshold",
+    "path": [
+      "HuhuTalk 设置→通话麦克风",
+      "HuhuTalk settings > Call microphone"
+    ],
+    "requires": [
+      "只在录音获准后测试。自动触发与语音平台分开。",
+      "Test only with permission. Auto trigger is separate from the speech service."
+    ],
+    "terms": [
+      "阈值",
+      "键盘声",
+      "敲键盘",
+      "风扇声",
+      "误触",
+      "灵敏度",
+      "没说话",
+      "背景音",
+      "误录",
+      "噪音",
+      "杂音",
+      "keyboard noise",
+      "threshold",
+      "麦克风阈值",
+      "mic threshold"
+    ],
+    "related": [
+      "mic",
+      "silence"
+    ],
+    "detail": [
+      "自动触发时，误收键盘声就调高阈值，轻声漏录则调低。",
+      "With auto trigger, raise the threshold for keyboard noise, lower it for missed soft speech."
+    ],
+    "source": ""
+  },
+  {
+    "id": "silence",
+    "path": [
+      "HuhuTalk 设置→通话麦克风",
+      "HuhuTalk settings > Call microphone"
+    ],
+    "requires": [
+      "只在录音获准后测试。自动触发与语音平台分开。",
+      "Test only with permission. Auto trigger is separate from the speech service."
+    ],
+    "terms": [
+      "静音等待",
+      "没说完",
+      "被截断",
+      "断句太早",
+      "说一半",
+      "说到一半",
+      "停顿",
+      "喘口气",
+      "换口气",
+      "cuts me off",
+      "silence delay"
+    ],
+    "related": [
+      "threshold",
+      "mic"
+    ],
+    "detail": [
+      "停顿时过早结束一句就延长静音等待，阈值控制开始触发。",
+      "Increase silence delay for premature stops during pauses. Threshold controls onset."
+    ],
+    "source": ""
+  },
+  {
+    "id": "quality",
+    "path": [
+      "HuhuTalk 设置→消息",
+      "HuhuTalk settings > Messages"
+    ],
+    "requires": [
+      "区分私聊与群视频，先降低对应帧率再考虑牺牲画质。",
+      "Separate private and group calls. Try lowering the matching frame rate first."
+    ],
+    "terms": [
+      "视频画质",
+      "视频模糊",
+      "画面模糊",
+      "脸糊",
+      "video quality"
+    ],
+    "related": [
+      "fps",
+      "fast"
+    ],
+    "detail": [
+      "",
+      ""
+    ],
+    "source": "settings.video.quality"
+  },
+  {
+    "id": "fps",
+    "path": [
+      "HuhuTalk 设置→消息",
+      "HuhuTalk settings > Messages"
+    ],
+    "requires": [
+      "区分私聊与群视频，先降低对应帧率再考虑牺牲画质。",
+      "Separate private and group calls. Try lowering the matching frame rate first."
+    ],
+    "terms": [
+      "私聊帧率",
+      "一对一",
+      "单人视频",
+      "私聊视频",
+      "private video",
+      "私聊视频帧率",
+      "video fps"
+    ],
+    "related": [
+      "quality",
+      "groupfps"
+    ],
+    "detail": [
+      "",
+      ""
+    ],
+    "source": "settings.video.private_fps"
+  },
+  {
+    "id": "groupfps",
+    "path": [
+      "HuhuTalk 设置→群视频",
+      "HuhuTalk settings > Group video"
+    ],
+    "requires": [
+      "区分私聊与群视频，先降低对应帧率再考虑牺牲画质。",
+      "Separate private and group calls. Try lowering the matching frame rate first."
+    ],
+    "terms": [
+      "群视频",
+      "群通话",
+      "多人视频",
+      "好几路",
+      "几个人一起",
+      "几个人开",
+      "多人一起",
+      "好几个人",
+      "group video",
+      "group call",
+      "群视频帧率",
+      "group fps"
+    ],
+    "related": [
+      "fast",
+      "fps"
+    ],
+    "detail": [
+      "多人画面卡顿先调低群视频帧率，私聊帧率独立。",
+      "For several lagging feeds lower group FPS. Private FPS is independent."
+    ],
+    "source": "settings.video.group_fps"
+  },
+  {
+    "id": "fast",
+    "path": [
+      "HuhuTalk 设置→群视频",
+      "HuhuTalk settings > Group video"
+    ],
+    "requires": [
+      "区分私聊与群视频，先降低对应帧率再考虑牺牲画质。",
+      "Separate private and group calls. Try lowering the matching frame rate first."
+    ],
+    "terms": [
+      "极高性能",
+      "多路卡顿",
+      "性能模式",
+      "fast mode",
+      "群视频极高性能",
+      "fast group video"
+    ],
+    "related": [
+      "groupfps",
+      "quality"
+    ],
+    "detail": [
+      "",
+      ""
+    ],
+    "source": "settings.video.group_quality"
+  },
+  {
+    "id": "rear",
+    "path": [
+      "HuhuTalk 设置→群视频",
+      "HuhuTalk settings > Group video"
+    ],
+    "requires": [
+      "区分私聊与群视频，先降低对应帧率再考虑牺牲画质。",
+      "Separate private and group calls. Try lowering the matching frame rate first."
+    ],
+    "terms": [
+      "默认后摄",
+      "默认后置",
+      "游戏视角",
+      "不想露脸",
+      "一接通",
+      "加入群视频",
+      "rear view",
+      "群视频默认后摄",
+      "group rear view"
+    ],
+    "related": [
+      "groupfps",
+      "selfie"
+    ],
+    "detail": [
+      "",
+      ""
+    ],
+    "source": "settings.video.group_default_rear"
+  },
+  {
+    "id": "pp",
+    "path": [
+      "HuhuTalk 设置→视频镜头光影",
+      "HuhuTalk settings > Video camera shaders"
+    ],
+    "requires": [
+      "需已启用兼容光影，按私聊或群聊、玩家或女仆选对应摄像头。",
+      "Requires compatible shaders. Select by call type and camera owner."
+    ],
+    "terms": [
+      "私聊玩家光影",
+      "玩家光影",
+      "private player shaders"
+    ],
+    "related": [
+      "pm",
+      "gp"
+    ],
+    "detail": [
+      "",
+      ""
+    ],
+    "source": "settings.video.shaders"
+  },
+  {
+    "id": "pm",
+    "path": [
+      "HuhuTalk 设置→视频镜头光影",
+      "HuhuTalk settings > Video camera shaders"
+    ],
+    "requires": [
+      "需已启用兼容光影，按私聊或群聊、玩家或女仆选对应摄像头。",
+      "Requires compatible shaders. Select by call type and camera owner."
+    ],
+    "terms": [
+      "私聊女仆光影",
+      "女仆光影",
+      "光影",
+      "shaders",
+      "private maid shaders"
+    ],
+    "related": [
+      "pp",
+      "gm"
+    ],
+    "detail": [
+      "",
+      ""
+    ],
+    "source": ""
+  },
+  {
+    "id": "gp",
+    "path": [
+      "HuhuTalk 设置→视频镜头光影",
+      "HuhuTalk settings > Video camera shaders"
+    ],
+    "requires": [
+      "需已启用兼容光影，按私聊或群聊、玩家或女仆选对应摄像头。",
+      "Requires compatible shaders. Select by call type and camera owner."
+    ],
+    "terms": [
+      "群聊玩家光影",
+      "群视频玩家光影",
+      "group player shaders"
+    ],
+    "related": [
+      "gm",
+      "pp"
+    ],
+    "detail": [
+      "",
+      ""
+    ],
+    "source": ""
+  },
+  {
+    "id": "gm",
+    "path": [
+      "HuhuTalk 设置→视频镜头光影",
+      "HuhuTalk settings > Video camera shaders"
+    ],
+    "requires": [
+      "需已启用兼容光影，按私聊或群聊、玩家或女仆选对应摄像头。",
+      "Requires compatible shaders. Select by call type and camera owner."
+    ],
+    "terms": [
+      "群聊女仆光影",
+      "群视频女仆光影",
+      "group maid shaders"
+    ],
+    "related": [
+      "gp",
+      "pm"
+    ],
+    "detail": [
+      "",
+      ""
+    ],
+    "source": ""
+  },
+  {
+    "id": "style",
+    "path": [
+      "HuhuTalk 设置→配色",
+      "HuhuTalk settings > Colors"
+    ],
+    "requires": [
+      "界面风格在 HuhuTalk 内调整，现代配色需先切换到现代圆角。",
+      "Switch to modern rounded style inside HuhuTalk before changing colors."
+    ],
+    "terms": [
+      "像素风",
+      "像素圆角",
+      "锯齿",
+      "圆角",
+      "界面风格",
+      "手机好看",
+      "手机漂亮",
+      "手机变漂亮",
+      "方方的",
+      "棱角",
+      "pixel style",
+      "rounded corners",
+      "ui style"
+    ],
+    "related": [
+      "theme",
+      "font"
+    ],
+    "detail": [
+      "",
+      ""
+    ],
+    "source": ""
+  },
+  {
+    "id": "theme",
+    "path": [
+      "HuhuTalk 设置→配色",
+      "HuhuTalk settings > Colors"
+    ],
+    "requires": [
+      "界面风格在 HuhuTalk 内调整，现代配色需先切换到现代圆角。",
+      "Switch to modern rounded style inside HuhuTalk before changing colors."
+    ],
+    "terms": [
+      "配色",
+      "粉色",
+      "粉红",
+      "背景色",
+      "换颜色",
+      "换个颜色",
+      "自定义颜色",
+      "不喜欢粉",
+      "底色",
+      "气泡颜色",
+      "改颜色",
+      "主色",
+      "theme color",
+      "background color",
+      "配色方案",
+      "colors"
+    ],
+    "related": [
+      "style",
+      "casepick"
+    ],
+    "detail": [
+      "HuhuTalk 设置→配色→配色方案，选预设或自定义后应用。影响界面背景和气泡，不换实体外壳。",
+      "Choose and apply a preset or custom palette. Affects the UI background and bubbles, not the physical case."
+    ],
+    "source": ""
+  },
+  {
+    "id": "cursor",
+    "path": [
+      "HuhuTalk 设置→配色",
+      "HuhuTalk settings > Colors"
+    ],
+    "requires": [
+      "界面风格在 HuhuTalk 内调整，现代配色需先切换到现代圆角。",
+      "Switch to modern rounded style inside HuhuTalk before changing colors."
+    ],
+    "terms": [
+      "独立光标",
+      "鼠标",
+      "指针",
+      "狐狸光标",
+      "点不准",
+      "cursor",
+      "pointer"
+    ],
+    "related": [
+      "style",
+      "size"
+    ],
+    "detail": [
+      "",
+      ""
+    ],
+    "source": ""
+  },
+  {
+    "id": "casepick",
+    "path": [
+      "HuhuTalk 设置→配色",
+      "HuhuTalk settings > Colors"
+    ],
+    "requires": [
+      "界面风格在 HuhuTalk 内调整，现代配色需先切换到现代圆角。",
+      "Switch to modern rounded style inside HuhuTalk before changing colors."
+    ],
+    "terms": [
+      "手机壳",
+      "外壳",
+      "手机背面",
+      "手机后盖",
+      "phone case"
+    ],
+    "related": [
+      "theme",
+      "icon"
+    ],
+    "detail": [
+      "",
+      ""
+    ],
+    "source": ""
+  },
+  {
+    "id": "icon",
+    "path": [
+      "HuhuTalk 设置→显示",
+      "HuhuTalk settings > Display"
+    ],
+    "requires": [
+      "界面风格在 HuhuTalk 内调整，现代配色需先切换到现代圆角。",
+      "Switch to modern rounded style inside HuhuTalk before changing colors."
+    ],
+    "terms": [
+      "图标风格",
+      "图标样式",
+      "图标外观",
+      "icon style"
+    ],
+    "related": [
+      "desktop",
+      "style"
+    ],
+    "detail": [
+      "",
+      ""
+    ],
+    "source": ""
+  },
+  {
+    "id": "desktop",
+    "path": [
+      "设置→桌面图标管理",
+      "Settings > desktop icons"
+    ],
+    "requires": [
+      "检查桌面布局，不要清空应用。",
+      "Check the launcher layout without clearing app data."
+    ],
+    "terms": [
+      "桌面图标",
+      "图标没了",
+      "图标不见",
+      "桌面没了",
+      "桌面找不到",
+      "应用不见",
+      "图标丢",
+      "桌面找不着",
+      "missing icon",
+      "desktop icons"
+    ],
+    "related": [
+      "icon",
+      "style"
+    ],
+    "detail": [
+      "",
+      ""
+    ],
+    "source": ""
+  },
+  {
+    "id": "ink",
+    "path": [
+      "设置→显示与渲染",
+      "Settings > display and rendering"
+    ],
+    "requires": [
+      "本机显示设置，界面配色另在 HuhuTalk 设置。",
+      "Local display only. Colors are in HuhuTalk settings."
+    ],
+    "terms": [
+      "墨水屏",
+      "黑白",
+      "没有颜色",
+      "灰白",
+      "没颜色",
+      "grayscale",
+      "e-ink",
+      "ink screen"
+    ],
+    "related": [
+      "theme",
+      "light"
+    ],
+    "detail": [
+      "",
+      ""
+    ],
+    "source": ""
+  },
+  {
+    "id": "aspect",
+    "path": [
+      "设置→显示与渲染",
+      "Settings > display and rendering"
+    ],
+    "requires": [
+      "本机显示设置，界面配色另在 HuhuTalk 设置。",
+      "Local display only. Colors are in HuhuTalk settings."
+    ],
+    "terms": [
+      "屏幕比例",
+      "长宽比",
+      "宽高比",
+      "太窄",
+      "拉长",
+      "aspect ratio"
+    ],
+    "related": [
+      "size",
+      "font"
+    ],
+    "detail": [
+      "",
+      ""
+    ],
+    "source": ""
+  },
+  {
+    "id": "size",
+    "path": [
+      "设置→显示与渲染",
+      "Settings > display and rendering"
+    ],
+    "requires": [
+      "本机显示设置，界面配色另在 HuhuTalk 设置。",
+      "Local display only. Colors are in HuhuTalk settings."
+    ],
+    "terms": [
+      "屏幕大小",
+      "手机太大",
+      "手机太小",
+      "挡视线",
+      "挡住视野",
+      "挡住画面",
+      "占地方",
+      "缩小手机",
+      "phone size"
+    ],
+    "related": [
+      "font",
+      "aspect"
+    ],
+    "detail": [
+      "",
+      ""
+    ],
+    "source": ""
+  },
+  {
+    "id": "font",
+    "path": [
+      "设置→显示与渲染",
+      "Settings > display and rendering"
+    ],
+    "requires": [
+      "本机显示设置，界面配色另在 HuhuTalk 设置。",
+      "Local display only. Colors are in HuhuTalk settings."
+    ],
+    "terms": [
+      "字体倍率",
+      "字号",
+      "字太小",
+      "字小",
+      "字看不清",
+      "看不清字",
+      "字能大",
+      "文字大小",
+      "字体大小",
+      "bigger text",
+      "font size"
+    ],
+    "related": [
+      "size",
+      "style"
+    ],
+    "detail": [
+      "",
+      ""
+    ],
+    "source": ""
+  },
+  {
+    "id": "light",
+    "path": [
+      "设置→显示与渲染",
+      "Settings > display and rendering"
+    ],
+    "requires": [
+      "本机显示设置，界面配色另在 HuhuTalk 设置。",
+      "Local display only. Colors are in HuhuTalk settings."
+    ],
+    "terms": [
+      "亮度",
+      "太暗",
+      "刺眼",
+      "太亮",
+      "brightness",
+      "屏幕亮度"
+    ],
+    "related": [
+      "ink",
+      "theme"
+    ],
+    "detail": [
+      "",
+      ""
+    ],
+    "source": ""
+  },
+  {
+    "id": "dnd",
+    "path": [
+      "HuhuTalk 设置→消息",
+      "HuhuTalk settings > messages"
+    ],
+    "requires": [
+      "本机通知和显示独立于女仆主动发言规则。",
+      "Local notifications and display are separate from proactive speech."
+    ],
+    "terms": [
+      "免打扰",
+      "没提醒",
+      "不提醒",
+      "没有提示",
+      "消息提醒",
+      "消息通知",
+      "不想被打扰",
+      "静音通知",
+      "notifications",
+      "do not disturb",
+      "消息免打扰"
+    ],
+    "related": [
+      "whisper",
+      "immersive"
+    ],
+    "detail": [
+      "",
+      ""
+    ],
+    "source": ""
+  },
+  {
+    "id": "whisper",
+    "path": [
+      "HuhuTalk 设置→消息",
+      "HuhuTalk settings > messages"
+    ],
+    "requires": [
+      "本机通知和显示独立于女仆主动发言规则。",
+      "Local notifications and display are separate from proactive speech."
+    ],
+    "terms": [
+      "悄悄话",
+      "耳语",
+      "whisper",
+      "女仆悄悄话",
+      "maid whispers"
+    ],
+    "related": [
+      "dnd",
+      "group"
+    ],
+    "detail": [
+      "",
+      ""
+    ],
+    "source": ""
+  },
+  {
+    "id": "immersive",
+    "path": [
+      "HuhuTalk 设置→消息",
+      "HuhuTalk settings > messages"
+    ],
+    "requires": [
+      "本机通知和显示独立于女仆主动发言规则。",
+      "Local notifications and display are separate from proactive speech."
+    ],
+    "terms": [
+      "沉浸聊天",
+      "沉浸式",
+      "immersive chat",
+      "沉浸式聊天"
+    ],
+    "related": [
+      "message",
+      "dnd"
+    ],
+    "detail": [
+      "",
+      ""
+    ],
+    "source": ""
+  },
+  {
+    "id": "message",
+    "path": [
+      "HuhuTalk 设置→动画",
+      "HuhuTalk settings > animation"
+    ],
+    "requires": [
+      "调整本机播放，无法加快模型生成。",
+      "Playback only. Does not speed up the model."
+    ],
+    "terms": [
+      "消息动画",
+      "一个字一个字",
+      "一字一字",
+      "逐字",
+      "打字效果",
+      "字蹦",
+      "慢慢蹦",
+      "慢慢冒",
+      "冒得太慢",
+      "消息弹出",
+      "message animation"
+    ],
+    "related": [
+      "typing",
+      "max"
+    ],
+    "detail": [
+      "",
+      ""
+    ],
+    "source": "settings.animation.message_animation"
+  },
+  {
+    "id": "ui",
+    "path": [
+      "HuhuTalk 设置→动画",
+      "HuhuTalk settings > animation"
+    ],
+    "requires": [
+      "调整本机播放，无法加快模型生成。",
+      "Playback only. Does not speed up the model."
+    ],
+    "terms": [
+      "切屏",
+      "切换页面",
+      "翻页动画",
+      "页面过渡",
+      "screen animation",
+      "切屏动画"
+    ],
+    "related": [
+      "message",
+      "style"
+    ],
+    "detail": [
+      "",
+      ""
+    ],
+    "source": "settings.animation.ui_animation"
+  },
+  {
+    "id": "typing",
+    "path": [
+      "HuhuTalk 设置→动画",
+      "HuhuTalk settings > animation"
+    ],
+    "requires": [
+      "调整本机播放，无法加快模型生成。",
+      "Playback only. Does not speed up the model."
+    ],
+    "terms": [
+      "逐字耗时",
+      "打字速度",
+      "字出来太慢",
+      "蹦字",
+      "出字",
+      "typing speed"
+    ],
+    "related": [
+      "max",
+      "message"
+    ],
+    "detail": [
+      "",
+      ""
+    ],
+    "source": "settings.animation.char_typing"
+  },
+  {
+    "id": "max",
+    "path": [
+      "HuhuTalk 设置→动画",
+      "HuhuTalk settings > animation"
+    ],
+    "requires": [
+      "调整本机播放，无法加快模型生成。",
+      "Playback only. Does not speed up the model."
+    ],
+    "terms": [
+      "单句上限",
+      "单句耗时",
+      "长句",
+      "一句太长",
+      "line delay"
+    ],
+    "related": [
+      "typing",
+      "message"
+    ],
+    "detail": [
+      "",
+      ""
+    ],
+    "source": "settings.animation.max_typing"
+  },
+  {
+    "id": "rescue",
+    "path": [
+      "HuhuTalk 设置→救援",
+      "HuhuTalk settings > rescue"
+    ],
+    "requires": [
+      "控制事件后的回复，实际动作还有各自条件。",
+      "Replies after an event. The actions have separate prerequisites."
+    ],
+    "terms": [
+      "药水救援",
+      "复活回复",
+      "救活",
+      "救援回复",
+      "rescue reply",
+      "药水救援回复"
+    ],
+    "related": [
+      "supply",
+      "sos"
+    ],
+    "detail": [
+      "",
+      ""
+    ],
+    "source": ""
+  },
+  {
+    "id": "supply",
+    "path": [
+      "HuhuTalk 设置→救援",
+      "HuhuTalk settings > rescue"
+    ],
+    "requires": [
+      "控制事件后的回复，实际动作还有各自条件。",
+      "Replies after an event. The actions have separate prerequisites."
+    ],
+    "terms": [
+      "补给回复",
+      "远程补给",
+      "送完东西",
+      "supply reply",
+      "远程补给女仆回复"
+    ],
+    "related": [
+      "rescue"
+    ],
+    "detail": [
+      "",
+      ""
+    ],
+    "source": ""
+  },
+  {
+    "id": "contact",
+    "path": [
+      "通讯录→联系人资料→联系人设置",
+      "Contacts > profile > contact settings"
+    ],
+    "requires": [
+      "先核对目标联系人，删除前确认范围。",
+      "Verify the contact and deletion scope."
+    ],
+    "terms": [
+      "换头像",
+      "联系人设置",
+      "联系人头像",
+      "改头像",
+      "contact photo"
+    ],
+    "related": [
+      "history",
+      "sos"
+    ],
+    "detail": [
+      "头像用于识别联系人，修改头像不会重置对话。",
+      "Avatars identify contacts. Changing one does not reset conversations."
+    ],
+    "source": ""
+  },
+  {
+    "id": "history",
+    "path": [
+      "通讯录→联系人资料→联系人设置",
+      "Contacts > profile > contact settings"
+    ],
+    "requires": [
+      "先核对目标联系人，删除前确认范围。",
+      "Verify the contact and deletion scope."
+    ],
+    "terms": [
+      "删除聊天",
+      "删聊天",
+      "清聊天",
+      "清掉聊天",
+      "清空聊天",
+      "聊天记录",
+      "删除联系人",
+      "把她删",
+      "删掉联系人",
+      "delete chat",
+      "remove contact"
+    ],
+    "related": [
+      "contact",
+      "memory"
+    ],
+    "detail": [
+      "删除聊天只清 HuhuTalk 的聊天存储，不保证清除车万女仆的模型上下文；删除联系人是另一操作。",
+      "Deleting chat clears HuhuTalk chat storage, not necessarily the maid mod context. Removing a contact is separate."
+    ],
+    "source": ""
+  },
+  {
+    "id": "sos",
+    "path": [
+      "通讯录→联系人资料→联系人设置",
+      "Contacts > profile > contact settings"
+    ],
+    "requires": [
+      "先核对目标联系人，删除前确认范围。",
+      "Verify the contact and deletion scope."
+    ],
+    "terms": [
+      "sos",
+      "紧急召唤",
+      "召唤人",
+      "emergency summon"
+    ],
+    "related": [
+      "contact",
+      "rescue"
+    ],
+    "detail": [
+      "先绑定可用女仆为 SOS 召唤人，再用 SOS 请求召唤。",
+      "Bind an available maid as SOS contact before requesting a summon."
+    ],
+    "source": ""
+  },
+  {
+    "id": "reply",
+    "path": [
+      "聊天→输入栏",
+      "Chat > input bar"
+    ],
+    "requires": [
+      "确认聊天对象和内容再发送。",
+      "Check the chat and content before sending."
+    ],
+    "terms": [
+      "引用",
+      "回复某条",
+      "回复那条",
+      "回哪句",
+      "回哪条",
+      "针对某条",
+      "长按消息",
+      "quote message"
+    ],
+    "related": [
+      "toolbar",
+      "history"
+    ],
+    "detail": [
+      "长按聊天消息选择引用回复，核对输入框上方预览。取消引用不删除原消息。",
+      "Long press a chat message to reply and verify the quote above the composer. Cancelling a quote keeps the original."
+    ],
+    "source": ""
+  },
+  {
+    "id": "toolbar",
+    "path": [
+      "聊天→输入栏",
+      "Chat > input bar"
+    ],
+    "requires": [
+      "确认聊天对象和内容再发送。",
+      "Check the chat and content before sending."
+    ],
+    "terms": [
+      "附加栏",
+      "拓展栏",
+      "扩展栏",
+      "加号",
+      "表情包",
+      "聊天工具栏",
+      "sticker",
+      "chat toolbar"
+    ],
+    "related": [
+      "reply",
+      "gallery"
+    ],
+    "detail": [
+      "输入区有语音、表情、图库、拍照和“+”扩展操作。选图后核对预览再发。",
+      "Input tools include speech, stickers, gallery, camera and + for extras. Check the preview before sending."
+    ],
+    "source": ""
+  },
+  {
+    "id": "selfie",
+    "path": [
+      "聊天→拍照，或手机相机",
+      "Chat > camera, or Camera app"
+    ],
+    "requires": [
+      "先等待镜头就绪。存到本机和发给别人是两步。",
+      "Wait for the camera. Saving locally and sending are separate."
+    ],
+    "terms": [
+      "自拍",
+      "前置",
+      "前摄",
+      "镜像",
+      "左右反",
+      "照镜子",
+      "selfie",
+      "mirror"
+    ],
+    "related": [
+      "photo",
+      "landscape"
+    ],
+    "detail": [
+      "切到前摄自拍，预览是镜像，保存正常方向。重拍返回取景。",
+      "Front selfie preview is mirrored. Saved photos have normal orientation. Retake returns to the viewfinder."
+    ],
+    "source": ""
+  },
+  {
+    "id": "landscape",
+    "path": [
+      "聊天→拍照，或手机相机",
+      "Chat > camera, or Camera app"
+    ],
+    "requires": [
+      "先等待镜头就绪。存到本机和发给别人是两步。",
+      "Wait for the camera. Saving locally and sending are separate."
+    ],
+    "terms": [
+      "横屏",
+      "横着拍",
+      "竖屏",
+      "横过来",
+      "landscape",
+      "portrait mode"
+    ],
+    "related": [
+      "photo",
+      "selfie"
+    ],
+    "detail": [
+      "拍照时切换横竖构图，切换前后摄控制取景方向，两者独立。",
+      "Switch portrait or landscape for framing. Lens selection is separate."
+    ],
+    "source": ""
+  },
+  {
+    "id": "photo",
+    "path": [
+      "聊天→拍照，或手机相机",
+      "Chat > camera, or Camera app"
+    ],
+    "requires": [
+      "先等待镜头就绪。存到本机和发给别人是两步。",
+      "Wait for the camera. Saving locally and sending are separate."
+    ],
+    "terms": [
+      "拍完",
+      "拍了照",
+      "拍的照片",
+      "照片没了",
+      "照片找不到",
+      "拍照",
+      "没存",
+      "照片去哪",
+      "保存照片",
+      "拍好",
+      "存下来",
+      "照片不见",
+      "找不到照片",
+      "save photo",
+      "missing photo"
+    ],
+    "related": [
+      "gallery",
+      "selfie"
+    ],
+    "detail": [
+      "聊天拍完若要留底，在确认画面点保存，看到已保存再去图库。仅确认发送不保证写入本地，重拍会回到取景。",
+      "Save from the chat photo preview and wait for confirmation before checking Gallery. Sending alone may not keep a local copy."
+    ],
+    "source": ""
+  },
+  {
+    "id": "gallery",
+    "path": [
+      "图库，聊天→图库，或空间→发布动态",
+      "Gallery, Chat > Gallery, or Space > compose"
+    ],
+    "requires": [
+      "只选本人有权分享的图，发出前核对对象和可见范围。",
+      "Share only authorized images. Verify recipients and visibility."
+    ],
+    "terms": [
+      "图库",
+      "相册",
+      "发照片",
+      "发图片",
+      "发给她",
+      "发到聊天",
+      "发到动态",
+      "分享照片",
+      "发给别人",
+      "发给好友",
+      "发到空间",
+      "gallery",
+      "share photo"
+    ],
+    "related": [
+      "photo",
+      "privacy"
+    ],
+    "detail": [
+      "图库可查看本地保存的照片。发给个人从对应聊天选图库；发动态从发布页选图。删除本地文件不会撤回已发送内容。",
+      "View saved photos in Gallery. Pick one from chat for a recipient, or compose a post for Space. Local deletion does not recall a send."
+    ],
+    "source": ""
+  },
+  {
+    "id": "privacy",
+    "path": [
+      "设置→空间隐私或空间动态参与",
+      "Settings > Space privacy or participation"
+    ],
+    "requires": [
+      "先核对动态可见范围，参与设置不能授予查看权限。",
+      "Participation does not grant visibility. Check post privacy first."
+    ],
+    "terms": [
+      "空间隐私",
+      "谁能看",
+      "谁看得到",
+      "不让别人看",
+      "不想公开",
+      "可见范围",
+      "能看到吗",
+      "不给别人看",
+      "仅自己",
+      "visibility",
+      "who can see",
+      "space privacy"
+    ],
+    "related": [
+      "space",
+      "cover"
+    ],
+    "detail": [
+      "",
+      ""
+    ],
+    "source": ""
+  },
+  {
+    "id": "space",
+    "path": [
+      "设置→空间隐私或空间动态参与",
+      "Settings > Space privacy or participation"
+    ],
+    "requires": [
+      "先核对动态可见范围，参与设置不能授予查看权限。",
+      "Participation does not grant visibility. Check post privacy first."
+    ],
+    "terms": [
+      "自动参与",
+      "空间互动",
+      "空间评论",
+      "动态评论",
+      "评论区",
+      "参与范围",
+      "提醒女仆",
+      "不来评论",
+      "不评论",
+      "自动评论",
+      "automatic comments",
+      "空间参与",
+      "space activity"
+    ],
+    "related": [
+      "likes",
+      "timing"
+    ],
+    "detail": [
+      "自动参与只安排合资格好友女仆参与公开动态，关闭后发帖时仍能手动提醒。不是必定评论，自动回复还需权限和额度，可能收费。",
+      "Auto participation considers eligible friends’ maids for public posts. Manual reminders remain possible. Comments are not guaranteed and may require permission and paid calls."
+    ],
+    "source": ""
+  },
+  {
+    "id": "likes",
+    "path": [
+      "设置→空间隐私或空间动态参与",
+      "Settings > Space privacy or participation"
+    ],
+    "requires": [
+      "先核对动态可见范围，参与设置不能授予查看权限。",
+      "Participation does not grant visibility. Check post privacy first."
+    ],
+    "terms": [
+      "随机点赞",
+      "还点赞",
+      "还点了赞",
+      "点赞名单",
+      "点了赞",
+      "自动点赞",
+      "赞还在",
+      "赞的人",
+      "random likes"
+    ],
+    "related": [
+      "space",
+      "privacy"
+    ],
+    "detail": [
+      "关随机点赞或概率调至零仅停随机赞，成功评论或回复仍会点赞。名单只能按当前可见结果查看。",
+      "Disabling random likes or setting zero probability stops random likes only. Successful comments and replies still like the post. Viewer permissions apply."
+    ],
+    "source": ""
+  },
+  {
+    "id": "timing",
+    "path": [
+      "设置→空间隐私或空间动态参与",
+      "Settings > Space privacy or participation"
+    ],
+    "requires": [
+      "先核对动态可见范围，参与设置不能授予查看权限。",
+      "Participation does not grant visibility. Check post privacy first."
+    ],
+    "terms": [
+      "互动节奏",
+      "第一次等待",
+      "首位等待",
+      "尝试间隔",
+      "评论太快",
+      "评论太慢",
+      "comment delay"
+    ],
+    "related": [
+      "space",
+      "likes"
+    ],
+    "detail": [
+      "首次等待控制第一次自动互动，尝试间隔控制后续尝试；零取消对应额外等待，不决定发帖频率。",
+      "First delay precedes initial interaction, attempt spacing affects later attempts. Zero removes that delay, not post pacing."
+    ],
+    "source": "settings.space.timing"
+  },
+  {
+    "id": "cover",
+    "path": [
+      "空间→个人主页",
+      "Space > profile"
+    ],
+    "requires": [
+      "仅在有权的主页操作，遵守原动态可见性。",
+      "Only for authorized profiles and visible posts."
+    ],
+    "terms": [
+      "封面",
+      "主页背景",
+      "空间背景",
+      "个人主页",
+      "cover image"
+    ],
+    "related": [
+      "privacy",
+      "gallery"
+    ],
+    "detail": [
+      "更换或移除封面影响主页背景。查看他人封面不代表能替其更改。",
+      "Change or remove the profile cover. Viewing someone else’s cover grants no editing rights."
+    ],
+    "source": ""
+  },
+  {
+    "id": "forward",
+    "path": [
+      "空间→个人主页",
+      "Space > profile"
+    ],
+    "requires": [
+      "仅在有权的主页操作，遵守原动态可见性。",
+      "Only for authorized profiles and visible posts."
+    ],
+    "terms": [
+      "转发动态",
+      "转发空间",
+      "分享动态",
+      "forward post"
+    ],
+    "related": [
+      "privacy",
+      "gallery"
+    ],
+    "detail": [
+      "在可转发的动态选择转发并核对聊天对象。不能借转发绕过可见范围。",
+      "Forward an eligible post to a verified chat. Forwarding cannot bypass visibility."
+    ],
+    "source": ""
+  }
+]

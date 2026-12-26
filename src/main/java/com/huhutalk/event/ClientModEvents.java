@@ -29,6 +29,8 @@ import net.neoforged.bus.api.EventPriority;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.EventBusSubscriber;
 import net.neoforged.neoforge.client.event.CalculatePlayerTurnEvent;
+import net.neoforged.neoforge.client.event.RenderGuiLayerEvent;
+import net.neoforged.neoforge.client.gui.VanillaGuiLayers;
 import net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent;
 import net.neoforged.neoforge.client.event.ClientTickEvent;
 import net.neoforged.neoforge.client.event.RegisterGuiLayersEvent;
@@ -41,6 +43,18 @@ import org.lwjgl.glfw.GLFW;
 
 @EventBusSubscriber(value = Dist.CLIENT)
 public class ClientModEvents {
+    // The rotated model has its own focus mark, offset from the vanilla screen centre.
+    @SubscribeEvent
+    public static void onViewfinderCrosshair(RenderGuiLayerEvent.Pre event) {
+        if (VanillaGuiLayers.CROSSHAIR.equals(event.getName())
+                && HuhuTalkClientSettings.isModernChat() && PhoneOverlay.hasModelScreen()
+                && PhoneOverlay.isLandscapeCameraPreview()
+                && PhoneOverlay.getCurrentPage() instanceof com.huhutalk.api.phone.camera.CameraGrip camera
+                && camera.gripActive()) {
+            event.setCanceled(true);
+        }
+    }
+
     public static final KeyMapping TOGGLE_PHONE = new KeyMapping(
             "key.huhutalk.toggle_phone", GLFW.GLFW_KEY_O, "key.category.huhutalk");
     public static final KeyMapping QUICK_VOICE = new KeyMapping(

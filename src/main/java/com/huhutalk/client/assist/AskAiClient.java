@@ -87,7 +87,13 @@ public final class AskAiClient {
     public static CompletableFuture<Reply> askWithHistory(String question, List<Turn> history,
                                                            List<Source> sources, String version,
                                                            String language, boolean maidInstalled) {
-        return askWithKey(key, question, history, sources, version, language, maidInstalled);
+        return askWithHistory(question, history, sources, version, language, maidInstalled, null);
+    }
+
+    public static CompletableFuture<Reply> askWithHistory(String question, List<Turn> history,
+                                                           List<Source> sources, String version,
+                                                           String language, boolean maidInstalled, AskAiTools.Lookup lookup) {
+        return askWithKey(key, question, history, sources, version, language, maidInstalled, lookup);
     }
 
     public static boolean canUseLocalSite() {
@@ -104,6 +110,12 @@ public final class AskAiClient {
     public static CompletableFuture<Reply> askUsingLocalSiteWithHistory(String question, List<Turn> history,
                                                                          List<Source> sources, String version,
                                                                          String language) {
+        return askUsingLocalSiteWithHistory(question, history, sources, version, language, null);
+    }
+
+    public static CompletableFuture<Reply> askUsingLocalSiteWithHistory(String question, List<Turn> history,
+                                                                         List<Source> sources, String version,
+                                                                         String language, AskAiTools.Lookup lookup) {
         var client = Minecraft.getInstance();
         IntegratedServer server = client.getSingleplayerServer();
         if (server == null || !canUseLocalSite()) {
@@ -124,9 +136,9 @@ public final class AskAiClient {
                     reply.complete(new Reply(Status.NO_KEY));
                     return;
                 }
-                var exchange = askWithKey(site.apiKey(), question, history, sources, version, language, true);
+                var exchange = askWithKey(site.apiKey(), question, history, sources, version, language, true, lookup);
                 reply.whenComplete((result, error) -> {
-                    if (reply.isCancelled()) exchange.cancel(true);
+                    if (reply.isCancelled() || error != null) exchange.cancel(true);
                 });
                 exchange.whenComplete((result, error) -> {
                     if (error == null) reply.complete(result);
@@ -136,12 +148,12 @@ public final class AskAiClient {
                 reply.complete(new Reply(Status.NO_KEY));
             }
         });
-        return reply.orTimeout(32, java.util.concurrent.TimeUnit.SECONDS);
+        return reply.orTimeout(lookup == null ? 32 : 60, java.util.concurrent.TimeUnit.SECONDS);
     }
 
     private static CompletableFuture<Reply> askWithKey(String secret, String question, List<Turn> history,
                                                        List<Source> sources, String version, String language,
-                                                       boolean maidInstalled) {
+                                                       boolean maidInstalled, AskAiTools.Lookup lookup) {
         if (secret.isBlank()) {
             return CompletableFuture.completedFuture(new Reply(Status.NO_KEY));
         }
@@ -149,27 +161,23 @@ public final class AskAiClient {
         String askedQuestion = redact(question, secret);
         JsonObject input = requestBodyWithHistory(askedQuestion, history, sources, version, language, maidInstalled,
                 secret);
-        HttpRequest request = HttpRequest.newBuilder(ENDPOINT)
-                .timeout(Duration.ofSeconds(28))
-                .header("Content-Type", "application/json")
-                .header("Authorization", "Bearer " + secret)
-                .POST(HttpRequest.BodyPublishers.ofString(input.toString(), StandardCharsets.UTF_8))
-                .build();
-        var exchange = HTTP.sendAsync(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-        var reply = exchange.handle((response, failure) -> {
-            if (failure != null) {
-                return new Reply(Status.NETWORK);
-            }
-            Reply decoded = parseReply(response.statusCode(), response.body());
-            return new Reply(decoded.status(), redact(decoded.answer(), secret),
-                    decoded.status() == Status.OK ? askedQuestion : "");
+        return AskAiTools.run(input, lookup, Minecraft.getInstance(), payload -> {
+            HttpRequest request = HttpRequest.newBuilder(ENDPOINT)
+                    .timeout(Duration.ofSeconds(28))
+                    .header("Content-Type", "application/json")
+                    .header("Authorization", "Bearer " + secret)
+                    .POST(HttpRequest.BodyPublishers.ofString(payload.toString(), StandardCharsets.UTF_8)).build();
+            var exchange = HTTP.sendAsync(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            var response = exchange.thenApply(r -> new AskAiTools.Result(r.statusCode(), r.body()));
+            response.whenComplete((result, failure) -> {
+                if (response.isCancelled()) exchange.cancel(true);
+            });
+            return response;
+        }, result -> {
+            Reply decoded = parseReply(result.code(), result.body());
+            return decoded.status() == Status.OK
+                    ? new Reply(Status.OK, redact(redact(decoded.answer(), secret)), askedQuestion) : decoded;
         });
-        reply.whenComplete((result, failure) -> {
-            if (reply.isCancelled()) {
-                exchange.cancel(true);
-            }
-        });
-        return reply;
     }
 
     static JsonObject requestBody(String question, Turn prior, List<Source> sources, String version,

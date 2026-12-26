@@ -5,7 +5,7 @@ import org.joml.Matrix4f;
 import org.joml.Vector3f;
 import org.joml.Quaternionf;
 import org.joml.Vector4f;
-import com.huhutalk.api.phone.camera.PhoneCameraPage;
+import com.huhutalk.api.phone.camera.CameraGrip;
 
 import com.huhutalk.init.HuhuTalkItems;
 import com.huhutalk.client.voice.GroupVideoClient;
@@ -296,8 +296,8 @@ public final class ProPhoneHandRenderer {
         //
         // ⚠ 相机模式的 tilt 用**另一个参考俯仰**（见 CAM_TILT_REF_PITCH）：
         // 取 +90 时，正常俯仰范围内 tilt 恒为 0 = 手机始终垂直于视线，先天就没有"随俯仰打转"。
-        PhoneCameraPage gripCamera = PhoneOverlay.isCameraMode()
-                && PhoneOverlay.getCurrentPage() instanceof PhoneCameraPage page ? page : null;
+        CameraGrip gripCamera = PhoneOverlay.isCameraMode()
+                && PhoneOverlay.getCurrentPage() instanceof CameraGrip page && page.gripActive() ? page : null;
         float grip = gripCamera == null ? 0.0F : gripCamera.gripProgress();
         float press = gripCamera == null ? 0.0F : gripCamera.gripShutterPress();
         float tilt = raisedPose
@@ -485,8 +485,8 @@ public final class ProPhoneHandRenderer {
                                         PoseStack referencePose, MultiBufferSource buffer, int packedLight,
                                         ItemStack stack, float alignWeight, float cameraGrip) {
         boolean landscape = PhoneOverlay.isLandscapeCameraPreview();
-        PhoneCameraPage gripCamera = PhoneOverlay.isCameraMode()
-                && PhoneOverlay.getCurrentPage() instanceof PhoneCameraPage page ? page : null;
+        CameraGrip gripCamera = PhoneOverlay.isCameraMode()
+                && PhoneOverlay.getCurrentPage() instanceof CameraGrip page && page.gripActive() ? page : null;
         float rotation = gripCamera == null ? (landscape ? 1.0F : 0.0F) : cameraGrip;
         poseStack.pushPose();
 

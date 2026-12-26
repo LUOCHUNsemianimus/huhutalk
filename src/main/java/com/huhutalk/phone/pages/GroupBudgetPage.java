@@ -478,7 +478,7 @@ public final class GroupBudgetPage extends PhonePage {
         boolean enabled=pending==null && !(mine ? m.paused() : snapshot.paused());
         if (!unlimited) {
             boolean used=mine ? m.used()>0 : snapshot.callUsed()>0 || snapshot.eventUsed()>0;
-            rows.add(formButton(AutonomyPage.tr("reset"),()->AutonomyPage.openConfirm(groupId,
+            rows.add(formButton(AutonomyPage.tr(mine ? "reset" : "resetWorld"),()->AutonomyPage.openConfirm(groupId,
                     mine ? Action.RESET_MINE : Action.RESET_WORLD),false).enabled(enabled && used));
         }
         var change=mine ? (unlimited ? Action.RESTORE_MINE : Action.UNLIMIT_MINE)

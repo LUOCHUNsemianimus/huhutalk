@@ -1,5 +1,33 @@
 # 更新日志 / Changelog
 
+## 1.2.4.1 — Hotfix / 热修复
+
+### English
+
+**Minecraft 1.21.1 · NeoForge 21.1.243+ (21.1.x) · Java 21**
+
+- Ask AI understands more everyday descriptions and follow-up questions. It can explain prerequisites, check supported local settings again after a change and keep related switches separate when you ask to adjust just one.
+- Optional Deep Lookup is off by default. Open Ask AI → Chat & memory → Enable lookup for this session. It can share relevant local setting values with the model. Clear questions can be answered in one request. A tool lookup can add one paid request per question. Changes still require your approval.
+- Fixed the UI style shortcut in Ask AI. It now opens the appearance options inside HuhuTalk.
+- Eligible group owners can confirm a higher world interaction frequency and higher daily limits together when raising a group preset. Custom world quotas and personal sponsorship caps are preserved.
+- Resetting the daily world allowance restores both group events and automatic requests. It does not refund previous charges or change personal sponsorship limits.
+- Fixed the landscape transition and handset alignment when opening the camera from chat.
+
+For multiplayer, install the same build on the server and all clients. Back up your world and configuration before updating.
+
+### 中文
+
+**Minecraft 1.21.1 · NeoForge 21.1.243+ (21.1.x) · Java 21**
+
+- 问问 AI 改进了口语提问和连续追问，能解释功能前置条件，调整设置后可重新读取支持的本机值。只想改一个开关时，会区分需要保留的关联设置。
+- 深度查询默认关闭，可在「问问 AI → 对话与记忆」中为本次会话开启。开启后，相关本机设置值可能发送给模型。明确的问题可一次回答，需要调用工具时每题最多增加一次付费请求。修改设置仍需玩家授权。
+- 修复问问 AI 的界面风格跳转，现在会直达 HuhuTalk 内的外观设置。
+- 群聊升档时，符合权限要求的群主可一次确认同步提高全服互动频率和每日额度。保留自定义全服额度及个人赞助上限。
+- 重置今日全服额度会同时恢复群事件和自动请求次数，个人赞助额度不变，已产生的费用不退。
+- 修复从聊天内打开相机后切换横屏时缺少握持过渡动画和手机错位的问题。
+
+联机请在服务端和所有客户端使用同一版本。更新前建议备份存档与配置。
+
 ## 1.2.4 — 2026-12-24
 
 - 经典界面仍为默认，可切换现代界面与配色。重设计相机、图库与空间动态页面。

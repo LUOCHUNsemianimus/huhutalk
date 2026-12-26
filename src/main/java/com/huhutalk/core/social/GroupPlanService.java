@@ -66,8 +66,16 @@ public final class GroupPlanService {
     }
 
     public static RhythmResult handleRhythm(ServerPlayer player, RhythmRequest request) {
+        return handleRhythm(player, request, null);
+    }
+
+    public static RhythmResult handleQuotaRhythm(ServerPlayer player, QuotaRhythmRequest confirmation) {
+        return handleRhythm(player, confirmation.edit(), confirmation);
+    }
+
+    private static RhythmResult handleRhythm(ServerPlayer player, RhythmRequest request, QuotaRhythmRequest confirmation) {
         var panel = request.panel();
-        var response = process(player,panel.request(),panel.custom(),true,true,false,true,false,request);
+        var response = process(player,panel.request(),panel.custom(),true,true,false,true,false,request,confirmation);
         var ticket = response.result().data() == null ? null : pending.get(player);
         var pace = new PaceResult(new LinkedResult(response,ticket == null ? null : ticket.quote()),ticket != null && ticket.smart());
         if (ticket == null || ticket.rhythm() == null) return new RhythmResult(pace,0,0,0,false,false);
@@ -125,16 +133,17 @@ public final class GroupPlanService {
 
     private static PanelResult process(ServerPlayer player, Request r, Values custom, boolean panel,
                                        boolean linked, boolean sync, boolean paced, boolean recommended) {
-        return process(player,r,custom,panel,linked,sync,paced,recommended,null);
+        return process(player,r,custom,panel,linked,sync,paced,recommended,null,null);
     }
 
     private static PanelResult process(ServerPlayer player, Request r, Values custom, boolean panel,
-                                       boolean linked, boolean sync, boolean paced, boolean recommended, RhythmRequest edit) {
+                                       boolean linked, boolean sync, boolean paced, boolean recommended, RhythmRequest edit, QuotaRhythmRequest confirmation) {
         var server = player.server;
         if (!server.isSameThread() || player.hasDisconnected() || !player.connection.getConnection().isConnected()
                 || server.getPlayerList().getPlayer(player.getUUID()) != player) return fail(r, Status.DENIED);
         long now = System.nanoTime();
         boolean write = r.token() != null;
+        if (confirmation != null && (!write || !edit.raise())) return fail(r, Status.DENIED);
         if (sync && (!linked || !write)) return fail(r, Status.DENIED);
         if (!write) {
             var last = reads.get(player);
@@ -205,12 +214,24 @@ public final class GroupPlanService {
                     var selected = manual ? null : PaceProfile.valueOf(mode.name());
                     Values next = manual ? new Values(custom.opening(),custom.seconds(),cap)
                             : new Values(true,selected.quiet,cap);
-                    if (edit.raise() && !mayRaise(quote.access(),next.opening(),paused || policy.world().budgetPaused(),
-                            policy.world().activity()==SocialPolicyStore.Activity.OFF,rhythm.floor(),nextRhythm.minutes()))
-                        return fail(r,Status.DENIED);
+                    boolean off = policy.world().activity() == SocialPolicyStore.Activity.OFF;
+                    boolean speedUp = edit.raise() && mayRaise(quote.access(), next.opening(),
+                            paused || policy.world().budgetPaused(), off, rhythm.floor(), nextRhythm.minutes());
+                    GroupChatSchedulingSettings.LimitCommit commit =
+                            () -> !speedUp || policy.raiseGroupRhythm(nextRhythm.minutes(), mode);
+                    if (confirmation != null) {
+                        var target = WorldQuotaRecommendation.valueOf(r.plan().name());
+                        int previous = current == null ? 240 : current.minutes();
+                        if (manual || !target.canSync(quote, off, paused, previous)
+                                || confirmation.events() != target.events(0) || confirmation.calls() != target.calls(0))
+                            return fail(r, Status.DENIED);
+                        var frequency = commit;
+                        commit = () -> WorldPlanChange.applyLimits(policy, quote,
+                                target.events(0), target.calls(0), frequency);
+                    } else if (edit.raise() && !speedUp) return fail(r, Status.DENIED);
                     GroupChatSchedulingSettings.applyPlan(root,id,schedule,timing,greeting,true,next,player.getUUID(),
                             manual ? new Values(next.opening(),next.seconds(),0) : null,
-                            () -> !edit.raise() || policy.raiseGroupRhythm(nextRhythm.minutes(),mode),
+                            commit,
                             smart ? selected : null,initialize && selected!=null,nextRhythm,manual ? Integer.valueOf(nextRhythm.minutes()) : null);
                     return new PanelResult(new Result(r.id(),id,Status.OK,null),null,null);
                 }

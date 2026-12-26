@@ -1,4 +1,4 @@
-# HuhuTalk 1.2.4 · NeoForge 1.21.1
+# HuhuTalk 1.2.4.1 · NeoForge 1.21.1
 
 [简体中文](README.md) · [Changelog](CHANGELOG.md) · [All releases](https://github.com/LUOCHUNsemianimus/huhutalk/releases)
 
@@ -10,8 +10,8 @@ Choose one JAR for your Minecraft version and loader. This branch builds the **N
 
 | Minecraft | Loader | Java | Download JAR | Details |
 | --- | --- | --- | --- | --- |
-| 1.21.1 | NeoForge 21.1.243+ (21.1.x) | 21 | [huhutalk-1.2.4.jar](https://github.com/LUOCHUNsemianimus/huhutalk/releases/download/v1.2.4/huhutalk-1.2.4.jar) | [Release notes](https://github.com/LUOCHUNsemianimus/huhutalk/releases/tag/v1.2.4) |
-| 1.20.1 | Forge 47.4.16+ (47.x) | 17 | [huhutalk-1.2.2-forge1.20.1.jar](https://github.com/LUOCHUNsemianimus/huhutalk/releases/download/v1.2.2-forge1.20.1/huhutalk-1.2.2-forge1.20.1.jar) | [Release notes](https://github.com/LUOCHUNsemianimus/huhutalk/releases/tag/v1.2.2-forge1.20.1) |
+| 1.21.1 | NeoForge 21.1.243+ (21.1.x) | 21 | [huhutalk-1.2.4.1.jar](https://github.com/LUOCHUNsemianimus/huhutalk/releases/download/v1.2.4.1/huhutalk-1.2.4.1.jar) | [Release notes](https://github.com/LUOCHUNsemianimus/huhutalk/releases/tag/v1.2.4.1) |
+| 1.20.1 | Forge 47.4.16+ (47.x) | 17 | [huhutalk-1.2.4-forge1.20.1.jar](https://github.com/LUOCHUNsemianimus/huhutalk/releases/download/v1.2.4-forge1.20.1/huhutalk-1.2.4-forge1.20.1.jar) | [Release notes](https://github.com/LUOCHUNsemianimus/huhutalk/releases/tag/v1.2.4-forge1.20.1) |
 
 Open the phone’s Ask AI → This Update to explore what’s new.
 

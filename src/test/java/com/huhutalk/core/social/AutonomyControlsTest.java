@@ -97,4 +97,35 @@ public class AutonomyControlsTest {
         p.groupEvents().setLimit(0);
         assertFalse(p.unlimitedAutomation(true));
     }
+
+    @Test public void eventOnlyAndCombinedResetKeepBothGrossCounters() throws Exception {
+        for (boolean withCall : new boolean[]{false, true}) {
+            var root = temp.newFolder().toPath();
+            var id = UUID.randomUUID();
+            var group = UUID.randomUUID();
+            var ticket = new GroupEventBudget.Ticket(id, group, GroupEventBudget.utcDay(NOW));
+            var used = new GroupEventBudget.Entry(ticket, UUID.randomUUID(), GroupEventBudget.Status.USED);
+            var ledger = new GroupEventBudget.State(1, java.util.Map.of(id, used));
+            java.nio.file.Files.writeString(root.resolve("huhutalk-group-event-budget.json"),
+                    new com.google.gson.Gson().toJson(ledger));
+            var p = new SocialPolicyStore(root);
+            p.setWorld(p.world().withBudget(1, false, false));
+            if (withCall) {
+                var r = p.reserveGroup(new Scope(UUID.randomUUID(), "maid"), Stage.GROUP_OPENING,
+                        group, UUID.randomUUID(), NOW).request();
+                assertTrue(p.settle(r.id(), Status.SUCCEEDED, "sent", null, null));
+            }
+            assertEquals(0, p.groupEvents().balance(NOW).remaining());
+            assertEquals(withCall ? 1 : 0, p.usedToday(NOW));
+            assertTrue(p.resetToday(NOW));
+            p = new SocialPolicyStore(root);
+            assertFalse(p.resetToday(NOW));
+            assertEquals(1, p.groupEvents().balance(NOW).remaining());
+            assertEquals(1, p.groupEvents().grossUsed(NOW));
+            assertEquals(0, p.usedToday(NOW));
+            assertEquals(withCall ? 1 : 0, p.grossToday(NOW));
+            assertNull(p.groupEvents().reserve(id, group, NOW));
+            assertNotNull(p.groupEvents().reserve(UUID.randomUUID(), group, NOW));
+        }
+    }
 }

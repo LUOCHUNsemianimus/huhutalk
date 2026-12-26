@@ -13,6 +13,14 @@ public enum WorldQuotaRecommendation {
             if (item != CUSTOM && item.events == events && item.calls == calls) return item;
         return CUSTOM;
     }
+    /** Only a known, lower world preset is eligible. Never normalize a custom pair. */
+    public boolean canSync(WorldBudgetPreset.Quote quote, boolean off, boolean paused, int previousMinutes) {
+        return !off && !paused && quote != null
+                && (quote.access() == WorldBudgetPreset.Access.LOCAL || quote.access() == WorldBudgetPreset.Access.ADMIN)
+                && match(quote.events(), quote.calls()) != CUSTOM && higherThan(quote)
+                && previousMinutes >= PaceProfile.valueOf(name()).window() / 60;
+    }
+
     public boolean higherThan(WorldBudgetPreset.Quote quote) {
         if (quote == null || quote.paused() || this == CUSTOM || quote.events() <= 0 || quote.calls() <= 0
                 || (WorldBudgetPreset.match(quote.events(), quote.calls()) == WorldBudgetPreset.CUSTOM

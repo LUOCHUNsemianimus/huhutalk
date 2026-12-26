@@ -170,6 +170,13 @@ final class SocialSettingsPage extends PhonePage {
     private AutonomyPage rhythm;
     private int rhythmTop = -1;
     private boolean expandOnLoad;
+    private boolean focusQuota;
+    private int quotaControlTop = -1;
+    static void openQuotaControls() {
+        var page = new SocialSettingsPage();
+        page.focusQuota = true;
+        PhoneOverlay.pushPage(page);
+    }
     static void openRhythm() {
         var page = new SocialSettingsPage();
         page.expandOnLoad = true;
@@ -547,7 +554,8 @@ final class SocialSettingsPage extends PhonePage {
                     var s = AutonomyClient.state();
                     if (s!=null && s.world()!=null && s.canManageWorld()) {
                         var w=s.world();
-                        if (!w.unlimited()) addQuotaControl(rows,"reset",com.huhutalk.core.social.AutonomyService.Action.RESET_WORLD,s);
+                        if (focusQuota && !rhythm.busy() && !AutonomyClient.pending()) quotaControlTop = nextTop(rows);
+                        if (!w.unlimited()) addQuotaControl(rows,"resetWorld",com.huhutalk.core.social.AutonomyService.Action.RESET_WORLD,s);
                         addQuotaControl(rows,w.unlimited()?"restore":"unlimit",w.unlimited()
                                 ? com.huhutalk.core.social.AutonomyService.Action.RESTORE_WORLD
                                 : com.huhutalk.core.social.AutonomyService.Action.UNLIMIT_WORLD,s);
@@ -751,7 +759,12 @@ final class SocialSettingsPage extends PhonePage {
             inlineBudget.tick();
             if (!current()) closeInline();
         }
-        for (Row row : layout()) {
+        var visibleRows = layout();
+        if (focusQuota && quotaControlTop >= 0) {
+            focusQuota = false;
+            setScrollOffset(Math.max(0, quotaControlTop - PhoneText.px(50)));
+        }
+        for (Row row : visibleRows) {
             int top = scrollY(row.top());
             if (top + row.height() <= 0 || top >= h) continue;
             if (row.top() == rhythmTop && rhythm != null) {

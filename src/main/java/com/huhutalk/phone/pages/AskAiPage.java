@@ -62,6 +62,13 @@ import java.util.concurrent.TimeUnit;
  * page only owns layout and the explicit send/cancel controls.</p>
  */
 public final class AskAiPage extends PhonePage {
+    private boolean lookupAllowed;
+
+    private void toggleLookup() {
+        lookupAllowed = !lookupAllowed;
+        PhoneOverlay.requestRedraw();
+    }
+
     private static final String PREFIX = "gui.huhutalk.ask_ai.";
 
     static final ResourceLocation ICON = ResourceLocation.fromNamespaceAndPath(HuhuTalk.MOD_ID, "textures/icon/ask_ai.png");
@@ -186,6 +193,7 @@ public final class AskAiPage extends PhonePage {
 
     private void resetContext(boolean fresh) {
         if (busy() || !current() || !attached()) return;
+        lookupAllowed = false;
         var session = AskAiSession.client();
         if (fresh) session.start(scopeKey());
         else session.clear();
@@ -385,6 +393,7 @@ public final class AskAiPage extends PhonePage {
     }
 
     @Override public void onClose() {
+        lookupAllowed = false;
         autonomyGuide = null;
         for (var card : localCards) if (card.change() != null) card.change().invalidate();
         stopRequest();
@@ -1502,6 +1511,7 @@ public final class AskAiPage extends PhonePage {
         var shippedManualTexts = ManualTextSource.readShipped(language);
         var sources = new ArrayList<>(AskAiManualSources.sourcesFor(question, uiManualTexts, shippedManualTexts,
                 topics, key -> ManualTextSource.shippedText(language, key)));
+        int publicManualCount = groupId.isEmpty() && maidId.isEmpty() ? sources.size() : 0;
         // 命中的随包设置事实排在帮助之后、当前设置快照之前：静态事实优先于旧回答，实时快照仍最后覆盖。
         sources.addAll(AskAiSettingKnowledge.sourcesFor(question, language, AskAiPage::currentLocalSetting));
         if (groupId.isEmpty() && maidId.isEmpty()) {
@@ -1513,6 +1523,9 @@ public final class AskAiPage extends PhonePage {
                 if (!name.isBlank() && !help.isBlank()) sources.add(new AskAiClient.Source(name,help));
             }
         }
+        var context = memory.context();
+        com.huhutalk.client.assist.AskAiSocialKnowledge.append(sources, question, context, language, publicManualCount);
+        AskAiControls.append(sources, question, context, language);
         String settingsForQuestion = contactSettings.isBlank() ? liveSettings : contactSettings;
         if (!settingsForQuestion.isBlank()) {
             String settingsLabel = !groupId.isEmpty()
@@ -1527,11 +1540,15 @@ public final class AskAiPage extends PhonePage {
                 .map(container -> container.getModInfo().getVersion().toString()).orElse("unknown");
         status = "waiting";
         if (!attached()) { status = "settings_unavailable"; PhoneOverlay.requestRedraw(); return; }
-        var context = memory.context();
+        var lookup = lookupAllowed ? new AskAiLookup(language, () -> lookupAllowed
+                && current() && attached() && personalKey == AskAiClient.hasKey()
+                && (personalKey || AskAiClient.canUseLocalSite())) : null;
+        var plan = lookup == null ? new AskAiLookup.Plan(sources, null)
+                : lookup.plan(question, context, sources);
         var request = personalKey
-                ? AskAiClient.askWithHistory(question, context, sources, version, language,
-                        MaidModPresence.isLoaded())
-                : AskAiClient.askUsingLocalSiteWithHistory(question, context, sources, version, language);
+                ? AskAiClient.askWithHistory(question, context, plan.sources(), version, language,
+                        MaidModPresence.isLoaded(), plan.fallback())
+                : AskAiClient.askUsingLocalSiteWithHistory(question, context, plan.sources(), version, language, plan.fallback());
         PhoneOverlay.requestRedraw();
         pending = request;
         request.whenComplete((reply, failure) -> client.execute(() -> {
@@ -1805,6 +1822,8 @@ public final class AskAiPage extends PhonePage {
                                 new SettingsGuidePage(new SettingsGuide.Request(memory.setting,null,null))));
                     next = rowButton(g,x,y,w,next,"session_new",() -> resetContext(true));
                     next = rowButton(g,x,y,w,next,"session_clear",() -> resetContext(false));
+                    next = card(g,x+pad,y,bodyWidth,next,null,tr("lookup_note"),false);
+                    next = rowButton(g,x,y,w,next,lookupAllowed ? "lookup_off" : "lookup_on",this::toggleLookup);
                     next = card(g,x+pad,y,bodyWidth,next,null,tr("session_hint"),false);
                 }
             }
@@ -1926,14 +1945,18 @@ public final class AskAiPage extends PhonePage {
             next = card(g, x + pad, y, bodyWidth, next, tr("autonomy_title"), tr("autonomy_body"), true);
             if (!AutonomyClient.available()) {
                 next = card(g, x + pad, y, bodyWidth, next, null, tr("autonomy_unavailable"), false);
-            } else if (guide.scope() == AutonomyGuide.Scope.GROUP && groupId.isEmpty()
+            } else if (guide.scope() != AutonomyGuide.Scope.WORLD && groupId.isEmpty()
                     && !GroupBudgetPage.supported(Session.current())) {
                 next = card(g, x + pad, y, bodyWidth, next, null, tr("autonomy_picker_unavailable"), false);
             } else {
                 next = rowButton(g, x, y, w, next, "autonomy_open", () -> {
                     if (!current() || !attached() || busy() || autonomyGuide != guide) return;
                     if (!AutonomyClient.available()) { status = "autonomy_unavailable"; PhoneOverlay.requestRedraw(); return; }
-                    if (guide.scope() == AutonomyGuide.Scope.WORLD)
+                    if (guide.scope() == AutonomyGuide.Scope.GROUP_RHYTHM)
+                        GroupChatPage.openSchedulingPicker();
+                    else if (guide.scope() == AutonomyGuide.Scope.WORLD && guide.quotaControls())
+                        SocialSettingsPage.openQuotaControls();
+                    else if (guide.scope() == AutonomyGuide.Scope.WORLD)
                         AutonomyPage.open(com.huhutalk.core.social.AutonomyService.WORLD);
                     else if (!groupId.isEmpty()) AutonomyPage.open(UUID.fromString(groupId));
                     else if (GroupBudgetPage.supported(Session.current()))

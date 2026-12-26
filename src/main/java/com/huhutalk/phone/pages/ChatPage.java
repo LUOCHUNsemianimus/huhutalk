@@ -2,6 +2,7 @@ package com.huhutalk.phone.pages;
 
 import com.huhutalk.common.chat.ChatReplyUnits;
 import com.huhutalk.api.phone.camera.PhoneCameraHost;
+import com.huhutalk.api.phone.camera.CameraGrip;
 import com.huhutalk.api.phone.ui.PhoneImages;
 import com.huhutalk.client.PlayerStickerCatalog;
 import com.huhutalk.client.voice.PlayerVoiceRecorder;
@@ -92,7 +93,11 @@ import java.util.WeakHashMap;
  * 于是"手机体透明 + 擦除机壳 + 侧键接管 + 取景姿态"这套由 {@code PhoneOverlay} 驱动的行为
  * 自动生效。判据是接口而不是页面类，所以独立相机页（另一个类）也复用同一套通路。
  */
-public class ChatPage implements PhoneCameraHost {
+public class ChatPage implements CameraGrip {
+    private final CameraGrip.Motion grip = new CameraGrip.Motion();
+    @Override public float gripProgress() { return grip.progress(orientation); }
+    @Override public float gripShutterPress() { return grip.press(); }
+    @Override public boolean gripActive() { return cameraActive && cameraShot == null; }
     static final int AVATAR = 12;
     static final int MARGIN = 6;
     static final int CHAT_BACKGROUND = 0xFFF0E4EA;
@@ -780,6 +785,7 @@ public class ChatPage implements PhoneCameraHost {
     @Override
     public void cameraToggleOrientation() {
         if (!cameraActive || cameraShot != null) return;
+        grip.turn(orientation);
         orientation = orientation.toggle();
         selfieRequestSeq++;
         selfieShotPending = false;
@@ -3507,6 +3513,7 @@ public class ChatPage implements PhoneCameraHost {
             stopVoice(true);
         }
         voicePlayer.reset();
+        grip.reset();
         cameraActive = true;
         orientation = com.huhutalk.api.phone.camera.PhotoOrientation.PORTRAIT;
         cameraShot = null;
@@ -3690,7 +3697,12 @@ public class ChatPage implements PhoneCameraHost {
     private void renderCameraMode(GuiGraphics g, Font font, int baseX, int baseY, int w) {
         int h = phoneH();
         if (PhoneOverlay.isModelScreen() && PhoneOverlay.isLandscapeCameraPreview()) {
-            LandscapePhoneViewfinder.render(g, font, baseX, baseY, w, h, frontCamera, lastCamShotKey);
+            if (modern()) {
+                LandscapePhoneViewfinder.renderModern(g, font, baseX, baseY, w, h, frontCamera,
+                        lastCamShotKey, grip.press() > 0.0F);
+            } else {
+                LandscapePhoneViewfinder.render(g, font, baseX, baseY, w, h, frontCamera, lastCamShotKey);
+            }
             return;
         }
         int navH = navH();
@@ -4014,6 +4026,7 @@ public class ChatPage implements PhoneCameraHost {
      * 那张竖屏离屏画面，而不是主画面。
      */
     private void takePhoto() {
+        if (!selfieShotPending) grip.shutter();
         if (frontCamera || isRearLandscapeMode()) {
             takeSelfiePhoto();
             return;

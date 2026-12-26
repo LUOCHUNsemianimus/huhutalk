@@ -285,7 +285,7 @@ public final class AutonomyPage extends PhonePage {
             if (w != null) {
                 rows.add(text(tr("calls", w.total(), w.unlimited() || w.legacyUnlimited() ? "∞" : Math.max(0L, (long)w.limit()-w.used()))));
                 rows.add(text(tr("events", w.eventsTotal(), w.unlimited() ? "∞" : Math.max(0L, (long)w.eventsLimit()-w.eventsUsed()))));
-                rows.add(button("reset", Action.RESET_WORLD, s));
+                rows.add(button("resetWorld", Action.RESET_WORLD, s));
                 rows.add(button(w.unlimited() ? "restore" : "unlimit", w.unlimited() ? Action.RESTORE_WORLD : Action.UNLIMIT_WORLD, s));
                 if (!s.canManageWorld() || w.paused() || w.reason() == Reason.PENDING || w.limit() <= 0 || w.eventsLimit() <= 0)
                     rows.add(note(tr("worldDisabled")));

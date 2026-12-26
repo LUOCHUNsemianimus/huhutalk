@@ -53,9 +53,9 @@ import net.minecraft.resources.ResourceLocation;
  *
  * <h2>⚠ 不要继承 {@code PhonePage}</h2>
  * 它的 {@code render} 是 {@code final} 且必定用 {@code pageBackground()} 铺满整个内容区，
- * 会把取景框整个盖死。相机页只能像本类这样直接 {@code implements PhoneCameraHost} 自绘。
+ * 会把取景框整个盖死。相机页只能像本类这样直接 {@code implements CameraGrip} 自绘。
  */
-public class PhoneCameraPage implements PhoneCameraHost {
+public class PhoneCameraPage implements CameraGrip {
 
     /**
      * 装饰缩略图用的临时照片 key。
@@ -85,23 +85,9 @@ public class PhoneCameraPage implements PhoneCameraHost {
     /** 当前是否使用前摄（自拍）。默认 false = 后摄。 */
     private boolean frontCamera = false;
     private long shutterFeedbackUntil;
-    private float gripStart;
-    private long gripTransitionAt;
-    private long gripShutterAt;
-
-    public float gripProgress() {
-        float target = orientation == PhotoOrientation.LANDSCAPE ? 1.0F : 0.0F;
-        if (!HuhuTalkClientSettings.isUiAnimationEnabled() || gripTransitionAt == 0L) return target;
-        float t = Math.min(1.0F, (System.nanoTime() - gripTransitionAt) / 280_000_000.0F);
-        t = t * t * (3.0F - 2.0F * t);
-        return gripStart + (target - gripStart) * t;
-    }
-
-    public float gripShutterPress() {
-        if (!HuhuTalkClientSettings.isUiAnimationEnabled() || gripShutterAt == 0L) return 0.0F;
-        float t = (System.nanoTime() - gripShutterAt) / 180_000_000.0F;
-        return t >= 1.0F ? 0.0F : (float) Math.sin(Math.PI * Math.max(0.0F, t));
-    }
+    private final CameraGrip.Motion grip = new CameraGrip.Motion();
+    @Override public float gripProgress() { return grip.progress(orientation); }
+    @Override public float gripShutterPress() { return grip.press(); }
     private com.huhutalk.api.phone.camera.PhotoOrientation orientation = com.huhutalk.api.phone.camera.PhotoOrientation.PORTRAIT;
     /** 前摄抓图请求是否在途（防重复按快门）。 */
     private boolean selfieShotPending = false;
@@ -155,8 +141,7 @@ public class PhoneCameraPage implements PhoneCameraHost {
 
     @Override
     public void cameraToggleOrientation() {
-        gripStart = gripProgress();
-        gripTransitionAt = System.nanoTime();
+        grip.turn(orientation);
         orientation = orientation.toggle();
         selfieRequestSeq++;
         selfieShotPending = false;
@@ -184,7 +169,7 @@ public class PhoneCameraPage implements PhoneCameraHost {
      */
     @Override
     public void cameraPrimaryAction() {
-        gripShutterAt = System.nanoTime();
+        grip.shutter();
         if (HuhuTalkClientSettings.isModernChat()) {
             shutterFeedbackUntil = System.currentTimeMillis() + 140;
             PhoneOverlay.requestRedraw();
@@ -220,8 +205,7 @@ public class PhoneCameraPage implements PhoneCameraHost {
      */
     @Override
     public void onClose() {
-        gripTransitionAt = 0L;
-        gripShutterAt = 0L;
+        grip.reset();
         selfieRequestSeq++;
         selfieShotPending = false;
         PhoneOverlay.requestRedraw();
