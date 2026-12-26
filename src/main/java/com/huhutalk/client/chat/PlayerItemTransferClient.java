@@ -12,11 +12,13 @@ import com.huhutalk.network.transport.PacketDistributor;
 public final class PlayerItemTransferClient {
     public record Event(S2CPlayerItemTransferPacket.Operation operation, S2CPlayerItemTransferPacket.Result result, UUID requestId, UUID peer, List<PlayerItemMessage> messages, long nextCursor, boolean mayHaveMore) {}
     private static final Map<UUID, C2SPlayerItemTransferPacket> pending = new HashMap<>();
+    private static final Map<UUID, PlayerItemMessage> latest = new HashMap<>();
+    private static final Set<UUID> seenMessages = new HashSet<>();
     private static final List<Event> events = new ArrayList<>();
     private static Object connection;
     private static UUID owner;
     private PlayerItemTransferClient() {}
-    public static void onConnectionReset() { pending.clear(); events.clear(); connection = null; owner = null; }
+    public static void onConnectionReset() { pending.clear(); events.clear(); latest.clear(); seenMessages.clear(); connection = null; owner = null; }
     public static void cancel(UUID request) { pending.remove(request); }
     private static boolean available(UUID peer) {
         var mc = Minecraft.getInstance(); var current = mc.getConnection(); var player = mc.player;
@@ -51,9 +53,16 @@ public final class PlayerItemTransferClient {
             cursor = message.sequence();
         }
         if (request != null) pending.remove(packet.requestId());
+        for (var message : packet.messages()) {
+            boolean fresh = seenMessages.add(message.messageId());
+            if (delivery && fresh) PlayerConversationClient.incoming(packet.peer(), 1);
+            latest.merge(packet.peer(), message, (old, next) -> next.sequence() > old.sequence() ? next : old);
+        }
         events.add(new Event(packet.operation(), packet.result(), packet.requestId(), packet.peer(), packet.messages(),
                 packet.operation() == S2CPlayerItemTransferPacket.Operation.HISTORY ? cursor : 0,
                 packet.operation() == S2CPlayerItemTransferPacket.Operation.HISTORY && packet.result() == S2CPlayerItemTransferPacket.Result.OK && packet.messages().size() == S2CPlayerItemTransferPacket.MAX_HISTORY));
     }
+    public static PlayerItemMessage latest(UUID peer) { return latest.get(peer); }
+    public static Set<UUID> knownPeers() { return Set.copyOf(latest.keySet()); }
     public static List<Event> drainEvents() { var copy = List.copyOf(events); events.clear(); return copy; }
 }

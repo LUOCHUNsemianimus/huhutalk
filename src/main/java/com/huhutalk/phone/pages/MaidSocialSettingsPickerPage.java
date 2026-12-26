@@ -5,6 +5,7 @@ import com.huhutalk.api.phone.ui.PhoneRow;
 import com.huhutalk.api.phone.ui.PhoneText;
 import com.huhutalk.client.assist.AskAiMaidDirectory;
 import com.huhutalk.client.render.PhoneScreenTarget;
+import com.huhutalk.client.social.SocialSettingsClient.Session;
 import com.huhutalk.network.AskAiMaidDirectoryPayloads.Contact;
 import com.huhutalk.phone.PhoneOverlay;
 import net.minecraft.client.gui.GuiGraphics;
@@ -18,24 +19,24 @@ import java.util.concurrent.CompletableFuture;
 final class MaidSocialSettingsPickerPage extends PhonePage {
     static final String TITLE_KEY = "gui.huhutalk.social.maid_picker_title";
 
-    private final SocialSettingsPage.Session session = SocialSettingsPage.Session.current();
+    private final Session session = Session.current();
     private CompletableFuture<AskAiMaidDirectory.Result> pending;
     private boolean reloadOnReveal;
     private List<Contact> contacts = List.of();
     private String status = "unavailable";
 
     @Override protected String title() { return PhoneText.tr(TITLE_KEY); }
-    @Override protected int pageBackground() { return colors().pageBgList(); }
+    @Override protected int pageBackground() { return ChatPage.modern() ? ModernProfile.background() : colors().pageBgList(); }
     @Override protected int topBarBackground() { return BRAND_TOPBAR_BG; }
 
     @Override public void onOpen() {
-        if (!session.active(this)) return;
+        if (!active()) return;
         reloadOnReveal = false;
         status = "loading";
         var read = AskAiMaidDirectory.read();
         pending = read;
         read.whenComplete((result, error) -> {
-            if (pending != read || !session.active(this)) return;
+            if (pending != read || !active()) return;
             pending = null;
             status = error != null ? "no_receipt" : switch (result.outcome()) {
                 case OK -> "maid_picker_empty";
@@ -66,6 +67,11 @@ final class MaidSocialSettingsPickerPage extends PhonePage {
         status = "unavailable";
     }
 
+    private boolean active() {
+        return session != null && session.equals(Session.current()) && PhoneOverlay.isVisible()
+                && PhoneOverlay.getCurrentPage() == this;
+    }
+
     private boolean canRetry() {
         return pending == null && contacts.isEmpty() && !status.equals("maid_picker_empty");
     }
@@ -78,7 +84,7 @@ final class MaidSocialSettingsPickerPage extends PhonePage {
 
     @Override protected void renderContent(GuiGraphics g, int x, int y, int w, int h, float tick) {
         int pad = PhoneText.px(6);
-        boolean active = session.active(this);
+        boolean active = active();
         if (active && reloadOnReveal) onOpen();
         if (!active || contacts.isEmpty()) {
             var message = Component.literal(SocialSettingsPage.tr(active ? status : "unavailable"));
@@ -97,14 +103,18 @@ final class MaidSocialSettingsPickerPage extends PhonePage {
         for (int index = 0; index < contacts.size(); index++) {
             int top = scrollY(index * rowHeight());
             if (top + rowHeight() <= 0 || top >= h) continue;
-            PhoneRow.of(contacts.get(index).name() + "  ›").rowHeight(22).pad(6)
-                    .background(colors().cardBg())
-                    .layout(font(), pad, top, w - 2 * pad).render(g, x, y);
+            if (ChatPage.modern()) ModernProfile.card(g, x + pad, y + top, w - 2 * pad, rowHeight() - 2);
+            else com.huhutalk.api.phone.ui.PhoneShapes.fillRoundedRect(g, x + pad, y + top, w - 2 * pad, rowHeight() - 2, pad, colors().cardBg());
+            int arrow = ChatPage.modern() ? PhoneText.px(12) : 0;
+            PhoneText.drawLeftIn(g, font(), contacts.get(index).name(), x + pad, y + top, w - 2 * pad - arrow,
+                    rowHeight(), pad, colors().textPrimary(), PhoneText.scale(1.0f));
+            if (ChatPage.modern()) PhoneText.draw(g, font(), "›", x + w - 2 * pad - PhoneText.px(4),
+                    y + top + (rowHeight() - topBarLineHeight()) / 2, ModernInbox.rose(), PhoneText.scale(1.0f));
         }
     }
 
     @Override protected boolean onContentClick(double x, double y, int button, int action) {
-        if (!session.active(this) || button != GLFW.GLFW_MOUSE_BUTTON_LEFT || action != GLFW.GLFW_PRESS
+        if (!active() || button != GLFW.GLFW_MOUSE_BUTTON_LEFT || action != GLFW.GLFW_PRESS
                 || y < 0 || y >= contentViewHeight()) return false;
         int pad = PhoneText.px(6);
         if (canRetry() && hit(pad, contentViewHeight() - rowHeight(), width() - 2 * pad,
@@ -114,7 +124,7 @@ final class MaidSocialSettingsPickerPage extends PhonePage {
             return true;
         }
         for (int index = 0; index < contacts.size(); index++) {
-            if (hit(pad, scrollY(index * rowHeight()), width() - 2 * pad, PhoneText.px(22), x, y)) {
+            if (hit(pad, scrollY(index * rowHeight()), width() - 2 * pad, rowHeight() - 2, x, y)) {
                 var maid = contacts.get(index);
                 PhoneOverlay.pushPage(new SocialSettingsPage(maid.stableId(), maid.name()));
                 return true;

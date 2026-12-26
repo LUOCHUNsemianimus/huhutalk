@@ -30,6 +30,11 @@ final class GroupTextDirector {
             Use separate entries only for a natural change of beat. Keep punctuation within each entry.
             """;
 
+    static final String EXPLICIT_SILENCE_INSTRUCTION = """
+             If the source message explicitly asks you to stay quiet, return exactly {"mode":"silence","text":""}.
+             Use no other fields for silence. Otherwise follow the public reply format above.
+            """;
+
     static final String FOLLOWUP_INSTRUCTION = REPLY_INSTRUCTION + """
             Optionally include "nextActor" with a listed participant ID if another useful public reply should follow.
             Omit it to end the exchange. Use only participants with a remaining turn.
@@ -88,12 +93,15 @@ final class GroupTextDirector {
             }).toList();
             var candidate = input.candidates().stream().filter(value -> value.id().equals(action.actorId()))
                     .findFirst().orElseThrow();
-            return GSON.toJson(new ReplyInput(input.sourceSequence(), action, candidate, history, nextActors));
+            return GSON.toJson(new ReplyInput(input.sourceSequence(), action, candidate, candidate.activity(), history, nextActors,
+                    GroupChatPerspective.view(actor, List.of(), List.of())));
         }
     }
 
     private record ReplyInput(long sourceSequence, GroupChatDirector.Action action, Candidate self,
-                              List<GroupChatIdentityProjection.Line> history, List<UUID> nextActors) {}
+                              GroupChatWorldSnapshot.ActorState selfState,
+                              List<GroupChatIdentityProjection.Line> history, List<UUID> nextActors,
+                              GroupChatPerspective.View perspective) {}
 
     static List<GroupChatDirector.Action> decodePlan(String response, Set<UUID> actors, Set<Long> sequences) {
         var plan = GroupChatDirector.decode(response, actors, sequences);

@@ -210,11 +210,20 @@ public abstract class PhoneList<T> {
 
     // ==================== 唯一映射（渲染与命中都走这里） ====================
 
+    /** Align short content to the viewport bottom while keeping the viewport itself fixed. */
+    protected boolean alignToBottom() {
+        return false;
+    }
+
+    private int contentY(int totalHeight) {
+        return viewY + (alignToBottom() ? Math.max(0, viewH - totalHeight) : 0) - scrollOffset;
+    }
+
     /** 第 {@code index} 行的<b>内容坐标</b> Y。 */
     public final int itemY(int index) {
         int[] o = offsets();
         int i = Math.max(0, Math.min(index, o.length - 1));
-        return viewY + o[i] - scrollOffset;
+        return contentY(o[o.length - 1]) + o[i];
     }
 
     /**
@@ -234,11 +243,11 @@ public abstract class PhoneList<T> {
         if (n == 0) {
             return -1;
         }
-        int logical = (int) (localY - viewY) + scrollOffset;
+        int[] o = offsets();
+        int logical = (int) Math.floor(localY - contentY(o[n]));
         if (logical < 0) {
             return -1;
         }
-        int[] o = offsets();
         int lo = 0, hi = n - 1, found = -1;
         while (lo <= hi) {
             int mid = (lo + hi) >>> 1;

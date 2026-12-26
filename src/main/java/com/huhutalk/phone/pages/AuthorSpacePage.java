@@ -1,5 +1,6 @@
 package com.huhutalk.phone.pages;
 
+import com.huhutalk.api.phone.ui.PhoneShapes;
 import com.huhutalk.api.phone.ui.PhoneText;
 import com.huhutalk.client.space.SpaceClient;
 import com.huhutalk.common.space.SpaceModels.MaidVisibility;
@@ -16,6 +17,7 @@ import java.util.List;
 
 final class AuthorSpacePage extends SpaceTimelinePage {
     private final SpaceSubject author;
+    private final SpaceCover cover;
     private MaidVisibility visibility;
     private boolean sourceAware;
     private boolean readPolicy = true;
@@ -29,26 +31,67 @@ final class AuthorSpacePage extends SpaceTimelinePage {
     }
 
     AuthorSpacePage(SpaceSubject author, DemoSpacePages demo) {
+        this(author, demo, false);
+    }
+
+    AuthorSpacePage(SpaceSubject author, DemoSpacePages demo, boolean fromProfile) {
         super(author, demo);
         this.author = author;
+        cover = new SpaceCover(this, author, fromProfile);
     }
+
+    int coverWidth() { return width(); }
 
     @Override protected String title() { return displayName(author); }
 
-    @Override protected void renderTopBarExtras(GuiGraphics g, int x, int y, int w, int h, int textY) {
-        if (demo != null) return;
-        topAction(g, tr("profile.title"), x, textY, w, true, true);
+    int navHeight() { return contentTop(); }
+
+    void coverResized(int before, int after) {
+        int offset = scrollOffset();
+        if (before != after && offset >= before) setScrollOffset(offset + after - before);
     }
 
-    @Override protected boolean onTopBarClick(double x, double y, int button, int action) {
-        if (demo != null) return false;
-        if (!primary(button, action) || x < width() * 0.65) return false;
-        PhoneOverlay.pushPage(new ContactInfoPage(author, displayName(author)));
-        return true;
+    @Override protected void renderTopBar(GuiGraphics g, int x, int y, int w) {
+        if (!ChatPage.modern()) {
+            super.renderTopBar(g, x, y, w);
+            return;
+        }
+        int h = navHeight();
+        int offset = scrollOffset();
+        int fade = Math.min(255, offset * 255 / Math.max(1, cover.bannerHeight() - h));
+        if (fade == 255) {
+            ChatPage.drawModernNav(g, font(), x, y, w, h, cover.name(), "", 0, 0);
+            return;
+        }
+        g.enableScissor(x, y, x + w, y + h);
+        try {
+            cover.drawBanner(g, x, y - offset, w);
+        } finally {
+            g.disableScissor();
+        }
+        if (fade > 0) g.fill(x, y, x + w, y + h, (fade << 24) | 0x00FFFCFD);
+        int back = Math.min(15, PhoneText.px(12));
+        float scale = topBarTextScale();
+        int badge = Math.min(back, h / 2);
+        int badgeAlpha = Math.min(255, 2 * (255 - fade));
+        PhoneShapes.fillRoundedRect(g, x + back - badge, y + h / 2 - badge,
+                2 * badge, 2 * badge, badge, (badgeAlpha << 24) | 0x00FFFCFD);
+        int ink = (com.huhutalk.client.settings.HuhuTalkClientSettings.getModernPaletteId().equals("pearl_pink") ? 0xFFAA365C : com.huhutalk.client.theme.ThemeManager.getActive().accent());
+        if (!ModernInk.icon(g, 5, x + back, y + h / 2, Math.min(16, PhoneText.px(13)), ink)) {
+            PhoneText.drawCenteredIn(g, font(), "←", x, y, 2 * back, h, ink, scale);
+        }
+        if (fade >= 8) {
+            int left = PhoneText.px(27);
+            float titleScale = PhoneText.scale(1.12f);
+            String title = PhoneText.truncate(font(), cover.name(), Math.max(1, w - left - 4), titleScale);
+            ModernInk.draw(g, font(), title, x + left, y + h / 2 - PhoneText.height(font(), titleScale) / 2,
+                    (fade << 24) | 0x00382635, titleScale);
+        }
     }
 
     @Override void update(long now) {
         super.update(now);
+        cover.update(now);
         if (author.kind() != SpaceSubject.Kind.MAID || !readPolicy || policyPending || now < policyAt) return;
         policyAt = now + REQUEST_GAP;
         readPolicy = false;
@@ -66,8 +109,14 @@ final class AuthorSpacePage extends SpaceTimelinePage {
         });
     }
 
+    @Override void changed() {
+        super.changed();
+        cover.changed();
+    }
+
     @Override void clear() {
         super.clear();
+        cover.clear();
         visibility = null;
         sourceAware = false;
         readPolicy = true;
@@ -76,17 +125,20 @@ final class AuthorSpacePage extends SpaceTimelinePage {
     }
 
     @Override int listHeaderHeight() {
-        if (demo != null) return 2 * pad() + 2 * lineHeight();
-        if (!hasPolicy()) return 0;
-        int rows = 2 + (choosing ? choices().size() : 0) + (policyStatus.isEmpty() ? 0 : 1);
-        return pad() + rows * (controlHeight() + pad()) + explanationHeight();
+        if (demo != null) return ChatPage.modern() ? cover.height() : 2 * pad() + 2 * lineHeight();
+        if (!hasPolicy()) return cover.height();
+        int rows = (canComposeMaidPhoto() ? 2 : 1) + (choosing ? choices().size() : 0) + (policyStatus.isEmpty() ? 0 : 1);
+        return cover.height() + pad() + rows * (controlHeight() + pad()) + explanationHeight();
     }
 
     @Override void drawListHeader(GuiGraphics g, int x, int y, int w) {
-        if (demo != null) {
+        if (ChatPage.modern()) {
+            cover.draw(g, x, y, w);
+            y += cover.height();
+        } else if (demo != null) {
             demo.avatar(g, author, x + pad(), y + pad(), 2 * lineHeight(), colors().textMuted());
-            return;
         }
+        if (demo != null) return;
         if (!hasPolicy()) return;
         int top = y + pad();
         int step = controlHeight() + pad();
@@ -113,10 +165,15 @@ final class AuthorSpacePage extends SpaceTimelinePage {
             message(g, policyStatus, x, top, w, controlHeight());
             top += step;
         }
-        pill(g, tr("profile.maid_post"), x + pad(), top, w - 2 * pad(), controlHeight(), !policyPending);
+        if (canComposeMaidPhoto()) {
+            pill(g, tr("profile.maid_post"), x + pad(), top, w - 2 * pad(), controlHeight(), true);
+        }
     }
 
     @Override boolean clickListHeader(double x, double y) {
+        int coverHeight = cover.height();
+        if (y < coverHeight) return cover.click(x, y);
+        y -= coverHeight;
         if (!hasPolicy() || policyPending) return false;
         int step = controlHeight() + pad();
         if (hit(pad(), pad(), width() - 2 * pad(), controlHeight(), x, y)) {
@@ -132,15 +189,16 @@ final class AuthorSpacePage extends SpaceTimelinePage {
             top += step;
         }
         if (!policyStatus.isEmpty()) top += step;
-        if (hit(pad(), top, width() - 2 * pad(), controlHeight(), x, y)) {
+        if (canComposeMaidPhoto() && hit(pad(), top, width() - 2 * pad(), controlHeight(), x, y)) {
             PhoneOverlay.pushPage(new ProfileAlbumPage(author, ProfileAlbumPage.Mode.MAID_POST));
             return true;
         }
         return false;
     }
 
+    private boolean canComposeMaidPhoto() { return hasPolicy() && SpaceClient.profileAlbumAvailable(); }
 
-    private boolean hasPolicy() { return demo == null && (sourceAware || visibility != null); }
+    private boolean hasPolicy() { return sourceAware || visibility != null; }
 
     private String policyLabel() {
         if (!sourceAware) return visibility == MaidVisibility.OWNER_ONLY ? "maid_owner" : "maid_public";

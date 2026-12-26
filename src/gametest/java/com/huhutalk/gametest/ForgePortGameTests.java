@@ -172,9 +172,9 @@ public final class ForgePortGameTests {
                 Items.CLOCK, Items.GOLD_INGOT, Items.GOLD_INGOT,
                 Items.REDSTONE, Items.REDSTONE, Items.GLASS);
         checkAltarRecipe(helper, recipes, "huhutalk:altar_recipe/phone_smart",
-                HuhuTalkItems.PHONE_SMART.get(), 4.0F,
-                HuhuTalkItems.PHONE_WATCH.get(), Items.NETHER_STAR, Items.ENCHANTED_GOLDEN_APPLE,
-                Items.ENDER_EYE, Items.ENDER_EYE, Items.DIAMOND);
+                HuhuTalkItems.PHONE_SMART.get(), 1.5F,
+                HuhuTalkItems.PHONE_WATCH.get(), Items.COPPER_INGOT, Items.REDSTONE,
+                Items.GLASS, Items.ENDER_EYE, Items.ENDER_EYE);
         checkAltarRecipe(helper, recipes, "huhutalk:altar_recipe/wifi_block",
                 HuhuTalkBlocks.WIFI_BLOCK_ITEM.get(), 1.0F,
                 Items.IRON_BLOCK, Items.REDSTONE, Items.REDSTONE,

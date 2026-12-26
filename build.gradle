@@ -227,7 +227,10 @@ dependencies {
 
     // JourneyMap 5.10.3 Forge：可选软依赖（只读取路径点），不打包。
     compileOnly fg.deobf('maven.modrinth:journeymap:r7FWVNCs')
-    runtimeOnly fg.deobf('maven.modrinth:journeymap:r7FWVNCs')
+    // 隔离专服添加测试玩家时，JourneyMap 会加载客户端类。
+    if (!(gradle.startParameter.taskNames in [['runGameTestServer'], [':runGameTestServer']])) {
+        runtimeOnly fg.deobf('maven.modrinth:journeymap:r7FWVNCs')
+    }
 
     // Mixin 注解处理器：生成 huhutalk.refmap.json。
     annotationProcessor 'org.spongepowered:mixin:0.8.5:processor'

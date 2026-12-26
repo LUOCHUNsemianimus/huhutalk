@@ -13,6 +13,8 @@ import java.util.UUID;
 import java.util.WeakHashMap;
 
 public final class ServerFeaturePayloads {
+    public static final int MAID_VOICE_UPLOAD = 1 << 14;
+    public static final int GROUP_PAYMENT_DEEPSEEK = 1 << 13;
     public static final int MAID_TIMELINE_REPLY = 1 << 12;
     private static final java.util.Set<Connection> MAID_TIMELINE_CLIENTS =
             java.util.Collections.newSetFromMap(new WeakHashMap<>());

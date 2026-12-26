@@ -1,6 +1,14 @@
 package com.huhutalk.api.phone.ui;
 
+import com.mojang.blaze3d.platform.GlStateManager;
+import com.mojang.blaze3d.systems.RenderSystem;
 import net.minecraft.client.gui.GuiGraphics;
+import org.lwjgl.opengl.GL11;
+import org.lwjgl.opengl.GL13;
+import org.lwjgl.opengl.GL14;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.resources.DefaultPlayerSkin;
+import java.util.UUID;
 import net.minecraft.resources.ResourceLocation;
 
 /**
@@ -43,6 +51,21 @@ import net.minecraft.resources.ResourceLocation;
 public final class PhoneImages {
 
     private PhoneImages() {
+    }
+
+    public static void drawPlayerHead(GuiGraphics graphics, UUID playerId, int x, int y, int size) {
+        var connection = Minecraft.getInstance().getConnection();
+        var info = connection == null ? null : connection.getPlayerInfo(playerId);
+        ResourceLocation skin = info == null ? DefaultPlayerSkin.getDefaultSkin(playerId) : info.getSkinLocation();
+        drawSkinHead(graphics, skin, x, y, size);
+    }
+
+    public static void drawSkinHead(GuiGraphics graphics, ResourceLocation skin, int x, int y, int size) {
+        if (invalid(skin, size, size, 8, 8)) return;
+        withAvatarState(graphics, () -> {
+            graphics.blit(skin, x, y, size, size, 8f, 8f, 8, 8, 64, 64);
+            graphics.blit(skin, x, y, size, size, 40f, 8f, 8, 8, 64, 64);
+        });
     }
 
     /**
@@ -107,6 +130,53 @@ public final class PhoneImages {
             return;
         }
         g.blit(tex, x, y, w, h, (float) u, (float) v, uW, vH, texW, texH);
+    }
+
+    private static boolean drawingAvatar;
+
+    /** Submit one complete avatar, including any clip strips, with neutral RGB. */
+    public static void withAvatarState(GuiGraphics graphics, Runnable draw) {
+        if (drawingAvatar) {
+            draw.run();
+            return;
+        }
+        boolean depth = GL11.glIsEnabled(GL11.GL_DEPTH_TEST);
+        try {
+            // Forge 1.20.1 blits immediately. Submit queued backgrounds first.
+            graphics.flush();
+        } finally {
+            if (!depth) RenderSystem.disableDepthTest();
+        }
+        boolean blend = GL11.glIsEnabled(GL11.GL_BLEND);
+        int srcRgb = GL11.glGetInteger(GL14.GL_BLEND_SRC_RGB);
+        int dstRgb = GL11.glGetInteger(GL14.GL_BLEND_DST_RGB);
+        int srcAlpha = GL11.glGetInteger(GL14.GL_BLEND_SRC_ALPHA);
+        int dstAlpha = GL11.glGetInteger(GL14.GL_BLEND_DST_ALPHA);
+        float[] color = RenderSystem.getShaderColor().clone();
+        var shader = RenderSystem.getShader();
+        int shaderTexture = RenderSystem.getShaderTexture(0);
+        int unit = GL11.glGetInteger(GL13.GL_ACTIVE_TEXTURE);
+        RenderSystem.activeTexture(GL13.GL_TEXTURE0);
+        int bound = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
+        try {
+            // Keep page-transition opacity. RGB comes from the texture.
+            RenderSystem.setShaderColor(1f, 1f, 1f, color[3]);
+            RenderSystem.enableBlend();
+            RenderSystem.blendFuncSeparate(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA,
+                    GL11.GL_ONE, GL11.GL_ONE_MINUS_SRC_ALPHA);
+            drawingAvatar = true;
+            draw.run();
+        } finally {
+            drawingAvatar = false;
+            RenderSystem.setShaderColor(color[0], color[1], color[2], color[3]);
+            RenderSystem.setShader(() -> shader);
+            RenderSystem.setShaderTexture(0, shaderTexture);
+            RenderSystem.activeTexture(GL13.GL_TEXTURE0);
+            GlStateManager._bindTexture(bound);
+            RenderSystem.activeTexture(unit);
+            RenderSystem.blendFuncSeparate(srcRgb, dstRgb, srcAlpha, dstAlpha);
+            if (!blend) RenderSystem.disableBlend();
+        }
     }
 
     /** 参数是否非法：贴图为空、或目标矩形/源区域尺寸非正。 */

@@ -238,9 +238,22 @@ public abstract class VoiceSettingsPageBase extends PhonePage {
 
     // ==================== 绘制小工具 ====================
 
+    protected void voiceCard(GuiGraphics g, int x, int y, int w, int h) {
+        if (ChatPage.modern()) ModernProfile.card(g, x, y, w, h);
+        else PhoneShapes.fillRoundedRect(g, x, y, w, h, PhoneText.px(CARD_R), colors().cardBg());
+    }
+
     protected void drawButton(GuiGraphics g, int x, int y, int w, int h, String label,
                               boolean enabled, boolean primary) {
         ColorScheme c = colors();
+        if (ChatPage.modern()) {
+            int background = !enabled ? (primary ? com.huhutalk.client.theme.ThemeManager.modern(0xFFEBD7E0) : 0xFFF1EDF0)
+                    : primary ? ModernInbox.rose() : com.huhutalk.client.theme.ThemeManager.modern(0xFFF9E7EF);
+            int ink = !enabled ? ModernInbox.muted() : primary ? ModernInbox.paper() : ModernInbox.rose();
+            PhoneShapes.fillRoundedRect(g, x, y, w, h, Math.min(PhoneText.px(6), h/3), background);
+            ModernProfile.center(g, label, x + PhoneText.px(2), y + h/2, w - PhoneText.px(4), .82f, ink);
+            return;
+        }
         int bg;
         int fg;
         if (!enabled) {
@@ -264,7 +277,7 @@ public abstract class VoiceSettingsPageBase extends PhonePage {
     }
 
     protected void drawLabel(GuiGraphics g, int x, int y, String key, int color) {
-        PhoneText.draw(g, font(), PhoneText.tr(key), x, y, color, PhoneText.scale(0.8f));
+        PhoneText.draw(g, font(), PhoneText.tr(key), x, y, ChatPage.modern() ? ModernInbox.ink() : color, PhoneText.scale(0.8f));
     }
 
     protected void drawWrapped(GuiGraphics g, String text, int x, int y, int width,

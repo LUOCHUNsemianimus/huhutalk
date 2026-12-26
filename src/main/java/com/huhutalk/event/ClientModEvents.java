@@ -5,6 +5,7 @@ import com.huhutalk.client.render.PlayerCallRemoteVideoTexture;
 import com.huhutalk.client.render.PlayerCallVideoCapture;
 import com.huhutalk.client.render.GroupMaidVideoCapture;
 import com.huhutalk.client.render.MaidCallVideoView;
+import com.huhutalk.client.render.VideoCallMetrics;
 
 import com.huhutalk.HuhuTalk;
 import com.huhutalk.client.render.PhoneScreenTarget;
@@ -16,6 +17,7 @@ import com.huhutalk.network.C2SPotionRescueSettingPacket;
 import com.huhutalk.network.C2SRemoteSupplyReplySettingPacket;
 import com.huhutalk.network.C2SVisionSelectionPacket;
 import com.huhutalk.phone.PhoneOverlay;
+import com.huhutalk.phone.pages.GroupItemPage;
 import com.huhutalk.phone.PhoneInputScreen;
 import com.huhutalk.phone.IPhonePage;
 import com.huhutalk.phone.pages.ChatPage;
@@ -26,6 +28,8 @@ import net.minecraftforge.api.distmarker.Dist;
 import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod.EventBusSubscriber;
+import net.minecraftforge.client.event.RenderGuiOverlayEvent;
+import net.minecraftforge.client.gui.overlay.VanillaGuiOverlay;
 import net.minecraftforge.client.event.ClientPlayerNetworkEvent;
 import net.minecraftforge.client.event.RegisterGuiOverlaysEvent;
 import net.minecraftforge.client.event.RegisterKeyMappingsEvent;
@@ -35,6 +39,18 @@ import org.lwjgl.glfw.GLFW;
 
 @EventBusSubscriber(modid = HuhuTalk.MOD_ID, value = Dist.CLIENT)
 public class ClientModEvents {
+    // The rotated model has its own focus mark, offset from the vanilla screen centre.
+    @SubscribeEvent
+    public static void onViewfinderCrosshair(RenderGuiOverlayEvent.Pre event) {
+        if (VanillaGuiOverlay.CROSSHAIR.id().equals(event.getOverlay().id())
+                && HuhuTalkClientSettings.isModernChat() && PhoneOverlay.hasModelScreen()
+                && PhoneOverlay.isLandscapeCameraPreview()
+                && PhoneOverlay.getCurrentPage() instanceof com.huhutalk.api.phone.camera.CameraGrip camera
+                && camera.gripActive()) {
+            event.setCanceled(true);
+        }
+    }
+
     public static final KeyMapping TOGGLE_PHONE = new KeyMapping(
             "key.huhutalk.toggle_phone", GLFW.GLFW_KEY_O, "key.category.huhutalk");
     public static final KeyMapping QUICK_VOICE = new KeyMapping(
@@ -171,6 +187,11 @@ public class ClientModEvents {
     }
 
     @SubscribeEvent
+    public static void onGroupVoiceMouse(net.minecraftforge.client.event.InputEvent.MouseButton.Pre event) {
+        if (PhoneOverlay.handleGroupVoiceMouse(event.getButton(), event.getAction())) event.setCanceled(true);
+    }
+
+    @SubscribeEvent
     public static void onClientTick(TickEvent.ClientTickEvent event) {
         if (event.phase != TickEvent.Phase.END) {
             return;
@@ -193,6 +214,9 @@ public class ClientModEvents {
         com.huhutalk.phone.pages.PhoneGoalControls.tickCurrentPage();
         // 相机模式长按侧键 4 = 存相册（需在按住期间逐 tick 检查是否到达阈值）
         PhoneOverlay.tickCameraHold();
+        PhoneOverlay.tickGroupVoiceInput();
+        GroupItemPage.tick();
+        com.huhutalk.phone.pages.GroupChatPage.tickSchedulingDirectory();
         handleQuickVoice(mc);
     }
 
@@ -201,7 +225,9 @@ public class ClientModEvents {
      * 按住 → 开始录音；松开 → 停止并发送。是否打开扩展面板均可用。
      */
     private static void handleQuickVoice(Minecraft mc) {
-        boolean down = QUICK_VOICE.isDown() && !com.huhutalk.client.voice.GroupVideoClient.ownsSpeechKey();
+        boolean inCall = com.huhutalk.client.voice.GroupVideoClient.callId() != null
+                || com.huhutalk.client.voice.VoiceCallClient.isActive();
+        boolean down = QUICK_VOICE.isDown() && !inCall;
         if (down && quickVoicePage == null) {
             if (PhoneOverlay.isVisible()) {
                 IPhonePage cur = PhoneOverlay.getCurrentPage();
@@ -268,7 +294,9 @@ public class ClientModEvents {
         PlayerCallVideoCapture.captureFront(partialTick);
         if (MaidModPresence.isLoaded()) {
             GroupMaidVideoCapture.update(mc, partialTick);
-            MaidCallVideoView.update(mc, partialTick);
+            MaidCallVideoView.update(mc, partialTick, occluded);
+        } else if (VideoCallMetrics.isEnabled()) {
+            VideoCallMetrics.idleFrame(mc, occluded);
         }
         PlayerCallRemoteVideoTexture.update();
 
@@ -311,6 +339,7 @@ public class ClientModEvents {
      */
     @SubscribeEvent
     public static void onRenderLevelStage(RenderLevelStageEvent event) {
+        VideoCallMetrics.onWorldStage(event);
         if (event.getStage() != RenderLevelStageEvent.Stage.AFTER_LEVEL) {
             return;
         }

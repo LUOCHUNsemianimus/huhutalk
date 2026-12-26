@@ -1,5 +1,7 @@
 package com.huhutalk.client.chat;
 
+import com.huhutalk.client.ChatDraftStore;
+
 import com.huhutalk.common.chat.PlayerImageMessage;
 import com.huhutalk.common.chat.PlayerImageMessageProtocol;
 import com.huhutalk.common.chat.PlayerImageMessageProtocol.ErrorCode;
@@ -23,9 +25,11 @@ public final class PlayerImageMessageClient {
     public record NewImage(UUID peer, PlayerImageMessage message) {}
     private static final long TIMEOUT = 55_000_000_000L;
     private static final Map<UUID, LinkedHashMap<UUID, PlayerImageMessage>> messages = new HashMap<>();
+    private static final Map<UUID, List<PlayerImageMessage>> sortedMessages = new HashMap<>();
     private static final List<UploadResult> results = new ArrayList<>();
     private static final List<NewImage> events = new ArrayList<>();
     private static Upload active;
+    private static ChatDraftStore.Draft submittedDraft;
     private static final Map<UUID, HistoryRequest> histories = new HashMap<>();
     private static Download download;
     private static Object sessionConnection;
@@ -124,6 +128,8 @@ public final class PlayerImageMessageClient {
                 || active != null || mc.player == null || peer.equals(mc.player.getUUID()) || connection == null) return false;
         try { ArchiveAssetStore.validatePngBytes(png); } catch (ArchiveException e) { return false; }
         active = new Upload(request, peer, mc.player.getUUID(), connection, caption, png, kind);
+        var draft = ChatDraftStore.player(peer);
+        submittedDraft = kind == PlayerImageMessage.Kind.IMAGE && draft.text().equals(caption) ? draft : null;
         send(active, new C2SPlayerImageMessagePacket.Begin(png.length, active.hash, caption, kind));
         return true;
     }
@@ -169,11 +175,13 @@ public final class PlayerImageMessageClient {
         histories.clear();
         for (var h : pendingHistories) h.future.completeExceptionally(new IllegalStateException("Disconnected"));
         var d = download; if (d != null) failDownload(d, new IllegalStateException("Disconnected"));
-        messages.clear(); events.clear(); results.clear();
+        messages.clear(); sortedMessages.clear(); events.clear(); results.clear();
         if (u != null) finish(u, Status.DISCONNECTED, null, null);
     }
     private static void finish(Upload u, Status status, ErrorCode error, PlayerImageMessage message) {
         if (active != u) return;
+        if (status == Status.SUCCESS) ChatDraftStore.acknowledge(u.peer, submittedDraft);
+        submittedDraft = null;
         active = null; results.add(new UploadResult(u.request, u.peer, status, error, message));
     }
     public static void receive(S2CPlayerImageMessagePacket packet, Player source) {
@@ -184,7 +192,10 @@ public final class PlayerImageMessageClient {
         UUID owner = source.getUUID();
         if (packet.peer().equals(owner)) return;
         if (packet.result() instanceof S2CPlayerImageMessagePacket.Delivery delivery) {
-            if (delivery.message().sender().equals(packet.peer()) && add(packet.peer(), delivery.message())) events.add(new NewImage(packet.peer(), delivery.message()));
+            if (delivery.message().sender().equals(packet.peer()) && add(packet.peer(), delivery.message())) {
+                events.add(new NewImage(packet.peer(), delivery.message()));
+                com.huhutalk.client.chat.PlayerConversationClient.incoming(packet.peer(), 1);
+            }
             return;
         }
         var h = histories.get(packet.peer());
@@ -270,12 +281,20 @@ public final class PlayerImageMessageClient {
         }
     }
     private static boolean add(UUID peer, PlayerImageMessage message) {
-        return messages.computeIfAbsent(peer, ignored -> new LinkedHashMap<>()).putIfAbsent(message.messageId(), message) == null;
+        var conversation = messages.computeIfAbsent(peer, ignored -> new LinkedHashMap<>());
+        if (conversation.putIfAbsent(message.messageId(), message) != null) return false;
+        sortedMessages.remove(peer);
+        return true;
     }
+    public static java.util.Set<UUID> knownPeers() { return java.util.Set.copyOf(messages.keySet()); }
+
     public static List<PlayerImageMessage> messages(UUID peer) {
         syncConnection();
-        var list = messages.get(peer);
-        return list == null ? List.of() : list.values().stream().sorted(Comparator.comparingLong(PlayerImageMessage::sequence)).toList();
+        var conversation = messages.get(peer);
+        if (conversation == null) return List.of();
+        return sortedMessages.computeIfAbsent(peer, ignored -> conversation.values().stream()
+                .sorted(Comparator.comparingLong(PlayerImageMessage::sequence))
+                .toList());
     }
     public static List<UploadResult> drainResults() { syncConnection(); var copy = List.copyOf(results); results.clear(); return copy; }
     public static List<NewImage> drainEvents() { syncConnection(); var copy = List.copyOf(events); events.clear(); return copy; }

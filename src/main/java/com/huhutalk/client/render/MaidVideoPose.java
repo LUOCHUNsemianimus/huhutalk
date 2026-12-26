@@ -30,6 +30,9 @@ public final class MaidVideoPose {
         rotate(bones.get("MHead"), 0, 0, 0);
         AnimatedGeoBone head = bones.get("Head");
         rotate(head, 0, 0, 0);
+        if (cameraSubject && !com.huhutalk.client.MaidAvatarManager.isCapturingAvatarOf(maid)) {
+            MaidCallExpression.applyVideoGeometry(maid, model);
+        }
         if (!calibrated || head == null || model.headBones().isEmpty() || model.rightHandBones().isEmpty()) return;
         PoseStack headStack = new PoseStack();
         PoseStack phone = new PoseStack();

@@ -36,6 +36,7 @@ public abstract class MaidMouthGeckoRendererMixin {
                 ci.cancel();
             } else {
                 MaidMouthRenderer.applyGecko(maid, model);
+                com.huhutalk.client.render.MaidCallExpression.applyGecko(maid, model);
             }
         }
     }

@@ -1,5 +1,9 @@
 package com.huhutalk.phone;
 
+import com.huhutalk.phone.pages.GalleryViewerPage;
+import com.huhutalk.phone.pages.GalleryPage;
+import com.huhutalk.phone.pages.ModernCameraControls;
+import com.huhutalk.api.phone.camera.PhoneCameraPage;
 import com.huhutalk.api.phone.demo.DemoPhoneHost;
 import com.huhutalk.client.voice.DemoCallOverlay;
 import com.huhutalk.phone.pages.DemoCallPages;
@@ -20,6 +24,7 @@ import com.huhutalk.client.theme.PhoneCaseRenderer;
 import com.huhutalk.client.theme.ThemeManager;
 import com.huhutalk.phone.anim.AnimEasing;
 import com.huhutalk.phone.anim.AnimTween;
+import com.huhutalk.phone.pages.ModernInbox;
 import com.huhutalk.phone.pages.ChatPage;
 import com.huhutalk.phone.pages.ContactListPage;
 import com.huhutalk.phone.pages.MainPage;
@@ -39,6 +44,8 @@ import net.minecraft.world.InteractionHand;
 import net.minecraft.world.level.Level;
 import net.minecraftforge.fml.ModList;
 import org.lwjgl.glfw.GLFW;
+import org.lwjgl.opengl.GL11;
+import org.lwjgl.opengl.GL14;
 
 import java.util.Stack;
 
@@ -59,7 +66,7 @@ import java.util.Stack;
 public class PhoneOverlay {
     /** 底部导航栏 */
     public enum Tab {
-        MESSAGE, CONTACT, FEED, SETTINGS
+        MESSAGE, CONTACT, FEED
     }
 
     /**
@@ -109,6 +116,7 @@ public class PhoneOverlay {
     private static DemoCallOverlay demoIncoming;
     private static DemoCallOverlay renderedDemoIncoming;
     private static Tab activeTab = Tab.MESSAGE;
+    private static SettingsPage settingsDrawer;
 
     private static int phoneWidth;
     private static int phoneHeight;
@@ -268,6 +276,8 @@ public class PhoneOverlay {
     /** 侧键按住中 */
     private static boolean cursorPressing = false;
     private static ChatPage voiceHoldOwner;
+    private static GroupChatPage groupSideVoiceOwner;
+    private static GroupChatPage groupMouseVoiceOwner;
 
     /**
      * 相机模式长按「保存到相册」的阈值（毫秒）。
@@ -314,6 +324,22 @@ public class PhoneOverlay {
     public static final long LONG_PRESS_MS = 1000L;
     /** 本次左键按住开始的时间戳（毫秒），用于松开时算出按住了多久 */
     private static long pressStartAt = 0L;
+    private static GroupChatPage memberHoldOwner;
+    private static boolean memberPressCancelled;
+
+    private static void clearMemberHold() {
+        if (memberHoldOwner != null) {
+            memberHoldOwner.endMemberHold();
+            memberHoldOwner = null;
+        }
+    }
+
+    private static boolean updateMemberHold() {
+        if (memberHoldOwner == null) return true;
+        return memberHoldOwner == getCurrentPage() && !dragIsScroll
+                && memberHoldOwner.updateMemberHold(cursorLocalX(), cursorLocalY() - PhoneText.px(STATUSBAR_H),
+                        System.currentTimeMillis() - pressStartAt >= LONG_PRESS_MS);
+    }
     /**
      * 本次拖动滚动的<b>主轴是否为横向</b>。
      * <p>
@@ -371,6 +397,7 @@ public class PhoneOverlay {
     private static void resetCursorToSpawn() {
         cursorNX = 0.5f;
         cursorNY = defaultCursorNY();
+        clearMemberHold();
         cursorPressing = false;
         endWindowDrag(false);
         dragIsScroll = false;
@@ -563,6 +590,7 @@ public class PhoneOverlay {
                 float cross = horizontal ? dragTotalY : dragTotalX;
                 if (Math.abs(primary) > DRAG_SCROLL_THRESHOLD && Math.abs(primary) > Math.abs(cross)) {
                     dragIsScroll = true;
+                    clearMemberHold();
                     dragHorizontal = horizontal;
                     if (both) {
                         // 时机：latch 成立的那一帧，**早于**同一帧随后派发的 mouseScrolled
@@ -601,6 +629,12 @@ public class PhoneOverlay {
      * 另一颗侧键 = 一次完整右键（返回）。
      */
     public static void onPhoneSideButton(boolean clickButton, int action) {
+        if (clickButton && action == GLFW.GLFW_RELEASE && groupSideVoiceOwner != null) {
+            GroupChatPage owner = groupSideVoiceOwner;
+            groupSideVoiceOwner = null;
+            owner.endGroupVoice(ChatPage.VoiceSource.SIDE, groupVoiceInputInterrupted(owner));
+            return;
+        }
         if (clickButton && action == GLFW.GLFW_RELEASE && voiceHoldOwner != null) {
             ChatPage owner = voiceHoldOwner;
             voiceHoldOwner = null;
@@ -633,6 +667,13 @@ public class PhoneOverlay {
         }
         if (action == GLFW.GLFW_PRESS) {
             if (clickButton) {
+                if (getCurrentPage() instanceof GroupChatPage group
+                        && !groupVoiceInputInterrupted(group)
+                        && group.beginGroupVoice(cursorLocalX(), cursorLocalY() - PhoneText.px(STATUSBAR_H),
+                                ChatPage.VoiceSource.SIDE)) {
+                    groupSideVoiceOwner = group;
+                    return;
+                }
                 if (getCurrentPage() instanceof ChatPage chat
                         && chat.beginSideVoiceHold(cursorLocalX(), cursorLocalY() - PhoneText.px(STATUSBAR_H))) {
                     voiceHoldOwner = chat;
@@ -645,6 +686,7 @@ public class PhoneOverlay {
                             GLFW.GLFW_MOUSE_BUTTON_LEFT, GLFW.GLFW_PRESS);
                     return;
                 }
+                memberPressCancelled = false;
                 cursorPressing = true;
                 dragIsScroll = false;
                 dragTotalX = 0f;
@@ -658,6 +700,9 @@ public class PhoneOverlay {
                 if (cur != null
                         && cur.beginDragReorder(cursorLocalX(), cursorLocalY() - PhoneText.px(STATUSBAR_H))) {
                     reorderOwner = cur;
+                } else if (cur instanceof GroupChatPage group
+                        && group.beginMemberHold(cursorLocalX(), cursorLocalY() - PhoneText.px(STATUSBAR_H))) {
+                    memberHoldOwner = group;
                 }
             } else {
                 handlePhoneLocalMouse(cursorLocalX(), cursorLocalY(), GLFW.GLFW_MOUSE_BUTTON_RIGHT, GLFW.GLFW_PRESS);
@@ -676,7 +721,13 @@ public class PhoneOverlay {
             return;
         }
         if (clickButton && cursorPressing) {
+            boolean validMember = !memberPressCancelled && updateMemberHold();
+            clearMemberHold();
             cursorPressing = false;
+            if (!validMember) {
+                dragIsScroll = false;
+                return;
+            }
             if (reorderOwner != null) {
                 // 拖放落点：页面自己判坐标（它才知道网格在哪），这里只负责"松手了"
                 IPhonePage owner = reorderOwner;
@@ -702,6 +753,37 @@ public class PhoneOverlay {
             }
             dragIsScroll = false;
         }
+    }
+
+    private static boolean groupVoiceInputInterrupted(GroupChatPage owner) {
+        var mc = Minecraft.getInstance();
+        return !isVisible() || getCurrentPage() != owner || mc.screen != null || !mc.isWindowActive()
+                || containerAnim != ContainerAnim.IDLE || transTween != null || launchActive;
+    }
+
+    public static void tickGroupVoiceInput() {
+        if (getCurrentPage() instanceof GroupChatPage group && groupVoiceInputInterrupted(group)) {
+            group.cancelGroupVoice();
+        }
+    }
+
+    public static boolean handleGroupVoiceMouse(int button, int action) {
+        if (button != GLFW.GLFW_MOUSE_BUTTON_LEFT) return false;
+        if (action == GLFW.GLFW_RELEASE && groupMouseVoiceOwner != null) {
+            GroupChatPage owner = groupMouseVoiceOwner;
+            groupMouseVoiceOwner = null;
+            owner.endGroupVoice(ChatPage.VoiceSource.MOUSE, groupVoiceInputInterrupted(owner));
+            return true;
+        }
+        return beginGroupVoiceMouse(cursorLocalX(), cursorLocalY(), action);
+    }
+
+    private static boolean beginGroupVoiceMouse(double x, double y, int action) {
+        if (action != GLFW.GLFW_PRESS || !(getCurrentPage() instanceof GroupChatPage group)
+                || groupVoiceInputInterrupted(group)
+                || !group.beginGroupVoice(x, y - PhoneText.px(STATUSBAR_H), ChatPage.VoiceSource.MOUSE)) return false;
+        groupMouseVoiceOwner = group;
+        return true;
     }
 
     /**
@@ -864,12 +946,60 @@ public class PhoneOverlay {
         // 里那句 translate(0,0,200f)），正是因为同一个原因。光标是整台手机最上层的东西，
         // 所以要抬得比 150（物品本体）和 200（原版角标）都高，取 300。
         graphics.pose().pushPose();
-        graphics.pose().translate(0f, 0f, 300f);
-        PhoneShapes.fillRoundedRect(graphics, cx - outer / 2, cy - outer / 2, outer, outer, outer / 2,
-                active ? 0x55FFFFFF : 0x22FFFFFF);
-        PhoneShapes.fillRoundedRect(graphics, cx - 3, cy - 3, 6, 6, 3, active ? 0xFFFFFFFF : 0x88FFFFFF);
-        PhoneShapes.fillRoundedRect(graphics, cx - 1, cy - 1, 2, 2, 1, active ? 0xFFDE7E7E : 0x66DE7E7E);
-        graphics.pose().popPose();
+        try {
+            graphics.pose().translate(0f, 0f, 300f);
+            CursorThemes.Theme theme = CursorThemes.selected();
+            if (theme != null) {
+                drawImageCursor(graphics, cx, cy, baseX + phoneWidth, active, theme);
+                return;
+            }
+            PhoneShapes.fillRoundedRect(graphics, cx - outer / 2, cy - outer / 2, outer, outer, outer / 2,
+                    active ? 0x55FFFFFF : 0x22FFFFFF);
+            if (HuhuTalkClientSettings.isModernChat()) {
+                PhoneShapes.fillRoundedRect(graphics, cx - 4, cy - 4, 8, 8, 4,
+                        active ? 0xFF593145 : 0xA0593145);
+            }
+            PhoneShapes.fillRoundedRect(graphics, cx - 3, cy - 3, 6, 6, 3, active ? 0xFFFFFFFF : 0x88FFFFFF);
+            PhoneShapes.fillRoundedRect(graphics, cx - 1, cy - 1, 2, 2, 1, active ? 0xFFDE7E7E : 0x66DE7E7E);
+        } finally {
+            graphics.pose().popPose();
+        }
+    }
+
+    private static void drawImageCursor(GuiGraphics graphics, int cx, int cy, int right, boolean active,
+                                        CursorThemes.Theme theme) {
+        float scale = active && cursorPressing && !dragIsScroll ? 8f / 9f : 1f;
+        int width = Math.round(theme.width() * scale);
+        int height = Math.round(theme.height() * scale);
+        int tipX = Math.round(width * theme.hotspotX());
+        int tipY = Math.round(height * theme.hotspotY());
+        boolean mirror = theme.mirror() && cx + width - tipX > right && tipX < width - tipX;
+        int left = cx + (mirror ? tipX - width : -tipX);
+
+        graphics.flush();
+        var shader = RenderSystem.getShader();
+        int shaderTexture = RenderSystem.getShaderTexture(0);
+        float[] color = RenderSystem.getShaderColor().clone();
+        boolean blend = GL11.glIsEnabled(GL11.GL_BLEND);
+        int srcRgb = GL11.glGetInteger(GL14.GL_BLEND_SRC_RGB);
+        int dstRgb = GL11.glGetInteger(GL14.GL_BLEND_DST_RGB);
+        int srcAlpha = GL11.glGetInteger(GL14.GL_BLEND_SRC_ALPHA);
+        int dstAlpha = GL11.glGetInteger(GL14.GL_BLEND_DST_ALPHA);
+        try {
+            RenderSystem.enableBlend();
+            RenderSystem.defaultBlendFunc();
+            RenderSystem.setShaderColor(1f, 1f, 1f, active ? 1f : .62f);
+            graphics.blit(theme.texture(), left, cy - tipY, width, height,
+                    mirror ? (float) width : 0f, 0f, mirror ? -width : width, height, width, height);
+        } finally {
+            RenderSystem.setShader(() -> shader);
+            RenderSystem.setShaderTexture(0, shaderTexture);
+            RenderSystem.setShaderColor(color[0], color[1], color[2], color[3]);
+            RenderSystem.blendFuncSeparate(srcRgb, dstRgb, srcAlpha, dstAlpha);
+            if (!blend) {
+                RenderSystem.disableBlend();
+            }
+        }
     }
 
     // ==================== 访问器 ====================
@@ -882,6 +1012,7 @@ public class PhoneOverlay {
     public static int getStatusBarHeight() { return PhoneText.px(STATUSBAR_H); }
     /** 底部导航（胶囊）高度 */
     private static int bottomNavH() {
+        if (HuhuTalkClientSettings.isModernChat()) return PhoneText.px(24);
         return Math.round(Minecraft.getInstance().font.lineHeight * PhoneText.scale(1.5f));
     }
     /** 底部导航上抬量：0.25 倍默认字体高，使其浮在水印栏上方留出空隙 */
@@ -960,9 +1091,15 @@ public class PhoneOverlay {
         previousPhoneHand = hand;
         if (mc.screen != null || !mc.mouseHandler.isMouseGrabbed() || switchedModelHand) {
             endWindowDrag(false);
+            clearMemberHold();
             cursorPressing = false;
             dragIsScroll = false;
             cancelReorderOwner();
+        }
+        if (!updateMemberHold()) {
+            clearMemberHold();
+            // Suppress the release click, while still allowing this drag to become a scroll.
+            memberPressCancelled = true;
         }
         boolean active = ProPhoneHandRenderer.isActive();
         boolean held = hand != null;
@@ -973,6 +1110,7 @@ public class PhoneOverlay {
             if (pageStack.isEmpty()) {
                 inChatApp = false;
                 activeTab = Tab.MESSAGE;
+                tabTween = null;
                 pushTop(new MainPage());
             }
             phoneOpen = true;
@@ -1237,6 +1375,7 @@ public class PhoneOverlay {
         }
         // 关闭即中断整窗拖动：位置不落盘（玩家没松手，按的是关闭）
         endWindowDrag(false);
+        if (getCurrentPage() instanceof GroupChatPage group) group.cancelGroupVoice();
         // 切屏动画开启：走整机下滑退场（EXIT），播完才真正隐藏
         if (uiAnimEnabled()) {
             containerAnim = ContainerAnim.EXIT;
@@ -1251,10 +1390,19 @@ public class PhoneOverlay {
         renderedDemoIncoming = null;
         IPhonePage page = getCurrentPage();
         if (page != null) page.onPhoneHidden();
+        if (settingsDrawer != null) {
+            while (!pageStack.isEmpty() && pageStack.peek() != settingsDrawer) pageStack.pop().onClose();
+            if (!pageStack.isEmpty()) {
+                pageStack.pop().onClose();
+                if (!pageStack.isEmpty()) pageStack.peek().onOpen();
+            }
+            settingsDrawer = null;
+        }
         phoneOpen = false;
         renderMode = RenderMode.NONE;
         endWindowDrag(false);
         // 收屏时清掉侧键按住状态，避免下次打开残留「按住中」
+        clearMemberHold();
         cursorPressing = false;
         // 相机长按同理：若在"按住侧键4"期间手机被收起，不能让状态悬挂到下次打开
         cameraHoldButton = 0;
@@ -1297,6 +1445,7 @@ public class PhoneOverlay {
         if (pageStack.isEmpty()) {
             inChatApp = false;
             activeTab = Tab.MESSAGE;
+            tabTween = null;
             pushTop(new MainPage());
         }
     }
@@ -1359,6 +1508,7 @@ public class PhoneOverlay {
         if (enterContentArea) {
             inChatApp = true;
             activeTab = Tab.MESSAGE;
+            tabTween = null;
             pageStack.clear();
             pushTop(target);
         } else {
@@ -1367,6 +1517,7 @@ public class PhoneOverlay {
             // 而不是回到桌面（那是内置「设置/手册」一直以来的行为）。
             inChatApp = false;
             activeTab = Tab.MESSAGE;
+            tabTween = null;
             pageStack.clear();
             pushTop(new MainPage());
             pushTop(target);
@@ -1405,12 +1556,28 @@ public class PhoneOverlay {
     /** 是否处于 HuhuTalk App 内容区 */
     public static boolean isInChatApp() { return inChatApp; }
 
+    private static AnimTween tabTween;
+    private static float tabStart;
+
+    private static float tabPosition() {
+        if (tabTween == null) return activeTab.ordinal();
+        if (!uiAnimEnabled() || tabTween.finished()) {
+            tabTween = null;
+            return activeTab.ordinal();
+        }
+        requestRedraw();
+        return tabStart + (activeTab.ordinal() - tabStart) * AnimEasing.easeOut(tabTween.raw());
+    }
+
     /** 切换到某个底部 tab（仅 HuhuTalk App 内有效）。Dock 切 tab 不走盖层转场（瞬时切换） */
     public static void switchTab(Tab tab) {
         if (!inChatApp) return;
         if (activeTab == tab && pageStack.size() == 1) {
             return;
         }
+        tabStart = tabPosition();
+        tabTween = HuhuTalkClientSettings.isModernChat() && uiAnimEnabled() && activeTab != tab
+                ? new AnimTween(.16f) : null;
         activeTab = tab;
         IPhonePage previous = getCurrentPage();
         if (previous != null) previous.onClose();
@@ -1441,6 +1608,12 @@ public class PhoneOverlay {
      * 进入内部页（聊天/详情/信息设置），叠在当前页之上。
      * push 转场：新页从右侧伸出盖住当前页（当前页不动、被盖住）。
      */
+    public static void openSettingsDrawer() {
+        if (!isVisible() || settingsDrawer != null) return;
+        settingsDrawer = SettingsPage.drawer();
+        pushPage(settingsDrawer);
+    }
+
     public static void pushPage(IPhonePage page) {
         if (!isVisible()) return;
         IPhonePage from = null;
@@ -1537,6 +1710,7 @@ public class PhoneOverlay {
         if (pageStack.size() > 1) {
             // 内部页 pop 转场：当前页向右缩回，露出下层已渲染的上一级页
             IPhonePage closed = pageStack.pop();
+            if (closed == settingsDrawer) settingsDrawer = null;
             closed.onClose();
             IPhonePage below = pageStack.peek();
             below.onOpen();
@@ -1547,6 +1721,7 @@ public class PhoneOverlay {
             // App 顶层页：返回桌面（桌面为另一套动画，此处瞬时切换）
             inChatApp = false;
             activeTab = Tab.MESSAGE;
+            tabTween = null;
             pageStack.clear();
             pushTop(new MainPage());
         }
@@ -1587,14 +1762,13 @@ public class PhoneOverlay {
                 var demo = DemoPhoneHost.spaceFeedPage();
                 yield demo == null ? new com.huhutalk.phone.pages.FeedPage() : demo;
             }
-            case SETTINGS -> new SettingsPage();
         };
     }
 
     // ==================== 相机拍照抓图 ====================
 
     private static IPhonePage messagePage() {
-        return MaidModPresence.isLoaded() ? new MessageListPage() : PlayerContactsPage.recent();
+        return new MessageListPage();
     }
 
     /**
@@ -1932,7 +2106,7 @@ public class PhoneOverlay {
 
         // 统一状态栏（圆角顶）
         if (!landscapeViewfinder) {
-            renderStatusBar(graphics, phoneX, ry, phoneWidth);
+            renderStatusBar(graphics, phoneX, ry, phoneWidth, page);
         }
 
         // 当前页面内容区：从状态栏下方开始，到水印栏上方结束。
@@ -1977,6 +2151,7 @@ public class PhoneOverlay {
             // 静止垫底页在最下层（alpha 恒为 1）
             IPhonePage under = transIsPush ? transFrom : transTo;
             IPhonePage moving = transIsPush ? transTo : transFrom;
+            if (moving.slidesFromLeft()) moveDx = -moveDx;
 
             // 裁剪到手机内容区，防止滑动的页面溢出到手机壳/屏幕外
             graphics.enableScissor(contentBaseX, contentBaseY, contentBaseX + phoneWidth, contentBaseY + phoneHeight);
@@ -2058,14 +2233,18 @@ public class PhoneOverlay {
         //   —— 实机表现正是"相机页直接画了个黑底"。
         //   非相机页面没有 (0,0,0,0) 的空白区域，所以那里的 alpha 钉底依然要做。
         if (external && !cameraTransparent) {
-            RenderSystem.colorMask(false, false, false, true);
-            RenderSystem.enableBlend();
-            RenderSystem.defaultBlendFunc();
-            graphics.flush();   // 先把上面所有绘制的批处理落盘，免得被下面的 alpha 写影响
-            fillRoundedRect(graphics, phoneX, ry, phoneWidth, totalHeight,
-                    PhoneText.px(STATUSBAR_H), PhoneText.px(WATERMARK_H), 0xFFFFFFFF);
+            // Submit queued UI (including SmoothRect cursors) while RGB writes are still enabled.
             graphics.flush();
-            RenderSystem.colorMask(true, true, true, true);
+            RenderSystem.colorMask(false, false, false, true);
+            try {
+                RenderSystem.enableBlend();
+                RenderSystem.defaultBlendFunc();
+                fillRoundedRect(graphics, phoneX, ry, phoneWidth, totalHeight,
+                        PhoneText.px(STATUSBAR_H), PhoneText.px(WATERMARK_H), 0xFFFFFFFF);
+                graphics.flush();
+            } finally {
+                RenderSystem.colorMask(true, true, true, true);
+            }
         }
     }
 
@@ -2093,7 +2272,8 @@ public class PhoneOverlay {
      * 省掉绝大部分 GPU/CPU 开销）。
      */
     public static boolean hasActiveAnimation() {
-        if (com.huhutalk.api.phone.ui.PhoneDropdownAnimation.hasActiveAnimation()) return true;
+        if (com.huhutalk.phone.pages.ChatPop.active()
+                || com.huhutalk.api.phone.ui.PhoneDropdownAnimation.hasActiveAnimation()) return true;
         if (dragging) {
             return true;
         }
@@ -2127,11 +2307,31 @@ public class PhoneOverlay {
     }
 
     /** 统一状态栏：时间 / 信号 / 电源 / 关闭（圆角顶；内容 0.75 倍×全局倍率、离开圆角范围） */
-    private static void renderStatusBar(GuiGraphics graphics, int baseX, int baseY, int w) {
+    private static void renderStatusBar(GuiGraphics graphics, int baseX, int baseY, int w, IPhonePage page) {
+        if (HuhuTalkClientSettings.isModernChat() && !(page instanceof DemoVideoPage)
+                && (!(page instanceof PhoneCameraHost camera && camera.isCameraMode())
+                || page instanceof PhoneCameraPage)) {
+            int h = PhoneText.px(STATUSBAR_H);
+            int surface = page instanceof GalleryPage ? 0xFF171717
+                    : page instanceof GalleryViewerPage ? 0xFF101010
+                    : page instanceof PhoneCameraPage ? 0xFF151515 : 0xFF000000;
+            fillRoundedRect(graphics, baseX, baseY, w, h, h, 0, surface);
+            ResourceKey<Level> dim = signalDimension();
+            ChatPage.drawStatusDetails(graphics, baseX, baseY, w, h, gameTimeString(),
+                    signalBarColor(dim, 0), signalBarColor(dim, 1), signalBarColor(dim, 2));
+            return;
+        }
         Font font = Minecraft.getInstance().font;
         fillRoundedRect(graphics, baseX, baseY, w, PhoneText.px(STATUSBAR_H), PhoneText.px(STATUSBAR_H), 0, 0xFF222222);
+        String time = gameTimeString();
+        if (14 + font.width(time) * PhoneText.scale(0.75f) + 2 > w - PhoneText.px(50)) {
+            ResourceKey<Level> dim = signalDimension();
+            ChatPage.drawStatusDetails(graphics, baseX, baseY, w, PhoneText.px(STATUSBAR_H), time,
+                    signalBarColor(dim, 0), signalBarColor(dim, 1), signalBarColor(dim, 2));
+            return;
+        }
         // 时间（跟随世界内部时间，向左留出圆角，往中间移一点）
-        PhoneText.draw(graphics, font, Component.literal(gameTimeString()).getVisualOrderText(),
+        PhoneText.draw(graphics, font, Component.literal(time).getVisualOrderText(),
                 baseX + 14, baseY + 3, 0xFFFFFFFF, PhoneText.scale(0.75f));
         int rightX = baseX + w;
         // 关闭 X（完全透明：不绘制文字，视觉不可见；点击区域逻辑保留于 handleMouseClicked 状态栏右侧）
@@ -2165,19 +2365,31 @@ public class PhoneOverlay {
         if (mc.level == null) {
             return "12:00";
         }
-        long dayTime = mc.level.getDayTime() % 24000;
+        long dayTime = Math.floorMod(mc.level.getDayTime(), 24000);
         int hours = (int) ((dayTime / 1000 + 6) % 24);
         int minutes = (int) ((dayTime % 1000) * 60 / 1000);
-        return String.format("%02d:%02d", hours, minutes);
+        return String.format(java.util.Locale.ROOT, "%02d:%02d", hours, minutes);
     }
 
     /** 底部水印栏：深蓝底 + 白色加粗版本文字（圆角底；文字 0.75 倍、用空格分隔，过宽时缩放适配） */
     private static void renderWatermark(GuiGraphics graphics, int baseX, int baseY, int w, int h) {
         Font font = Minecraft.getInstance().font;
-        fillRoundedRect(graphics, baseX, baseY, w, h, 0, PhoneText.px(WATERMARK_H), WATERMARK_BG);
+        IPhonePage page = getCurrentPage();
+        boolean gallery = page instanceof GalleryPage;
+        boolean viewer = page instanceof GalleryViewerPage;
+        boolean modernMedia = HuhuTalkClientSettings.isModernChat()
+                && (gallery || viewer || page instanceof PhoneCameraPage);
+        int mediaBg = gallery ? 0xFF171717 : viewer ? 0xFF101010 : 0xFF151515;
+        fillRoundedRect(graphics, baseX, baseY, w, h, 0, PhoneText.px(WATERMARK_H),
+                modernMedia ? mediaBg : WATERMARK_BG);
         String version = ModList.get().getModContainerById(HuhuTalk.MOD_ID)
                 .map(c -> c.getModInfo().getVersion().toString())
                 .orElse("1.1.1-forge1.20.1");
+        if (modernMedia) {
+            ModernCameraControls.watermark(graphics, font, "HUHUTALK  VISION " + version,
+                    baseX, baseY, w, h, 0xFF777777);
+            return;
+        }
         Component comp = Component.literal("HUHUTALK  VISION " + version)
                 .withStyle(s -> s.withBold(true));
         FormattedCharSequence seq = comp.getVisualOrderText();
@@ -2195,24 +2407,8 @@ public class PhoneOverlay {
 
     /** 绘制圆角矩形（topR/bottomR 为上下圆角半径），逐行 fill 实现 */
     private static void fillRoundedRect(GuiGraphics g, int x, int y, int w, int h, float topR, float bottomR, int color) {
-        for (int py = y; py < y + h; py++) {
-            int left = 0, right = 0;
-            if (topR > 0 && py < y + topR) {
-                float dy = py - y;
-                float inset = topR - (float)Math.sqrt(Math.max(0f, topR * topR - (topR - dy) * (topR - dy)));
-                int cut = (int)Math.ceil(inset);
-                left = Math.max(left, cut);
-                right = Math.max(right, cut);
-            }
-            if (bottomR > 0 && py >= y + h - bottomR) {
-                float dy = (y + h - py);
-                float inset = bottomR - (float)Math.sqrt(Math.max(0f, bottomR * bottomR - (bottomR - dy) * (bottomR - dy)));
-                int cut = (int)Math.ceil(inset);
-                left = Math.max(left, cut);
-                right = Math.max(right, cut);
-            }
-            g.fill(x + left, py, x + w - right, py + 1, color);
-        }
+        com.huhutalk.api.phone.ui.RoundedRectRows.draw(x, y, w, h, topR, bottomR, false, 0, 0, 0, 0,
+                (x1, y1, x2, y2) -> g.fill(x1, y1, x2, y2, color));
     }
 
     private static void renderSignalBars(GuiGraphics graphics, int startX, int baseY, int barAreaH) {
@@ -2260,13 +2456,17 @@ public class PhoneOverlay {
         int margin = 8;
         int cx = baseX + margin;
         int cw = w - margin * 2;
+        String[] labels = {"gui.huhutalk.nav.messages", "gui.huhutalk.contacts.title",
+                "gui.huhutalk.feed.title"};
+        if (HuhuTalkClientSettings.isModernChat()) {
+            ModernInbox.navigation(graphics, cx, baseY, cw, h, activeTab.ordinal(), tabPosition(), labels);
+            return;
+        }
         fillRoundedRect(graphics, cx - 1, baseY - 1, cw + 2, h + 2, r + 1, r + 1, 0xB3FFFFFF);   // 白描边 70%
         fillRoundedRect(graphics, cx, baseY, cw, h, r, r, 0xB3D9C3D4);                          // #d9c3d4 70%
 
-        String[] emojis = {"✉", "🦊", "✦", "⚙"};
+        String[] emojis = {"✉", "🦊", "✦"};
         // 语言键在渲染时解析，切语言下一帧即生效；绝不缓存静态译文
-        String[] labels = {"gui.huhutalk.nav.messages", "gui.huhutalk.contacts.title",
-                "gui.huhutalk.feed.title", "gui.huhutalk.settings.title"};
         int slots = Tab.values().length;
         int slotW = cw / slots;
         int activeIdx = activeTab.ordinal();
@@ -2357,7 +2557,8 @@ public class PhoneOverlay {
             // 改全局窗口偏移对它没有意义，点击顶栏不得移动任何东西。
             if (relY < PhoneText.px(STATUSBAR_H)) {
                 if (relX >= phoneWidth - 14 && relX <= phoneWidth) {
-                    hide();
+                    if (getCurrentPage() == settingsDrawer && settingsDrawer != null) popPage();
+                    else hide();
                 } else if (button == GLFW.GLFW_MOUSE_BUTTON_LEFT && isFloatingScreen()) {
                     dragging = true;
                     grabDX = (float) (screenX - phoneX);
@@ -2385,7 +2586,10 @@ public class PhoneOverlay {
                         Tab[] tabs = Tab.values();
                         int slotW = Math.max(1, (capsuleRight - capsuleLeft) / tabs.length);
                         int idx = Math.min(tabs.length - 1, (int) ((relX - capsuleLeft) / slotW));
-                        switchTab(tabs[idx]);
+                        if (!HuhuTalkClientSettings.isModernChat()
+                                || relX < capsuleLeft + slotW * tabs.length) {
+                            switchTab(tabs[idx]);
+                        }
                     }
                     return true;
                 }
@@ -2395,6 +2599,7 @@ public class PhoneOverlay {
             // 否则按 App 内部页/顶层页/桌面处理返回
             if (button == GLFW.GLFW_MOUSE_BUTTON_RIGHT) {
                 IPhonePage curPage = getCurrentPage();
+                if (curPage instanceof GroupChatPage group && group.cancelGroupVoice()) return true;
                 if (curPage instanceof ChatPage cp && cp.isVoiceRecording()) {
                     cp.cancelVoice();
                     return true;
@@ -2452,6 +2657,14 @@ public class PhoneOverlay {
         renderedDemoIncoming = null;
         IPhonePage page = getCurrentPage();
         if (page != null) page.onPhoneHidden();
+        if (settingsDrawer != null) {
+            while (!pageStack.isEmpty() && pageStack.peek() != settingsDrawer) pageStack.pop().onClose();
+            if (!pageStack.isEmpty()) {
+                pageStack.pop().onClose();
+                if (!pageStack.isEmpty()) pageStack.peek().onOpen();
+            }
+            settingsDrawer = null;
+        }
         phoneOpen = false;
         renderMode = RenderMode.NONE;
         armHolderAutoOpen();
@@ -2473,7 +2686,9 @@ public class PhoneOverlay {
         forceFinishTransition();
         forceFinishLaunch();
         pageStack.clear();
+        settingsDrawer = null;
         activeTab = Tab.MESSAGE;
+        tabTween = null;
         if (Minecraft.getInstance().screen instanceof PhoneInputScreen) {
             Minecraft.getInstance().setScreen(null);
         }

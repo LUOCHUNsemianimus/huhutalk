@@ -11,6 +11,8 @@ import com.huhutalk.common.voice.PlayerCallState;
 import com.huhutalk.common.voice.PlayerCallVideoCodec;
 import com.mojang.blaze3d.platform.NativeImage;
 import java.awt.image.BufferedImage;
+import java.awt.image.DataBufferByte;
+import java.awt.image.PixelInterleavedSampleModel;
 import java.io.IOException;
 import java.util.UUID;
 import java.util.function.Supplier;
@@ -125,13 +127,44 @@ public final class PlayerCallRemoteVideoTexture {
         }
     }
 
-    private void install(BufferedImage image) {
+    // JPEG normally decodes to packed BGR. Preserve ColorModel conversion for other layouts.
+    private static byte[] packedBgr(BufferedImage image) {
+        if (image.getType() != BufferedImage.TYPE_3BYTE_BGR || image.getClass() != BufferedImage.class
+                || !image.getColorModel().getColorSpace().isCS_sRGB()) return null;
+        var raster = image.getRaster();
+        if (raster.getParent() != null || raster.getSampleModelTranslateX() != 0
+                || raster.getSampleModelTranslateY() != 0
+                || !(raster.getSampleModel() instanceof PixelInterleavedSampleModel layout)
+                || layout.getPixelStride() != 3 || layout.getScanlineStride() != image.getWidth() * 3
+                || layout.getNumBands() != 3 || layout.getOffset(0, 0, 0) != 2
+                || layout.getOffset(0, 0, 1) != 1 || layout.getOffset(0, 0, 2) != 0
+                || !(raster.getDataBuffer() instanceof DataBufferByte buffer)
+                || buffer.getNumBanks() != 1 || buffer.getOffset() != 0) return null;
+        byte[] data = buffer.getData();
+        return data.length >= (long) layout.getScanlineStride() * image.getHeight() ? data : null;
+    }
+
+    static void copyPixels(BufferedImage image, NativeImage pixels) {
         int w = image.getWidth(), h = image.getHeight();
-        NativeImage pixels = new NativeImage(w, h, false);
+        byte[] bgr = packedBgr(image);
+        if (bgr != null) {
+            int i = 0;
+            for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+                int blue = bgr[i++] & 255, green = bgr[i++] & 255, red = bgr[i++] & 255;
+                pixels.setPixelRGBA(x, y, 0xff000000 | blue << 16 | green << 8 | red);
+            }
+            return;
+        }
         for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
             int rgb = image.getRGB(x, y);
             pixels.setPixelRGBA(x, y, 0xff000000 | (rgb & 255) << 16 | (rgb & 0xff00) | (rgb >> 16 & 255));
         }
+    }
+
+    private void install(BufferedImage image) {
+        int w = image.getWidth(), h = image.getHeight();
+        NativeImage pixels = new NativeImage(w, h, false);
+        copyPixels(image, pixels);
         if (texture == null || width != w || height != h) {
             release();
             texture = new DynamicTexture(pixels);

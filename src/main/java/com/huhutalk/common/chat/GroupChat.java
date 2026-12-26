@@ -53,6 +53,18 @@ public final class GroupChat {
             }
         }
 
+        /** Counts the persisted roster, including offline members. Never infer a payer from presence. */
+        public int playerCount() {
+            return (int) members.stream().filter(m -> m.actor().kind() == Kind.PLAYER).count();
+        }
+
+        public java.util.Optional<UUID> solePlayer() {
+            UUID first = members.get(0).actor().id();
+            return playerCount() == 1 && members.stream().allMatch(m ->
+                    m.actor().kind() == Kind.PLAYER || first.equals(m.owner()))
+                    ? java.util.Optional.of(first) : java.util.Optional.empty();
+        }
+
         public Member member(Actor actor) {
             return members.stream().filter(member -> member.actor().equals(actor)).findFirst().orElse(null);
         }
@@ -100,7 +112,11 @@ public final class GroupChat {
     public static final String SPACE_POST_UNAVAILABLE = "动态已删除或不可见";
 
     public record Message(long sequence, Actor sender, String text, long timestampMillis,
-                          MessageType type, UUID attachment, ConversationArchive.Quote quote) {
+                          MessageType type, UUID attachment, ConversationArchive.Quote quote, UUID replyTurn) {
+        public Message(long sequence, Actor sender, String text, long timestampMillis,
+                       MessageType type, UUID attachment, ConversationArchive.Quote quote) {
+            this(sequence, sender, text, timestampMillis, type, attachment, quote, null);
+        }
         public Message(long sequence, Actor sender, String text, long timestampMillis, MessageType type, UUID attachment) {
             this(sequence, sender, text, timestampMillis, type, attachment, null);
         }
@@ -120,7 +136,7 @@ public final class GroupChat {
                 throw new IllegalArgumentException("Invalid group attachment");
             }
             if (type == MessageType.CALL_RECORD && (sender.kind() != Kind.PLAYER || quote != null
-                    || !text.matches("[0-9]{2,}:[0-5][0-9](?::[0-5][0-9])?"))) {
+                    || replyTurn != null || !text.matches("[0-9]{2,}:[0-5][0-9](?::[0-5][0-9])?"))) {
                 throw new IllegalArgumentException("Invalid group call record");
             }
             if (quote != null && (type == MessageType.ITEM || quote.sequence() >= sequence)) {
@@ -130,7 +146,7 @@ public final class GroupChat {
 
         public Message visibleAfter(long cleared) {
             return quote != null && quote.sequence() <= cleared
-                    ? new Message(sequence, sender, text, timestampMillis, type, attachment) : this;
+                    ? new Message(sequence, sender, text, timestampMillis, type, attachment, null, replyTurn) : this;
         }
     }
 

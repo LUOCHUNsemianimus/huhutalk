@@ -1,6 +1,7 @@
 package com.huhutalk.mixin;
 
 import com.huhutalk.client.render.SelfieCameraTarget;
+import com.huhutalk.client.render.PhonePlayerPose;
 import com.huhutalk.client.voice.MaidMouthRenderer;
 import com.huhutalk.integration.maid.MaidModPresence;
 import com.mojang.blaze3d.vertex.PoseStack;
@@ -28,6 +29,13 @@ public abstract class EntityRenderDispatcherSelfieMixin {
     @Redirect(method = "render", at = @At(value = "INVOKE",
             target = "Lnet/minecraft/client/renderer/entity/EntityRenderer;render(Lnet/minecraft/world/entity/Entity;FFLcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/MultiBufferSource;I)V"))
     private <T extends Entity> void huhutalk$renderFramedActor(EntityRenderer<T> renderer, T entity,
+            float yaw, float tick, PoseStack stack, MultiBufferSource buffers, int light) {
+        PhonePlayerPose.renderDispatched(entity,
+                () -> huhutalk$renderActor(renderer, entity, yaw, tick, stack, buffers, light));
+    }
+
+    @Unique
+    private static <T extends Entity> void huhutalk$renderActor(EntityRenderer<T> renderer, T entity,
             float yaw, float tick, PoseStack stack, MultiBufferSource buffers, int light) {
         var pose = SelfieCameraTarget.groupActor(entity);
         if (pose == null || !(entity instanceof LivingEntity actor)) {

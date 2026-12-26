@@ -6,6 +6,7 @@
   "compatibilityLevel": "JAVA_17",
   "refmap": "huhutalk.refmap.json",
   "mixins": [
+    "MaidTrackingMixin",
     "EntityMaidMixin",
     "MaidWirelessStorageMixin",
     "MaidAgreementWirelessMixin",
@@ -22,6 +23,7 @@
     "IronTransferStorageAccess$Storage"
   ],
   "client": [
+    "ChatBubbleRendererMixin",
     "MouseHandlerMixin",
     "ItemInHandRendererAccessor",
     "MicrophoneManagerMixin",
@@ -35,6 +37,7 @@
     "GameRendererSelfieMixin",
     "EntityRenderDispatcherSelfieMixin",
     "LevelRendererSelfieAccessor",
+    "LevelRendererPhonePoseMixin",
     "CameraSelfieMixin",
     "HumanoidModelSelfieMixin",
     "ItemInHandLayerSelfieMixin"

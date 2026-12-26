@@ -37,9 +37,6 @@ public class MaidMoveToTask extends Behavior<EntityMaid> {
     private static final int WAIT_RADIUS = 4;
 
     private BlockPos lastTarget;
-    /** 集合点等待中 */
-    private boolean waiting = false;
-    private BlockPos waitPoint;
 
     public MaidMoveToTask() {
         super(ImmutableMap.of(
@@ -61,23 +58,23 @@ public class MaidMoveToTask extends Behavior<EntityMaid> {
     @Override
     protected void start(ServerLevel level, EntityMaid maid, long gameTime) {
         this.lastTarget = null;
-        this.waiting = false;
-        this.waitPoint = null;
     }
 
     @Override
     protected void tick(ServerLevel level, EntityMaid maid, long gameTime) {
-        // 集合点等待：检测主人是否到达
-        if (waiting) {
-            tickWaiting(level, maid, gameTime);
-            return;
-        }
-
         BlockPos target = MaidMoveData.resolveTarget(maid);
         if (target == null) {
             // 目标失效（主人消失/跨维度）→ 恢复守家与原模式并停止
             MaidMoveData.applyArrival(maid);
             this.doStop(level, maid, gameTime);
+            return;
+        }
+
+        if (waitingAtMeet(maid)) {
+            if (ownerReached(maid, target)) {
+                MaidMoveData.applyArrival(maid);
+                this.doStop(level, maid, gameTime);
+            }
             return;
         }
 
@@ -112,8 +109,6 @@ public class MaidMoveToTask extends Behavior<EntityMaid> {
 
     /** 集合点到达后：驻留等待玩家 */
     private void beginWaiting(EntityMaid maid, BlockPos point) {
-        this.waiting = true;
-        this.waitPoint = point;
         // 恢复全局范围（不再需要大范围走动）
         MaidMoveData.endMovePublic();
         // 开启守家，驻留在目标点
@@ -139,29 +134,25 @@ public class MaidMoveToTask extends Behavior<EntityMaid> {
         }
     }
 
-    /** 等待阶段：主人进入目标点附近 → 跟随 */
-    private void tickWaiting(ServerLevel level, EntityMaid maid, long gameTime) {
-        if (waitPoint == null) {
-            MaidMoveData.applyArrival(maid);
-            this.doStop(level, maid, gameTime);
-            return;
-        }
+    /** 供服务端对账判断集合等待是否仍可暂停。 */
+    public static boolean waitingForOwner(EntityMaid maid) {
+        if (!waitingAtMeet(maid)) return false;
+        BlockPos target = MaidMoveData.resolveTarget(maid);
+        return target != null && !ownerReached(maid, target);
+    }
+
+    private static boolean waitingAtMeet(EntityMaid maid) {
+        return MaidMoveData.getArrival(maid) == MoveArrival.MEET && MaidMoveData.wasArrivedNotified(maid);
+    }
+
+    private static boolean ownerReached(EntityMaid maid, BlockPos point) {
         LivingEntity owner = maid.getOwner();
-        if (owner == null || owner.isDeadOrDying() || owner.isSpectator()) {
-            return; // 主人不在，继续等待
-        }
-        if (owner.level() != maid.level()) {
-            return; // 主人不在同一维度，继续等待
-        }
-        double dx = waitPoint.getX() - owner.getX();
-        double dz = waitPoint.getZ() - owner.getZ();
-        if (Math.sqrt(dx * dx + dz * dz) <= MEET_RANGE) {
-            // 主人到达 → 关闭守家 + 切回原任务（跟随主人）
-            waiting = false;
-            waitPoint = null;
-            MaidMoveData.applyArrival(maid);
-            this.doStop(level, maid, gameTime);
-        }
+        return owner != null && !owner.isDeadOrDying() && !owner.isSpectator() && owner.level() == maid.level()
+                && ownerWithinMeetRange(point.getX() - owner.getX(), point.getZ() - owner.getZ());
+    }
+
+    static boolean ownerWithinMeetRange(double dx, double dz) {
+        return dx * dx + dz * dz <= MEET_RANGE * MEET_RANGE;
     }
 
     @Override
@@ -170,7 +161,5 @@ public class MaidMoveToTask extends Behavior<EntityMaid> {
         maid.getBrain().eraseMemory(MemoryModuleType.WALK_TARGET);
         maid.getBrain().eraseMemory(MemoryModuleType.LOOK_TARGET);
         this.lastTarget = null;
-        this.waiting = false;
-        this.waitPoint = null;
     }
 }

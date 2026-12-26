@@ -98,6 +98,15 @@ public final class MaidCommonRuntime {
         // 远程补给：工作期计数 + 血/饱食自动补给 + 手机留痕（需求 2）
         MinecraftForge.EVENT_BUS.register(new RemoteSupplyHook());
         MinecraftForge.EVENT_BUS.register(new TicketManager());
+        // Only register protection and cleanup. Never promote unknown terrain to mineable.
+        MinecraftForge.EVENT_BUS.addListener(EventPriority.LOWEST, false,
+                net.minecraftforge.event.level.BlockEvent.EntityPlaceEvent.class,
+                com.huhutalk.core.agent.AgentProspectGuard::onEntityPlace);
+        MinecraftForge.EVENT_BUS.addListener(EventPriority.NORMAL, false,
+                net.minecraftforge.event.level.ChunkEvent.Unload.class,
+                com.huhutalk.core.agent.AgentProspectGuard::onChunkUnload);
+        MinecraftForge.EVENT_BUS.addListener(EventPriority.NORMAL, false, ServerStoppingEvent.class,
+                com.huhutalk.core.agent.AgentProspectGuard::onServerStopping);
         MinecraftForge.EVENT_BUS.addListener(EventPriority.NORMAL, false, RegisterCommandsEvent.class, ModCommands::register);
         MinecraftForge.EVENT_BUS.addListener(EventPriority.NORMAL, false, ServerStoppingEvent.class, e -> MaidMoveData.restoreOnServerStop());
         MinecraftForge.EVENT_BUS.addListener(EventPriority.NORMAL, false, ServerStoppingEvent.class, e -> ImmersiveBubbleController.restoreAll());
@@ -107,7 +116,10 @@ public final class MaidCommonRuntime {
         MinecraftForge.EVENT_BUS.addListener(EventPriority.NORMAL, false, PlayerEvent.PlayerLoggedInEvent.class,
                 e -> {
                     com.huhutalk.core.waypoint.WaypointCache.clearPlayer(e.getEntity().getUUID());
-                    if (e.getEntity() instanceof ServerPlayer player) PhoneChatSourceController.sync(player);
+                    if (e.getEntity() instanceof ServerPlayer player) {
+                        PhoneChatSourceController.sync(player);
+                        com.huhutalk.core.transfer.MaidTransferService.restoreIronReturnInbox(player);
+                    }
                 });
         MinecraftForge.EVENT_BUS.addListener(EventPriority.NORMAL, false, PlayerEvent.PlayerLoggedOutEvent.class, e -> ImmersiveBubbleController.restoreAll());
         MinecraftForge.EVENT_BUS.addListener(EventPriority.NORMAL, false, PlayerEvent.PlayerLoggedOutEvent.class, e -> ChatBannerMuteController.restoreAll());

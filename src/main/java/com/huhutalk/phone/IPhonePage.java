@@ -7,6 +7,8 @@ import net.minecraft.client.gui.GuiGraphics;
  * 鼠标坐标均相对于手机左上角。
  */
 public interface IPhonePage {
+    default boolean slidesFromLeft() { return false; }
+
     /** 页面被推入栈时调用 */
     default void onOpen() {}
     /** 页面被弹出栈时调用 */

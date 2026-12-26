@@ -97,6 +97,21 @@ public final class ChatReplyUnits {
         return List.copyOf(units);
     }
 
+    public static boolean matchesStickerReply(List<Unit> units, String serverText) {
+        if (units.isEmpty() || units.size() > MAX_UNITS) return false;
+        boolean sticker = false;
+        for (Unit unit : units) {
+            if (unit.value() == null || unit.value().isBlank()) return false;
+            if (!unit.isText()) {
+                if (!unit.value().matches("touhou_little_maid:textures/chat_bubble/maid_emoji/emoji_[0-9]{2}\\.png")) return false;
+                sticker = true;
+            }
+        }
+        if (!sticker) return false;
+        String expected = transcript(units);
+        return (expected.isBlank() ? "[Sticker]" : expected).equals(serverText);
+    }
+
     public static String transcript(List<Unit> units) {
         return units.stream().filter(Unit::isText).map(Unit::value).collect(Collectors.joining("\n"));
     }

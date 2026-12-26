@@ -170,6 +170,19 @@ public final class GroupDialoguePaymentPayloads {
         @Override public Type<PersonalRequest> type() { return TYPE; }
     }
 
+    public record DeepSeekRequest(Request request) implements CustomPacketPayload {
+        public static final Type<DeepSeekRequest> TYPE = paymentType("group_payment_deepseek_request");
+        public static final StreamCodec<FriendlyByteBuf, DeepSeekRequest> CODEC = StreamCodec.of(
+                (buf, value) -> Request.CODEC.encode(buf, value.request()),
+                buf -> new DeepSeekRequest(Request.CODEC.decode(buf)));
+
+        public boolean isPersonalLlmSave() {
+            return request.group() == null && request.action() == Action.SET_LLM;
+        }
+
+        @Override public Type<DeepSeekRequest> type() { return TYPE; }
+    }
+
     public record PersonalReceipt(Receipt receipt) implements CustomPacketPayload {
         public static final Type<PersonalReceipt> TYPE = paymentType("group_payment_personal_receipt");
         public static final StreamCodec<FriendlyByteBuf, PersonalReceipt> CODEC = StreamCodec.of((buf, value) -> {
@@ -233,9 +246,23 @@ public final class GroupDialoguePaymentPayloads {
     }
 
     private static Receipt manage(ServerPlayer player, Request request, Long credentialVersion, boolean budget) {
+        return manage(player, request, credentialVersion, budget, null);
+    }
+
+    static Provider credentialProvider(Slot slot, DeepSeekRequest deepSeek) {
+        if (deepSeek != null) {
+            if (slot != Slot.LLM || !deepSeek.isPersonalLlmSave()) throw new IllegalArgumentException();
+            return Provider.DEEPSEEK_LLM;
+        }
+        return slot == Slot.LLM ? Provider.DASHSCOPE_LLM : Provider.DASHSCOPE_TTS;
+    }
+
+    private static Receipt manage(ServerPlayer player, Request request, Long credentialVersion, boolean budget,
+                                  DeepSeekRequest deepSeek) {
         if (!GroupPaymentAccess.paymentConnection(player)) return error(request.exchange(), Result.UNTRUSTED);
         if ((credentialVersion != null && request.group() != null) || (budget && request.group() == null))
             return error(request.exchange(), Result.INVALID);
+        if (deepSeek != null && !deepSeek.isPersonalLlmSave()) return error(request.exchange(), Result.INVALID);
         var connection = player.connection.connection;
         Session session;
         synchronized (SESSIONS) {
@@ -288,13 +315,13 @@ public final class GroupDialoguePaymentPayloads {
                 if (action == Action.ENABLE || action == Action.DISABLE || action == Action.RESUME)
                     return error(request.exchange(), Result.INVALID);
                 var slot = action == Action.SET_LLM || action == Action.CLEAR_LLM ? Slot.LLM : Slot.TTS;
-                var provider = slot == Slot.LLM ? Provider.DASHSCOPE_LLM : Provider.DASHSCOPE_TTS;
+                var provider = credentialProvider(slot, deepSeek);
                 if (!payments.changeCredential(player, slot, request.version(), provider.id(), request.secret()))
                     return error(request.exchange(), Result.STALE);
             }
             return new Receipt(request.exchange(), Result.OK, session.token, payments.status(player, Slot.LLM),
                     payments.status(player, Slot.TTS), null,
-                    credentialVersion == null ? null : payments.recognitionStatus(player), payments.personalTextSource(player));
+                    credentialVersion == null && deepSeek == null ? null : payments.recognitionStatus(player), payments.personalTextSource(player));
         } catch (SecurityException | IllegalStateException failure) {
             return error(request.exchange(), Result.FORBIDDEN);
         } catch (IllegalArgumentException failure) {
@@ -326,5 +353,11 @@ public final class GroupDialoguePaymentPayloads {
         registrar.playToClient(BudgetReceipt.TYPE, BudgetReceipt.CODEC);
         registrar.playToClient(PersonalReceipt.TYPE, PersonalReceipt.CODEC);
         registrar.playToClient(Receipt.TYPE, Receipt.CODEC);
+        registrar.playToServer(DeepSeekRequest.TYPE, DeepSeekRequest.CODEC, (packet, context) ->
+                context.enqueueWork(() -> {
+                    if (context.player() instanceof ServerPlayer player) {
+                        context.reply(new PersonalReceipt(manage(player, packet.request(), null, false, packet)));
+                    }
+                }));
     }
 }

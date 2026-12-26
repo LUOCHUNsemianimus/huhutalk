@@ -12,6 +12,8 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 
 final class SpaceParticipationOutcomePage extends SpacePhonePage {
+    @Override protected int pageBackground() { return spaceContentColor(); }
+
     private final UUID postId;
     private final Map<String, ReminderRow> rows = new LinkedHashMap<>();
     private CompletableFuture<SpaceParticipationOutcomePayloads.Result> pending;

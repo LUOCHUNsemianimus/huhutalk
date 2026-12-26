@@ -1,6 +1,6 @@
 package com.huhutalk.network;
 
-import com.huhutalk.common.StableIdProvider;
+import com.huhutalk.common.MaidStableIdHelper;
 import com.huhutalk.core.chat.PhoneChatSourceController;
 import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
 import net.minecraft.network.FriendlyByteBuf;
@@ -9,7 +9,6 @@ import com.huhutalk.network.transport.StreamCodec;
 import com.huhutalk.network.transport.CustomPacketPayload;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.MinecraftServer;
-import net.minecraft.server.level.ServerLevel;
 import com.huhutalk.network.transport.IPayloadContext;
 import org.jetbrains.annotations.NotNull;
 
@@ -55,15 +54,10 @@ public record C2SPhoneTypingDonePacket(String stableId) implements CustomPacketP
             }
             // 诊断：客户端"打字播完"回执。窗口时长由它决定，故每次都必须可见。
             com.huhutalk.HuhuTalk.LOGGER.info("[HuhuTalk] 收到打字播完回执: stableId={}", stableId);
-            for (ServerLevel level : server.getAllLevels()) {
-                for (net.minecraft.world.entity.Entity entity : level.getAllEntities()) {
-                    if (entity instanceof EntityMaid maid
-                            && maid instanceof StableIdProvider provider
-                            && stableId.equals(provider.getStableId())) {
-                        PhoneChatSourceController.close(maid);
-                        return;
-                    }
-                }
+            EntityMaid maid = MaidStableIdHelper.findMaid(server, stableId);
+            if (maid != null) {
+                PhoneChatSourceController.close(maid);
+                return;
             }
             com.huhutalk.HuhuTalk.LOGGER.warn("[HuhuTalk] 打字播完回执找不到女仆: stableId={}", stableId);
         });

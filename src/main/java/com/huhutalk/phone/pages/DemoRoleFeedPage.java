@@ -25,6 +25,19 @@ final class DemoRoleFeedPage extends SpaceTimelinePage {
     @Override protected int bottomInset() {
         return PhoneOverlay.isInChatApp() ? Math.round(font().lineHeight * PhoneText.scale(1.75f)) + pad() : 0;
     }
+    @Override protected void renderTopBar(GuiGraphics g, int x, int y, int w) {
+        if (!ChatPage.modern() || showBackButton()) {
+            super.renderTopBar(g, x, y, w);
+            return;
+        }
+        int h = topBarHeight();
+        g.fill(x, y, x + w, y + h, ModernInbox.paper());
+        g.fill(x, y + h - 1, x + w, y + h, com.huhutalk.client.theme.ThemeManager.modern(0xFFE8DDE3));
+        float scale = topBarTextScale();
+        String label = PhoneText.truncate(font(), title(), Math.max(0, w - 2 * pad()), scale);
+        ModernInk.draw(g, font(), label, x + pad(), y + (h - lineHeight()) / 2, ModernInbox.ink(), scale);
+    }
+
     @Override int listHeaderHeight() { return controlHeight() + 2 * pad(); }
 
     @Override void drawListHeader(GuiGraphics graphics, int x, int y, int width) {

@@ -10,15 +10,19 @@ import net.minecraft.nbt.CompoundTag;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.util.Mth;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
-import net.minecraft.world.entity.RelativeMovement;
 import net.minecraft.world.entity.schedule.Activity;
 import net.minecraft.world.level.Level;
+import net.minecraftforge.common.ForgeHooks;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
@@ -43,6 +47,7 @@ public final class MaidMoveData {
     private static final String Z = "z";
     private static final String ARRIVAL = "arrival";
     private static final String PREV_TASK = "prevTask";
+    private static final String REQUEST_TIME = "requestTime";
     private static final String NOTIFIED = "arrivedNotified";
     /** 可选的"到点后切到的目标任务 uid"（如去农场收菜） */
     private static final String TARGET_TASK = "targetTask";
@@ -60,6 +65,8 @@ public final class MaidMoveData {
     private static boolean configModified = false;
     private static int savedWork, savedIdle, savedSleep;
     private static int activeMoves = 0;
+    // Both instances have the same UUID while synchronous Forge events run.
+    private static final Set<UUID> TRANSFERRING = new HashSet<>();
 
     private MaidMoveData() {
     }
@@ -89,7 +96,8 @@ public final class MaidMoveData {
             orderMove(maid, pos, dim, MoveArrival.HOME);
             return;
         }
-        orderMove(maid, pos, dim, MoveArrival.HOME);
+        maid = orderMove(maid, pos, dim, MoveArrival.HOME);
+        if (maid == null) return;
         // 写入目标任务字段（到点后 applyArrival 会读取并切换）
         CompoundTag tag = maid.getPersistentData().getCompound(KEY);
         tag.putString(TARGET_TASK, taskUid);
@@ -118,18 +126,18 @@ public final class MaidMoveData {
         if (owner == null || owner.isDeadOrDying() || owner.isSpectator()) {
             return;
         }
-        // 防重入：清理上一次未完成的移动（恢复原守家 + 清 NBT + 平衡范围计数）
-        cancelCurrentMove(maid);
         ResourceKey<Level> dim = owner.level().dimension();
         // 紧急呼叫直接传送，不依赖走路（内部已强制加载目标区块 + 安全落地）
-        teleportMaid(maid, anchor, dim);
+        EntityMaid moved = teleportMaid(maid, anchor, dim);
+        if (moved == null) return;
+        cancelCurrentMove(moved);
         // 不守家：跟随玩家 + 切工作模式保护（攻击类任务会跟随主人作战）
-        maid.setHomeModeEnable(false);
-        maid.clearRestriction();
+        moved.setHomeModeEnable(false);
+        moved.clearRestriction();
         if (taskUid == null || taskUid.isEmpty()) {
-            TaskManager.findTask(ATTACK_TASK).ifPresent(maid::setTask);
+            TaskManager.findTask(ATTACK_TASK).ifPresent(moved::setTask);
         } else {
-            setTaskByUid(maid, taskUid);
+            setTaskByUid(moved, taskUid);
         }
     }
 
@@ -172,16 +180,14 @@ public final class MaidMoveData {
     }
 
     /** 判定并执行：近走远传 */
-    private static void orderMove(EntityMaid maid, BlockPos targetPos, ResourceKey<Level> targetDim, MoveArrival arrival) {
-        if (maid == null || targetPos == null || targetDim == null) {
-            return;
+    @Nullable
+    private static EntityMaid orderMove(EntityMaid maid, BlockPos targetPos, ResourceKey<Level> targetDim, MoveArrival arrival) {
+        if (maid == null || !maid.isAlive() || targetPos == null || targetDim == null
+                || TRANSFERRING.contains(maid.getUUID())) {
+            return null;
         }
         // 重发时继承上一次移动记录的真实原任务（否则会把"寻路"模式当作原任务，到达后切不回真正模式）
         String inheritedPrevTask = getStoredPrevTask(maid);
-        // 防重入：清理上一次未完成的移动（恢复原守家 + 清 NBT + 平衡范围计数），
-        // 让女仆大脑重新开始，新指令干净接管（否则等待中/进行中重发会失效或状态错乱）
-        cancelCurrentMove(maid);
-
         boolean sameDim = maid.level().dimension().equals(targetDim);
 
         // 可达的走路距离：TLM 限定了工作范围最高 64、空闲/睡觉最高 32。
@@ -192,27 +198,24 @@ public final class MaidMoveData {
         }
         boolean near = sameDim && horizontalDistSq(maid, targetPos) <= (double) walkLimit * walkLimit;
 
-        if (near) {
-            // 走路：先迁家到目标点并开启守家（停止跟随、不被旧家拉回），再写目标 NBT + 切移动任务
-            if (arrival != MoveArrival.BACK) {
-                relocateHomeToTarget(maid, targetPos);
-            }
-            setCoordinateTarget(maid, targetPos, arrival, inheritedPrevTask);
-            maid.setTask(TaskMoveTo.INSTANCE);
-        } else if (arrival != MoveArrival.BACK) {
-            // 远距离非"过来"：先传送到目标点，再用移动任务（统一到点处理 arrival/目标任务）
-            if (!teleportMaid(maid, targetPos, targetDim)) {
-                // 传送失败（目标维度不存在 / 无安全落点）：不写 home、不写目标 NBT、不切任务，
-                // 避免把女仆的"家"持久化到错误/不可达坐标造成永久状态错乱
-                return;
-            }
-            relocateHomeToTarget(maid, targetPos);
-            setCoordinateTarget(maid, targetPos, arrival, inheritedPrevTask);
-            maid.setTask(TaskMoveTo.INSTANCE);
-        } else {
-            // 远距离"过来"：立即传送 + 到达收尾（不切移动任务）
-            teleportAndArrive(maid, targetPos, targetDim, arrival);
+        if (!near) {
+            maid = teleportMaid(maid, targetPos, targetDim);
+            if (maid == null) return null;
         }
+        cancelCurrentMove(maid);
+        if (!near && arrival == MoveArrival.BACK) {
+            IMaidTask currentTask = maid.getTask();
+            String previous = inheritedPrevTask.isEmpty() && currentTask != null
+                    ? currentTask.getUid().toString() : inheritedPrevTask;
+            finishArrival(maid, arrival.name(), previous, "");
+            return maid;
+        }
+        setCoordinateTarget(maid, targetPos, arrival, inheritedPrevTask);
+        if (arrival != MoveArrival.BACK) {
+            relocateHomeToTarget(maid, targetPos);
+        }
+        maid.setTask(TaskMoveTo.INSTANCE);
+        return maid;
     }
 
     /** 取消当前移动：恢复原守家、清空 NBT、平衡范围计数（供防重入/新指令接管用） */
@@ -223,7 +226,7 @@ public final class MaidMoveData {
         }
         restoreOriginalHome(maid, tag);
         clear(maid);
-        endMove();
+        if (!alreadyWaiting(tag)) endMove();
     }
 
     /**
@@ -245,6 +248,18 @@ public final class MaidMoveData {
 
     public static boolean hasTarget(EntityMaid maid) {
         return maid.getPersistentData().contains(KEY);
+    }
+
+    public static long requestTime(EntityMaid maid) {
+        return requestTime(maid.getPersistentData().getCompound(KEY));
+    }
+
+    static long requestTime(CompoundTag tag) {
+        return tag.getLong(REQUEST_TIME);
+    }
+
+    static boolean alreadyWaiting(CompoundTag tag) {
+        return tag.getBoolean(NOTIFIED) && MoveArrival.MEET.name().equals(tag.getString(ARRIVAL));
     }
 
     /** 读取当前移动目标的到达动作（无目标时返回 BACK） */
@@ -275,6 +290,7 @@ public final class MaidMoveData {
     /** 构造基础标签：记录移动前任务（重发时继承真实原任务）+ 原守家坐标；临时调大范围 */
     private static CompoundTag baseTag(EntityMaid maid, MoveArrival arrival, String inheritedPrevTask) {
         CompoundTag tag = new CompoundTag();
+        tag.putLong(REQUEST_TIME, maid.level().getGameTime());
         tag.putString(ARRIVAL, arrival.name());
         // 优先用继承的原任务（重发场景），否则取当前真实任务
         String prevTask = (inheritedPrevTask != null && !inheritedPrevTask.isEmpty())
@@ -282,13 +298,12 @@ public final class MaidMoveData {
                 : (maid.getTask() != null ? maid.getTask().getUid().toString() : "");
         tag.putString(PREV_TASK, prevTask);
         // 保存原守家坐标，供到达后恢复（否则守家被迁到目标点，会导致到达后跟随失效）
-        saveOriginalHome(maid, tag);
+        saveOriginalHome(maid.getSchedulePos(), tag);
         beginMove();
         return tag;
     }
 
-    private static void saveOriginalHome(EntityMaid maid, CompoundTag tag) {
-        SchedulePos sp = maid.getSchedulePos();
+    static void saveOriginalHome(SchedulePos sp, CompoundTag tag) {
         savePos(tag, "ow", sp.getWorkPos());
         savePos(tag, "oi", sp.getIdlePos());
         savePos(tag, "os", sp.getSleepPos());
@@ -380,39 +395,25 @@ public final class MaidMoveData {
             maid.clearRestriction();
         }
         clear(maid);
-        endMove();
+        if (!alreadyWaiting(tag)) endMove();
         finishArrival(maid, arrival, prevTask, targetTask);
     }
 
     // ============ 传送路径 ============
 
-    private static void teleportAndArrive(EntityMaid maid, BlockPos targetPos, ResourceKey<Level> targetDim, MoveArrival arrival) {
-        IMaidTask prevTask = maid.getTask();
-        // 传送失败（维度不存在/无安全落点）：不做任何收尾状态改动，避免任务被错误切换
-        if (!teleportMaid(maid, targetPos, targetDim)) {
-            return;
-        }
-        String arrivalName = arrival == null ? MoveArrival.BACK.name() : arrival.name();
-        finishArrival(maid, arrivalName, prevTask == null ? "" : prevTask.getUid().toString(), "");
-    }
-
-    /**
-     * 同维度/跨维度传送到目标点附近一个安全落点，成功返回 true。
-     * <p>修复"come 远距离召不回"：旧实现把女仆传到主人<b>精确坐标</b>，一旦该处不可站立
-     * （被占、在方块内、贴墙/贴边），{@code Entity#teleportTo(x,y,z)} 这个 void 变体会
-     * <b>静默失败</b>，come 看似"没反应"，随后由 TLM 的 {@code teleportToOwner}
-     * 用随机偏移兜底才姗姗来迟。
-     * <p>这里改为：先<b>强制加载目标区块</b>，再从目标点及若干小偏移中依次挑一个
-     * "有安全落地高度"的位置，用返回 boolean 的 {@code teleportTo(ServerLevel,...)} 变体
-     * 执行，任一成功即返回。
-     */
-    private static boolean teleportMaid(EntityMaid maid, BlockPos targetPos, ResourceKey<Level> targetDim) {
-        if (!(maid.level() instanceof ServerLevel maidLevel)) {
-            return false;
+    /** 同维度保留原传送路径，跨维度成功时返回目的地实例。 */
+    @Nullable
+    private static EntityMaid teleportMaid(EntityMaid maid, BlockPos targetPos, ResourceKey<Level> targetDim) {
+        if (!maid.isAlive() || !(maid.level() instanceof ServerLevel maidLevel)
+                || TRANSFERRING.contains(maid.getUUID())) {
+            return null;
         }
         ServerLevel targetLevel = maidLevel.getServer().getLevel(targetDim);
         if (targetLevel == null) {
-            return false;
+            return null;
+        }
+        if (targetLevel != maidLevel) {
+            return transferMaid(maid, targetLevel, targetPos);
         }
         // 强制加载目标区块：getChunk 同步加载/生成，避免远距离传送到未加载区块失败
         targetLevel.getChunk(targetPos.getX() >> 4, targetPos.getZ() >> 4);
@@ -428,12 +429,55 @@ public final class MaidMoveData {
             double x = landing.getX() + 0.5;
             double z = landing.getZ() + 0.5;
             double y = landing.getY();
-            // ServerLevel 变体返回 boolean，可判断成功；同维/跨维通用
             if (maid.teleportTo(targetLevel, x, y, z, Set.of(), maid.getYRot(), maid.getXRot())) {
-                return true;
+                return maid;
             }
         }
-        return false;
+        return null;
+    }
+
+    @Nullable
+    private static EntityMaid transferMaid(EntityMaid maid, ServerLevel targetLevel, BlockPos targetPos) {
+        UUID uuid = maid.getUUID();
+        if (!targetLevel.getServer().isSameThread() || !TRANSFERRING.add(uuid)) {
+            return null;
+        }
+        try {
+            if (!ForgeHooks.onTravelToDimension(maid, targetLevel.dimension()) || !maid.isAlive()) {
+                return null;
+            }
+            targetLevel.getChunk(targetPos.getX() >> 4, targetPos.getZ() >> 4);
+            BlockPos landing = findSafeLanding(targetLevel, targetPos);
+            if (!(maid.getType().create(targetLevel) instanceof EntityMaid replacement)) {
+                return null;
+            }
+            replacement.restoreFrom(maid);
+            float yaw = maid.getYRot();
+            replacement.moveTo(landing.getX() + 0.5, landing.getY(), landing.getZ() + 0.5,
+                    yaw, Mth.clamp(maid.getXRot(), -90.0F, 90.0F));
+            replacement.setYHeadRot(yaw);
+
+            boolean sourceRemoved = false;
+            try {
+                if (!targetLevel.addFreshEntity(replacement) || !replacement.isAlive() || !maid.isAlive()) {
+                    return null;
+                }
+                maid.unRide();
+                try {
+                    maid.setRemoved(Entity.RemovalReason.CHANGED_DIMENSION);
+                } finally {
+                    sourceRemoved = maid.isRemoved();
+                }
+                return replacement;
+            } finally {
+                // Addition or dismount callbacks can throw after the target was registered.
+                if (!sourceRemoved) {
+                    replacement.discard();
+                }
+            }
+        } finally {
+            TRANSFERRING.remove(uuid);
+        }
     }
 
     /** 在目标点上方找第一个可安全站立的落地高度（目标 Y 向上抬 8 格，再向下扫到实心方块上方）。

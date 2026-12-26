@@ -15,7 +15,7 @@ import java.util.UUID;
 public final class SpaceParticipationPayloads {
     private SpaceParticipationPayloads() {}
 
-    public enum Status { OK, INVALID, FAILED, UNAVAILABLE }
+    public enum Status { OK, INVALID, FAILED, UNAVAILABLE, TOO_MANY_CONTACTS }
 
     public record Request(UUID exchange, UUID owner, ResourceLocation dimension, boolean save,
                           ParticipationMode mode, List<String> selected) implements CustomPacketPayload {

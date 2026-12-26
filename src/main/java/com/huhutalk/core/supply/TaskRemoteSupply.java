@@ -26,7 +26,7 @@ import java.util.List;
  * <h2>为什么这个任务没有行为（brain task）</h2>
  * 补给判定是<b>服务端全局</b>的：同一玩家名下可能有多只补给女仆，而需求 2.2 要求
  * "随机挑一只女仆背包里的物品"，这个"挑"必须在玩家维度做，不能各 tick 各的。
- * 所以逻辑走 TLM 的 {@code MaidTickEvent}（每 maid）+ {@code ServerTickEvent.Post}（每玩家），
+ * 所以逻辑走 Forge {@code ServerTickEvent} END，
  * 见 {@link RemoteSupplyHook} / {@link RemoteSupplyService}。
  * <p>{@link #createBrainTasks} 因此返回空表：她保留 TLM 的核心脑行为（跟随、随机走动等），
  * 不会因为多了这个模式而变得不会走路。
@@ -59,7 +59,7 @@ public class TaskRemoteSupply implements IMaidTask {
     @Override
     public List<Pair<Integer, BehaviorControl<? super EntityMaid>>> createBrainTasks(EntityMaid maid) {
         // 必须返回【可变】列表（TLM 建脑时会改写它）。这里刻意为空：本模式的逻辑不在 AI 行为里，
-        // 而在 MaidTickEvent / ServerTickEvent 上（见类注释）。
+        // 而在 ServerTickEvent 上（见类注释）。
         return Lists.newArrayList();
     }
 

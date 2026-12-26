@@ -1,4 +1,4 @@
-# 狐狐 Talk 1.2.2 · Forge 1.20.1
+# 狐狐 Talk 1.2.4 · Forge 1.20.1
 
 [English](README.en.md) · [更新日志](CHANGELOG.md) · [全部发行版](https://github.com/LUOCHUNsemianimus/huhutalk/releases)
 
@@ -8,10 +8,14 @@
 
 按 Minecraft 版本和加载器选择一个 JAR。本分支对应 **Forge 1.20.1**。
 
+本次移植涵盖主版 1.2.4 的经典与现代界面切换、相机与图库及空间动态页面调整、问问 AI 更新助手、群聊与互动自动额度，以及视频渲染和区块常加载调整。群聊计划以分钟显示主动互动的目标间隔和实际间隔，高级设置以秒显示玩家发言后的避让时间。两者同时计时，自动开聊仍受参与条件和付款设置限制。
+
+下表保留已发布版本的下载链接。
+
 | Minecraft | 加载器 | Java | 直接下载 JAR | 详情 |
 | --- | --- | --- | --- | --- |
-| 1.20.1 | Forge 47.4.16+ (47.x) | 17 | [huhutalk-1.2.2-forge1.20.1.jar](https://github.com/LUOCHUNsemianimus/huhutalk/releases/download/v1.2.2-forge1.20.1/huhutalk-1.2.2-forge1.20.1.jar) | [发布说明](https://github.com/LUOCHUNsemianimus/huhutalk/releases/tag/v1.2.2-forge1.20.1) |
-| 1.21.1 | NeoForge 21.1.243+ (21.1.x) | 21 | [huhutalk-1.2.3.jar](https://github.com/LUOCHUNsemianimus/huhutalk/releases/download/v1.2.3/huhutalk-1.2.3.jar) | [发布说明](https://github.com/LUOCHUNsemianimus/huhutalk/releases/tag/v1.2.3) |
+| 1.20.1 | Forge 47.4.16+ (47.x) | 17 | [huhutalk-1.2.4-forge1.20.1.jar](https://github.com/LUOCHUNsemianimus/huhutalk/releases/download/v1.2.4-forge1.20.1/huhutalk-1.2.4-forge1.20.1.jar) | [发布说明](https://github.com/LUOCHUNsemianimus/huhutalk/releases/tag/v1.2.4-forge1.20.1) |
+| 1.21.1 | NeoForge 21.1.243+ (21.1.x) | 21 | [huhutalk-1.2.4.1.jar](https://github.com/LUOCHUNsemianimus/huhutalk/releases/download/v1.2.4.1/huhutalk-1.2.4.1.jar) | [发布说明](https://github.com/LUOCHUNsemianimus/huhutalk/releases/tag/v1.2.4.1) |
 
 1. 升级前请备份存档和配置。
 2. 将对应的 HuhuTalk JAR 放入实例的 `mods` 文件夹，移除旧版 HuhuTalk。联机时，服务端和所有客户端请使用同一版本。

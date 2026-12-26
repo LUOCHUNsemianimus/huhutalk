@@ -10,25 +10,25 @@
       }
     }
   },
-  "power": 4.0,
+  "power": 1.5,
   "ingredients": [
     {
       "item": "huhutalk:phone_watch"
     },
     {
-      "item": "minecraft:nether_star"
+      "item": "minecraft:copper_ingot"
     },
     {
-      "item": "minecraft:enchanted_golden_apple"
+      "item": "minecraft:redstone"
+    },
+    {
+      "item": "minecraft:glass"
     },
     {
       "item": "minecraft:ender_eye"
     },
     {
       "item": "minecraft:ender_eye"
-    },
-    {
-      "item": "minecraft:diamond"
     }
   ]
 }

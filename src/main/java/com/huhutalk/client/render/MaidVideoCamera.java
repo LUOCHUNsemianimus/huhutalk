@@ -35,6 +35,28 @@ public final class MaidVideoCamera {
     private static final MultiBufferSource POSE_ONLY_BUFFERS = renderType -> DISCARD_VERTICES;
 
     private static Probe probe;
+    private static final MaidRearCameraAvoidance REAR = new MaidRearCameraAvoidance();
+
+    static int scenery(Entity subject) { return subject instanceof EntityMaid maid ? MaidSelfieScenery.selectDirection(maid) : -1; }
+    static void resetRear() { REAR.reset(); }
+
+    static View avoidWall(Entity maid, View view) {
+        var level = maid.level();
+        var eye = view.position();
+        float yaw = view.yaw(), pitch = view.pitch();
+        var offset = REAR.update(level, maid, com.huhutalk.client.voice.VoiceCallClient.connectedCallId(), System.nanoTime(), candidate -> {
+            float probePitch = Mth.clamp(pitch + candidate.pitch(), -90.0F, 90.0F);
+            Vec3 end = eye.add(Vec3.directionFromRotation(probePitch, yaw + candidate.yaw())
+                    .scale(MaidRearCameraAvoidance.PROBE_DISTANCE));
+            if (!level.hasChunkAt(net.minecraft.core.BlockPos.containing(end))) return 0.0;
+            var hit = level.clip(new ClipContext(eye, end, ClipContext.Block.VISUAL,
+                    ClipContext.Fluid.NONE, maid));
+            return hit.getType() == HitResult.Type.MISS
+                    ? MaidRearCameraAvoidance.PROBE_DISTANCE : hit.getLocation().distanceTo(eye);
+        });
+        return new View(eye, yaw + offset.yaw(), Mth.clamp(pitch + offset.pitch(), -90f, 90f), view.roll());
+    }
+
 
     private MaidVideoCamera() {}
 

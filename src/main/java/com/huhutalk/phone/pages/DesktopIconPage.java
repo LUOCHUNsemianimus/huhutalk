@@ -203,9 +203,10 @@ public class DesktopIconPage extends PhonePage {
         return BRAND_TOPBAR_BG;
     }
 
+
     @Override
     protected int pageBackground() {
-        return colors().pageBgList();
+        return ChatPage.modern() ? ModernProfile.background() : colors().pageBgList();
     }
 
     // contentHeight() 保持默认 0：本页整体不滚，只有底部回收栏在自己区域内滚。
@@ -326,7 +327,8 @@ public class DesktopIconPage extends PhonePage {
     protected void renderContent(GuiGraphics g, int ox, int oy, int w, int h, float partialTick) {
         refresh();
 
-        drawBar(g, ox, oy + hintTop(), w, PhoneText.tr("gui.huhutalk.desktop.hint"));
+        String hint = PhoneText.tr("gui.huhutalk.desktop.hint");
+        drawBar(g, ox, oy + hintTop(), w, ChatPage.modern() ? hint.replace('✕', '×') : hint);
         prepareGrids();
         slotGrid.render(g, ox, oy);
 
@@ -349,9 +351,11 @@ public class DesktopIconPage extends PhonePage {
         Font font = font();
         int barH = barH();
         ColorScheme c = colors();
-        g.fill(originX, barY, originX + w, barY + barH, BAR_BG);
+        if (ChatPage.modern()) PhoneShapes.fillRoundedRect(g, originX + PhoneText.px(4), barY,
+                Math.max(0, w - PhoneText.px(8)), barH, PhoneText.px(5), com.huhutalk.client.theme.ThemeManager.modern(0xFFF5EAF0));
+        else g.fill(originX, barY, originX + w, barY + barH, BAR_BG);
         PhoneText.drawLeftIn(g, font, left, originX, barY, w, barH, 4, c.textMuted(), PhoneText.scale(0.85f));
-        g.fill(originX, barY + barH, originX + w, barY + barH + 1, c.divider());
+        if (!ChatPage.modern()) g.fill(originX, barY + barH, originX + w, barY + barH + 1, c.divider());
     }
 
     /** 画一格：底色 + 图标 + （可移除时）右上角 ✕。 */
@@ -360,7 +364,7 @@ public class DesktopIconPage extends PhonePage {
         int r = Math.max(4, w / 4);
         if (s.key == null) {
             // 空格子：半透明浅底，一眼能看出"这格还没用"
-            PhoneShapes.fillRoundedRect(g, x, y, w, h, r, SLOT_EMPTY_BG);
+            PhoneShapes.fillRoundedRect(g, x, y, w, h, r, ChatPage.modern() ? com.huhutalk.client.theme.ThemeManager.modern(0xFFEFE5EA) : SLOT_EMPTY_BG);
             return;
         }
         int base = s.color & 0x00FFFFFF;

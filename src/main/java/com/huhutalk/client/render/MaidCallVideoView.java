@@ -32,7 +32,18 @@ public final class MaidCallVideoView {
     private MaidCallVideoView() {}
 
     public static void update(Minecraft mc, float partialTick) {
+        update(mc, partialTick, mc.screen != null);
+    }
+
+    public static void update(Minecraft mc, float partialTick, boolean occluded) {
         var page = activePage();
+        MaidCallExpression.sampleFrame(page != null && mc.level != null && mc.player != null);
+        if (VideoCallMetrics.isEnabled()) {
+            if (page == null) VideoCallMetrics.idleFrame(mc, occluded);
+            else VideoCallMetrics.mainFrame(mc, page, VoiceCallClient.connectedCallId(),
+                    HuhuTalkClientSettings.getVideoCallQuality(), HuhuTalkClientSettings.getVideoCallFps(),
+                    page.playerRearCamera(), VoiceCallClient.maidRearCamera(), occluded);
+        }
         if (page == null || mc.level == null || mc.player == null) {
             clear(mc);
             return;
@@ -65,6 +76,7 @@ public final class MaidCallVideoView {
         int fps = HuhuTalkClientSettings.getVideoCallFps();
         boolean playerRear = page.playerRearCamera();
         boolean maidRear = VoiceCallClient.maidRearCamera();
+        if (!maidRear) MaidVideoCamera.resetRear();
         boolean changed = false;
         if (showsLocal(playerRear, quality)) {
             changed = LOCAL.update(mc, mc.player, playerRear, VideoCallPortrait.replacesShadedCamera(false, false),
@@ -75,6 +87,7 @@ public final class MaidCallVideoView {
         }
         if (subject != null) changed |= MAID.update(mc, subject, maidRear, maidPortrait(maidRear, quality),
                 partialTick, now, fps);
+        if (subject == null) VideoCallMetrics.noMaid();
         if (changed) PhoneOverlay.requestRedraw();
     }
 
@@ -118,6 +131,7 @@ public final class MaidCallVideoView {
     }
 
     private static void clear(Minecraft mc) {
+        MaidVideoCamera.resetRear();
         if (visible == null) return;
         visible = null;
         callId = null;
@@ -137,8 +151,16 @@ public final class MaidCallVideoView {
         if (subject == null || visible == null || !SelfieCameraTarget.usesCallSubject(subject)
                 || !SelfieCameraTarget.hasPrivateMaidAngles()) return;
         var angles = VoiceCallClient.videoCameraAngles(visible.callMaidId());
-        event.setPitch(event.getPitch() + angles.pitch());
-        event.setYaw(event.getYaw() + angles.yaw());
+        float pitch = event.getPitch() + angles.pitch();
+        float yaw = event.getYaw() + angles.yaw();
+        if (SelfieCameraTarget.isRearCallPass()) {
+            var adjusted = MaidVideoCamera.avoidWall(subject,
+                    new MaidVideoCamera.View(event.getCamera().getPosition(), yaw, pitch, 0));
+            pitch = adjusted.pitch();
+            yaw = adjusted.yaw();
+        }
+        event.setPitch(pitch);
+        event.setYaw(yaw);
         event.setRoll(event.getRoll() + angles.roll());
     }
 
@@ -150,6 +172,7 @@ public final class MaidCallVideoView {
         private boolean rear;
         private boolean portrait;
         private boolean hasFrame;
+        private boolean trackedTarget;
 
         Feed(String name) { location = new ResourceLocation("huhutalk", "maid_call/" + name); }
 
@@ -164,10 +187,18 @@ public final class MaidCallVideoView {
                 hasFrame = false;
             }
             if (now - retryAt < 0 || !cadence.ready(now, fps)) return changed;
+            boolean metrics = VideoCallMetrics.isEnabled();
+            if (metrics) VideoCallMetrics.beginFrame(this == MAID);
+            long start = metrics ? System.nanoTime() : 0L;
+            boolean success = false;
             try {
                 if (target == null) {
                     var frame = new TextureTarget(WIDTH, HEIGHT, true, Minecraft.ON_OSX);
                     target = frame;
+                    if (metrics) {
+                        VideoCallMetrics.targetChanged(true);
+                        trackedTarget = true;
+                    }
                     mc.getTextureManager().register(location, new AbstractTexture() {
                         @Override public int getId() { return frame.getColorTextureId(); }
                         @Override public void load(ResourceManager manager) {}
@@ -178,16 +209,17 @@ public final class MaidCallVideoView {
                 if (entity instanceof EntityMaid maid) {
                     var angles = VoiceCallClient.videoCameraAngles(visible.callMaidId());
                     rendered = portrait
-                            ? VideoCallPortrait.Maid.render(mc, target, maid, partialTick, angles)
+                            ? VideoCallPortrait.Maid.render(mc, target, maid, partialTick, angles, metrics)
                             : SelfieCameraTarget.renderMaidCallFrame(target, partialTick, maid, rear, angles, true);
                 } else {
                     rendered = portrait
                             ? VideoCallPortrait.renderPlayer(mc, target, partialTick)
-                            : SelfieCameraTarget.renderCallFrame(target, partialTick, entity, rear);
+                            : SelfieCameraTarget.renderCallFrame(target, partialTick, entity, rear, metrics);
                 }
                 if (!rendered) return changed;
                 cadence.captured(now);
                 hasFrame = true;
+                success = true;
                 return true;
             } catch (RuntimeException failure) {
                 hasFrame = false;
@@ -195,7 +227,14 @@ public final class MaidCallVideoView {
                 LogUtils.getLogger().warn("Could not render HuhuTalk video call feed", failure);
                 return true;
             } finally {
-                mc.getMainRenderTarget().bindWrite(true);
+                try {
+                    mc.getMainRenderTarget().bindWrite(true);
+                } catch (RuntimeException | Error failure) {
+                    success = false;
+                    throw failure;
+                } finally {
+                    if (metrics) VideoCallMetrics.finishFrame(this == MAID, portrait, start, success, WIDTH, HEIGHT);
+                }
             }
         }
 
@@ -213,6 +252,10 @@ public final class MaidCallVideoView {
             if (target != null) {
                 mc.getTextureManager().release(location);
                 target.destroyBuffers();
+                if (trackedTarget) {
+                    VideoCallMetrics.targetChanged(false);
+                    trackedTarget = false;
+                }
                 target = null;
             }
         }

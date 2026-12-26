@@ -78,6 +78,33 @@ public class GroupChatDirectorTest {
         assertNull(GroupChatDirector.decode(opening, Set.of(actor), Set.of(0L)));
     }
 
+    @Test
+    public void textRecoveryKeepsOnlyTheValidOpener() {
+        var actor = UUID.randomUUID();
+        var visible = Set.of(12L);
+        var first = action("continue", actor, "0");
+        var second = action("continue", actor, "12");
+        var unknown = action("continue", actor, "13");
+        var result = GroupChatDirector.textPlan(plan(first, second, unknown), Set.of(actor), visible, true, 12, true);
+        assertTrue(result.openerOnly());
+        assertEquals(0L, result.actions().get(0).replyTo());
+        assertTrue(result.actions().get(1).ends());
+        assertFalse(GroupChatDirector.textPlan(plan(first, second, unknown), Set.of(actor), visible, true, 12, false).accepted());
+        assertFalse(GroupChatDirector.textPlan(plan(first, second, unknown) + "!", Set.of(actor), visible, true, 12, true).accepted());
+    }
+
+    @Test
+    public void firstEndRecoveryDistinguishesPlayerAndPacedOpening() {
+        var actor = UUID.randomUUID();
+        var end = new GroupChatDirector.Action("end", null, 0, "", "text");
+        assertEquals(12L, GroupChatDirector.firstAction(end, 0, false, false, actor, 12).replyTo());
+        assertSame(end, GroupChatDirector.firstAction(end, 1, false, false, actor, 12));
+        assertSame(end, GroupChatDirector.firstAction(end, 0, true, false, actor, 0));
+        var opening = GroupChatDirector.firstAction(end, 0, true, true, actor, 0);
+        assertFalse(opening.ends());
+        assertEquals(0L, opening.replyTo());
+    }
+
     private static String plan(String... actions) {
         return "{\"actions\":[" + String.join(",", actions) + "]}";
     }

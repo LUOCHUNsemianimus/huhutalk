@@ -2,6 +2,7 @@ package com.huhutalk.phone.pages;
 
 import com.huhutalk.api.phone.ui.PhonePage;
 import com.huhutalk.api.phone.ui.PhoneText;
+import com.huhutalk.client.render.CallIcon;
 import com.huhutalk.client.render.PlayerCallRemoteVideoTexture;
 import com.huhutalk.client.render.PlayerCallVideoCapture;
 import com.huhutalk.client.voice.PlayerCallClient;
@@ -40,6 +41,12 @@ public final class PlayerCallPage extends PhonePage {
     public PlayerCallPage(UUID peer, String peerName) {
         this.peer = peer;
         this.peerName = peerName;
+    }
+
+    void dialFromChat(boolean video) {
+        Action target = video ? Action.DIAL_VIDEO : Action.DIAL;
+        if ((!ChatPage.modern() || VideoCallControls.hasServerChannel()) && actions(call()).contains(target))
+            PlayerCallClient.dial(peer, video ? PlayerCallState.Kind.VIDEO : PlayerCallState.Kind.VOICE);
     }
 
     public static void tick() {
@@ -120,6 +127,7 @@ public final class PlayerCallPage extends PhonePage {
     }
 
     private String status(PlayerCallState call) {
+        if (ChatPage.modern() && !VideoCallControls.hasServerChannel()) return text("server_unsupported");
         if (PlayerCallClient.pending() != null) return text("pending");
         if (PlayerCallClient.timedOut()) return text("timeout");
         var code = PlayerCallClient.lastCode();
@@ -135,59 +143,86 @@ public final class PlayerCallPage extends PhonePage {
     }
 
     private static int rowHeight() { return PhoneText.px(26); }
-    private static int actionTop(int height, int optionCount) {
-        return Math.max(0, height - rowHeight() * (optionCount > 2 ? 3 : 2));
-    }
 
     @Override protected void renderContent(GuiGraphics graphics, int x, int y, int w, int h, float partialTick) {
         var call = call();
         float scale = PhoneText.scale(1.0f);
-        int row = rowHeight();
-        String name = PhoneText.truncate(font(), peerName, w - PhoneText.px(12), scale);
-        PhoneText.drawCenteredIn(graphics, font(), name, x, y, w, row, colors().textPrimary(), scale);
-        PhoneText.drawCenteredIn(graphics, font(), status(call), x, y + row, w, row, colors().textSecondary(), scale);
+        boolean modern = ChatPage.modern();
+        if (modern) VideoCallControls.backdrop(graphics, x, y, w, h);
+        int primary = modern ? VideoCallControls.INK : colors().textPrimary();
+        int secondary = modern ? 0xFFFFD6E4 : colors().textSecondary();
         var options = actions(call);
-        int controls = actionTop(h, options.size());
+        boolean unsupported = modern && call == null && !VideoCallControls.hasServerChannel();
+        if (unsupported) options = List.of(Action.DIAL, Action.DIAL_VIDEO);
+        var layout = CallControlLayout.of(w, h, options.size(), rowHeight(), modern);
+        int controls = layout.top();
+        int row = layout.identityRow(rowHeight());
+        scale = Math.min(scale, row / (float) font().lineHeight);
+        boolean connectedVideo = call != null && call.kind() == PlayerCallState.Kind.VIDEO
+                && call.phase() == PlayerCallState.Phase.CONNECTED;
+        int titleY = modern && !connectedVideo
+                ? VideoCallControls.identity(graphics, peer, peerName, x, y, w, controls - 2 * row)
+                : y;
+        String name = PhoneText.truncate(font(), peerName, w - 4, scale);
+        PhoneText.drawCenteredIn(graphics, font(), name, x, titleY, w, row, primary, scale);
+        String state = PhoneText.truncate(font(), status(call), w - 4, scale);
+        PhoneText.drawCenteredIn(graphics, font(), state, x, titleY + row, w, row, secondary, scale);
         int videoHeight = controls - row * 2;
-        if (call != null && call.kind() == PlayerCallState.Kind.VIDEO
-                && call.phase() == PlayerCallState.Phase.CONNECTED && videoHeight > 0) {
+        if (connectedVideo && videoHeight > 0) {
             int imageY = y + row * 2;
             if (!PlayerCallRemoteVideoTexture.drawPrivate(call.callId(), graphics, x, imageY, w, videoHeight)) {
                 PhoneText.drawCenteredIn(graphics, font(), text("waiting_video"), x, imageY, w, videoHeight,
-                        colors().textSecondary(), scale);
+                        secondary, scale);
             }
             PlayerCallVideoCapture.drawLocalPreview(graphics, x + w * 3 / 4, imageY, w / 4, videoHeight / 3);
         }
-        int columns = Math.min(2, options.size());
         for (int i = 0; i < options.size(); i++) {
             Action action = options.get(i);
-            int column = i % columns;
-            int left = x + column * w / columns;
-            int right = x + (column + 1) * w / columns;
-            int top = y + controls + i / columns * row;
+            var bounds = layout.button(i);
+            int left = x + bounds.x();
+            int right = left + bounds.width();
+            int top = y + bounds.y();
             int background = switch (action) {
                 case ACCEPT, DIAL, DIAL_VIDEO -> 0xFF247444;
                 case END, CANCEL, DECLINE -> 0xFFAA303B;
                 default -> 0xFF464655;
             };
-            graphics.fill(left + 2, top, right - 2, top + row, background);
+            if (modern) {
+                int color = unsupported ? VideoCallControls.DISABLED : switch (action) {
+                    case ACCEPT, DIAL, DIAL_VIDEO -> VideoCallControls.ANSWER;
+                    case END, CANCEL, DECLINE -> VideoCallControls.HANGUP;
+                    case UNMUTE, SPEAKER_ON -> VideoCallControls.MUTED;
+                    default -> VideoCallControls.NEUTRAL;
+                };
+                CallIcon icon = switch (action) {
+                    case ACCEPT, DIAL -> CallIcon.ANSWER;
+                    case DIAL_VIDEO -> CallIcon.VIDEO;
+                    case END, CANCEL, DECLINE -> CallIcon.HANGUP;
+                    case MUTE -> CallIcon.MIC;
+                    case UNMUTE -> CallIcon.MIC_MUTED;
+                    case SPEAKER_OFF -> CallIcon.SPEAKER;
+                    case SPEAKER_ON -> CallIcon.SPEAKER_MUTED;
+                    case CAMERA -> CallIcon.FLIP;
+                };
+                VideoCallControls.circle(graphics, font(), text(action.key), icon, x, y, bounds,
+                        color, PhoneText.scale(0.82f), false);
+                continue;
+            }
+            graphics.fill(left, top, right, top + bounds.height(), background);
             float buttonScale = PhoneText.scale(0.82f);
             String label = PhoneText.truncate(font(), text(action.key), right - left - 4, buttonScale);
-            PhoneText.drawCenteredIn(graphics, font(), label, left, top, right - left, row, 0xFFFFFFFF, buttonScale);
+            PhoneText.drawCenteredIn(graphics, font(), label, left, top, right - left, bounds.height(), 0xFFFFFFFF, buttonScale);
         }
     }
 
     @Override protected boolean onContentClick(double x, double y, int button, int action) {
         if (button != GLFW.GLFW_MOUSE_BUTTON_LEFT || action != GLFW.GLFW_PRESS) return false;
+        if (ChatPage.modern() && call() == null && !VideoCallControls.hasServerChannel()) return false;
         var options = actions(call());
         if (options.isEmpty() || x < 0 || x >= width()) return false;
-        int columns = Math.min(2, options.size());
-        int top = actionTop(contentViewHeight(), options.size());
-        if (y < top) return false;
-        int row = (int) ((y - top) / rowHeight());
-        int column = columns == 2 && x >= width() / 2 ? 1 : 0;
-        int index = row * columns + column;
-        if (index >= options.size()) return false;
+        int index = CallControlLayout.of(width(), contentViewHeight(), options.size(), rowHeight(),
+                ChatPage.modern()).hit(x, y);
+        if (index < 0) return false;
         switch (options.get(index)) {
             case DIAL -> PlayerCallClient.dial(peer, PlayerCallState.Kind.VOICE);
             case DIAL_VIDEO -> PlayerCallClient.dial(peer, PlayerCallState.Kind.VIDEO);

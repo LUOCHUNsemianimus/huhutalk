@@ -13,6 +13,8 @@ import net.minecraft.util.FormattedCharSequence;
 import org.lwjgl.glfw.GLFW;
 
 final class GroupVideoRosterPage extends PhonePage {
+    @Override protected int pageBackground() { return 0xFF111116; }
+
     private static final String KEY = "gui.huhutalk.group_video.";
     private final UUID group;
     private final UUID call;
@@ -63,7 +65,7 @@ final class GroupVideoRosterPage extends PhonePage {
         float scale = PhoneText.scale(0.85F);
         if (renderedRows.isEmpty()) {
             PhoneText.drawCenteredIn(graphics, font(), PhoneText.tr(KEY + "transcript_empty"), x, y, width,
-                    buttonHeight(), colors().textPrimary(), scale);
+                    buttonHeight(), 0xFFFFFFFF, scale);
             return;
         }
 

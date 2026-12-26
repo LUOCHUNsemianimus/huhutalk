@@ -48,7 +48,7 @@ import java.util.stream.IntStream;
 public class FileTransferPage extends PhonePage {
 
     /** 每行格数 */
-    private static final int COLS = 5;
+    private static final int COLS = FileTransferLayout.COLUMNS;
     /** 背包主槽总数 */
     private static final int BACKPACK_SLOTS_COUNT = 36;
 
@@ -185,46 +185,24 @@ public class FileTransferPage extends PhonePage {
         return Minecraft.getInstance().font.lineHeight;
     }
 
-    /** 顶栏下那条分区横栏的高 = 一行字 */
-    private int barH() {
-        return ln();
+    private FileTransferLayout transferLayout() {
+        return FileTransferLayout.fit(width(), contentViewHeight(), ln(), sectionBarTop(), transferFooterHeight());
     }
 
-    /** 分区横栏顶（内容坐标 0 起） */
-    private int sectionBarTop() {
-        return 0;
+    int sectionBarTop() { return 0; }
+
+    int transferFooterHeight() { return 0; }
+
+    String queueTitle() {
+        return PhoneText.tr(owner.isPlayerTransfer()
+                ? "gui.huhutalk.file_transfer.to_player" : "gui.huhutalk.file_transfer.to_maid");
     }
 
-    /** 背包网格顶（横栏 + 细分隔线下） */
-    private int backpackGridTop() {
-        return sectionBarTop() + barH() + 1;
-    }
-
-    /** 底部队列区横栏顶（从内容区底部反推） */
-    private int queueBarTop() {
-        int margin = Math.max(2, ln() / 2);
-        return contentViewHeight() - (barH() + 1 + 2 * cell() + gap() + margin);
-    }
-
-    /** 队列格网顶 */
-    private int queueGridTop() {
-        return queueBarTop() + barH() + 1;
-    }
-
-    /** 左右留白：约为屏宽的很小一部分，配合放大格子 */
-    private int margin() {
-        return Math.max(2, width() / 40);
-    }
-
-    /** 格间距：略随屏宽，便于撑满宽度 */
-    private int gap() {
-        return Math.max(3, (int) (width() * 0.03));
-    }
-
-    /** 格子边长（方形）：由宽度反推，5 列尽量撑满内容区 */
-    private int cell() {
-        return Math.max(8, (width() - margin() * 2 - gap() * (COLS - 1)) / COLS);
-    }
+    private int backpackGridTop() { return transferLayout().backpackTop(); }
+    private int queueBarTop() { return transferLayout().queueTitleTop(); }
+    private int queueGridTop() { return transferLayout().queueTop(); }
+    private int gap() { return transferLayout().gap(); }
+    private int cell() { return transferLayout().cell(); }
 
     /** 网格总宽（用于水平居中时左右对称） */
     private int gridTotal() {
@@ -264,7 +242,7 @@ public class FileTransferPage extends PhonePage {
 
         // 底部横栏：发送给女仆 + 右侧计数
         drawHeaderBar(g, originX, originY + queueBarTop(), w,
-                PhoneText.tr("gui.huhutalk.file_transfer.to_maid"),
+                queueTitle(),
                 PhoneText.tr("gui.huhutalk.file_transfer.pending", owner.transferCount()), 0.75f);
 
         queueGrid.setViewport(0, queueGridTop(), w, 2 * cell() + gap());
@@ -275,13 +253,13 @@ public class FileTransferPage extends PhonePage {
     private void drawHeaderBar(GuiGraphics g, int originX, int barY, int w,
                                String left, String right, float rightScale) {
         Font font = font();
-        int barH = barH();
+        int barH = transferLayout().barHeight();
 
         g.fill(originX, barY, originX + w, barY + barH, SECTION_BAR_BG);
 
-        float scale = PhoneText.scale(1.0f);
+        float scale = Math.min(PhoneText.scale(1.0f), (float) barH / font.lineHeight);
         // 右侧计数先按上限截断，再把左侧标题收紧到不与它重叠（英文比中文长，直接画会压字）
-        float rs = right != null ? PhoneText.scale(rightScale) : 0f;
+        float rs = right != null ? Math.min(PhoneText.scale(rightScale), scale) : 0f;
         String rightShown = right != null
                 ? PhoneText.truncate(font, right, Math.max(0, w - PhoneText.px(8) - PhoneText.px(40)), rs)
                 : null;
@@ -307,7 +285,7 @@ public class FileTransferPage extends PhonePage {
         if (st.isEmpty()) {
             return;
         }
-        int inset = Math.max(2, size / 6);
+        int inset = Math.min(Math.max(2, size / 6), (size - 1) / 2);
         int iconBox = size - inset * 2;
         float scale = iconBox / 16f;
         PoseStack pose = g.pose();
@@ -327,8 +305,11 @@ public class FileTransferPage extends PhonePage {
             Font font = Minecraft.getInstance().font;
             String cnt = String.valueOf(st.getCount());
             g.pose().pushPose();
-            g.pose().translate(0f, 0f, 200f);
-            g.drawString(font, cnt, x + size - font.width(cnt) - 2, y + size - 9, 0xFFFFFFFF);
+            float countScale = Math.min(1f, (size - 1f) / Math.max(font.width(cnt), font.lineHeight));
+            g.pose().translate(x + size - font.width(cnt) * countScale - Math.min(2, size / 4),
+                    y + size - font.lineHeight * countScale, 200f);
+            g.pose().scale(countScale, countScale, 1f);
+            g.drawString(font, cnt, 0, 0, 0xFFFFFFFF);
             g.pose().popPose();
         }
     }
@@ -388,7 +369,7 @@ public class FileTransferPage extends PhonePage {
                 Math.max(0, queueBarTop() - backpackGridTop()));
         queueGrid.setViewport(0, queueGridTop(), width(), 2 * cell() + gap());
 
-        if (localY > backpackGridTop() && localY < queueBarTop()) {
+        if (localY >= backpackGridTop() && localY < queueBarTop()) {
             backpackGrid.mouseClicked(localX, localY, button, action);
             return true; // 背包区域内一律消费（与旧实现一致）
         }
@@ -399,7 +380,7 @@ public class FileTransferPage extends PhonePage {
     @Override
     public boolean mouseScrolled(double relX, double relY, double scrollDelta) {
         double localY = relY - contentTop();
-        if (localY > backpackGridTop() && localY < queueBarTop()) {
+        if (localY >= backpackGridTop() && localY < queueBarTop()) {
             return backpackGrid.mouseScrolled(scrollDelta);
         }
         return false;

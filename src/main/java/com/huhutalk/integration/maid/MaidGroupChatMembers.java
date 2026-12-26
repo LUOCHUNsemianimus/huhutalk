@@ -1,5 +1,6 @@
 package com.huhutalk.integration.maid;
 
+import com.huhutalk.core.load.LoadedMaidIndex;
 import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
 import com.huhutalk.common.MaidStableIdHelper;
 import com.huhutalk.common.PhoneHelper;
@@ -52,12 +53,10 @@ public final class MaidGroupChatMembers {
 
     public static Map<Actor, Member> owned(ServerPlayer owner) {
         var members = new LinkedHashMap<Actor, Member>();
-        for (var level : owner.getServer().getAllLevels()) {
-            for (Entity entity : level.getAllEntities()) {
-                if (entity instanceof EntityMaid maid && owner.getUUID().equals(maid.getOwnerUUID())) {
-                    Member member = identity(owner.getServer(), maid);
-                    if (member != null) members.put(member.actor(), member);
-                }
+        for (var maid : LoadedMaidIndex.inLevelOrder(owner.getServer())) {
+            if (owner.getUUID().equals(maid.getOwnerUUID())) {
+                Member member = identity(owner.getServer(), maid);
+                if (member != null) members.put(member.actor(), member);
             }
         }
         return members;
@@ -67,12 +66,10 @@ public final class MaidGroupChatMembers {
 
     public static Map<String, SpaceMaid> spaceMaids(MinecraftServer server) {
         var result = new LinkedHashMap<String, SpaceMaid>();
-        for (var level : server.getAllLevels()) {
-            for (Entity entity : level.getAllEntities()) {
-                if (entity instanceof EntityMaid maid && maid.isAlive() && !maid.isRemoved()
-                        && maid instanceof StableIdProvider provider && provider.getStableId() != null) {
-                    result.put(provider.getStableId(), new SpaceMaid(maid.getOwnerUUID(), maid.getDisplayName().getString()));
-                }
+        for (var maid : LoadedMaidIndex.inLevelOrder(server)) {
+            if (maid.isAlive() && !maid.isRemoved()
+                    && maid instanceof StableIdProvider provider && provider.getStableId() != null) {
+                result.put(provider.getStableId(), new SpaceMaid(maid.getOwnerUUID(), maid.getDisplayName().getString()));
             }
         }
         return result;

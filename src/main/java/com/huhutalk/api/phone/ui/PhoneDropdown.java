@@ -170,11 +170,11 @@ public final class PhoneDropdown extends PhoneWidget {
         // 收起态框体
         int radius = Math.min(6, h / 2);
         PhoneShapes.fillRoundedRect(g, x, y, w, h, radius, bg);
-        PhoneText.drawLeftIn(g, font, selectedText(), x, y, w - PhoneText.px(14), h,
-                PhoneText.px(PAD_PX), text, PhoneText.scale(1.0f));
+        int arrowWidth = Math.min(PhoneText.px(14), Math.max(1, w / 3));
+        drawOption(g, font, selectedText(), x, y, w - arrowWidth, h, text);
         PhoneText.drawCenteredIn(g, font, animation.isOpen() ? "▲" : "▼",
-                x + w - PhoneText.px(14), y, PhoneText.px(14), h,
-                ThemeManager.getActive().accent(), PhoneText.scale(0.6f));
+                x + w - arrowWidth, y, arrowWidth, h,
+                ThemeManager.getActive().accent(), Math.min(PhoneText.scale(0.6f), arrowWidth / 8f));
 
         // 展开态列表（画在自己的矩形之外，调用方必须最后渲染它）。
         // 高度取动画的可见高度；只绘制完整可见的行，绘制与命中共用 visibleRows。
@@ -192,9 +192,16 @@ public final class PhoneDropdown extends PhoneWidget {
             if (i == selected) {
                 PhoneShapes.fillRoundedRect(g, x + 1, rowY, w - 2, rowH, Math.min(4, rowH / 2), hi);
             }
-            PhoneText.drawLeftIn(g, font, options[i], x, rowY, w, rowH,
-                    PhoneText.px(PAD_PX), text, PhoneText.scale(1.0f));
+            drawOption(g, font, options[i], x, rowY, w, rowH, text);
         }
+    }
+
+    private static void drawOption(GuiGraphics g, Font font, String label, int x, int y, int w, int h, int color) {
+        if (w <= 0) return;
+        int pad = Math.min(PhoneText.px(PAD_PX), w / 6);
+        float scale = Math.min(PhoneText.scale(1.0f), (w - 2f * pad) / Math.max(1, font.width(label)));
+        scale = Math.min(scale, h / (float) font.lineHeight);
+        PhoneText.draw(g, font, label, x + pad, y + (h - PhoneText.height(font, scale)) / 2f, color, scale);
     }
 
     @Override

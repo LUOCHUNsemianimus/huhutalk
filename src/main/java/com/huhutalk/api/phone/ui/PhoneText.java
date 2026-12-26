@@ -125,6 +125,7 @@ public final class PhoneText {
         if (text == null || text.isEmpty() || scale <= 0f) {
             return;
         }
+        if (com.huhutalk.phone.pages.ModernSettingsText.draw(g, font, text, x, y, color, scale)) return;
         float inv = 1.0f / scale;
         g.pose().pushPose();
         g.pose().scale(scale, scale, 1.0f);
@@ -157,6 +158,7 @@ public final class PhoneText {
         if (text == null || scale <= 0f) {
             return;
         }
+        if (com.huhutalk.phone.pages.ModernSettingsText.draw(g, font, text, x, y, color, scale)) return;
         float inv = 1.0f / scale;
         g.pose().pushPose();
         g.pose().scale(scale, scale, 1.0f);

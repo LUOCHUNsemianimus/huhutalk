@@ -27,7 +27,40 @@ public final class ThemeManager {
 
     /** 当前生效的配色方案 */
     public static ColorScheme getActive() {
-        return active;
+        if (!HuhuTalkClientSettings.isModernChat()) return active;
+        refreshModern();
+        return modernScheme;
+    }
+
+    private static String paletteId = "";
+    private static int paletteRgb = -1;
+    private static ModernPalette palette;
+    private static ColorScheme modernScheme;
+    private static final int[] cacheKeys = new int[512];
+    private static final int[] cacheValues = new int[512];
+    private static int cacheSize;
+
+    private static void refreshModern() {
+        String id = HuhuTalkClientSettings.getModernPaletteId();
+        int rgb = HuhuTalkClientSettings.getModernCustomRgb();
+        if (!id.equals(paletteId) || rgb != paletteRgb || palette == null) {
+            paletteId = id;
+            paletteRgb = rgb;
+            palette = new ModernPalette(ModernPalette.color(id, rgb));
+            modernScheme = palette.scheme(id);
+            cacheSize = 0;
+        }
+    }
+
+    /** Map explicitly selected decorative pinks in modern mode, retaining alpha. */
+    public static int modern(int original) {
+        if (!HuhuTalkClientSettings.isModernChat()) return original;
+        refreshModern();
+        if ("pearl_pink".equals(paletteId)) return original;
+        for (int i = 0; i < cacheSize; i++) if (cacheKeys[i] == original) return cacheValues[i];
+        int mapped = palette.map(original);
+        if (cacheSize < cacheKeys.length) { cacheKeys[cacheSize] = original; cacheValues[cacheSize++] = mapped; }
+        return mapped;
     }
 
     /**
@@ -40,6 +73,8 @@ public final class ThemeManager {
         if (scheme == null) {
             return "";
         }
+        if (HuhuTalkClientSettings.isModernChat() && ModernPalette.validId(scheme.id()))
+            return PhoneText.trOr("gui.huhutalk.palette." + scheme.id(), scheme.displayName());
         return PhoneText.trOr("gui.huhutalk.theme." + scheme.id(), scheme.displayName());
     }
 

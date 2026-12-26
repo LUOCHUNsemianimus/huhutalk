@@ -1,6 +1,7 @@
 package com.huhutalk.phone.pages;
 
-import com.huhutalk.client.chat.GroupInboxClient;
+import com.huhutalk.client.chat.PlayerConversationClient;
+import com.huhutalk.phone.PhoneOverlay;
 import com.huhutalk.client.space.GroupSpaceForwardClient;
 import com.huhutalk.client.space.SpaceClient;
 import com.huhutalk.client.contact.PlayerContactClient;
@@ -8,9 +9,6 @@ import com.huhutalk.common.contact.PlayerContactProtocol.Entry;
 import com.huhutalk.common.contact.PlayerContactProtocol.Status;
 import com.huhutalk.common.space.SpaceSubject;
 import com.huhutalk.network.S2CSpacePacket;
-import com.huhutalk.common.chat.GroupChat.Actor;
-import com.huhutalk.common.chat.GroupChat.Group;
-import com.huhutalk.network.GroupSpaceForwardPayloads.Outcome;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
 
@@ -21,7 +19,8 @@ import java.util.UUID;
 
 final class SpaceForwardPage extends SpacePhonePage {
     private final UUID post;
-    private final Map<UUID, UUID> requests = new HashMap<>();
+    private final Map<UUID, UUID> groupRequests = new HashMap<>();
+    private boolean groupEntry;
     private final Map<UUID, UUID> playerRequests = new HashMap<>();
     private final List<Entry> contacts = new java.util.ArrayList<>();
     private final Map<String, UUID> maidRequests = new HashMap<>();
@@ -31,20 +30,22 @@ final class SpaceForwardPage extends SpacePhonePage {
     private long contactDeadline;
     private int contactPage;
     private boolean moreContacts = true;
-    private List<Group> groups = List.of();
-    private boolean refreshed;
+    private List<SpaceForwardContacts.Row> players = List.of();
+    private boolean openingGroups;
+    private int generation;
     private boolean sending;
     private String status = "";
 
     SpaceForwardPage(UUID post) { this.post = post; }
 
-    @Override protected String title() { return tr("forward_choose"); }
+    @Override protected String title() { return tr("forward_to"); }
 
     @Override void update(long now) {
-        if (!refreshed) {
-            refreshed = true;
-            GroupInboxClient.refresh();
-            loadContacts(now);
+        boolean canChooseGroup = groupsAvailable();
+        if (groupEntry != canChooseGroup) {
+            groupEntry = canChooseGroup;
+            setScrollOffset(scrollOffset());
+            dirty();
         }
         if (contactRequest != null) {
             var response = PlayerContactClient.take(contactRequest);
@@ -53,13 +54,18 @@ final class SpaceForwardPage extends SpacePhonePage {
                 contactRequest = null;
                 if (response != null && response.status() == Status.OK) {
                     contacts.addAll(response.entries());
+                    contactDeadline = now + REQUEST_GAP;
                     contactPage++;
                     moreContacts = response.hasMore();
                 }
-                setScrollOffset(scrollOffset());
+                if (response != null && response.status() != Status.OK && response.status() != Status.RATE_LIMITED) {
+                    moreContacts = false;
+                }
                 dirty();
             }
         }
+        if (moreContacts && contactRequest == null && now >= contactDeadline
+                && PlayerContactClient.available()) loadContacts(now);
         if (com.huhutalk.client.network.ServerFeatureClient.maidSpaceForward()) {
             if (!requestedMaids) {
                 requestedMaids = true;
@@ -73,14 +79,23 @@ final class SpaceForwardPage extends SpacePhonePage {
                 setScrollOffset(scrollOffset());
                 dirty();
             }
+        } else if (requestedMaids) {
+            requestedMaids = false;
+            maids = List.of();
+            dirty();
         }
-        var player = Minecraft.getInstance().player;
-        if (player == null) return;
-        var self = Actor.player(player.getUUID());
-        var current = GroupInboxClient.rows().stream().map(row -> row.group())
-                .filter(group -> group.member(self) != null).toList();
-        if (!groups.equals(current)) {
-            groups = current;
+        var mc = Minecraft.getInstance();
+        if (mc.player == null || mc.getConnection() == null) return;
+        var recent = PlayerConversationClient.conversations().stream()
+                .filter(row -> PlayerConversationClient.hasInteraction(row.peer()))
+                .map(row -> new SpaceForwardContacts.Row(row.peer(), row.name())).toList();
+        var online = mc.getConnection().getOnlinePlayers().stream()
+                .map(info -> new SpaceForwardContacts.Row(info.getProfile().getId(), info.getProfile().getName()))
+                .toList();
+        var merged = SpaceForwardContacts.merge(mc.player.getUUID(), contacts.stream()
+                .map(entry -> new SpaceForwardContacts.Row(entry.id(), entry.name())).toList(), recent, online);
+        if (!players.equals(merged)) {
+            players = merged;
             setScrollOffset(scrollOffset());
             dirty();
         }
@@ -88,32 +103,34 @@ final class SpaceForwardPage extends SpacePhonePage {
 
     private void sendPlayer(UUID player) {
         UUID request = playerRequests.computeIfAbsent(player, ignored -> UUID.randomUUID());
+        int attempt = generation;
         sending = true;
         status = tr("forward_sending");
         dirty();
         SpaceClient.forward(request, post, SpaceSubject.player(player)).thenAccept(result ->
                 Minecraft.getInstance().execute(() -> {
+                    if (attempt != generation || !current() || !available()) return;
                     sending = false;
                     boolean sent = result instanceof S2CSpacePacket.Forwarded;
                     status = tr(sent ? "forward_player_sent" : "forward_player_failed");
-                    if (sent) playerRequests.remove(player);
                     if (current()) dirty();
                 }));
     }
 
     private void sendMaid(String stableId) {
         UUID request = maidRequests.computeIfAbsent(stableId, ignored -> UUID.randomUUID());
+        int attempt = generation;
         sending = true;
         status = tr("forward_sending");
         dirty();
         SpaceClient.forward(request, post, SpaceSubject.maid(stableId)).thenAccept(result ->
                 Minecraft.getInstance().execute(() -> {
+                    if (attempt != generation || !current() || !available()) return;
                     sending = false;
                     boolean sent = result instanceof S2CSpacePacket.Forwarded;
                     status = tr(sent ? "forward_maid_sent" : "forward_maid_failed");
                     if (sent) {
                         com.huhutalk.client.ChatHistoryStorage.appendForwardedPost(stableId, request, post);
-                        maidRequests.remove(stableId);
                     }
                     if (current()) dirty();
                 }));
@@ -126,20 +143,33 @@ final class SpaceForwardPage extends SpacePhonePage {
     }
 
     @Override void clear() {
+        if (openingGroups) return;
+        generation++;
+        sending = false;
+        status = "";
+        playerRequests.clear();
+        groupRequests.clear();
+        groupEntry = false;
+        maidRequests.clear();
         if (contactRequest != null) PlayerContactClient.cancel(contactRequest);
         contactRequest = null;
         contacts.clear();
-        groups = List.of();
+        players = List.of();
         maids = List.of();
         requestedMaids = false;
         contactPage = 0;
         moreContacts = true;
-        refreshed = false;
+        contactDeadline = 0;
+        setScrollOffset(0);
     }
 
-    private int rowCount() { return maids.size() + contacts.size() + groups.size() + (moreContacts ? 1 : 0); }
+    private boolean groupsAvailable() {
+        return com.huhutalk.client.chat.GroupInboxClient.available() && GroupSpaceForwardClient.available();
+    }
 
-    private int rowHeight() { return controlHeight() + pad(); }
+    private int rowCount() { return maids.size() + players.size() + (groupsAvailable() ? 1 : 0); }
+
+    private int rowHeight() { return 2 * topBarLineHeight() + pad(); }
 
     @Override protected int contentHeight() { return rowCount() * rowHeight(); }
 
@@ -148,65 +178,59 @@ final class SpaceForwardPage extends SpacePhonePage {
     @Override protected void renderContent(GuiGraphics g, int x, int y, int w, int h, float tick) {
         int view = contentViewHeight();
         if (!status.isEmpty()) message(g, status, x, y + view, w, controlHeight());
-        if (rowCount() == 0) {
-            message(g, tr("forward_empty"), x, y, w, view);
+        int count = rowCount();
+        if (count == 0) {
+            message(g, tr(contactRequest == null ? "forward_empty" : "loading"), x, y, w, view);
             return;
         }
+        boolean groups = groupsAvailable();
         g.enableScissor(x, y, x + w, y + view);
         try {
-            for (int i = Math.max(0, logicalY(0) / rowHeight()); i < rowCount(); i++) {
+            for (int i = Math.max(0, logicalY(0) / rowHeight()); i < count; i++) {
                 int top = y + scrollY(i * rowHeight());
                 if (top >= y + view) break;
-                if (i < maids.size()) {
-                    pill(g, tr("forward_maid_row", maids.get(i).name()), x + pad(), top,
-                            w - 2 * pad(), controlHeight(), !sending);
+                if (groups && i == 0) {
+                    pill(g, tr("forward_group"), x + pad(), top, w - 2 * pad(), rowHeight() - 1, !sending);
                     continue;
                 }
-                int contactIndex = i - maids.size();
-                int groupIndex = contactIndex - contacts.size();
-                boolean more = groupIndex == groups.size();
-                String label = more ? tr("forward_more_players")
-                        : groupIndex < 0 ? tr("forward_player_row", contacts.get(contactIndex).name())
-                        : tr("forward_group_row", groups.get(groupIndex).name());
-                pill(g, label, x + pad(), top, w - 2 * pad(), controlHeight(),
-                        !sending && (!more || contactRequest == null));
+                int index = i - (groups ? 1 : 0);
+                if (index < maids.size()) {
+                    var maid = maids.get(index);
+                    drawTarget(g, x, top, w, maid.name(), SpaceSubject.maid(maid.stableId()));
+                } else {
+                    var player = players.get(index - maids.size());
+                    drawTarget(g, x, top, w, player.name(), SpaceSubject.player(player.id()));
+                }
             }
         } finally {
             g.disableScissor();
         }
     }
 
+    private void drawTarget(GuiGraphics g, int x, int y, int w, String name, SpaceSubject subject) {
+        SpaceForwardLayout.draw(this, g, x, y, w, rowHeight(), name,
+                (left, top, size) -> SpaceDisplay.avatar(g, subject, left, top, size, colors().textMuted()), !sending);
+    }
+
     @Override protected boolean onContentClick(double x, double y, int button, int action) {
-        if (!current() || !primary(button, action) || sending || y < 0 || y >= contentViewHeight()) return false;
-        int logical = logicalY(y);
-        int index = logical / rowHeight();
-        if (index < 0 || index >= rowCount()
-                || !hit(pad(), index * rowHeight(), width() - 2 * pad(), controlHeight(), x, logical)) return false;
-        if (index < maids.size()) {
-            sendMaid(maids.get(index).stableId());
-            return true;
+        if (!current() || !available() || !primary(button, action) || sending
+                || y < 0 || y >= contentViewHeight() || x < pad() || x >= width() - pad()) return false;
+        int index = logicalY(y) / rowHeight();
+        if (index < 0 || index >= rowCount()) return false;
+        if (groupsAvailable()) {
+            if (index == 0) {
+                openingGroups = true;
+                try {
+                    PhoneOverlay.pushPage(new SpaceForwardGroupPage(post, groupRequests, this::clear));
+                } finally {
+                    openingGroups = false;
+                }
+                return true;
+            }
+            index--;
         }
-        int contactIndex = index - maids.size();
-        int groupIndex = contactIndex - contacts.size();
-        if (groupIndex < 0) {
-            sendPlayer(contacts.get(contactIndex).id());
-            return true;
-        }
-        if (groupIndex == groups.size()) {
-            if (contactRequest == null) loadContacts(System.nanoTime());
-            return true;
-        }
-        UUID group = groups.get(groupIndex).id();
-        UUID request = requests.computeIfAbsent(group, ignored -> UUID.randomUUID());
-        sending = true;
-        status = tr("forward_sending");
-        dirty();
-        GroupSpaceForwardClient.submit(request, group, post).thenAccept(outcome -> Minecraft.getInstance().execute(() -> {
-            sending = false;
-            status = tr(outcome == Outcome.SENT ? "forward_group_sent" : "forward_group_failed");
-            if (outcome == Outcome.SENT) requests.remove(group);
-            if (current()) dirty();
-        }));
+        if (index < maids.size()) sendMaid(maids.get(index).stableId());
+        else sendPlayer(players.get(index - maids.size()).id());
         return true;
     }
 }

@@ -2,6 +2,7 @@ package com.huhutalk.phone.pages;
 
 import com.huhutalk.api.phone.ui.PhoneImages;
 import com.huhutalk.api.phone.ui.PhoneText;
+import com.huhutalk.api.phone.ui.PhoneShapes;
 import com.huhutalk.client.PhotoLibrary;
 import com.huhutalk.client.chat.GroupMediaClient;
 import com.huhutalk.client.render.PhoneScreenTarget;
@@ -70,44 +71,45 @@ final class GroupChatMedia {
 
     void beginFrame() { visible.clear(); }
 
-    boolean hitImage(Message message, double x, double y, int width, boolean own) {
-        return isImage(message) && imageLayout(message, 0, 0, width, own).contains(x, y);
+    boolean hitImage(Message message, double x, double y, int width, boolean own, int inset) {
+        return isImage(message) && imageLayout(message, 0, 0, width, own, inset).contains(x, y);
     }
 
-    private ChatImageLayout imageLayout(Message message, int x, int y, int width, boolean own) {
+    private ChatImageLayout imageLayout(Message message, int x, int y, int width, boolean own, int inset) {
         var preview = images.get(message.attachment());
         return ChatImageLayout.fit(x, y, width, own, message.type() == MessageType.STICKER,
-                preview == null ? LOADING_SIZE : preview.size());
+                preview == null ? LOADING_SIZE : preview.size(), inset, PhoneText.px(3));
     }
 
     void draw(GuiGraphics g, Font font, Message message, int x, int y, int width, boolean own,
-              int clipTop, int clipBottom) {
+              int inset, int clipTop, int clipBottom) {
         if (isImage(message)) {
             if (y >= clipBottom || y + height(message) <= clipTop) return;
+            var box = imageLayout(message, x, y, width, own, inset);
+            if (box.top() + box.height() <= clipTop) return;
             var preview = images.get(message.attachment());
             if (preview == null && demoImage != null) {
                 byte[] bytes = demoImage.apply(message.attachment());
                 if (bytes != null && addImage(message.attachment(), bytes, PhotoLibrary.downscalePng(bytes, 256))) {
                     preview = images.get(message.attachment());
+                    box = imageLayout(message, x, y, width, own, inset);
                 }
             }
-            var box = imageLayout(message, x, y, width, own);
             if (preview != null) {
                 box.draw(g, PhotoLibrary.getOrLoadTexture(preview.key()), preview.size());
             } else {
                 if (demoImage == null) visible.put(message.sequence(), message);
+                PhoneShapes.fillRoundedRect(g, box.left(), box.top(), box.width(), box.height(),
+                        PhoneText.px(4), ChatPage.chatTextFill(own));
                 String label = retryAt.containsKey(message.sequence()) ? "media.retry" : "loading";
                 PhoneText.drawCenteredIn(g, font, GroupChatPage.label(label), box.left(), box.top(),
-                        box.width(), box.height(), 0xFF6D5963, PhoneText.scale(0.78f));
-            }
-        } else if (message.equals(playing)) {
-            var state = voice.stateFor(voiceRef);
-            if (state == VoicePlaybackSession.State.PLAYING || state == VoicePlaybackSession.State.PAUSED) {
-                int left = own ? x + width - PhoneText.px(10) : x + PhoneText.px(2);
-                PhoneText.draw(g, font, state == VoicePlaybackSession.State.PLAYING ? "Ⅱ" : "▶",
-                        left, y - PhoneText.px(10), 0xFF6D5963, PhoneText.scale(0.8f));
+                        box.width(), box.height(), ChatPage.bubbleInk(own), PhoneText.scale(0.78f));
             }
         }
+    }
+
+    boolean voicePlaying(Message message) {
+        return message.equals(playing) && voice.stateFor(voiceRef) == VoicePlaybackSession.State.PLAYING;
     }
 
     void tick() {

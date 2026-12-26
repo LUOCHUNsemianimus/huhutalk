@@ -42,7 +42,14 @@ final class VideoCallPortrait {
         private Maid() {}
 
         static boolean render(Minecraft mc, TextureTarget target, EntityMaid maid, float tick, VideoCameraAngles angles) {
+            return render(mc, target, maid, tick, angles, false);
+        }
+
+        static boolean render(Minecraft mc, TextureTarget target, EntityMaid maid, float tick,
+                              VideoCameraAngles angles, boolean metrics) {
+            long probeStart = metrics ? System.nanoTime() : 0L;
             var sampled = MaidVideoCamera.sample(mc, maid, tick, false, angles);
+            if (metrics) VideoCallMetrics.probe(System.nanoTime() - probeStart);
             var camera = sampled == null ? null : new Camera(sampled.position(), sampled.yaw(), sampled.pitch(), sampled.roll());
             var previousSubject = maidSubject;
             maidSubject = maid;

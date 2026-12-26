@@ -26,6 +26,7 @@ import com.huhutalk.core.social.SocialPolicyStore.Status;
 import com.huhutalk.core.social.SocialPolicyStore.Usage;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.server.level.ServerPlayer;
+import com.huhutalk.core.chat.MaidLanguage;
 import net.minecraft.server.MinecraftServer;
 import java.net.URI;
 import java.net.http.HttpRequest;
@@ -98,7 +99,15 @@ public final class MaidSocialModel {
 
     public static String chatLanguage(Entity entity) {
         if (!(entity instanceof EntityMaid maid)) throw new IllegalArgumentException("Expected maid");
-        return maid.getAiChatManager().getChatLanguage();
+        String configured = maid.getAiChatManager().chatLanguage;
+        if (MaidLanguage.isValid(configured)) return MaidLanguage.resolve(configured, null);
+        MinecraftServer server = maid.getServer();
+        UUID ownerId = maid.getOwnerUUID();
+        if (server == null || !server.isSameThread() || ownerId == null) {
+            return MaidLanguage.resolve(configured, null);
+        }
+        ServerPlayer owner = server.getPlayerList().getPlayer(ownerId);
+        return MaidLanguage.resolve(configured, owner == null ? null : owner.getLanguage());
     }
 
     public record DirectDecision(String provider, String modelName, SocialModel model) {}
@@ -213,11 +222,13 @@ public final class MaidSocialModel {
             else payload.systemChat(instruction);
             payload.userChat(input);
             if (site.hasThinkingField()) payload.disableThinking();
+            String body = SpaceSampling.apply(GSON.toJson(payload), observer != null && observer.freeThought(),
+                    site.id(), DefaultLLMSite.DEEPSEEK.id(), site.url(), model, site.isReasoningModel(model));
             var request = HttpRequest.newBuilder(URI.create(site.url()))
                     .timeout(Duration.ofSeconds(60))
                     .header("Content-Type", "application/json")
                     .header("Authorization", "Bearer " + site.secretKey())
-                    .POST(HttpRequest.BodyPublishers.ofString(GSON.toJson(payload)));
+                    .POST(HttpRequest.BodyPublishers.ofString(body));
             site.headers().forEach(request::header);
             var built = request.build();
             if (observer == null) {

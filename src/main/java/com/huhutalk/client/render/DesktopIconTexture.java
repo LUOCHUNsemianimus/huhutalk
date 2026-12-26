@@ -29,6 +29,8 @@ public final class DesktopIconTexture extends SimpleTexture {
 
     public static void draw(GuiGraphics graphics, ResourceLocation icon, int x, int y,
                             int width, int height, int textureWidth, int textureHeight) {
+        // Flush queued tiles before either immediate icon blit.
+        graphics.flush();
         if (!HUHUTALK.equals(icon) && !MANUAL.equals(icon)) {
             graphics.blit(icon, x, y, width, height, 0f, 0f,
                     textureWidth, textureHeight, textureWidth, textureHeight);
@@ -40,7 +42,6 @@ public final class DesktopIconTexture extends SimpleTexture {
         if (manager.getTexture(filtered, null) == null) {
             manager.register(filtered, new DesktopIconTexture(icon));
         }
-        graphics.flush();
         RenderSystem.enableBlend();
         RenderSystem.blendFuncSeparate(SourceFactor.SRC_ALPHA, DestFactor.ONE_MINUS_SRC_ALPHA,
                 SourceFactor.ONE, DestFactor.ONE_MINUS_SRC_ALPHA);

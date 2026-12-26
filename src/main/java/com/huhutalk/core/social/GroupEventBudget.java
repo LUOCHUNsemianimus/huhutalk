@@ -1,11 +1,8 @@
 package com.huhutalk.core.social;
 
 import com.google.gson.Gson;
-import com.google.gson.JsonParseException;
-
 import java.io.IOException;
 import java.nio.file.Files;
-import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.time.Instant;
@@ -16,25 +13,57 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 
+/** One instance per loaded world, owned by SocialPolicyStore. */
 final class GroupEventBudget {
     private static final Gson JSON = new Gson();
-    private static final int DEFAULT_LIMIT = 50;
+    private final Path file;
+    private State state;
+    private final java.util.function.Supplier<SocialPolicyStore.Controls> controls;
 
     record Ticket(UUID event, UUID group, String day) {}
+    enum Status { HELD, USED, ENDED }
+    record Entry(Ticket ticket, UUID request, Status status) {}
+    record State(int limit, Map<UUID, Entry> entries) {}
     record Balance(int limit, long used, long remaining) {}
-    private enum Status { HELD, USED, ENDED }
-    private record Entry(Ticket ticket, UUID request, Status status) {}
-    private record Ledger(int limit, Map<UUID, Entry> entries) {}
 
-    private final Path file;
-    private Ledger ledger;
+    GroupEventBudget(Path world) {
+        this(world, () -> SocialPolicyStore.Controls.DEFAULT);
+    }
 
-    GroupEventBudget(Path worldRoot) {
-        file = worldRoot.resolve("huhutalk-group-event-budget.json");
+    GroupEventBudget(Path world, java.util.function.Supplier<SocialPolicyStore.Controls> controls) {
+        this.controls = Objects.requireNonNull(controls);
+        file = world.resolve("huhutalk-group-event-budget.json");
     }
 
     static String utcDay(long now) {
         return LocalDate.ofInstant(Instant.ofEpochMilli(now), ZoneOffset.UTC).toString();
+    }
+
+    private static final int DEFAULT_LIMIT = com.huhutalk.common.chat.WorldBudgetPreset.DAILY.events(0);
+
+    private State state() throws IOException {
+        if (state == null) {
+            try {
+                state = JSON.fromJson(Files.readString(file), State.class);
+                if (state == null || state.limit() < 0 || state.entries() == null
+                        || state.entries().entrySet().stream().anyMatch(row -> !valid(row.getKey(), row.getValue()))) {
+                    state = null;
+                    throw new IOException("Invalid group event budget");
+                }
+            } catch (java.nio.file.NoSuchFileException absent) {
+                state = new State(DEFAULT_LIMIT, Map.of());
+            } catch (com.google.gson.JsonParseException invalid) {
+                throw new IOException("Invalid group event budget", invalid);
+            }
+        }
+        return state;
+    }
+
+    private static boolean valid(UUID id, Entry entry) {
+        if (entry == null || entry.ticket() == null || entry.status() == null) return false;
+        var ticket = entry.ticket();
+        return id != null && id.equals(ticket.event()) && ticket.group() != null && ticket.day() != null
+                && (entry.status() != Status.USED || entry.request() != null);
     }
 
     synchronized Balance balance(long now) throws IOException {
@@ -43,117 +72,118 @@ final class GroupEventBudget {
 
     /** Projects committed replies into the balance without persisting recovery. */
     synchronized Balance balance(long now, GroupChatStore chat) throws IOException {
-        Ledger current = load();
+        var current = state();
         String day = utcDay(now);
         long used = 0;
         long held = 0;
-        for (Entry entry : current.entries().values()) {
-            if (day.equals(entry.ticket().day())) {
-                if (entry.status() == Status.USED) used++;
-                if (entry.status() == Status.HELD) {
-                    boolean committed = chat != null && entry.request() != null
-                            && chat.hasCommittedPublicReply(entry.ticket().group(), entry.request());
-                    if (committed) used++;
-                    else held++;
-                }
+        for (var entry : current.entries().values()) {
+            if (!entry.ticket().day().equals(day)) continue;
+            if (entry.status() == Status.USED) used++;
+            if (entry.status() == Status.HELD) {
+                if (chat != null && entry.request() != null
+                        && chat.hasCommittedPublicReply(entry.ticket().group(), entry.request())) used++;
+                else held++;
             }
         }
-        return new Balance(current.limit(), used, Math.max(0, current.limit() - used - held));
+        var c = controls.get();
+        long net = Math.max(0, used - (c.resetDay() == Math.floorDiv(now, 86_400_000L) ? c.eventBase() : 0));
+        long remaining = current.limit() > 0 && c.unlimited() ? Long.MAX_VALUE : Math.max(0, current.limit() - net - held);
+        return new Balance(current.limit(), net, remaining);
     }
+
+    synchronized boolean resetEligible() throws IOException {
+        return state().limit() > 0 && state().entries().values().stream().noneMatch(e -> e.status() == Status.HELD);
+    }
+
+    synchronized boolean hasPending() throws IOException {
+        return state().entries().values().stream().anyMatch(e -> e.status() == Status.HELD);
+    }
+
+    synchronized long grossUsed(long now) throws IOException {
+        String day = utcDay(now);
+        return state().entries().values().stream().filter(e -> e.status() == Status.USED && e.ticket().day().equals(day)).count();
+    }
+
+    synchronized boolean unlimited() { return controls.get().unlimited(); }
 
     synchronized void setLimit(int limit) throws IOException {
         if (limit < 0) throw new IllegalArgumentException("Negative event limit");
-        save(new Ledger(limit, load().entries()));
+        if (controls.get().unlimited()) throw new IllegalStateException("Restore world limits before editing them");
+        save(new State(limit, state().entries()));
     }
 
+    /** Reserve once per opportunity. After a restart, recover receipts before admitting new opportunities. */
     synchronized Ticket reserve(UUID event, UUID group, long now) throws IOException {
         Objects.requireNonNull(event);
         Objects.requireNonNull(group);
-        if (load().entries().containsKey(event) || balance(now).remaining() == 0) return null;
-        Ticket ticket = new Ticket(event, group, utcDay(now));
-        replace(ticket, null, Status.HELD);
+        if (state().entries().containsKey(event) || balance(now).remaining() == 0) return null;
+        var ticket = new Ticket(event, group, utcDay(now));
+        update(new Entry(ticket, null, Status.HELD));
         return ticket;
     }
 
+    /** Bind the unique request for the first public action before attempting its group-store write. */
     synchronized boolean bind(Ticket ticket, UUID request) throws IOException {
         Objects.requireNonNull(request);
-        Entry entry = load().entries().get(ticket.event());
-        if (!heldBy(entry, ticket)) return false;
-        if (entry.request() != null) return request.equals(entry.request());
-        for (Entry existing : ledger.entries().values()) {
-            if (ticket.group().equals(existing.ticket().group()) && request.equals(existing.request())) return false;
-        }
-        replace(ticket, request, Status.HELD);
+        var entry = find(ticket);
+        if (entry == null || entry.status() != Status.HELD) return false;
+        if (entry.request() != null) return entry.request().equals(request);
+        if (state().entries().values().stream().anyMatch(other ->
+                ticket.group().equals(other.ticket().group()) && request.equals(other.request()))) return false;
+        update(new Entry(ticket, request, Status.HELD));
         return true;
     }
 
+    /**
+     * Recover positive receipts at any time. A missing receipt releases a bound ticket
+     * only after the caller has definitively closed the attempt and excluded later writes.
+     */
     synchronized void reconcile(Ticket ticket, GroupChatStore chat, boolean attemptClosed) throws IOException {
-        Entry entry = load().entries().get(ticket.event());
-        if (!heldBy(entry, ticket)) return;
-        if (entry.request() != null && chat.hasCommittedPublicReply(ticket.group(), entry.request())) {
-            replace(ticket, entry.request(), Status.USED);
+        var entry = find(ticket);
+        if (entry == null || entry.status() != Status.HELD) return;
+        UUID request = entry.request();
+        if (request != null && chat.hasCommittedPublicReply(ticket.group(), request)) {
+            update(new Entry(ticket, request, Status.USED));
         } else if (attemptClosed) {
-            replace(ticket, entry.request(), Status.ENDED);
+            update(new Entry(ticket, request, Status.ENDED));
         }
     }
 
     synchronized void recover(GroupChatStore chat) throws IOException {
-        for (Entry entry : load().entries().values()) {
-            if (entry.status() == Status.HELD && entry.request() != null) reconcile(entry.ticket(), chat, false);
+        for (Entry entry : state().entries().values()) {
+            if (entry.status() == Status.HELD && entry.request() != null) {
+                reconcile(entry.ticket(), chat, false);
+            }
         }
     }
 
     synchronized void closeInterrupted(GroupChatStore chat) throws IOException {
-        for (Entry entry : load().entries().values()) {
+        for (Entry entry : state().entries().values()) {
             if (entry.status() == Status.HELD) reconcile(entry.ticket(), chat, true);
         }
     }
 
-    private static boolean heldBy(Entry entry, Ticket ticket) {
-        return entry != null && entry.status() == Status.HELD && entry.ticket().equals(ticket);
+    private Entry find(Ticket ticket) throws IOException {
+        var entry = state().entries().get(ticket.event());
+        return entry != null && entry.ticket().equals(ticket) ? entry : null;
     }
 
-    private Ledger load() throws IOException {
-        if (ledger != null) return ledger;
-        try {
-            Ledger stored = JSON.fromJson(Files.readString(file), Ledger.class);
-            if (stored == null || stored.limit() < 0 || stored.entries() == null) {
-                throw new IOException("Invalid group event budget");
-            }
-            for (var row : stored.entries().entrySet()) {
-                Entry entry = row.getValue();
-                if (entry == null || entry.ticket() == null || entry.status() == null
-                        || row.getKey() == null || !row.getKey().equals(entry.ticket().event())
-                        || entry.ticket().group() == null || entry.ticket().day() == null
-                        || (entry.status() == Status.USED && entry.request() == null)) {
-                    throw new IOException("Invalid group event budget entry");
-                }
-            }
-            ledger = stored;
-        } catch (NoSuchFileException absent) {
-            ledger = new Ledger(DEFAULT_LIMIT, Map.of());
-        } catch (JsonParseException invalid) {
-            throw new IOException("Invalid group event budget", invalid);
-        }
-        return ledger;
-    }
-
-    private void replace(Ticket ticket, UUID request, Status status) throws IOException {
-        Ledger current = load();
+    private void update(Entry entry) throws IOException {
+        var current = state();
         var entries = new HashMap<>(current.entries());
-        entries.put(ticket.event(), new Entry(ticket, request, status));
-        save(new Ledger(current.limit(), entries));
+        entries.put(entry.ticket().event(), entry);
+        save(new State(current.limit(), entries));
     }
 
-    private void save(Ledger next) throws IOException {
+    private void save(State next) throws IOException {
         Files.createDirectories(file.getParent());
-        Path temporary = Files.createTempFile(file.getParent(), "group-event-budget-", ".tmp");
+        Path temp = Files.createTempFile(file.getParent(), "group-event-budget-", ".tmp");
         try {
-            Files.writeString(temporary, JSON.toJson(next));
-            Files.move(temporary, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-            ledger = next;
+            Files.writeString(temp, JSON.toJson(next));
+            Files.move(temp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            state = next;
         } finally {
-            Files.deleteIfExists(temporary);
+            Files.deleteIfExists(temp);
         }
     }
 }

@@ -16,10 +16,13 @@ import com.huhutalk.common.space.SpaceSubject;
 import com.huhutalk.common.voice.VoiceUploadProtocol;
 import com.huhutalk.network.C2SSpacePacket;
 import com.huhutalk.network.SpaceLikeSettingsPayloads;
+import com.huhutalk.network.SpaceLikersPayloads;
 import com.huhutalk.network.SpaceInteractionTimingPayloads;
 import com.huhutalk.network.SpaceParticipationPayloads;
+import com.huhutalk.network.SpaceRestorePayloads;
 import com.huhutalk.network.S2CSpacePacket;
 import com.huhutalk.network.SpaceParticipationOutcomePayloads;
+import com.huhutalk.network.transport.PacketTransport;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.multiplayer.ClientPacketListener;
@@ -433,6 +436,9 @@ public final class SpaceClient {
                 || connection == loggingOut || level == unloading ? null : new Session(connection, level, mc.player.getUUID());
         if (Objects.equals(active, session)) return;
         session = active;
+        var oldLikers = List.copyOf(LIKERS.values());
+        LIKERS.clear();
+        oldLikers.forEach(pending -> pending.request().future().cancel(false));
         var oldSettings = List.copyOf(SETTINGS.values());
         SETTINGS.clear();
         oldSettings.forEach(pending -> pending.future().cancel(false));
@@ -478,6 +484,13 @@ public final class SpaceClient {
     public static void tick() {
         syncSession();
         long now = System.nanoTime();
+        for (var entry : List.copyOf(LIKERS.entrySet())) {
+            var pending = entry.getValue().request();
+            if (now - pending.started() >= REQUEST_TIMEOUT) {
+                LIKERS.remove(entry.getKey(), entry.getValue());
+                pending.future().completeExceptionally(new java.util.concurrent.TimeoutException("Space likers"));
+            }
+        }
         for (var entry : List.copyOf(SETTINGS.entrySet())) {
             var pending = entry.getValue();
             if (pending.future().isDone() || now - pending.started() >= REQUEST_TIMEOUT) {
@@ -492,6 +505,49 @@ public final class SpaceClient {
             }
         }
     }
+
+    private static final Map<UUID, LikersRequest> LIKERS = new HashMap<>();
+
+    public static boolean likersAvailable() {
+        return available() && com.huhutalk.network.transport.PacketTransport.supports(session.connection().getConnection());
+    }
+
+    /** Call on the client thread. Start at zero and continue only with a nonzero nextCursor. */
+    public static CompletableFuture<SpaceLikersPayloads.Result> likers(UUID postId, int cursor) {
+        if (postId == null || cursor < 0 || cursor % SpaceModels.LIKER_PAGE_SIZE != 0) {
+            return CompletableFuture.failedFuture(new IllegalArgumentException("Invalid space likers request"));
+        }
+        if (!likersAvailable() || LIKERS.size() >= MAX_REQUESTS) {
+            return CompletableFuture.failedFuture(new IllegalStateException("Space likers request unavailable"));
+        }
+        UUID exchange = UUID.randomUUID();
+        var future = new CompletableFuture<SpaceLikersPayloads.Result>();
+        var pending = new LikersRequest(postId, cursor, new LikersPending<>(session, System.nanoTime(), future));
+        LIKERS.put(exchange, pending);
+        future.whenComplete((result, error) -> Minecraft.getInstance().execute(() -> LIKERS.remove(exchange, pending)));
+        try {
+            PacketDistributor.sendToServer(new SpaceLikersPayloads.Request(exchange, postId, cursor));
+        } catch (RuntimeException failure) {
+            HuhuTalk.LOGGER.warn("Could not request space likers", failure);
+            future.completeExceptionally(failure);
+        }
+        return future;
+    }
+
+    public static void receiveLikers(SpaceLikersPayloads.Result result, Player recipient) {
+        syncSession();
+        var pending = LIKERS.get(result.exchange());
+        if (pending != null && pending.postId().equals(result.postId()) && pending.cursor() == result.cursor()
+                && supports(session) && pending.request().session() == session
+                && recipient == Minecraft.getInstance().player
+                && System.nanoTime() - pending.request().started() < REQUEST_TIMEOUT) {
+            pending.request().future().complete(result);
+        }
+    }
+
+    private record LikersRequest(UUID postId, int cursor, LikersPending<SpaceLikersPayloads.Result> request) {}
+
+    private record LikersPending<T>(Session session, long started, CompletableFuture<T> future) {}
 
     private static final Map<UUID, SettingsPending<?>> SETTINGS = new HashMap<>();
 
@@ -514,6 +570,18 @@ public final class SpaceClient {
         return settings(SpaceParticipationPayloads.Result.class, (exchange, current) ->
                 new SpaceParticipationPayloads.Request(exchange, current.player(),
                         current.level().dimension().location(), save, value.mode(), value.selected()));
+    }
+
+    public static CompletableFuture<SpaceParticipationPayloads.Result> restoreParticipation() {
+        return settings(SpaceParticipationPayloads.Result.class, (exchange, current) ->
+                new SpaceRestorePayloads.Request(exchange, current.player(), current.level().dimension().location()));
+    }
+
+    public static boolean participationOutcomesAvailable() {
+        if (!available() || !PacketTransport.supports(session.connection().getConnection())) return false;
+        var registered = PacketTransport.registeredOrder();
+        return registered.contains(SpaceParticipationOutcomePayloads.Request.TYPE.id())
+                && registered.contains(SpaceParticipationOutcomePayloads.Result.TYPE.id());
     }
 
     public static CompletableFuture<SpaceParticipationOutcomePayloads.Result> participationOutcomes(

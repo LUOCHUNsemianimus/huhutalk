@@ -41,6 +41,8 @@ public final class PlayerCallVideoCapture {
         return thread;
     });
     private static TextureTarget target, selfieTarget;
+    // The encoder borrows this buffer until it releases BUSY.
+    private static ByteBuffer readback;
     private static long facingRevision;
     private static final PlayerCallVideoCadence CADENCE = new PlayerCallVideoCadence();
     private static UUID callId;
@@ -71,6 +73,7 @@ public final class PlayerCallVideoCapture {
         boolean sourceChanged = !java.util.Objects.equals(callId, current);
         boolean usePortrait = current != null && VideoCallPortrait.replacesShadedCamera(isGroupCall(current), false);
         if (sourceChanged) {
+            readback = null;
             callId = current;
             rear = isGroupCall(current) && HuhuTalkClientSettings.isGroupVideoDefaultRear();
         }
@@ -156,7 +159,13 @@ public final class PlayerCallVideoCapture {
             previewRevision = revision;
             PhoneOverlay.requestRedraw();
             CADENCE.captured(now);
-            ENCODER.execute(() -> encode(pixels, generation, revision, capturedCall));
+            ENCODER.execute(() -> {
+                try {
+                    encode(pixels, generation, revision, capturedCall);
+                } finally {
+                    BUSY.set(false);
+                }
+            });
             submitted = true;
         } finally {
             if (!submitted) BUSY.set(false);
@@ -203,7 +212,8 @@ public final class PlayerCallVideoCapture {
             GL11.glPixelStorei(GL11.GL_PACK_ROW_LENGTH, 0);
             GL11.glPixelStorei(GL11.GL_PACK_SKIP_ROWS, 0);
             GL11.glPixelStorei(GL11.GL_PACK_SKIP_PIXELS, 0);
-            ByteBuffer pixels = BufferUtils.createByteBuffer(WIDTH * HEIGHT * 4);
+            if (readback == null) readback = BufferUtils.createByteBuffer(WIDTH * HEIGHT * 4);
+            ByteBuffer pixels = readback.clear();
             GL11.glReadPixels(0, 0, WIDTH, HEIGHT, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, pixels);
             return pixels;
         } finally {
@@ -272,7 +282,6 @@ public final class PlayerCallVideoCapture {
             LOGGER.warn("[HuhuTalk] Player call video encoding failed", e);
         } finally {
             image.flush();
-            BUSY.set(false);
         }
     }
 }

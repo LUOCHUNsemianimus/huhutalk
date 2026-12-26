@@ -2,6 +2,7 @@ package com.huhutalk.phone.pages;
 
 import com.huhutalk.api.phone.ui.PhoneGrid;
 import com.huhutalk.api.phone.ui.PhonePage;
+import com.huhutalk.api.phone.ui.PhoneShapes;
 import com.huhutalk.api.phone.ui.PhoneText;
 import com.huhutalk.client.settings.HuhuTalkClientSettings;
 import com.huhutalk.client.theme.ColorScheme;
@@ -105,7 +106,14 @@ public class PhoneCasePickerPage extends PhonePage {
             ColorScheme scheme = ThemeManager.getActive();
             // 当前选中的手机壳：强调色底；其余：半透明白底
             boolean selected = id.equals(HuhuTalkClientSettings.getPhoneCaseBlock());
-            g.fill(x, y, x + w, y + h, selected ? scheme.accentSoftActive() : 0x33FFFFFF);
+            if (ChatPage.modern()) {
+                int radius = Math.min(PhoneText.px(7), h / 2);
+                PhoneShapes.fillRoundedRect(g, x, y, w, h, radius,
+                        selected ? ModernInbox.rose() : hovered ? 0xFFE6BCCB : 0xFFF1E8ED);
+                PhoneShapes.fillRoundedRect(g, x + 1, y + 1, Math.max(0, w - 2), Math.max(0, h - 2),
+                        Math.max(0, radius - 1), selected ? 0xFFFFEDF3 : ModernInbox.paper());
+                g.flush();
+            } else g.fill(x, y, x + w, y + h, selected ? scheme.accentSoftActive() : 0x33FFFFFF);
 
             Item item = BuiltInRegistries.ITEM.get(new net.minecraft.resources.ResourceLocation(id));
             if (item != null) {
@@ -154,6 +162,11 @@ public class PhoneCasePickerPage extends PhonePage {
         return PhoneText.tr("gui.huhutalk.case_picker.title");
     }
 
+    @Override protected int pageBackground() {
+        return ChatPage.modern() ? ModernProfile.background() : super.pageBackground();
+    }
+
+
     // contentHeight() 保持默认的 0：滚动交给 PhoneGrid，页面自己再滚一次会变成双重滚动。
 
     // ==================== 渲染 ====================
@@ -164,6 +177,8 @@ public class PhoneCasePickerPage extends PhonePage {
         ColorScheme scheme = colors();
         int topLine = PhoneText.px(TOP_LINE_H);
 
+        if (ChatPage.modern()) PhoneShapes.fillRoundedRect(g, originX + PhoneText.px(4), originY + PhoneText.px(3),
+                Math.max(0, w - PhoneText.px(8)), topLine, PhoneText.px(5), 0xFFF5EAF0);
         PhoneText.drawLeftIn(g, font(), PhoneText.tr("gui.huhutalk.case_picker.current", currentDisplay()),
                 originX, originY + PhoneText.px(4), w, PhoneText.px(TOP_LINE_H),
                 PhoneText.px(4), scheme.textPrimary(), PhoneText.scale(1.0f));

@@ -123,15 +123,15 @@ public class SocialSettingsServiceTest {
         var chat = new GroupChatStore(root);
         var read = new EventBudgetRequest(UUID.randomUUID(), WORLD, false, 0);
         var write = new EventBudgetRequest(UUID.randomUUID(), WORLD, true, 0);
-        assertEquals(50, SocialSettingsService.applyBudget(budget, chat, WORLD, false, read, 0).remaining());
+        assertEquals(3, SocialSettingsService.applyBudget(budget, chat, WORLD, false, read, 0).remaining());
         assertEquals(Status.FORBIDDEN, SocialSettingsService.applyBudget(budget, chat, WORLD, false, write, 0).status());
         assertEquals(Status.UNAVAILABLE, SocialSettingsService.applyBudget(budget, chat,
                 new ResourceLocation("minecraft", "the_nether"), true, write, 0).status());
-        assertEquals(50, budget.balance(0).limit());
+        assertEquals(3, budget.balance(0).limit());
         assertEquals(Status.OK, SocialSettingsService.applyBudget(budget, chat, WORLD, true, write, 0).status());
         assertEquals(0, new SocialPolicyStore(root).groupEvents().balance(0).remaining());
-        assertEquals(50, new SocialPolicyStore(temp.newFolder().toPath()).groupEvents().balance(0).limit());
-        assertEquals(12, store.world().dailyLimit());
+        assertEquals(3, new SocialPolicyStore(temp.newFolder().toPath()).groupEvents().balance(0).limit());
+        assertEquals(64, store.world().dailyLimit());
     }
 
     private Receipt settings(SocialPolicyStore store, boolean admin, String maid, Field field, int value,

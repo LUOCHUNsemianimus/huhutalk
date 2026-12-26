@@ -1,5 +1,9 @@
 package com.huhutalk.client.render;
 
+import com.huhutalk.api.phone.camera.CameraGrip;
+import com.mojang.blaze3d.systems.RenderSystem;
+import org.joml.Matrix4f;
+import org.joml.Vector4f;
 import com.huhutalk.init.HuhuTalkItems;
 import com.huhutalk.mixin.ItemInHandRendererAccessor;
 import com.huhutalk.phone.PhoneOverlay;
@@ -195,14 +199,19 @@ public final class ProPhoneHandRenderer {
         MultiBufferSource buffer = event.getMultiBufferSource();
         int packedLight = event.getPackedLight();
 
+        boolean camera = PhoneOverlay.isCameraMode();
+        boolean raisedPose = camera && !PhoneOverlay.cameraUseDefaultHoldPose();
+        CameraGrip gripCamera = camera && PhoneOverlay.getCurrentPage() instanceof CameraGrip page && page.gripActive()
+                ? page : null;
         poseStack.pushPose();
         try {
-            if (hand == InteractionHand.OFF_HAND) {
+            if (hand == InteractionHand.OFF_HAND && gripCamera == null) {
                 renderOffhandPhone(mc, player, poseStack, buffer, packedLight,
                         event.getEquipProgress(), event.getSwingProgress(), stack);
             } else {
                 renderTwoHandedPhone(mc, player, poseStack, buffer, packedLight,
-                        event.getInterpolatedPitch(), event.getEquipProgress(), event.getSwingProgress(), stack);
+                        event.getInterpolatedPitch(), event.getEquipProgress(), event.getSwingProgress(), stack,
+                        hand, raisedPose, gripCamera);
             }
         } finally {
             poseStack.popPose();
@@ -238,7 +247,7 @@ public final class ProPhoneHandRenderer {
         poseStack.mulPose(Axis.XP.rotationDegrees(-45.0F * swingArc));
         poseStack.mulPose(Axis.YP.rotationDegrees(-30.0F * side * swingArc));
         poseStack.scale(OFFHAND_SCALE, OFFHAND_SCALE, OFFHAND_SCALE);
-        renderPhoneBody(mc, player, poseStack, null, buffer, light, stack, 0.0F);
+        renderPhoneBody(mc, player, poseStack, null, buffer, light, stack, 0.0F, null);
     }
 
     // ==================== 姿势（照抄 ItemInHandRenderer.renderTwoHandedMap） ====================
@@ -262,18 +271,16 @@ public final class ProPhoneHandRenderer {
      */
     private static void renderTwoHandedPhone(Minecraft mc, AbstractClientPlayer player, PoseStack poseStack,
                                              MultiBufferSource buffer, int packedLight, float pitch,
-                                             float equippedProgress, float swingProgress, ItemStack stack) {
+                                             float equippedProgress, float swingProgress, ItemStack stack,
+                                             InteractionHand hand, boolean raisedPose, CameraGrip gripCamera) {
         // 静止参考矩阵：复刻 base 位移 / tilt / 相机姿态，但不参与 equip/swing 动画。
         // 投影对齐只用它求局部 Y 补偿，实际绘制仍保留原动画。
         PoseStack referencePose = new PoseStack();
         referencePose.last().pose().set(poseStack.last().pose());
 
-        boolean camera = PhoneOverlay.isCameraMode();
-        // 前摄取景：右手单手持机（屏朝玩家）。模型右臂在自拍 pass 里由核心摆好，
-        // 这里只管第一人称"自己手里那台"的持握，不复用原版 ItemRenderer（那会让屏幕熄灭）。
         boolean selfie = PhoneOverlay.isSelfieMode();
-        // 「常规地图式双手持握」：非相机态本就如此；前摄的确认页也走它，把手机放下看照片。
-        boolean mapPose = !camera || PhoneOverlay.cameraUseDefaultHoldPose();
+        float grip = gripCamera == null ? 0.0F : gripCamera.gripProgress();
+        float press = gripCamera == null ? 0.0F : gripCamera.gripShutterPress();
 
         float f = Mth.sqrt(swingProgress);
         float f1 = -0.2F * Mth.sin(swingProgress * (float) Math.PI);
@@ -286,35 +293,44 @@ public final class ProPhoneHandRenderer {
         //
         // ⚠ 相机模式的 tilt 用**另一个参考俯仰**（见 CAM_TILT_REF_PITCH）：
         // 取 +90 时，正常俯仰范围内 tilt 恒为 0 = 手机始终垂直于视线，先天就没有"随俯仰打转"。
-        float tilt = (camera && !mapPose)
+        float tilt = raisedPose
                 ? calculateMapTilt(pitch + CAM_TILT_REF_PITCH)
                 : calculateMapTilt(pitch);
-        if (camera && !mapPose) {
+        if (raisedPose) {
             poseStack.translate(CAM_OFFSET_X, CAM_OFFSET_Y, CAM_OFFSET_Z);
             referencePose.translate(CAM_OFFSET_X, CAM_OFFSET_Y, CAM_OFFSET_Z);
         } else {
             poseStack.translate(0.0F, 0.04F + equippedProgress * -1.2F + tilt * -0.5F, -0.72F);
             referencePose.translate(0.0F, 0.04F + tilt * -0.5F, -0.72F);
         }
+        if (gripCamera != null) {
+            poseStack.translate(-0.096F * grip, Mth.lerp(grip, -0.055F, -0.116F), 0.0F);
+            poseStack.translate(0.0F, 0.0F, -cameraFrameRetreat(poseStack, tilt, f, grip, raisedPose));
+        }
         poseStack.mulPose(Axis.XP.rotationDegrees(tilt * -85.0F));
         referencePose.mulPose(Axis.XP.rotationDegrees(tilt * -85.0F));
 
         if (!player.isInvisible()) {
             poseStack.pushPose();
-            poseStack.mulPose(Axis.YP.rotationDegrees(90.0F));
-            // 前摄只画右臂：复用原版 renderRightHand 的手臂模型与朝向，砍掉左臂就是"单手持机"。
-            // 其余任何情况仍画双臂（原版地图式 / 后摄取景姿态）。
-            renderPhoneHand(mc, player, poseStack, buffer, packedLight, HumanoidArm.RIGHT);
-            if (!selfie) {
-                renderPhoneHand(mc, player, poseStack, buffer, packedLight, HumanoidArm.LEFT);
+            try {
+                poseStack.mulPose(Axis.YP.rotationDegrees(90.0F));
+                HumanoidArm phoneArm = gripCamera == null ? HumanoidArm.RIGHT
+                        : hand == InteractionHand.MAIN_HAND ? player.getMainArm() : player.getMainArm().getOpposite();
+                if (!selfie || phoneArm == HumanoidArm.RIGHT) {
+                    renderPhoneHand(mc, player, poseStack, buffer, packedLight, HumanoidArm.RIGHT, grip, press, gripCamera != null);
+                }
+                if (!selfie || phoneArm == HumanoidArm.LEFT) {
+                    renderPhoneHand(mc, player, poseStack, buffer, packedLight, HumanoidArm.LEFT, grip, press, gripCamera != null);
+                }
+            } finally {
+                poseStack.popPose();
             }
-            poseStack.popPose();
         }
 
         float f4 = Mth.sin(f * (float) Math.PI);
         poseStack.mulPose(Axis.XP.rotationDegrees(f4 * 20.0F));
 
-        if (camera && !mapPose) {
+        if (raisedPose) {
             applyCameraPose(poseStack, tilt);
             applyCameraPose(referencePose, tilt);
             camDiag(player.getXRot(), pitch, tilt);
@@ -322,10 +338,28 @@ public final class ProPhoneHandRenderer {
 
         // 相机取景姿态需要完整对齐；地图姿态从 30° 到 40° 平滑启用，
         // 40° 及更深全部生效，30° 及更浅保持原放平姿态，避免阈值突跳。
-        float alignWeight = (camera && !mapPose)
+        float alignWeight = raisedPose
                 ? 1.0F
                 : Mth.clamp((pitch - 30.0F) / 10.0F, 0.0F, 1.0F);
-        renderPhoneBody(mc, player, poseStack, referencePose, buffer, packedLight, stack, alignWeight);
+        renderPhoneBody(mc, player, poseStack, referencePose, buffer, packedLight, stack, alignWeight, gripCamera == null ? null : grip);
+    }
+
+    /** 使用与机身绘制相同的姿态，把退距换算到共同的局部 -Z 轴。 */
+    private static float cameraFrameRetreat(PoseStack poseStack, float tilt, float swingRoot,
+                                            float grip, boolean raisedPose) {
+        Matrix4f projection = new Matrix4f(RenderSystem.getProjectionMatrix())
+                .mul(RenderSystem.getModelViewMatrix());
+        Vector4f retreatDirection = new Matrix4f(projection).mul(poseStack.last().pose())
+                .transform(new Vector4f(0.0F, 0.0F, -1.0F, 0.0F));
+        PoseStack body = new PoseStack();
+        body.last().pose().set(poseStack.last().pose());
+        body.mulPose(Axis.XP.rotationDegrees(tilt * -85.0F));
+        body.mulPose(Axis.XP.rotationDegrees(Mth.sin(swingRoot * (float) Math.PI) * 20.0F));
+        if (raisedPose) {
+            applyCameraPose(body, tilt);
+        }
+        applyPhoneBodyTransform(body, grip);
+        return CameraGripMath.frameRetreat(projection.mul(body.last().pose()), retreatDirection);
     }
 
     /**
@@ -377,24 +411,36 @@ public final class ProPhoneHandRenderer {
     }
 
     /**
-     * 单手（用于双手持握的两条手臂）：逐字照抄原版 {@code ItemInHandRenderer.renderMapHand}。
+     * 单手绘制沿用原版地图式姿态，独立相机根据握持进度移动掌心并插值旋转。
      * 直接复用 {@link PlayerRenderer} 的手部模型，因此皮肤/袖子/手臂动画全部原版一致。
      */
     private static void renderPhoneHand(Minecraft mc, AbstractClientPlayer player, PoseStack poseStack,
-                                        MultiBufferSource buffer, int packedLight, HumanoidArm side) {
+                                        MultiBufferSource buffer, int packedLight, HumanoidArm side,
+                                        float grip, float press, boolean cameraGrip) {
         PlayerRenderer playerRenderer = (PlayerRenderer) mc.getEntityRenderDispatcher().getRenderer(player);
         poseStack.pushPose();
-        float f = side == HumanoidArm.RIGHT ? 1.0F : -1.0F;
-        poseStack.mulPose(Axis.YP.rotationDegrees(92.0F));
-        poseStack.mulPose(Axis.XP.rotationDegrees(45.0F));
-        poseStack.mulPose(Axis.ZP.rotationDegrees(f * -41.0F));
-        poseStack.translate(f * 0.3F, -1.1F, 0.45F);
-        if (side == HumanoidArm.RIGHT) {
-            playerRenderer.renderRightHand(poseStack, buffer, packedLight, player);
-        } else {
-            playerRenderer.renderLeftHand(poseStack, buffer, packedLight, player);
+        try {
+            boolean right = side == HumanoidArm.RIGHT;
+            float sign = right ? 1.0F : -1.0F;
+            if (!cameraGrip) {
+                poseStack.mulPose(Axis.YP.rotationDegrees(92.0F));
+                poseStack.mulPose(Axis.XP.rotationDegrees(45.0F));
+                poseStack.mulPose(Axis.ZP.rotationDegrees(sign * -41.0F));
+                poseStack.translate(sign * 0.3F, -1.1F, 0.45F);
+            } else {
+                CameraGripMath.PalmPose palm = CameraGripMath.palmPose(right, grip, press);
+                poseStack.translate(palm.anchor().x, palm.anchor().y, palm.anchor().z);
+                poseStack.mulPose(palm.rotation());
+                poseStack.translate(-CameraGripMath.palmX(right), -CameraGripMath.PALM_Y, 0.0F);
+            }
+            if (right) {
+                playerRenderer.renderRightHand(poseStack, buffer, packedLight, player);
+            } else {
+                playerRenderer.renderLeftHand(poseStack, buffer, packedLight, player);
+            }
+        } finally {
+            poseStack.popPose();
         }
-        poseStack.popPose();
     }
 
     /**
@@ -403,52 +449,54 @@ public final class ProPhoneHandRenderer {
      */
     private static void renderPhoneBody(Minecraft mc, AbstractClientPlayer player, PoseStack poseStack,
                                         PoseStack referencePose, MultiBufferSource buffer, int packedLight,
-                                        ItemStack stack, float alignWeight) {
+                                        ItemStack stack, float alignWeight, Float cameraGrip) {
         poseStack.pushPose();
-        boolean landscape = PhoneOverlay.isLandscapeCameraPreview();
-        applyPhoneBodyTransform(poseStack, landscape);
+        try {
+            boolean landscape = PhoneOverlay.isLandscapeCameraPreview();
+            applyPhoneBodyTransform(poseStack, cameraGrip == null ? (landscape ? 1.0F : 0.0F) : cameraGrip);
 
-        // 参考姿态施加同一 body transform，但不含实际 equip/swing 运动：
-        // 用它求屏幕底边中心对齐到原版生命/饱食度首行上沿所需的局部 Y 位移。
-        if (!landscape && referencePose != null) {
-            applyPhoneBodyTransform(referencePose, false);
-            float alignDelta = PhoneScreenTarget.localYCompensation(referencePose);
-            // 补偿加在机身与 renderScreen 共同绘制之前，两者共享同一位移。
-            poseStack.translate(0.0F, alignDelta * alignWeight, 0.0F);
-        }
-
-        ItemRenderer itemRenderer = mc.getItemRenderer();
-        BakedModel model = itemRenderer.getModel(referencePose == null ? stack : stackForMode(mc, stack), mc.level, player, 0);
-        boolean foil = stack.hasFoil();
-        for (BakedModel pass : model.getRenderPasses(stack, true)) {
-            for (RenderType renderType : pass.getRenderTypes(stack, true)) {
-                VertexConsumer consumer = ItemRenderer.getFoilBufferDirect(buffer, renderType, true, foil);
-                itemRenderer.renderModelLists(pass, stack, packedLight, OverlayTexture.NO_OVERLAY, poseStack, consumer);
+            // 参考姿态施加同一 body transform，但不含实际 equip/swing 运动：
+            // 用它求屏幕底边中心对齐到原版生命/饱食度首行上沿所需的局部 Y 位移。
+            if (cameraGrip == null && !landscape && referencePose != null) {
+                applyPhoneBodyTransform(referencePose, 0.0F);
+                float alignDelta = PhoneScreenTarget.localYCompensation(referencePose);
+                // 补偿加在机身与 renderScreen 共同绘制之前，两者共享同一位移。
+                poseStack.translate(0.0F, alignDelta * alignWeight, 0.0F);
             }
-        }
 
-        // ⚠ 顺序关键：必须先把机身刷掉，再排入屏幕四边形。
-        // MultiBufferSource.endBatch() 的刷新顺序是「先共享缓冲（RenderType.text 走这里）、
-        // 后固定缓冲（机身走 Sheets.solid 的固定缓冲）」。若不在此处主动 endBatch，
-        // 后刷的机身会盖住先刷的屏幕。主动 flush 之后，屏幕四边形作为新的共享批次单独排队，
-        // 在 renderHandsWithItems 结尾统一刷出，顺序才正确。
-        if (buffer instanceof MultiBufferSource.BufferSource bufferSource) {
-            bufferSource.endBatch();
-        }
-        PhoneScreenTarget.renderScreen(poseStack, buffer, packedLight);
+            ItemRenderer itemRenderer = mc.getItemRenderer();
+            BakedModel model = itemRenderer.getModel(referencePose == null ? stack : stackForMode(mc, stack), mc.level, player, 0);
+            boolean foil = stack.hasFoil();
+            for (BakedModel pass : model.getRenderPasses(stack, true)) {
+                for (RenderType renderType : pass.getRenderTypes(stack, true)) {
+                    VertexConsumer consumer = ItemRenderer.getFoilBufferDirect(buffer, renderType, true, foil);
+                    itemRenderer.renderModelLists(pass, stack, packedLight, OverlayTexture.NO_OVERLAY, poseStack, consumer);
+                }
+            }
 
-        poseStack.popPose();
+            // ⚠ 顺序关键：必须先把机身刷掉，再排入屏幕四边形。
+            // MultiBufferSource.endBatch() 的刷新顺序是「先共享缓冲（RenderType.text 走这里）、
+            // 后固定缓冲（机身走 Sheets.solid 的固定缓冲）」。若不在此处主动 endBatch，
+            // 后刷的机身会盖住先刷的屏幕。主动 flush 之后，屏幕四边形作为新的共享批次单独排队，
+            // 在 renderHandsWithItems 结尾统一刷出，顺序才正确。
+            if (buffer instanceof MultiBufferSource.BufferSource bufferSource) {
+                bufferSource.endBatch();
+            }
+            PhoneScreenTarget.renderScreen(poseStack, buffer, packedLight);
+        } finally {
+            poseStack.popPose();
+        }
     }
 
     /**
      * 机身与离屏屏幕共享的最终局部变换（基础 offset、出厂旋转、缩放、居中）。
      * 正常绘制与静止参考姿态必须调用本方法，避免两套变换漂移。
      */
-    private static void applyPhoneBodyTransform(PoseStack poseStack, boolean landscape) {
+    private static void applyPhoneBodyTransform(PoseStack poseStack, float grip) {
         poseStack.translate(0.0F, PHONE_OFFSET_Y, PHONE_OFFSET_Z);
         poseStack.mulPose(Axis.XP.rotationDegrees(PHONE_ROT_X));
         poseStack.mulPose(Axis.YP.rotationDegrees(PHONE_ROT_Y));
-        poseStack.mulPose(Axis.ZP.rotationDegrees(PHONE_ROT_Z + (landscape ? 90.0F : 0.0F)));
+        poseStack.mulPose(Axis.ZP.rotationDegrees(PHONE_ROT_Z + CameraGripMath.bodyRoll(grip)));
         poseStack.scale(PHONE_SCALE, PHONE_SCALE, PHONE_SCALE);
         // 0~1 空间 → 以模型中心为原点（与 ItemRenderer.render 的 "-0.5" 同理）
         poseStack.translate(-0.5F, -0.5F, -0.5F);

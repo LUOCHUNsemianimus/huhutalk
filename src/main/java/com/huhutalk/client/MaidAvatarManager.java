@@ -9,14 +9,14 @@ import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexSorting;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.renderer.entity.EntityRenderDispatcher;
 import net.minecraft.client.renderer.texture.DynamicTexture;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 import org.joml.Matrix4f;
 import org.joml.Quaternionf;
-import org.joml.Vector3f;
+import org.lwjgl.opengl.GL11;
+import org.lwjgl.opengl.GL30;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -33,6 +33,10 @@ import java.util.Map;
  * 避免每帧渲染 3D 模型。离线/死亡女仆无实体无法现拍，使用缓存；从未拍过的回退占位。
  */
 public final class MaidAvatarManager {
+    public static boolean isCapturingAvatarOf(LivingEntity entity) {
+        return MaidAvatarCaptureScope.contains(entity);
+    }
+
     private static final int CAPTURE_SIZE = 96;                  // 离屏渲染分辨率
     private static final Map<String, ResourceLocation> CACHE = new HashMap<>();
     private static final Map<String, int[]> DIMS = new HashMap<>();
@@ -139,7 +143,7 @@ public final class MaidAvatarManager {
             public float getYRot() { return maid.getYRot(); }
             public float getXRot() { return maid.getXRot(); }
             public float getYBodyRot() { return maid.yBodyRot; }
-            public float getYHeadRot() { return maid.yHeadRotO; }
+            public float getYHeadRot() { return maid.getYHeadRot(); }
             public void setYRot(float y) { maid.setYRot(y); }
             public void setXRot(float x) { maid.setXRot(x); }
             public void setYBodyRot(float b) { maid.yBodyRot = b; }
@@ -158,7 +162,6 @@ public final class MaidAvatarManager {
         if (maid == null) {
             return 0;
         }
-        clear(stableId); // 清旧缓存，重新生成
         EntityMaidLike like = toLike(maid);
         return like != null && capture(like) ? 1 : 2;
     }
@@ -180,17 +183,34 @@ public final class MaidAvatarManager {
         if (CAPTURING.getOrDefault(stableId, false)) {
             return false;
         }
-        CAPTURING.put(stableId, true);
         int size = CAPTURE_SIZE;
         Minecraft mc = Minecraft.getInstance();
-        TextureTarget fb = new TextureTarget(size, size, true, Minecraft.ON_OSX);
+        var dispatcher = mc.getEntityRenderDispatcher();
+        var previousCamera = dispatcher.cameraOrientation();
+        var previousProjection = RenderSystem.getProjectionMatrix();
+        var previousSorting = RenderSystem.getVertexSorting();
+        float[] previousColor = RenderSystem.getShaderColor().clone();
+        int readFramebuffer = GL11.glGetInteger(GL30.GL_READ_FRAMEBUFFER_BINDING);
+        int drawFramebuffer = GL11.glGetInteger(GL30.GL_DRAW_FRAMEBUFFER_BINDING);
+        int[] viewport = new int[4];
+        GL11.glGetIntegerv(GL11.GL_VIEWPORT, viewport);
+        boolean scissor = GL11.glIsEnabled(GL11.GL_SCISSOR_TEST);
+        int[] scissorBox = new int[4];
+        GL11.glGetIntegerv(GL11.GL_SCISSOR_BOX, scissorBox);
+        var modelView = RenderSystem.getModelViewStack();
+        TextureTarget fb = null;
         float yaw = maid.getYRot();
         float bodyRot = maid.getYBodyRot();
         float headRot = maid.getYHeadRot();
         float xRot = maid.getXRot();
         boolean ok = false;
+        CAPTURING.put(stableId, true);
+        modelView.pushPose();
         try {
-            // 归零旋转，正面朝前
+            RenderSystem.disableScissor();
+            fb = new TextureTarget(size, size, true, Minecraft.ON_OSX);
+            RenderSystem.setShaderColor(1f, 1f, 1f, 1f);
+            // 与物品栏实体视图使用同一正面朝向
             maid.setYBodyRot(180.0F);
             maid.setYRot(180.0F);
             maid.setXRot(0.0F);
@@ -205,70 +225,65 @@ public final class MaidAvatarManager {
                     new Matrix4f().setOrtho(0.0F, size, 0.0F, size, 1000.0F, 3000.0F),
                     VertexSorting.DISTANCE_TO_ORIGIN);
             // 模型视图：把相机拉回，使 z≈0 的内容落在投影 near/far 内（与 GUI 一致，否则被裁掉）
-            var mv = RenderSystem.getModelViewStack();
-            mv.pushPose();
-            mv.last().pose().setTranslation(0.0F, 0.0F, -2000.0F);
+            modelView.last().pose().translation(0.0F, 0.0F, -2000.0F);
             RenderSystem.applyModelViewMatrix();
 
             PoseStack pose = new PoseStack();
-            // 与 renderEntityInInventory 一致：把完整女仆抬进画面，再裁上半身当头像
-            pose.translate(size / 2.0, size / 2.0, 50.0);
-            float f = size * 1.3F / maid.getScale(); // 放大到接近铺满（裁上半身，溢出无妨）
-            pose.scale(f, f, -f);
-            pose.translate(0.0F, maid.getBbHeight() * 0.85F, 0.0F);
-            pose.mulPose(new Quaternionf().rotateZ((float) Math.PI));
+            float height = maid.getBbHeight();
+            MaidAvatarLayout.applyCaptureTransform(pose, size, height);
 
             Lighting.setupForEntityInInventory();
-            EntityRenderDispatcher dispatcher = mc.getEntityRenderDispatcher();
             dispatcher.overrideCameraOrientation(new Quaternionf().rotateY((float) Math.PI));
-            dispatcher.setRenderShadow(false);
-            RenderSystem.runAsFancy(() -> dispatcher.render(maid.asEntity(), 0.0, 0.0, 0.0, 0.0F, 1.0F, pose,
-                    mc.renderBuffers().bufferSource(), 15728880));
-            mc.renderBuffers().bufferSource().endBatch();
-
-            // 恢复模型视图
-            mv.popPose();
-            RenderSystem.applyModelViewMatrix();
+            LivingEntity entity = maid.asEntity();
+            var renderer = dispatcher.getRenderer(entity);
+            var offset = renderer.getRenderOffset(entity, 1.0F);
+            pose.translate(offset.x, offset.y, offset.z);
+            var buffers = mc.renderBuffers().bufferSource();
+            try {
+                RenderSystem.runAsFancy(() -> MaidAvatarCaptureScope.render(entity,
+                        () -> renderer.render(entity, 0.0F, 1.0F, pose, buffers, 15728880)));
+            } finally {
+                buffers.endBatch();
+            }
 
             // 读取像素（fb 此时仍是当前读写帧缓冲）
             ByteBuffer pixels = ByteBuffer.allocateDirect(size * size * 4);
             RenderSystem.readPixels(0, 0, size, size, 6408 /*GL_RGBA*/, 5121 /*GL_UNSIGNED_BYTE*/, pixels);
             pixels.rewind();
-            NativeImage img = new NativeImage(size, size, true);
-            for (int y = 0; y < size; y++) {
-                for (int x = 0; x < size; x++) {
-                    int idx = (y * size + x) * 4;
-                    int r = pixels.get(idx) & 0xFF;
-                    int g = pixels.get(idx + 1) & 0xFF;
-                    int b = pixels.get(idx + 2) & 0xFF;
-                    int a = pixels.get(idx + 3) & 0xFF;
-                    img.setPixelRGBA(x, y, (a << 24) | (b << 16) | (g << 8) | r);
+            // readPixels 的首行是旋转后模型的头部所在方向。
+            var bounds = MaidAvatarLayout.portrait(size,
+                    (x, y) -> pixels.get((y * size + x) * 4 + 3) != 0);
+            if (bounds == null) {
+                return false;
+            }
+            try (NativeImage crop = new NativeImage(bounds.side(), bounds.side(), true)) {
+                for (int y = 0; y < bounds.side(); y++) {
+                    for (int x = 0; x < bounds.side(); x++) {
+                        int index = ((bounds.y() + y) * size + bounds.x() + x) * 4;
+                        int r = pixels.get(index) & 0xFF;
+                        int g = pixels.get(index + 1) & 0xFF;
+                        int b = pixels.get(index + 2) & 0xFF;
+                        int a = pixels.get(index + 3) & 0xFF;
+                        crop.setPixelRGBA(x, y, (a << 24) | (b << 16) | (g << 8) | r);
+                    }
+                }
+                // 原子写入：先写临时文件再重命名，避免写一半崩溃/断电导致头像 PNG 损坏后永久加载不出
+                Files.createDirectories(avatarDir());
+                Path file = avatarFile(stableId);
+                Path tmp = file.resolveSibling(file.getFileName() + ".tmp");
+                crop.writeToFile(tmp);
+                try {
+                    Files.move(tmp, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                            java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+                } catch (IOException atomicEx) {
+                    Files.move(tmp, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
                 }
             }
-            // 离屏里模型是上下颠倒的，因此不做 flipY，直接用 readPixels 的底向行序
-            Files.createDirectories(avatarDir());
-            // 裁掉顶部（头到 ~55% 高度）作为头像
-            int cropH = Math.max(1, (int) (size * 0.55));
-            NativeImage crop = new NativeImage(size, cropH, true);
-            for (int y = 0; y < cropH; y++) {
-                for (int x = 0; x < size; x++) {
-                    crop.setPixelRGBA(x, y, img.getPixelRGBA(x, y));
-                }
+            ResourceLocation old = CACHE.remove(stableId);
+            DIMS.remove(stableId);
+            if (old != null) {
+                mc.getTextureManager().release(old);
             }
-            img.close();
-            // 原子写入：先写临时文件再重命名，避免写一半崩溃/断电导致头像 PNG 损坏后永久加载不出
-            Files.createDirectories(avatarDir());
-            Path file = avatarFile(stableId);
-            Path tmp = file.resolveSibling(file.getFileName() + ".tmp");
-            crop.writeToFile(tmp);
-            try {
-                Files.move(tmp, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-                        java.nio.file.StandardCopyOption.ATOMIC_MOVE);
-            } catch (IOException atomicEx) {
-                Files.move(tmp, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-            }
-            crop.close();
-            CACHE.remove(stableId);
             ok = true;
             return true;
         } catch (IOException e) {
@@ -280,11 +295,17 @@ public final class MaidAvatarManager {
             maid.setYRot(yaw);
             maid.setXRot(xRot);
             maid.setYHeadRot(headRot);
-            fb.destroyBuffers();
+            dispatcher.overrideCameraOrientation(previousCamera);
+            modelView.popPose();
+            RenderSystem.applyModelViewMatrix();
+            RenderSystem.setProjectionMatrix(previousProjection, previousSorting);
             Lighting.setupFor3DItems();
-            mc.getEntityRenderDispatcher().setRenderShadow(true);
-            // 回到主渲染目标
-            mc.getMainRenderTarget().bindWrite(true);
+            RenderSystem.setShaderColor(previousColor[0], previousColor[1], previousColor[2], previousColor[3]);
+            if (fb != null) fb.destroyBuffers();
+            GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, readFramebuffer);
+            GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, drawFramebuffer);
+            RenderSystem.viewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+            if (scissor) RenderSystem.enableScissor(scissorBox[0], scissorBox[1], scissorBox[2], scissorBox[3]);
             if (ok) {
                 try {
                     Files.createDirectories(avatarDir());

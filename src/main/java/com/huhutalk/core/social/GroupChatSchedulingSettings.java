@@ -2,6 +2,8 @@ package com.huhutalk.core.social;
 
 import com.huhutalk.network.GroupAutonomyPayloads.WaitPolicy;
 import com.huhutalk.network.GroupAutonomyPayloads.WaitPolicySnapshot;
+import com.huhutalk.common.chat.PaceProfile;
+import com.huhutalk.network.GroupPlanPayloads.Values;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
@@ -316,7 +318,7 @@ public record GroupChatSchedulingSettings(boolean autonomousEnabled, int playerR
         return idleTextSnapshot(group).profile();
     }
 
-    static synchronized void updateIdleTextOverride(Path root, UUID group, IdleTextSnapshot expected, TextProfile next)
+    static synchronized boolean updateIdleTextOverride(Path root, UUID group, IdleTextSnapshot expected, TextProfile next)
             throws IOException {
         Path file = root.resolve(FILE);
         var document = read(file, false);
@@ -327,8 +329,9 @@ public record GroupChatSchedulingSettings(boolean autonomousEnabled, int playerR
         if (next != null && next.participants() == 0) {
             throw new IllegalArgumentException("Group idle text override requires positive participants");
         }
-        if (java.util.Objects.equals(settings.groupIdleTextOverrides().get(group), next)) return;
+        if (java.util.Objects.equals(settings.groupIdleTextOverrides().get(group), next)) return false;
         writeTextOverride(root, file, document, "groupIdleTextOverrides", group, next);
+        return !current.profile().equals(parse(document).idleTextSnapshot(group).profile());
     }
 
     int textParticipantLimit(UUID group) {
@@ -390,7 +393,7 @@ public record GroupChatSchedulingSettings(boolean autonomousEnabled, int playerR
         return value != null && !value.isJsonNull() && value.getAsBoolean();
     }
 
-    static synchronized void configureQuietDirector(Path root, UUID group, boolean createGreeting) throws IOException {
+    static synchronized boolean configureQuietDirector(Path root, UUID group, boolean createGreeting) throws IOException {
         var file = root.resolve(FILE);
         var document = read(file, false);
         var settings = parse(document);
@@ -399,7 +402,8 @@ public record GroupChatSchedulingSettings(boolean autonomousEnabled, int playerR
         var scheduling = settings.forGroup(group);
         var profile = settings.autonomySnapshot(group, createGreeting).profile();
         if (scope.mode() == OrdinaryMode.SMART && scheduling.opening()
-                && profile.openingIdleSeconds() == 300 && quietDirector(document, group)) return;
+                && profile.openingIdleSeconds() == 300 && quietDirector(document, group)
+                && pace(document, group) == null) return false;
 
         if (scope.mode() != OrdinaryMode.SMART) {
             setGroupSetting(document, "ordinaryParticipation", group,
@@ -409,8 +413,10 @@ public record GroupChatSchedulingSettings(boolean autonomousEnabled, int playerR
                 new Scheduling(true, scheduling.playerRounds(), scheduling.autonomousRounds()));
         setGroupSetting(document, "groupAutonomyOverrides", group,
                 new AutonomyProfile(300, profile.greeting(), profile.existingMembers()));
+        clearPace(document, group);
         setGroupSetting(document, "quietDirector", group, true);
         save(root, file, document);
+        return true;
     }
 
     private static void setGroupSetting(JsonObject document, String section, UUID group, Object value) {
@@ -524,7 +530,7 @@ public record GroupChatSchedulingSettings(boolean autonomousEnabled, int playerR
         updateAutonomyOverride(root, group, expected, next, false);
     }
 
-    static synchronized void updateAutonomyOverride(Path root, UUID group, AutonomySnapshot expected,
+    static synchronized boolean updateAutonomyOverride(Path root, UUID group, AutonomySnapshot expected,
                                                      AutonomyProfile next, boolean createGreeting) throws IOException {
         Path file = root.resolve(FILE);
         var document = read(file, false);
@@ -533,13 +539,17 @@ public record GroupChatSchedulingSettings(boolean autonomousEnabled, int playerR
         if (!current.equals(expected)) throw new IllegalStateException("Group autonomy settings changed");
         if (current.disabled()) throw new SecurityException("Group scheduling is disabled");
         if (next != null) validateAutonomy(next);
-        if (java.util.Objects.equals(settings.groupAutonomyOverrides().get(group), next)) return;
+        if (java.util.Objects.equals(settings.groupAutonomyOverrides().get(group), next)) return false;
         var overrides = document.has("groupAutonomyOverrides") && !document.get("groupAutonomyOverrides").isJsonNull()
                 ? document.getAsJsonObject("groupAutonomyOverrides") : new JsonObject();
         if (next == null) overrides.remove(group.toString());
         else overrides.add(group.toString(), JSON.toJsonTree(next));
+        var previousPace = pace(document, group);
+        if (next == null || next.openingIdleSeconds() != current.profile().openingIdleSeconds()) clearPace(document, group);
         document.add("groupAutonomyOverrides", overrides);
         save(root, file, document);
+        return !current.profile().equals(parse(document).autonomySnapshot(group, createGreeting).profile())
+                || previousPace != pace(document, group);
     }
 
     private static void validateAutonomy(AutonomyProfile profile) {
@@ -549,20 +559,222 @@ public record GroupChatSchedulingSettings(boolean autonomousEnabled, int playerR
         }
     }
 
-    static synchronized void update(Path root, UUID group, Scheduling expected, Scheduling next) throws IOException {
+    private static final String PACES = "groupPaceProfiles";
+
+    static PaceProfile pace(Path root,UUID id) throws IOException {
+        return pace(read(root.resolve(FILE),false),id);
+    }
+    private static PaceProfile pace(JsonObject doc, UUID id) throws IOException {
+        if (!doc.has(PACES)) return null;
+        try {
+            var value=doc.get(PACES).getAsJsonObject().get(id.toString());
+            if (value==null) return null;
+            if (!value.isJsonPrimitive() || !value.getAsJsonPrimitive().isString())
+                throw new IOException("Invalid group pace profile");
+            return PaceProfile.valueOf(value.getAsString());
+        } catch (IllegalArgumentException | IllegalStateException invalid) {
+            throw new IOException("Unknown group pace profile",invalid);
+        }
+    }
+    private static void clearPace(JsonObject doc, UUID id) {
+        if (doc.has(PACES)) doc.getAsJsonObject(PACES).remove(id.toString());
+    }
+
+    private static final String RHYTHMS = "groupRhythms";
+    private static final String RHYTHM_HISTORY = "groupRhythmHistory";
+    static GroupRhythm rhythm(Path root, UUID group) throws IOException {
+        return rhythm(read(root.resolve(FILE), false), group);
+    }
+    private static GroupRhythm rhythm(JsonObject doc, UUID group) throws IOException {
+        try {
+            var rows = doc.getAsJsonObject(RHYTHMS);
+            var row = rows == null ? null : rows.get(group.toString());
+            if (row == null) return null;
+            var object = row.getAsJsonObject();
+            var minutes = object.get("minutes");
+            var custom = object.get("custom");
+            if (minutes == null || !minutes.isJsonPrimitive() || !minutes.getAsJsonPrimitive().isNumber()
+                    || custom == null || !custom.isJsonPrimitive() || !custom.getAsJsonPrimitive().isBoolean())
+                throw new IllegalArgumentException("Invalid group rhythm");
+            return new GroupRhythm(minutes.getAsBigDecimal().intValueExact(), custom.getAsBoolean());
+        } catch (RuntimeException invalid) { throw new IOException("Invalid group rhythm", invalid); }
+    }
+    static Integer rememberedMinutes(Path root, UUID group, UUID player) throws IOException {
+        try {
+            var rows = read(root.resolve(FILE), false).getAsJsonObject(RHYTHM_HISTORY);
+            var users = rows == null ? null : rows.getAsJsonObject(group.toString());
+            var value = users == null ? null : users.get(player.toString());
+            if (value == null) return null;
+            if (!value.isJsonPrimitive() || !value.getAsJsonPrimitive().isNumber()) throw new IllegalArgumentException();
+            int minutes = value.getAsBigDecimal().intValueExact();
+            if (minutes < 5 || minutes > 240) throw new IllegalArgumentException();
+            return minutes;
+        } catch (RuntimeException invalid) { throw new IOException("Invalid remembered group rhythm", invalid); }
+    }
+
+    static final class ScanCache {
+        private JsonObject raw;
+        GroupRhythm rhythm(UUID group) throws IOException {
+            return missing || raw == null ? null : GroupChatSchedulingSettings.rhythm(raw, group);
+        }
+        PaceProfile pace(UUID group) throws IOException { return missing || raw==null ? null : GroupChatSchedulingSettings.pace(raw,group); }
+        private String source;
+        private GroupChatSchedulingSettings settings;
+        private boolean missing;
+
+        GroupChatSchedulingSettings load(Path root) throws IOException {
+            Path file = root.resolve(FILE);
+            if (missing && Files.notExists(file)) return DEFAULT;
+            String text;
+            try {
+                text = Files.readString(file);
+            } catch (NoSuchFileException deleted) {
+                missing = true;
+                return DEFAULT;
+            }
+            missing = false;
+            if (text.equals(source)) return settings;
+            var doc = document(text);
+            settings = parse(doc);
+            raw = doc;
+            source = text;
+            return settings;
+        }
+    }
+
+
+    @FunctionalInterface
+    interface LimitCommit { boolean commit() throws IOException; }
+
+    // Both scheduling fields share one atomic file replacement. No scheduler tick interleaves
+    // with the payer check on the server thread. Restore the exact overrides on a rejected limit.
+    static synchronized void applyPlan(Path root, UUID id, Scheduling expected, AutonomySnapshot timing,
+                                       boolean greeting, int delay, LimitCommit limit) throws IOException {
+        applyPlan(root, id, expected, timing, greeting, true, new Values(delay > 0,
+                delay > 0 ? delay : timing.profile().openingIdleSeconds(), 0), null, null, limit);
+    }
+
+    static synchronized Values remembered(Path root, UUID group, UUID player) throws IOException {
+        var history = read(root.resolve(FILE), false).getAsJsonObject("groupPlanHistory");
+        if (history == null) return null;
+        var users = history.getAsJsonObject(group.toString());
+        if (users == null || !users.has(player.toString())) return null;
+        var entry = JSON.fromJson(users.get(player.toString()), Values.class);
+        return entry != null && entry.seconds() >= 0 && entry.units() >= -2 ? entry : null;
+    }
+
+    static synchronized void applyPlan(Path root, UUID id, Scheduling expected, AutonomySnapshot timing,
+                                       boolean greeting, boolean schedule, Values nextValues, UUID player,
+                                       Values remember, LimitCommit limit) throws IOException {
+        applyPlan(root,id,expected,timing,greeting,schedule,nextValues,player,remember,limit,null);
+    }
+
+    static synchronized void applyPlan(Path root, UUID id, Scheduling expected, AutonomySnapshot timing,
+                                       boolean greeting, boolean schedule, Values nextValues, UUID player,
+                                       Values remember, LimitCommit limit,PaceProfile pace) throws IOException {
+        applyPlan(root,id,expected,timing,greeting,schedule,nextValues,player,remember,limit,pace,false);
+    }
+
+    static synchronized boolean applyPlan(Path root, UUID id, Scheduling expected, AutonomySnapshot timing,
+                                       boolean greeting, boolean schedule, Values nextValues, UUID player,
+                                       Values remember, LimitCommit limit, PaceProfile pace, boolean initialize) throws IOException {
+        return applyPlan(root, id, expected, timing, greeting, schedule, nextValues, player, remember,
+                limit, pace, initialize, null, null);
+    }
+
+    /** A null rhythm preserves the existing interval. */
+    static synchronized boolean applyPlan(Path root, UUID id, Scheduling expected, AutonomySnapshot timing,
+                                       boolean greeting, boolean schedule, Values nextValues, UUID player,
+                                       Values remember, LimitCommit limit, PaceProfile pace, boolean initialize,
+                                       GroupRhythm rhythm, Integer rememberedMinutes) throws IOException {
+        if (rememberedMinutes != null && (player == null || rememberedMinutes < 5 || rememberedMinutes > 240))
+            throw new IllegalArgumentException("Invalid remembered interval");
+        if (!nextValues.valid()) throw new IllegalArgumentException("Invalid plan");
+        Path file = root.resolve(FILE);
+        var before = read(file, false);
+        var settings = parse(before);
+        if (!expected.equals(settings.forGroup(id)) || !timing.equals(settings.autonomySnapshot(id, greeting)))
+            throw new IllegalStateException("Group plan changed");
+        if (schedule && (timing.disabled() || settings.disabledGroups().contains(id))) throw new SecurityException();
+        var document = before.deepCopy();
+        if (initialize) {
+            // Persist the scope in the same transaction as the preset and its limit.
+            if (!schedule || pace == null || !ordinaryScope(before,id).equals(new OrdinaryScope(0,null,List.of())))
+                throw new IllegalStateException("Group participation changed");
+            setGroupSetting(document, "ordinaryParticipation", id,
+                    new OrdinaryScope(1, OrdinaryMode.SMART, List.of()));
+        }
+        if (schedule) {
+            if (rhythm == null || pace != null) clearPace(document,id);
+            if (pace!=null) {
+                if (!nextValues.opening() || nextValues.seconds()!=pace.quiet) throw new IllegalArgumentException();
+                putOverride(document,PACES,id,pace);
+            }
+        }
+        if (schedule && expected.opening() != nextValues.opening()) {
+            var next = new Scheduling(nextValues.opening(), expected.playerRounds(), expected.autonomousRounds());
+            putOverride(document, "groupOverrides", id, next);
+        }
+        var profile = timing.profile();
+        int delay = nextValues.seconds();
+        if (schedule && delay != profile.openingIdleSeconds()) {
+            var next = new AutonomyProfile(delay, profile.greeting(), profile.existingMembers());
+            validateAutonomy(next);
+            putOverride(document, "groupAutonomyOverrides", id, next);
+        }
+        if (remember != null) {
+            var history = document.has("groupPlanHistory") ? document.getAsJsonObject("groupPlanHistory") : new JsonObject();
+            var users = history.has(id.toString()) ? history.getAsJsonObject(id.toString()) : new JsonObject();
+            users.add(player.toString(), JSON.toJsonTree(remember));
+            history.add(id.toString(), users);
+            document.add("groupPlanHistory", history);
+        }
+        if (rhythm != null) putOverride(document, RHYTHMS, id, rhythm);
+        if (rememberedMinutes != null) {
+            var history = document.has(RHYTHM_HISTORY) ? document.getAsJsonObject(RHYTHM_HISTORY) : new JsonObject();
+            var users = history.has(id.toString()) ? history.getAsJsonObject(id.toString()) : new JsonObject();
+            users.addProperty(player.toString(), rememberedMinutes);
+            history.add(id.toString(), users);
+            document.add(RHYTHM_HISTORY, history);
+        }
+        boolean behaviorChanged = initialize || schedule && (expected.opening() != nextValues.opening()
+                || delay != profile.openingIdleSeconds() || pace(before, id) != pace(document, id))
+                || !java.util.Objects.equals(rhythm(before, id), rhythm(document, id));
+        boolean changed = !before.equals(document);
+        if (changed) save(root, file, document);
+        boolean committed = false;
+        try {
+            committed = limit.commit();
+            if (!committed) throw new IllegalStateException("Group limit changed");
+        } finally {
+            if (!committed && changed) save(root, file, before);
+        }
+        return behaviorChanged;
+    }
+
+    private static void putOverride(JsonObject document, String key, UUID group, Object value) {
+        var entries = document.has(key) && !document.get(key).isJsonNull()
+                ? document.getAsJsonObject(key) : new JsonObject();
+        entries.add(group.toString(), JSON.toJsonTree(value));
+        document.add(key, entries);
+    }
+
+    static synchronized boolean update(Path root, UUID group, Scheduling expected, Scheduling next) throws IOException {
         Path file = root.resolve(FILE);
         var document = read(file, false);
         Scheduling current = parse(document).forGroup(group);
-        if (next.equals(current)) return;
+        if (next.equals(current)) return false;
         if (!current.equals(expected)) throw new IllegalStateException("Group scheduling settings changed");
         JsonObject overrides = document.has("groupOverrides") && !document.get("groupOverrides").isJsonNull()
                 ? document.getAsJsonObject("groupOverrides") : new JsonObject();
         overrides.add(group.toString(), JSON.toJsonTree(next));
+        if (current.opening() != next.opening()) clearPace(document, group);
         document.add("groupOverrides", overrides);
         save(root, file, document);
+        return true;
     }
 
-    static synchronized void updateTextOverride(Path root, UUID group, TextProfileSnapshot expected, TextProfile next)
+    static synchronized boolean updateTextOverride(Path root, UUID group, TextProfileSnapshot expected, TextProfile next)
             throws IOException {
         Path file = root.resolve(FILE);
         var document = read(file, false);
@@ -573,8 +785,9 @@ public record GroupChatSchedulingSettings(boolean autonomousEnabled, int playerR
         if (next != null && next.participants() == 0) {
             throw new IllegalArgumentException("Group text override requires positive participants");
         }
-        if (java.util.Objects.equals(settings.groupTextOverrides().get(group), next)) return;
+        if (java.util.Objects.equals(settings.groupTextOverrides().get(group), next)) return false;
         writeTextOverride(root, file, document, "groupTextOverrides", group, next);
+        return !settings.textForGroup(group).equals(parse(document).textForGroup(group));
     }
 
     private static void writeTextOverride(Path root, Path file, JsonObject document, String key, UUID group,
@@ -770,12 +983,18 @@ public record GroupChatSchedulingSettings(boolean autonomousEnabled, int playerR
 
     private static JsonObject read(Path file, boolean create) throws IOException {
         try {
-            var document = JsonParser.parseString(Files.readString(file));
-            if (!document.isJsonObject()) throw new IOException("Missing group scheduling settings");
-            return document.getAsJsonObject();
+            return document(Files.readString(file));
         } catch (NoSuchFileException absent) {
             if (create) Files.writeString(file, JSON.toJson(DEFAULT), java.nio.file.StandardOpenOption.CREATE_NEW);
             return JSON.toJsonTree(DEFAULT).getAsJsonObject();
+        }
+    }
+
+    private static JsonObject document(String text) throws IOException {
+        try {
+            var document = JsonParser.parseString(text);
+            if (!document.isJsonObject()) throw new IOException("Missing group scheduling settings");
+            return document.getAsJsonObject();
         } catch (JsonParseException invalid) {
             throw new IOException("Unreadable group scheduling settings", invalid);
         }

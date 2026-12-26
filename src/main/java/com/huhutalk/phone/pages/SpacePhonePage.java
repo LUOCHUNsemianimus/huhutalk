@@ -107,6 +107,7 @@ public abstract class SpacePhonePage extends PhonePage {
 
     @Override
     public final void onClose() {
+        likers.clear();
         if (activePage == this) activePage = null;
         if (subscription == null) return;
         subscription.close();
@@ -121,6 +122,7 @@ public abstract class SpacePhonePage extends PhonePage {
         switch (update) {
             case CHANGED -> changed();
             case INVALIDATED -> {
+                likers.clear();
                 cancelRequests();
                 invalidate();
             }
@@ -135,11 +137,14 @@ public abstract class SpacePhonePage extends PhonePage {
     }
 
     private void expire() {
+        likers.clear();
         expired = !survivesSessionChange();
         cancelRequests();
         sessionChanged();
         dirty();
     }
+
+    final SpaceLikers likers = new SpaceLikers(this);
 
     final void cancelRequests() {
         var requests = List.copyOf(pending);
@@ -200,7 +205,15 @@ public abstract class SpacePhonePage extends PhonePage {
         return luminance < 128 * 256;
     }
 
-    final int spaceContentColor() { return darkSpaceContent() ? 0xFF202124 : 0xFFFCFCFC; }
+    final int spaceContentColor() {
+        if (ChatPage.modern() && (this instanceof SpaceTimelinePage || this instanceof SpacePostPage || this instanceof ComposePostPage)) {
+            return darkSpaceContent() ? 0xFF202124 : com.huhutalk.client.theme.ThemeManager.modern(0xFFF4EFF2);
+        }
+        return darkSpaceContent() ? 0xFF202124 : 0xFFFCFCFC;
+    }
+
+    final int spaceCardColor() { return darkSpaceContent() ? 0xFF2C2D31 : com.huhutalk.client.theme.ThemeManager.modern(0xFFFFFCFD); }
+    final int spacePreviewColor() { return darkSpaceContent() ? 0xFF393B3F : com.huhutalk.client.theme.ThemeManager.modern(0xFFF5EDF1); }
     final int spaceComposerColor() { return darkSpaceContent() ? 0xFF2C2D31 : 0xFFF5F5F5; }
     final int spaceDividerColor() { return darkSpaceContent() ? 0xFF393B3F : 0xFFE3E3E3; }
     final int spaceNameColor() { return darkSpaceContent() ? 0xFFADC1E3 : 0xFF405478; }

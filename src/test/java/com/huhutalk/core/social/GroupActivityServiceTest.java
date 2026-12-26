@@ -292,6 +292,20 @@ public class GroupActivityServiceTest {
         assertTrue(service.pendingSettlements().isEmpty());
     }
 
+    @Test public void updatingOneJournalEntryPreservesOtherActivitiesOnReload() throws IOException {
+        var first = plan(Source.SIMULATED);
+        var second = plan(Source.SIMULATED);
+        assertTrue(service.propose(first));
+        assertTrue(service.propose(second));
+        var unchanged = activity(second);
+
+        assertTrue(service.consent(first.id(), organizer, Consent.ACCEPTED));
+        reload();
+
+        assertEquals(Consent.ACCEPTED, member(first, organizer).consent());
+        assertEquals(unchanged, activity(second));
+    }
+
     private Plan startActivity() throws IOException {
         var plan = plan(Source.SIMULATED);
         acceptPair(plan);

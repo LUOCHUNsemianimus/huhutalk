@@ -13,7 +13,13 @@ record ChatImageLayout(int left, int top, int width, int height) {
 
     static ChatImageLayout fit(int x, int y, int phoneWidth, boolean own, boolean sticker, int[] source) {
         int inset = PhoneText.px(6);
-        int maxWidth = Math.max(1, Math.min(phoneWidth - 2 * inset, PhoneText.px(sticker ? 38 : 96)));
+        return fit(x, y, phoneWidth, own, sticker, source, inset, inset);
+    }
+
+    static ChatImageLayout fit(int x, int y, int phoneWidth, boolean own, boolean sticker, int[] source,
+                               int inset, int oppositeEdge) {
+        inset = Math.min(inset, Math.max(0, phoneWidth - 1));
+        int maxWidth = Math.max(1, Math.min(phoneWidth - inset - oppositeEdge, PhoneText.px(sticker ? 38 : 96)));
         int maxHeight = rowHeight(sticker);
         float scale = Math.min((float) maxWidth / source[0], (float) maxHeight / source[1]);
         if (sticker) scale = Math.min(scale, 1.0f);

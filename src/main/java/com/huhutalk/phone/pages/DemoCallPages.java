@@ -4,6 +4,7 @@ import com.huhutalk.api.phone.demo.DemoPhoneHost.Group;
 import com.huhutalk.api.phone.demo.DemoPhoneHost.IncomingCall;
 import com.huhutalk.api.phone.demo.DemoPhoneHost.CallDisplay;
 import com.huhutalk.api.phone.ui.PhoneText;
+import com.huhutalk.client.render.CallIcon;
 import com.huhutalk.client.voice.DemoCallOverlay;
 import com.huhutalk.client.voice.DemoCallSource;
 import com.huhutalk.phone.PhoneOverlay;
@@ -42,8 +43,15 @@ public final class DemoCallPages {
         int edge = PhoneText.px(5);
         var font = Minecraft.getInstance().font;
         float scale = PhoneText.scale(0.85F);
-        g.fill(x, y, x + width, y + height, 0xFF302433);
-        call.avatar().draw(g, x + edge, y + top + edge, avatar);
+        boolean modern = ChatPage.modern();
+        if (modern) {
+            VideoCallControls.backdrop(g, x, y, width, height);
+            ModernInbox.round(g, x + edge, y + top + edge, avatar,
+                    () -> call.avatar().draw(g, x + edge, y + top + edge, avatar));
+        } else {
+            g.fill(x, y, x + width, y + height, 0xFF302433);
+            call.avatar().draw(g, x + edge, y + top + edge, avatar);
+        }
         int textX = x + 2 * edge + avatar;
         int textWidth = Math.max(1, width - avatar - 3 * edge);
         PhoneText.draw(g, font, PhoneText.truncate(font, call.name(), textWidth, scale),
@@ -52,6 +60,13 @@ public final class DemoCallPages {
                 textX, y + top + 2 * edge + PhoneText.height(font, scale), 0xFFF2CEDF, scale);
         int buttonTop = y + (call.display() == CallDisplay.OVERLAY ? height : top + bannerHeight()) - PhoneText.px(17);
         int half = width / 2;
+        if (modern) {
+            VideoCallControls.button(g, font, PhoneText.tr("gui.huhutalk.group_video.join"), CallIcon.ANSWER,
+                    x, buttonTop, half, PhoneText.px(16), VideoCallControls.ANSWER, scale);
+            VideoCallControls.button(g, font, PhoneText.tr("gui.huhutalk.group_video.decline"), CallIcon.HANGUP,
+                    x + half, buttonTop, width - half, PhoneText.px(16), VideoCallControls.HANGUP, scale);
+            return;
+        }
         g.fill(x + 1, buttonTop, x + half - 1, buttonTop + PhoneText.px(16), 0xFF277A55);
         g.fill(x + half + 1, buttonTop, x + width - 1, buttonTop + PhoneText.px(16), 0xFF953A49);
         PhoneText.drawCenteredIn(g, font, PhoneText.tr("gui.huhutalk.group_video.join"),

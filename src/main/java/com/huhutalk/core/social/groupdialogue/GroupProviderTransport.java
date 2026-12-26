@@ -62,7 +62,7 @@ public final class GroupProviderTransport {
     private final QwenTtsClient tts;
 
     public GroupProviderTransport(GroupPaymentService payments, VoiceAuthority voices) {
-        this(payments, voices, URI.create(Provider.DASHSCOPE_LLM.endpoint()), VOICE);
+        this(payments, voices, null, VOICE);
     }
 
     GroupProviderTransport(GroupPaymentService payments, VoiceAuthority voices, URI llmEndpoint, QwenTtsClient tts) {
@@ -83,6 +83,11 @@ public final class GroupProviderTransport {
     private static final Semaphore RECOGNITION_SLOTS = new Semaphore(4);
     private final java.util.Set<UUID> recognizing = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private final URI recognitionEndpoint;
+
+    /** Production uses the credential's own provider endpoint; fixtures inject an explicit loopback endpoint. */
+    private URI llmEndpointFor(Provider provider) {
+        return llmEndpoint != null ? llmEndpoint : URI.create(provider.endpoint());
+    }
 
     public CompletionStage<Result<String>> recognize(Object connection, UUID group, UUID call, long sequence,
             long consentVersion, byte[] pcm) throws IOException {
@@ -244,7 +249,10 @@ public final class GroupProviderTransport {
     private CompletionStage<Result<String>> llm(Reservation reservation, Stage stage, String instruction,
             String prompt, Predicate<String> valid, boolean json,
             com.huhutalk.core.social.SocialModel.DispatchObserver observer) throws IOException {
-        if (!fitsLlmInput(instruction, prompt)) {
+        // JSON mode needs an explicit format instruction, even for plans described by example alone.
+        String system = json && instruction != null && !instruction.toLowerCase(java.util.Locale.ROOT).contains("json")
+                ? instruction + "\nReturn only a JSON object." : instruction;
+        if (!fitsLlmInput(system, prompt)) {
             return notSent(reservation, stage);
         }
         return dispatchPrepared(reservation, stage, LLM_SLOTS, entry -> true, (provider, key, pending) -> {
@@ -252,11 +260,12 @@ public final class GroupProviderTransport {
             try {
                 var body = new java.util.LinkedHashMap<String, Object>();
                 body.put("model", provider.model());
+                if (provider == Provider.DEEPSEEK_LLM) body.put("thinking", Map.of("type", "disabled"));
                 if (json) body.put("response_format", Map.of("type", "json_object"));
                 body.put("messages", List.of(
-                        Map.of("role", "system", "content", instruction),
+                        Map.of("role", "system", "content", system),
                         Map.of("role", "user", "content", prompt)));
-                request = HttpRequest.newBuilder(llmEndpoint).timeout(TIMEOUT)
+                request = HttpRequest.newBuilder(llmEndpointFor(provider)).timeout(TIMEOUT)
                         .header("Authorization", "Bearer " + key)
                         .header("Content-Type", "application/json")
                         .POST(HttpRequest.BodyPublishers.ofString(GSON.toJson(body))).build();
@@ -284,6 +293,11 @@ public final class GroupProviderTransport {
                         if (failed != null) transfer.cancel(true);
                     }).thenApplyAsync(response -> {
                         var receipt = readReply(response, valid);
+                        if (response.statusCode() != 200) {
+                            org.slf4j.LoggerFactory.getLogger(GroupProviderTransport.class)
+                                    .warn("Group model HTTP request failed: stage={}, provider={}, status={}",
+                                            stage, provider.id(), response.statusCode());
+                        }
                         if (observer != null && receipt.usage() != null && receipt.usage().totalTokens() != null
                                 && receipt.usage().totalTokens() > 0
                                 && receipt.usage().totalTokens() <= Integer.MAX_VALUE) {

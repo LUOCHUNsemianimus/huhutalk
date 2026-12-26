@@ -14,14 +14,8 @@ import com.mojang.serialization.codecs.RecordCodecBuilder;
 
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
-import java.util.regex.Pattern;
 
 public final class ReplyMaidSpaceTool implements ITool<ReplyMaidSpaceTool.Request> {
-    private static final Pattern EXPLICIT = Pattern.compile(
-            "^(?:(?:请|麻烦|帮我|请帮我)?回复|(?:please )?(?:reply|respond) to)\s*.*(?:空间|动态|Space)\s*.*(?:评论|留言|comment).*",
-            Pattern.CASE_INSENSITIVE);
-    private static final Pattern UUID_IN_TEXT = Pattern.compile(
-            "\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b", Pattern.CASE_INSENSITIVE);
     private static final String TARGET = "Ask the owner for a unique visible comment ID or exact excerpt.";
 
     public record Request(String postId, String quote) {}
@@ -52,20 +46,12 @@ public final class ReplyMaidSpaceTool implements ITool<ReplyMaidSpaceTool.Reques
     public CompletableFuture<LLMCallback> onCallAsync(String callId, Request request, LLMCallback callback, LLMClient client) {
         return CommentMaidSpaceTool.inPhone(callId, callback, phone -> {
             String text = phone.getAgentGoalRequestText().strip();
-            if (!EXPLICIT.matcher(text).matches() || Pattern.compile("不要|别回|不用|禁止|\b(?:never|do not|don't)\b",
-                    Pattern.CASE_INSENSITIVE).matcher(text).find()) {
+            if (!SpaceReplyRequest.isExplicit(text)) {
                 return CommentMaidSpaceTool.result("The current owner message must explicitly request a Space reply.");
             }
             String quote = request.quote().strip();
             String post = request.postId().strip();
-            if (quote.length() > 256 || (!post.isEmpty() && !UUID_IN_TEXT.matcher(post).matches())
-                    || !text.contains(quote) || !text.contains(post)) return CommentMaidSpaceTool.result(TARGET);
-            var supplied = UUID_IN_TEXT.matcher(text);
-            while (supplied.find()) {
-                if (!supplied.group().equalsIgnoreCase(quote) && !supplied.group().equalsIgnoreCase(post)) {
-                    return CommentMaidSpaceTool.result(TARGET);
-                }
-            }
+            if (!SpaceReplyRequest.validTarget(text, post, quote)) return CommentMaidSpaceTool.result(TARGET);
             var targets = SpaceService.findRequestedMaidReplies(phone.getSender(), phone.getMaid(), phone.getStableId(),
                     post.isEmpty() ? null : UUID.fromString(post), quote);
             if (targets.size() != 1) return CommentMaidSpaceTool.result(TARGET);

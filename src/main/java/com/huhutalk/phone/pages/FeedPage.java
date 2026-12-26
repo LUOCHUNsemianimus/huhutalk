@@ -1,5 +1,6 @@
 package com.huhutalk.phone.pages;
 
+import com.huhutalk.api.phone.ui.PhoneShapes;
 import com.huhutalk.api.phone.ui.PhoneText;
 import com.huhutalk.client.space.SpaceClient;
 import com.huhutalk.common.space.SpaceSubject;
@@ -49,16 +50,6 @@ public class FeedPage extends SpaceTimelinePage {
 
     @Override protected String title() { return PhoneText.tr("gui.huhutalk.feed.title"); }
 
-    @Override protected void renderTopBarExtras(GuiGraphics graphics, int x, int y, int w, int barHeight, int textY) {
-        topAction(graphics, tr("privacy.title"), x, textY, w, true, SpaceClient.available());
-    }
-
-    @Override protected boolean onTopBarClick(double x, double y, int button, int action) {
-        if (!primary(button, action) || !SpaceClient.available() || x < width() * 0.65) return false;
-        PhoneOverlay.pushPage(new SpacePrivacySettingsPage());
-        return true;
-    }
-
     @Override String emptyLabel() { return PhoneText.tr("gui.huhutalk.feed.empty"); }
 
     private int identityHeight() { return Math.max(controlHeight(), PhoneText.px(26)); }
@@ -76,13 +67,85 @@ public class FeedPage extends SpaceTimelinePage {
 
     @Override protected int bottomInset() { return navClearance(); }
 
+    private int modernIdentitySize() { return Math.min(controlHeight(), width() / 5); }
+
+    private int modernSpaceWidth() {
+        boolean maid = MaidModPresence.isLoaded();
+        int remaining = width() - modernIdentitySize() - (maid ? 4 : 3) * pad();
+        return Math.max(0, remaining / (maid ? 2 : 1));
+    }
+
+    private int composeWidth(int w) {
+        return Math.min(w / 2, PhoneText.width(font(), tr("new_post"), topBarTextScale()) + 2 * pad());
+    }
+
+    @Override protected void renderTopBar(GuiGraphics g, int x, int y, int w) {
+        if (!ChatPage.modern()) {
+            super.renderTopBar(g, x, y, w);
+            return;
+        }
+        int h = topBarHeight();
+        int buttonWidth = composeWidth(w);
+        int inset = Math.max(1, pad() / 2);
+        int left = w - pad() - buttonWidth;
+        g.fill(x, y, x + w, y + h, ModernInbox.paper());
+        g.fill(x, y + h - 1, x + w, y + h, com.huhutalk.client.theme.ThemeManager.modern(0xFFE8DDE3));
+        String shown = PhoneText.truncate(font(), title(), Math.max(0, left - 2 * pad()), topBarTextScale());
+        ModernInk.draw(g, font(), shown, x + pad(), y + (h - lineHeight()) / 2, 0xFF382635, topBarTextScale());
+        boolean available = current() && SpaceClient.available();
+        int ink = available ? 0xFFFFFFFF : 0xFF806876;
+        PhoneShapes.fillRoundedRect(g, x + left, y + inset, buttonWidth, h - 2 * inset,
+                pad(), available ? ModernInbox.rose() : 0xFFF1E8EC);
+        float scale = topBarTextScale();
+        String label = PhoneText.truncate(font(), tr("new_post"), Math.max(0, buttonWidth - pad()), scale);
+        ModernInk.draw(g, font(), label, x + left + (buttonWidth - PhoneText.width(font(), label, scale)) / 2,
+                y + (h - lineHeight()) / 2, ink, scale);
+    }
+
+    @Override protected boolean onTopBarClick(double x, double y, int button, int action) {
+        if (!ChatPage.modern() || !primary(button, action)) return false;
+        int w = composeWidth(width());
+        int inset = Math.max(1, pad() / 2);
+        if (!hit(width() - pad() - w, inset, w, topBarHeight() - 2 * inset, x, y)) return false;
+        if (current() && SpaceClient.available()) PhoneOverlay.pushPage(new ComposePostPage(this));
+        return true;
+    }
+
+    private void modernSpaceButton(GuiGraphics g, String label, int x, int y, int w, boolean enabled) {
+        if (w <= 0) return;
+        PhoneShapes.fillRoundedRect(g, x, y, w, controlHeight(), pad(), spaceCardColor());
+        float scale = PhoneText.scale(0.9f);
+        String shown = PhoneText.truncate(font(), label, Math.max(0, w - pad()), scale);
+        ModernInk.draw(g, font(), shown, x + (w - PhoneText.width(font(), shown, scale)) / 2,
+                y + (controlHeight() - PhoneText.height(font(), scale)) / 2,
+                enabled ? colors().textPrimary() : colors().textSecondary(), scale);
+    }
+
     @Override int listHeaderHeight() {
+        if (ChatPage.modern()) return pad() + controlHeight();
         return MaidModPresence.isLoaded() ? maidSpacesTop() + controlHeight() : composeTop() + controlHeight();
     }
 
     @Override void drawListHeader(GuiGraphics g, int x, int y, int w) {
         var player = Minecraft.getInstance().player;
         int pad = pad();
+        if (ChatPage.modern()) {
+            int size = modernIdentitySize();
+            int avatarTop = pad + (controlHeight() - size) / 2;
+            if (player != null) {
+                ModernInbox.round(g, x + pad, y + avatarTop, size,
+                        () -> SpaceDisplay.avatar(g, SpaceSubject.player(player.getUUID()),
+                                x + pad, y + avatarTop, size, colors().textMuted()));
+            }
+            boolean available = current() && SpaceClient.available();
+            int left = 2 * pad + size;
+            int buttonWidth = modernSpaceWidth();
+            modernSpaceButton(g, tr("my_space"), x + left, y + pad, buttonWidth, available && player != null);
+            if (MaidModPresence.isLoaded()) {
+                modernSpaceButton(g, tr("maid_spaces"), x + left + buttonWidth + pad, y + pad, buttonWidth, available);
+            }
+            return;
+        }
         if (player != null) {
             var self = SpaceSubject.player(player.getUUID());
             int size = identityHeight();
@@ -104,6 +167,25 @@ public class FeedPage extends SpaceTimelinePage {
     @Override boolean clickListHeader(double x, double y) {
         var player = Minecraft.getInstance().player;
         int pad = pad();
+        if (ChatPage.modern()) {
+            int size = modernIdentitySize();
+            if (player != null && hit(pad, pad + (controlHeight() - size) / 2, size, size, x, y)) {
+                SelfProfilePage.open();
+                return true;
+            }
+            if (!SpaceClient.available()) return false;
+            int left = 2 * pad + size;
+            int w = modernSpaceWidth();
+            if (player != null && hit(left, pad, w, controlHeight(), x, y)) {
+                PhoneOverlay.pushPage(new AuthorSpacePage(SpaceSubject.player(player.getUUID())));
+                return true;
+            }
+            if (MaidModPresence.isLoaded() && hit(left + w + pad, pad, w, controlHeight(), x, y)) {
+                PhoneOverlay.pushPage(new SpaceMaidListPage());
+                return true;
+            }
+            return false;
+        }
         if (player != null && hit(pad, pad, identityHeight(), identityHeight(), x, y)) {
             SelfProfilePage.open();
             return true;

@@ -2,7 +2,8 @@
 package com.huhutalk.phone.pages;
 
 import com.huhutalk.api.phone.ui.PhonePage;
-import com.huhutalk.api.phone.ui.PhoneText;
+import com.huhutalk.api.phone.ui.PhoneStepper;
+import com.huhutalk.api.phone.ui.PhoneSwitch;
 import com.huhutalk.common.chat.GroupChat.Group;
 import com.huhutalk.common.chat.GroupChat.Kind;
 import com.huhutalk.common.chat.GroupChat.Member;
@@ -28,7 +29,12 @@ import com.huhutalk.network.transport.PacketDistributor;
 import com.huhutalk.client.network.ClientPayloadSetup;
 import org.lwjgl.glfw.GLFW;
 
+import static com.huhutalk.phone.pages.SpaceSettingsLayout.note;
+import static com.huhutalk.phone.pages.SpaceSettingsLayout.action;
+
 public final class GroupOutingPage extends PhonePage {
+    @Override protected int pageBackground() { return ChatPage.modern() ? ModernProfile.background() : colors().pageBgList(); }
+
     private static final long REFRESH = TimeUnit.SECONDS.toNanos(1);
     private static final long TIMEOUT = TimeUnit.SECONDS.toNanos(8);
     private static final int MIN_PARTICIPANTS = 2;
@@ -141,9 +147,9 @@ public final class GroupOutingPage extends PhonePage {
         participants = Math.min(participants, roster.size());
     }
 
-    private List<Row> rows() {
-        var activeRows = new ArrayList<Row>();
-        activeRows.add(note(GroupChatPage.tr("outing_current_plan")));
+    private SpaceSettingsLayout.Layout layout() {
+        var groups = new ArrayList<SpaceSettingsLayout.Group>();
+        var activeRows = new ArrayList<SpaceSettingsLayout.Row>();
         if (!feedback.isEmpty()) activeRows.add(note(feedback));
         if (!loaded) {
             if (feedback.isEmpty()) activeRows.add(note(GroupChatPage.tr(
@@ -153,17 +159,17 @@ public final class GroupOutingPage extends PhonePage {
         } else {
             addPlanRows(activeRows);
         }
+        groups.add(SpaceSettingsLayout.group(GroupChatPage.tr("outing_current_plan"), activeRows, List.of()));
         if (loaded && saved != null) {
-            var limits = activeRows;
-            limits.add(note(GroupChatPage.tr("outing_limits")));
+            var limits = new ArrayList<SpaceSettingsLayout.Row>();
             limits.add(toggle(GroupChatPage.tr("outing_enabled"), enabled, () -> enabled = !enabled));
             limits.add(number("outing_people_label", participants, 0, roster.size(), 1, value -> participants = value));
             limits.add(number("outing_distance_label", distance, 5, 24, 1, value -> distance = value));
             limits.add(number("outing_duration_label", duration, 1, 120, 1, value -> duration = value));
             limits.add(number("outing_interval_label", interval, 0, Integer.MAX_VALUE, 10, value -> interval = value));
             limits.add(toggle(GroupChatPage.tr("outing_pause_yes"), pauseWork, () -> pauseWork = !pauseWork));
-            var choices = activeRows;
-            choices.add(note(GroupChatPage.tr("outing_roster")));
+            groups.add(SpaceSettingsLayout.group(GroupChatPage.tr("outing_limits"), limits, List.of()));
+            var choices = new ArrayList<SpaceSettingsLayout.Row>();
             for (var member : availableMaids) {
                 UUID id = member.actor().id();
                 choices.add(toggle(member.name(), roster.contains(id), () -> toggleMaid(id)));
@@ -174,11 +180,16 @@ public final class GroupOutingPage extends PhonePage {
                     () -> send(Action.SAVE, draft, null)).enabled(idle() && draft != null && !saved.equals(draft)));
             choices.add(action(GroupChatPage.tr("cancel"),
                     () -> loadDraft(saved, version)).enabled(idle() && (draft == null || !saved.equals(draft))));
+            groups.add(SpaceSettingsLayout.group(GroupChatPage.tr("outing_roster"), choices, List.of()));
         }
-        return activeRows;
+        if (loaded && saved == null) {
+            groups.add(SpaceSettingsLayout.group(GroupChatPage.tr("outing_limits"),
+                    List.of(note(GroupChatPage.tr("outing_limits_owner"))), List.of()));
+        }
+        return SpaceSettingsLayout.groupLayout(font(), width(), scrollOffset(), groups);
     }
 
-    private void addPlanRows(List<Row> rows) {
+    private void addPlanRows(List<SpaceSettingsLayout.Row> rows) {
         var current = plan;
         if (current == null) {
             rows.add(note(GroupChatPage.tr("outing_no_plan")));
@@ -194,8 +205,8 @@ public final class GroupOutingPage extends PhonePage {
         for (var maid : current.ownedMaids()) {
             var member = group.member(com.huhutalk.common.chat.GroupChat.Actor.maid(maid));
             if (member != null) {
-                rows.add(new Row(member.name(), GroupChatPage.tr("outing_contact"),
-                        () -> PhoneOverlay.pushPage(new ChatPage(maid.toString(), member.name())), null));
+                rows.add(SpaceSettingsLayout.nav(member.name(), () -> GroupChatPage.tr("outing_contact"),
+                        () -> PhoneOverlay.pushPage(new ChatPage(maid.toString(), member.name()))));
             }
         }
         if (current.phase() == GroupOutingPayloads.Phase.WAITING_APPROVAL) {
@@ -212,87 +223,58 @@ public final class GroupOutingPage extends PhonePage {
         }
     }
 
-    private record Row(String text, String button, Runnable run, Runnable decrease) {
-        Row enabled(boolean enabled) {
-            return enabled ? this : new Row(text, button, null, null);
-        }
+    private SpaceSettingsLayout.Row toggle(String label, boolean value, Runnable change) {
+        var control = new PhoneSwitch().on(value).onChange(ignored -> change.run());
+        control.setEnabled(idle());
+        return SpaceSettingsLayout.control(label, control).enabled(idle());
     }
 
-    private static Row note(String text) {
-        return new Row(text, null, null, null);
-    }
-
-    private static Row action(String text, Runnable run) {
-        return new Row(text, GroupChatPage.tr("outing_open"), run, null);
-    }
-
-    private Row toggle(String label, boolean value, Runnable change) {
-        return new Row(label, value ? GroupChatPage.tr("outing_on") : GroupChatPage.tr("outing_off"),
-                idle() ? change : null, null);
-    }
-
-    private Row number(String key, int value, int min, int max, int delta,
-                       java.util.function.IntConsumer onChange) {
-        return new Row(GroupChatPage.tr(key) + "  " + value, "+",
-                idle() && value < max ? () -> onChange.accept((int) Math.min(max, (long) value + delta)) : null,
-                idle() && value > min ? () -> onChange.accept(Math.max(min, value - delta)) : null);
+    private SpaceSettingsLayout.Row number(String key, int value, int min, int max, int delta,
+                                           java.util.function.IntConsumer onChange) {
+        int lower = Math.max(min, value - delta);
+        int upper = (int) Math.min(max, (long) value + delta);
+        double[] steps;
+        if (lower == upper) steps = new double[]{value};
+        else if (lower == value) steps = new double[]{value, upper};
+        else if (upper == value) steps = new double[]{lower, value};
+        else steps = new double[]{lower, value, upper};
+        var control = new PhoneStepper().steps(steps).setValue(value).onChange(next -> onChange.accept(next.intValue()));
+        control.setEnabled(idle() && lower != upper);
+        return SpaceSettingsLayout.control(GroupChatPage.tr(key), Integer.toString(value), control);
     }
 
     @Override protected String title() { return GroupChatPage.tr("outing_title"); }
     @Override protected boolean showBackButton() { return true; }
+
+    @Override protected void renderTopBar(GuiGraphics graphics, int x, int y, int width) {
+        if (ChatPage.modern()) ChatPage.drawModernNav(graphics, font(), x, y, width, topBarHeight(), title(), "", 0, 0);
+        else super.renderTopBar(graphics, x, y, width);
+    }
     @Override public void onOpen() { refreshAt = 0; tick(); }
     @Override public void onClose() { pending = null; loaded = false; }
 
-    private static int rowHeight() { return PhoneText.px(26); }
-    @Override protected int contentHeight() { return rows().size() * rowHeight(); }
+    @Override protected int contentHeight() { return layout().totalHeight(); }
 
     @Override protected void renderContent(GuiGraphics graphics, int x, int y, int w, int h, float partialTick) {
         tick();
-        int top = scrollY(0);
-        for (var row : rows()) {
-            if (top + rowHeight() > 0 && top < h) {
-                int left = row.button() == null ? w : 3 * w / 5;
-                drawText(graphics, row.text(), x, y + top, left, colors().textPrimary());
-                if (row.button() != null) {
-                    if (row.button().equals("+")) {
-                        int half = (w - left) / 2;
-                        drawButton(graphics, "-", x + left, y + top, half, row.decrease());
-                        drawButton(graphics, "+", x + left + half, y + top, w - left - half, row.run());
-                    } else {
-                        drawButton(graphics, row.button(), x + left, y + top, w - left, row.run());
-                    }
-                }
-            }
-            top += rowHeight();
-        }
-    }
-
-    private void drawText(GuiGraphics graphics, String text, int x, int y, int w, int color) {
-        float scale = Math.min(PhoneText.scale(.85f), (float) Math.max(1, w - PhoneText.px(8))
-                / Math.max(1, font().width(text)));
-        PhoneText.drawCenteredIn(graphics, font(), text, x, y, w, rowHeight(), color, scale);
-    }
-
-    private void drawButton(GuiGraphics graphics, String text, int x, int y, int w, Runnable run) {
-        int tint = run == null ? 0xff808080 : colors().accent();
-        int inset = PhoneText.px(3);
-        graphics.renderOutline(x, y + inset, w - inset, rowHeight() - 2 * inset, tint);
-        drawText(graphics, text, x, y, w - inset, tint);
+        SpaceSettingsLayout.render(graphics, font(), layout(), x, y, colors());
     }
 
     @Override protected boolean onContentClick(double x, double y, int button, int action) {
         if (button != GLFW.GLFW_MOUSE_BUTTON_LEFT || action != GLFW.GLFW_PRESS || !current()
-                || y < 0 || y >= contentViewHeight() || x < 3 * width() / 5 || x >= width()) return false;
-        int index = logicalY(y) / rowHeight();
-        var rows = rows();
-        if (index < 0 || index >= rows.size()) return false;
-        var row = rows.get(index);
-        var run = "+".equals(row.button()) && x < 3 * width() / 5 + (width() - 3 * width() / 5) / 2
-                ? row.decrease() : row.run();
-        if (run == null) return false;
-        run.run();
-        setScrollOffset(scrollOffset());
-        PhoneOverlay.requestRedraw();
-        return true;
+                || y < 0 || y >= contentViewHeight()) return false;
+        for (var row : layout().rows()) {
+            if (row.widget() != null && row.widget().mousePressed(x, y, button)) {
+                PhoneOverlay.requestRedraw();
+                return true;
+            }
+            if (row.action() != null && row.hit(x, y)) {
+                row.action().run();
+                setScrollOffset(scrollOffset());
+                PhoneOverlay.requestRedraw();
+                return true;
+            }
+        }
+        return false;
     }
 }

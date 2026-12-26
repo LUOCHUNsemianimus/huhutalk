@@ -80,6 +80,7 @@ public final class SocialSettingsService {
         var status = budgetPermission(dimension, admin, request);
         if (status != Status.OK) return budgetFailure(request, status);
         synchronized (budget) {
+            if (request.write() && budget.unlimited()) return budgetFailure(request, Status.FORBIDDEN);
             if (request.write()) {
                 budget.recover(chat);
                 budget.setLimit(request.limit());
@@ -118,6 +119,8 @@ public final class SocialSettingsService {
             return new Receipt(request.exchange(), Status.UNAVAILABLE, null);
         }
         synchronized (store) {
+            if (store.controls().unlimited() && (field == Field.DAILY_LIMIT || field == Field.WORLD_UNLIMITED))
+                return new Receipt(request.exchange(), Status.FORBIDDEN, null);
             update(store, actor, scope, field, request.value());
             var snapshot = new Snapshot(store.world(), store.usedToday(now), worldEditor,
                     restrictions(store, actor, scope),

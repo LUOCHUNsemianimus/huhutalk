@@ -20,6 +20,7 @@ import net.minecraft.client.renderer.GameRenderer;
 import net.minecraft.client.renderer.LevelRenderer;
 import net.minecraft.client.renderer.PostChain;
 import net.minecraft.client.renderer.texture.AbstractTexture;
+import net.minecraft.client.renderer.texture.TextureManager;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.packs.resources.ResourceManager;
 import net.minecraft.world.entity.Entity;
@@ -163,7 +164,9 @@ public final class SelfieCameraTarget {
     /** 投影 m00/m11 的裁切缩放比，保证裁切放大后的构图不变。 */
     private static float shaderProjectionScaleX = 1.0F;
     private static float shaderProjectionScaleY = 1.0F;
+    private static final ResourceLocation SELFIE_TEXTURE = new ResourceLocation("huhutalk", "selfie_camera_dynamic");
     private static ResourceLocation textureLocation;
+    private static FboTexture textureProxy;
     private static boolean failed;
     private static boolean active;
     /** 是否至少成功出过一帧。没有它 {@link #isReady()} 会把「刚建好但还没画」当成可显示 */
@@ -251,6 +254,9 @@ public final class SelfieCameraTarget {
 
     /** 已注册的离屏纹理位置；未建好时为 null。预览/贴图用 */
     public static ResourceLocation texture() {
+        if (textureProxy != null && RenderSystem.isOnRenderThread()) {
+            ensureTextureProxy(Minecraft.getInstance());
+        }
         return textureLocation;
     }
 
@@ -379,7 +385,7 @@ public final class SelfieCameraTarget {
         }
         int tw = fbo.width;
         int th = fbo.height;
-        graphics.blit(textureLocation, x, y, w, h,
+        graphics.blit(texture(), x, y, w, h,
                 rearPhoto ? 0.0F : (float) tw, (float) th, rearPhoto ? tw : -tw, -th, tw, th);
     }
 
@@ -456,14 +462,31 @@ public final class SelfieCameraTarget {
             TextureTarget target = new TextureTarget(orientation.width, orientation.height, true, Minecraft.ON_OSX);
             target.setClearColor(0.0F, 0.0F, 0.0F, 0.0F);
             fbo = target;
+            textureProxy = new FboTexture(target);
         }
-        if (textureLocation == null) {
-            ResourceLocation path = new net.minecraft.resources.ResourceLocation("huhutalk", "selfie_camera_dynamic");
-            mc.getTextureManager().register(path, new FboTexture());
-            textureLocation = path;
-        }
+        ensureTextureProxy(mc);
 
         configureShaderPath(mc, fbo);
+    }
+
+    private static void ensureTextureProxy(Minecraft mc) {
+        RenderSystem.assertOnRenderThread();
+        TextureManager textures = mc.getTextureManager();
+        ResourceLocation location = textureLocation == null ? SELFIE_TEXTURE : textureLocation;
+        AbstractTexture registered = textures.getTexture(location, null);
+        // A foreign registration keeps its path. Retired selfie proxies can be replaced.
+        for (int suffix = 1; registered != null && !(registered instanceof FboTexture); suffix++) {
+            location = new ResourceLocation(SELFIE_TEXTURE.getNamespace(), SELFIE_TEXTURE.getPath() + "_" + suffix);
+            registered = textures.getTexture(location, null);
+        }
+        if (registered != textureProxy) {
+            textures.register(location, textureProxy);
+        }
+        textureLocation = location;
+    }
+
+    static boolean ownsTextureRegistration(Object expected, Object registered) {
+        return expected != null && expected == registered;
     }
 
     private static Entity cameraSubject;
@@ -492,9 +515,15 @@ public final class SelfieCameraTarget {
             com.huhutalk.common.voice.VideoCameraAngles angles, boolean privateCall) {
         if (rendering) return false;
         try {
+            boolean metrics = privateCall && VideoCallMetrics.isEnabled();
+            long probeStart = metrics ? System.nanoTime() : 0L;
             maidVideoView = MaidVideoCamera.sample(Minecraft.getInstance(), subject, partialTick, rear, angles);
+            if (rear && privateCall && maidVideoView != null) {
+                maidVideoView = MaidVideoCamera.avoidWall(subject, maidVideoView);
+            }
+            if (metrics) VideoCallMetrics.probe(System.nanoTime() - probeStart);
             privateMaidAngles = privateCall;
-            return renderCallFrame(output, partialTick, subject, rear);
+            return renderCallFrame(output, partialTick, subject, rear, metrics);
         } finally {
             maidVideoView = null;
             privateMaidAngles = false;
@@ -521,6 +550,10 @@ public final class SelfieCameraTarget {
     }
 
     static boolean renderCallFrame(TextureTarget output, float partialTick, Entity subject, boolean rear) {
+        return renderCallFrame(output, partialTick, subject, rear, false);
+    }
+
+    static boolean renderCallFrame(TextureTarget output, float partialTick, Entity subject, boolean rear, boolean metrics) {
         Minecraft mc = Minecraft.getInstance();
         if (rendering || mc.level == null || mc.player == null || mc.getCameraEntity() != mc.player || mc.noRender) {
             return false;
@@ -529,7 +562,7 @@ public final class SelfieCameraTarget {
         cameraSubject = subject;
         rearCallPass = rear;
         try {
-            renderSelfie(mc, partialTick, output);
+            renderSelfie(mc, partialTick, output, metrics);
             return true;
         } finally {
             cameraSubject = null;
@@ -593,13 +626,18 @@ public final class SelfieCameraTarget {
         shaderProjectionScaleY = 1.0F;
         ResourceLocation location = textureLocation;
         textureLocation = null;
+        FboTexture proxy = textureProxy;
+        textureProxy = null;
         Minecraft mc = Minecraft.getInstance();
         RenderSystem.recordRenderCall(() -> {
             if (target != null) {
                 target.destroyBuffers();
             }
             if (location != null && mc != null) {
-                mc.getTextureManager().release(location);
+                TextureManager textures = mc.getTextureManager();
+                if (ownsTextureRegistration(proxy, textures.getTexture(location, null))) {
+                    textures.release(location);
+                }
             }
         });
     }
@@ -624,6 +662,10 @@ public final class SelfieCameraTarget {
     }
 
     private static void renderSelfie(Minecraft mc, float partialTick, TextureTarget output) {
+        renderSelfie(mc, partialTick, output, false);
+    }
+
+    private static void renderSelfie(Minecraft mc, float partialTick, TextureTarget output, boolean metrics) {
         final GameRenderer gameRenderer = mc.gameRenderer;
         final LevelRenderer levelRenderer = mc.levelRenderer;
         final RenderTarget oldMain = mc.getMainRenderTarget();
@@ -690,17 +732,24 @@ public final class SelfieCameraTarget {
             pushedModelView = true;
 
             // 完整世界 pass：天空 / 地形 / 实体（含本地玩家模型）/ 方块实体 / 天气，且不含 HUD
-            gameRenderer.renderLevel(partialTick, Util.getNanos(), new PoseStack());
+            long renderTime = Util.getNanos();
+            PoseStack worldPose = new PoseStack();
+            if (metrics) VideoCallMetrics.beginWorld(worldPose, System.nanoTime());
+            gameRenderer.renderLevel(partialTick, renderTime, worldPose);
+            long outputStart = metrics ? System.nanoTime() : 0L;
 
             if (cropped) {
-                // 完整世界渲染结束后，把真实主靶的 2:3 中央区域 LINEAR 缩放到 400x600 输出靶。
-                // Iris 会重置 viewport，所以不能用「改 viewport 到 400x600」的方式裁切。
-                blitCropToOutput(scene, output);
+                blitOpaqueCrop(scene, output);
+            } else {
+                makeColorOpaque(output);
             }
-
-            // 天空/雾可能留下 alpha=0 的有效颜色。截图会强制不透明，但 GUI 着色器会丢弃这些像素。
-            // 在世界渲染结束后统一 alpha，使预览与成片一致；保留 RGB 和深度。只对输出靶做。
-            makeColorOpaque(output);
+            if (metrics) {
+                String path = cropped ? "iris-crop"
+                        : oldMain.width < output.width || oldMain.height < output.height ? "size-fallback" : "direct";
+                VideoCallMetrics.finishWorld(outputStart, System.nanoTime(), path, scene.width, scene.height,
+                        output.width, output.height, cropped ? shaderCropX : 0, cropped ? shaderCropY : 0,
+                        cropped ? shaderCropWidth : 0, cropped ? shaderCropHeight : 0);
+            }
         } finally {
             if (pushedModelView) {
                 modelView.popPose();
@@ -713,6 +762,7 @@ public final class SelfieCameraTarget {
             //    否则新建的后处理会以自拍 FBO 为目标。本方法此后不再调用 setCameraEntity（见 update 守卫）。
             mcAccess.huhutalk$setMainRenderTarget(oldMain);
             oldMain.bindWrite(true);
+            RenderSystem.colorMask(true, true, true, true);
 
             // ② 恢复 Fabulous 链与全部临时靶（纯字段写，不 process）
             lr.huhutalk$setTransparencyChain(oldTransparencyChain);
@@ -759,29 +809,21 @@ public final class SelfieCameraTarget {
         }
     }
 
-    /**
-     * 把光影自拍（真实主靶）的 2:3 中央区域 LINEAR 缩放到固定 400x600 输出靶。
-     * <p>
-     * 只复制 {@code GL_COLOR_BUFFER_BIT}：深度/模板保留在主靶里，绝不从输出靶反向读，
-     * 也不修改 Iris 内部管线。颜色附件默认就是 COLOR_ATTACHMENT0。
-     * 绑定状态在 finally 还原；viewport 由随后的 {@link #makeColorOpaque} 绑定输出靶时设置。
-     */
-    private static void blitCropToOutput(RenderTarget source, TextureTarget destination) {
-        final int oldReadBinding = GL11.glGetInteger(GL30.GL_READ_FRAMEBUFFER_BINDING);
-        final int oldDrawBinding = GL11.glGetInteger(GL30.GL_DRAW_FRAMEBUFFER_BINDING);
-        try {
-            RenderSystem.disableScissor();
-            GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, source.frameBufferId);
-            GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, destination.frameBufferId);
-            GL30.glBlitFramebuffer(
-                    shaderCropX, shaderCropY,
-                    shaderCropX + shaderCropWidth, shaderCropY + shaderCropHeight,
-                    0, 0, destination.width, destination.height,
-                    GL11.GL_COLOR_BUFFER_BIT, GL11.GL_LINEAR);
-        } finally {
-            GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, oldReadBinding);
-            GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, oldDrawBinding);
-        }
+    private static final float[] OPAQUE_ALPHA = {0.0F, 0.0F, 0.0F, 1.0F};
+
+    // Keep the destination bound for both operations. renderSelfie restores both
+    // framebuffer bindings and the viewport in its finally block.
+    private static void blitOpaqueCrop(RenderTarget source, TextureTarget destination) {
+        RenderSystem.disableScissor();
+        GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, source.frameBufferId);
+        GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, destination.frameBufferId);
+        GL30.glBlitFramebuffer(
+                shaderCropX, shaderCropY,
+                shaderCropX + shaderCropWidth, shaderCropY + shaderCropHeight,
+                0, 0, destination.width, destination.height,
+                GL11.GL_COLOR_BUFFER_BIT, GL11.GL_LINEAR);
+        RenderSystem.colorMask(false, false, false, true);
+        GL30.glClearBufferfv(GL11.GL_COLOR, 0, OPAQUE_ALPHA);
     }
 
     /** 只清 alpha 通道。仅设置靶的初始清屏色无效：世界渲染中的 FogRenderer 会再次覆盖清屏色。 */
@@ -819,6 +861,53 @@ public final class SelfieCameraTarget {
                 || mc.player == null || mc.getCameraEntity() != mc.player
                 || mc.getWindow().getWidth() <= 0 || mc.getWindow().getHeight() <= 0) return null;
 
+        Rotation rotation = null;
+        Entity previous = snapshotSubject;
+        snapshotSubject = framing == null ? null : subject;
+        try {
+            if (framing != null && framing.isScenic()
+                    && com.huhutalk.integration.maid.MaidModPresence.isLoaded() && subject instanceof net.minecraft.world.entity.LivingEntity maid) {
+                int choice = MaidVideoCamera.scenery(maid);
+                if (choice > 0) rotation = applyRotation(maid,
+                        net.minecraft.util.Mth.wrapDegrees(maid.yBodyRot + 45f * choice));
+            }
+            return captureWithPose(mc, subject, partialTick, framing, roll, rotation);
+        } finally {
+            snapshotSubject = previous;
+            if (rotation != null) restoreRotation((net.minecraft.world.entity.LivingEntity) subject, rotation);
+        }
+    }
+
+    private static Entity snapshotSubject;
+
+    static boolean isMaidSnapshot(Entity entity) { return entity == snapshotSubject; }
+
+    private static Rotation applyRotation(net.minecraft.world.entity.LivingEntity maid, float yaw) {
+        Rotation old = new Rotation(maid.yBodyRot, maid.yBodyRotO, maid.yHeadRot, maid.yHeadRotO,
+                maid.getYRot(), maid.yRotO);
+        maid.yBodyRot = yaw;
+        maid.yBodyRotO = yaw;
+        maid.yHeadRot = yaw;
+        maid.yHeadRotO = yaw;
+        maid.setYRot(yaw);
+        maid.yRotO = yaw;
+        return old;
+    }
+
+    private static void restoreRotation(net.minecraft.world.entity.LivingEntity maid, Rotation rotation) {
+        maid.yBodyRot = rotation.bodyRot();
+        maid.yBodyRotO = rotation.bodyRotO();
+        maid.yHeadRot = rotation.headRot();
+        maid.yHeadRotO = rotation.headRotO();
+        maid.setYRot(rotation.yRot());
+        maid.yRotO = rotation.yRotO();
+    }
+
+    private record Rotation(float bodyRot, float bodyRotO, float headRot, float headRotO,
+                            float yRot, float yRotO) {}
+
+    private static byte[] captureWithPose(Minecraft mc, Entity subject, float partialTick,
+            com.huhutalk.common.voice.MaidSelfieFraming framing, int roll, Rotation rotation) {
         double yaw = Math.toRadians(subject.getViewYRot(partialTick));
         var focus = new net.minecraft.world.phys.Vec3(
                 net.minecraft.util.Mth.lerp(partialTick, subject.xo, subject.getX()),
@@ -850,6 +939,10 @@ public final class SelfieCameraTarget {
             } else if (framing.isScenic()) {
                 anchor = subject;
                 lens = MaidVideoCamera.sample(mc, subject, partialTick, false, angles);
+                if (lens == null && rotation != null) {
+                    restoreRotation((net.minecraft.world.entity.LivingEntity) subject, rotation);
+                    return captureWithPose(mc, subject, partialTick, framing, roll, null);
+                }
                 if (lens == null) {
                     lens = MaidGroupSelfieCamera.solo(mc, subject, focus, yaw, framing, angles);
                 }
@@ -961,10 +1054,20 @@ public final class SelfieCameraTarget {
      * 避免 {@code RenderType}/GUI 改写离屏靶自己的过滤参数。
      */
     private static final class FboTexture extends AbstractTexture {
+        private final TextureTarget target;
+
+        private FboTexture(TextureTarget target) {
+            this.target = target;
+        }
+
         @Override
         public int getId() {
-            TextureTarget target = fbo;
-            return target != null ? target.getColorTextureId() : -1;
+            return target.getColorTextureId();
+        }
+
+        @Override
+        public void releaseId() {
+            // The framebuffer owns its color attachment.
         }
 
         @Override

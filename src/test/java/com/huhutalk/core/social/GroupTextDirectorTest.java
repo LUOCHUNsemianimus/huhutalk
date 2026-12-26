@@ -17,6 +17,15 @@ public class GroupTextDirectorTest {
     }
 
     @Test
+    public void ordinaryReplySilenceInstructionUsesTheAcceptedEnvelope() {
+        var instruction = GroupTextDirector.EXPLICIT_SILENCE_INSTRUCTION;
+        var envelope = instruction.substring(instruction.indexOf('{'), instruction.indexOf('}') + 1);
+        assertTrue(GroupChatScheduler.explicitPlayerSilence(envelope));
+        assertFalse(GroupTextDirector.REPLY_INSTRUCTION.contains(envelope));
+        assertFalse(GroupTextDirector.FOLLOWUP_INSTRUCTION.contains(envelope));
+    }
+
+    @Test
     public void onlyAuthorizesVisibleTextActions() {
         var maid = UUID.randomUUID();
         var allowed = Set.of(maid);

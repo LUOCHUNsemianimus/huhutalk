@@ -61,7 +61,7 @@ public abstract class PhonePage implements IPhonePage {
     /** 顶栏文字上下的留白基准像素（随全局字体倍率缩放） */
     private static final int TOP_BAR_PAD_PX = 8;
     /** 返回键命中区域宽度（自左边缘算起） */
-    private static final int BACK_HIT_WIDTH = 60;
+    protected static final int BACK_HIT_WIDTH = 60;
     /** 返回键文案键（在渲染时解析，切语言下一帧生效，不缓存翻译结果） */
     private static final String BACK_LABEL_KEY = "gui.huhutalk.page.back";
     /** 默认滚动速度：1 单位滚轮 = 多少逻辑像素 */
@@ -109,6 +109,16 @@ public abstract class PhonePage implements IPhonePage {
      * 默认什么都不画。绘制时注意用 {@code textY} 保持与标题同一基线。
      */
     protected void renderTopBarExtras(GuiGraphics graphics, int baseX, int baseY, int w, int barH, int textY) {
+    }
+
+    /** Width reserved at the right edge for visible modern top bar controls. */
+    protected int modernTopBarExtrasWidth(Font font, int w, int barH) {
+        return 0;
+    }
+
+    protected final boolean usesModernTopBar() {
+        return showBackButton() && getClass().getPackageName().equals("com.huhutalk.phone.pages")
+                && com.huhutalk.client.settings.HuhuTalkClientSettings.isModernChat() && !title().isEmpty();
     }
 
     // ==================== 子类按需覆盖：行为 ====================
@@ -179,6 +189,14 @@ public abstract class PhonePage implements IPhonePage {
     // ==================== 现成能力 ====================
 
     /** 手机内容区宽度（GUI 单位） */
+    protected float layoutDensity() {
+        return 1.0f;
+    }
+
+    protected final int layoutPx(int pixels) {
+        return Math.max(1, Math.round(PhoneText.px(pixels) * layoutDensity()));
+    }
+
     protected final int width() {
         return PhoneOverlay.getPhoneWidth();
     }
@@ -245,7 +263,11 @@ public abstract class PhonePage implements IPhonePage {
      * ——那是 1 倍字号的行高，字体倍率调大后标题会偏下（顶栏变高但文字按 9px 居中）。
      */
     protected final int topBarLineHeight() {
-        return Math.max(1, PhoneText.height(font(), PhoneText.scale(1.0f)));
+        return Math.max(1, PhoneText.height(font(), baseTopBarTextScale()));
+    }
+
+    protected final float baseTopBarTextScale() {
+        return PhoneText.scale(1.0f);
     }
 
     /** 内容区在手机内容区坐标系里的上边界（= 顶栏高度）。 */
@@ -303,6 +325,15 @@ public abstract class PhonePage implements IPhonePage {
 
     @Override
     public final void render(GuiGraphics graphics, int baseX, int baseY, float partialTick) {
+        boolean previous = com.huhutalk.phone.pages.ModernSettingsText.enter(this);
+        try {
+            renderPage(graphics, baseX, baseY, partialTick);
+        } finally {
+            com.huhutalk.phone.pages.ModernSettingsText.restore(previous);
+        }
+    }
+
+    private void renderPage(GuiGraphics graphics, int baseX, int baseY, float partialTick) {
         int w = width();
         int h = height();
 
@@ -335,6 +366,14 @@ public abstract class PhonePage implements IPhonePage {
             return;
         }
         int barH = topBarHeight();
+        if (usesModernTopBar()) {
+            Font font = font();
+            int extrasWidth = modernTopBarExtrasWidth(font, w, barH);
+            com.huhutalk.phone.pages.ChatPage.drawModernNav(graphics, font, baseX, baseY, w, barH,
+                    title(), "", 0, 0, extrasWidth);
+            renderTopBarExtras(graphics, baseX, baseY, w, barH, baseY + (barH - topBarLineHeight()) / 2);
+            return;
+        }
         ColorScheme c = colors();
         graphics.fill(baseX, baseY, baseX + w, baseY + barH, topBarBackground());
 
@@ -343,7 +382,7 @@ public abstract class PhonePage implements IPhonePage {
         // 若还按 1 倍行高居中，标题会明显偏下
         int lineH = topBarLineHeight();
         int textY = baseY + (barH - lineH) / 2;
-        float s = PhoneText.scale(1.0f);
+        float s = baseTopBarTextScale();
         // 顶栏左右各留的固定边距；返回文案与标题之间的最小间隙
         int pad = 4;
         int gap = 4;

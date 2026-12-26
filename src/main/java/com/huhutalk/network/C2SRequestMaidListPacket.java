@@ -1,5 +1,6 @@
 package com.huhutalk.network;
 
+import com.huhutalk.core.load.LoadedMaidIndex;
 import com.huhutalk.core.contact.MaidContactBook;
 import com.huhutalk.core.contact.MaidContactEntry;
 import com.huhutalk.core.contact.SosBindData;
@@ -10,9 +11,7 @@ import com.huhutalk.network.transport.StreamCodec;
 import com.huhutalk.network.transport.CustomPacketPayload;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.MinecraftServer;
-import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
-import net.minecraft.world.entity.Entity;
 import com.huhutalk.network.transport.IPayloadContext;
 import org.jetbrains.annotations.NotNull;
 
@@ -39,21 +38,21 @@ public record C2SRequestMaidListPacket() implements CustomPacketPayload {
                 MaidContactBook book = MaidContactBook.get(serverPlayer.getServer());
                 List<S2CMaidListPacket.MaidDisplayInfo> displayInfos = new ArrayList<>();
 
-                // 一次性扫描已加载女仆，建立 stableId -> (modelId, 好感度等级) 映射（仅在线女仆有实体）
-                Map<String, MaidData> maidDataMap = buildMaidDataMap(serverPlayer.getServer());
+                String ownerId = serverPlayer.getUUID().toString();
+                var loaded = byStableId(serverPlayer.getServer());
 
                 // 从全局联系人簿中取出属于该玩家的所有条目（包括离线/死亡）
                 for (MaidContactEntry entry : book.getAllEntries().values()) {
-                    if (entry.getOwnerUuid().equals(serverPlayer.getUUID().toString())) {
-                        MaidData data = maidDataMap.get(entry.getStableId());
+                    if (entry.getOwnerUuid().equals(ownerId)) {
+                        EntityMaid maid = loaded.get(entry.getStableId());
                         displayInfos.add(new S2CMaidListPacket.MaidDisplayInfo(
                                 entry.getStableId(),
                                 entry.getName(),
                                 entry.getStatus(),
                                 entry.getDeathCount(),
                                 entry.getDimension(),
-                                data != null ? data.modelId : "",
-                                data != null ? data.favorLevel : 0
+                                maid != null ? maid.getModelId() : "",
+                                maid != null ? maid.getFavorabilityManager().getLevel() : 0
                         ));
                     }
                 }
@@ -61,34 +60,24 @@ public record C2SRequestMaidListPacket() implements CustomPacketPayload {
                 context.reply(new S2CMaidListPacket(displayInfos));
                 // 一并下发该玩家的 SOS 绑定列表（含工作模式），供客户端显示徽标与模式选择
                 context.reply(new S2CSosBindPacket(
-                        SosBindData.get(serverPlayer.getServer()).toEntries(serverPlayer.getUUID().toString())));
+                        SosBindData.get(serverPlayer.getServer()).toEntries(ownerId)));
             }
         });
     }
 
-    /** 扫描所有已加载女仆，返回 stableId -> (modelId, 好感度等级) 的映射 */
-    private static Map<String, MaidData> buildMaidDataMap(MinecraftServer server) {
-        Map<String, MaidData> map = new HashMap<>();
+    private static Map<String, EntityMaid> byStableId(MinecraftServer server) {
+        Map<String, EntityMaid> map = new HashMap<>();
         if (server == null) {
             return map;
         }
-        for (ServerLevel level : server.getAllLevels()) {
-            for (Entity entity : level.getAllEntities()) {
-                if (entity instanceof EntityMaid maid
-                        && maid instanceof StableIdProvider sp) {
-                    String stableId = sp.getStableId();
-                    if (stableId != null && !stableId.isEmpty()) {
-                        String modelId = maid.getModelId();
-                        int favorLevel = maid.getFavorabilityManager().getLevel();
-                        map.put(stableId, new MaidData(modelId, favorLevel));
-                    }
+        for (var maid : LoadedMaidIndex.inLevelOrder(server)) {
+            if (maid instanceof StableIdProvider provider) {
+                String stableId = provider.getStableId();
+                if (stableId != null && !stableId.isEmpty()) {
+                    map.put(stableId, maid);
                 }
             }
         }
         return map;
-    }
-
-    /** 已加载女仆的服务端显示数据 */
-    private record MaidData(String modelId, int favorLevel) {
     }
 }

@@ -1,5 +1,7 @@
 package com.huhutalk.client.network;
 
+import com.huhutalk.client.voice.PlayerVoiceClient;
+import com.huhutalk.phone.voice.VoiceInput;
 import com.huhutalk.client.assist.AskAiMaidDirectory;
 
 import com.huhutalk.network.AgentTaskSelfiePayloads;
@@ -26,7 +28,10 @@ import com.huhutalk.network.S2CSpacePacket;
 import com.huhutalk.network.SpaceParticipationOutcomePayloads;
 import com.huhutalk.network.SpaceLikeSettingsPayloads;
 import com.huhutalk.network.SpaceInteractionTimingPayloads;
+import com.huhutalk.network.GroupBudgetPayloads;
+import com.huhutalk.phone.pages.GroupBudgetPage;
 import com.huhutalk.network.SpaceParticipationPayloads;
+import com.huhutalk.network.SpaceLikersPayloads;
 import com.huhutalk.client.voice.VoiceCallClient;
 import com.huhutalk.integration.maid.MaidModPresence;
 import com.huhutalk.common.voice.VoiceCallProtocol;
@@ -271,11 +276,9 @@ public class ClientPayloadSetup {
                 (packet, context) -> context.enqueueWork(() -> VoiceSettingsClient.onResponse(
                         VoiceSettingsProtocol.Response.decodeJson(packet.metadataJson(), packet.data()))));
         registrar.playToClient(S2CVoiceMessagePacket.TYPE, S2CVoiceMessagePacket.STREAM_CODEC,
-                (packet, context) -> context.enqueueWork(() ->
-                        VoiceMessageClient.onResponse(VoiceProtocol.Response.decodeJson(packet.metadataJson(), packet.data()))));
+                ClientPayloadSetup::handleVoiceMessage);
         registrar.playToClient(S2CPhoneVoiceMessagePacket.TYPE, S2CPhoneVoiceMessagePacket.STREAM_CODEC,
-                (packet, context) -> context.enqueueWork(() ->
-                        VoiceMessageClient.onDelivered(VoiceProtocol.Response.decodeJson(packet.metadataJson()), packet.isPlayer())));
+                ClientPayloadSetup::handlePhoneVoiceMessage);
         registrar.playToClient(S2CVoiceCallPacket.TYPE, S2CVoiceCallPacket.STREAM_CODEC,
                 (packet, context) -> context.enqueueWork(() -> {
                     if (MaidModPresence.isLoaded()) {
@@ -305,12 +308,44 @@ public class ClientPayloadSetup {
         registrar.playToClient(SpaceInteractionTimingPayloads.Result.TYPE, SpaceInteractionTimingPayloads.Result.CODEC,
                 (packet, context) -> context.enqueueWork(() ->
                         SpaceClient.receiveSettings(packet, packet.exchange(), packet.owner(), context.player())));
+        registrar.playToClient(com.huhutalk.network.AutonomyPayloads.Result.TYPE,
+                com.huhutalk.network.AutonomyPayloads.Result.CODEC,
+                (packet, context) -> context.enqueueWork(() ->
+                        com.huhutalk.phone.pages.AutonomyClient.receive(packet, context.player())));
+        registrar.playToClient(com.huhutalk.network.AutonomyPayloads.ResultV3.TYPE,
+                com.huhutalk.network.AutonomyPayloads.ResultV3.CODEC,
+                (packet, context) -> context.enqueueWork(() ->
+                        com.huhutalk.phone.pages.AutonomyClient.receive(packet, context.player())));
+        registrar.playToClient(com.huhutalk.network.GroupPlanPayloads.RhythmResult.TYPE,
+                com.huhutalk.network.GroupPlanPayloads.RhythmResult.CODEC,
+                (packet, context) -> context.enqueueWork(() ->
+                        com.huhutalk.phone.pages.GroupPlanPanel.receiveRhythm(packet, context.player())));
+        registrar.playToClient(com.huhutalk.network.GroupPlanPayloads.PaceResult.TYPE,
+                com.huhutalk.network.GroupPlanPayloads.PaceResult.CODEC,
+                (packet, context) -> context.enqueueWork(() ->
+                        com.huhutalk.phone.pages.GroupPlanPage.receive(packet, context.player())));
+        registrar.playToClient(com.huhutalk.network.GroupDiagnosticPayloads.Result.TYPE,
+                com.huhutalk.network.GroupDiagnosticPayloads.Result.CODEC, (packet, context) -> context.enqueueWork(() ->
+                        com.huhutalk.phone.pages.GroupDiagnostics.receive(packet, context.player())));
+        registrar.playToClient(com.huhutalk.network.GroupRepairPayloads.Result.TYPE,
+                com.huhutalk.network.GroupRepairPayloads.Result.CODEC, (packet, context) -> context.enqueueWork(() ->
+                        com.huhutalk.phone.pages.GroupRepairPage.receive(packet, context.player())));
+        registrar.playToClient(com.huhutalk.network.GroupTracePayloads.Result.TYPE,
+                com.huhutalk.network.GroupTracePayloads.Result.CODEC, (packet, context) -> context.enqueueWork(() ->
+                        com.huhutalk.phone.pages.GroupTracePage.receive(packet, context.player())));
+        registrar.playToClient(com.huhutalk.network.GroupTracePayloads.Candidates.TYPE,
+                com.huhutalk.network.GroupTracePayloads.Candidates.CODEC, (packet, context) -> context.enqueueWork(() ->
+                        com.huhutalk.phone.pages.GroupTracePage.receive(packet, context.player())));
+        registrar.playToClient(GroupBudgetPayloads.Result.TYPE, GroupBudgetPayloads.Result.CODEC,
+                (packet, context) -> context.enqueueWork(() -> GroupBudgetPage.receive(packet, context.player())));
         registrar.playToClient(SpaceParticipationPayloads.Result.TYPE, SpaceParticipationPayloads.Result.CODEC,
                 (packet, context) -> context.enqueueWork(() ->
                         SpaceClient.receiveSettings(packet, packet.exchange(), packet.owner(), context.player())));
         registrar.playToClient(SpaceParticipationOutcomePayloads.Result.TYPE,
                 SpaceParticipationOutcomePayloads.Result.CODEC, (packet, context) -> context.enqueueWork(() ->
                         SpaceClient.receiveSettings(packet, packet.exchange(), packet.owner(), context.player())));
+        registrar.playToClient(SpaceLikersPayloads.Result.TYPE, SpaceLikersPayloads.Result.CODEC,
+                (packet, context) -> context.enqueueWork(() -> SpaceClient.receiveLikers(packet, context.player())));
         registrar.playToClient(S2CSpacePacket.TYPE, S2CSpacePacket.STREAM_CODEC,
                 (packet, context) -> context.enqueueWork(() -> SpaceClient.receive(packet, context.player())));
         registrar.playToClient(GroupItemPayloads.TransferResult.TYPE, GroupItemPayloads.TransferResult.CODEC,
@@ -655,4 +690,48 @@ public class ClientPayloadSetup {
             SosTaskCache.set(packet.taskUids());
         });
     }
+    /** 非法投递包只记录固定类别；即使解码成功也再走客户端 READY/ref 校验。 */
+    public static void handlePhoneVoiceMessage(S2CPhoneVoiceMessagePacket packet,
+                                                IPayloadContext context) {
+        context.enqueueWork(() -> {
+            try {
+                VoiceProtocol.Response response =
+                        VoiceProtocol.Response.decodeJson(packet.metadataJson());
+                VoiceMessageClient.onDelivered(response, packet.isPlayer());
+                if (packet.isPlayer()) {
+                    // 上传 READY：历史已落盘/加未读后清理对应 pending，并通知录音会话。
+                    if (PlayerVoiceClient.onDelivered(response)) {
+                        if (MaidModPresence.isLoaded()) {
+                            VoiceInput.onUploadDelivered(response);
+                        }
+                    }
+                }
+            } catch (RuntimeException exception) {
+                com.huhutalk.HuhuTalk.LOGGER.warn("[HuhuTalk] ignored malformed phone voice delivery: {}",
+                        exception.getClass().getSimpleName());
+            }
+        });
+    }
+
+    /** 非法语音包只记录固定类别，绝不把 raw JSON 或异常正文写进日志。 */
+    public static void handleVoiceMessage(S2CVoiceMessagePacket packet, IPayloadContext context) {
+        context.enqueueWork(() -> {
+            try {
+                VoiceProtocol.Response response =
+                        VoiceProtocol.Response.decodeJson(packet.metadataJson(), packet.data());
+                VoiceMessageClient.onResponse(response);
+                // 手动生成/读取的 ERROR 也可能属于玩家上传；上传状态机按 request/message/maid 匹配。
+                if (response.status() == VoiceProtocol.Status.ERROR
+                        && PlayerVoiceClient.onError(response)) {
+                    if (MaidModPresence.isLoaded()) {
+                        VoiceInput.onUploadError(response);
+                    }
+                }
+            } catch (RuntimeException exception) {
+                com.huhutalk.HuhuTalk.LOGGER.warn("[HuhuTalk] ignored malformed voice response: {}",
+                        exception.getClass().getSimpleName());
+            }
+        });
+    }
+
 }

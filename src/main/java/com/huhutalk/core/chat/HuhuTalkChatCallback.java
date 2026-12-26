@@ -1,6 +1,5 @@
 package com.huhutalk.core.chat;
 
-import com.huhutalk.common.chat.ChatReplyUnits;
 
 import com.github.tartaricacid.touhoulittlemaid.ai.manager.entity.LLMCallback;
 import com.github.tartaricacid.touhoulittlemaid.ai.manager.entity.MaidAIChatManager;
@@ -510,14 +509,11 @@ public class HuhuTalkChatCallback extends LLMCallback {
                     com.github.tartaricacid.touhoulittlemaid.ai.service.ErrorCode.CHAT_TEXT_IS_EMPTY);
             return;
         }
-        var object = privateOwnerText ? ChatReplyUnits.object(raw) : null;
-        var units = object == null ? List.<ChatReplyUnits.Unit>of()
-                : ChatReplyUnits.decode(object.get("messages"), ChatReplyUnits.PRIVATE_TEXT_LIMIT,
-                        SendEmoteTool::resourceForEmotion);
-        String legacy = object == null ? null : ChatReplyUnits.string(object, "text");
-        String transcript = ChatReplyUnits.transcript(units);
-        String replyText = units.isEmpty() ? (legacy == null || legacy.isBlank() ? raw : legacy)
-                : (transcript.isBlank() ? "[Sticker]" : transcript);
+        var reply = privateOwnerText
+                ? com.huhutalk.common.chat.PrivateReply.parse(raw, SendEmoteTool::resourceForEmotion)
+                : new com.huhutalk.common.chat.PrivateReply(raw, List.of());
+        var units = reply.units();
+        String replyText = reply.text();
         if (!privateOwnerText) {
             super.onSuccess(responseChat);
         }

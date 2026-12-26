@@ -10,6 +10,20 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class PlayerCallVideoCodecTest {
+    @Test public void directRgbMatchesConvertedFramesIncludingQualityRetries() throws Exception {
+        var rgb = new BufferedImage(320, 480, BufferedImage.TYPE_INT_RGB);
+        var argb = new BufferedImage(320, 480, BufferedImage.TYPE_INT_ARGB);
+        var random = new Random(1216);
+        for (int y = 0; y < rgb.getHeight(); y++) for (int x = 0; x < rgb.getWidth(); x++) {
+            int color = random.nextInt();
+            rgb.setRGB(x, y, color);
+            argb.setRGB(x, y, color);
+        }
+        assertArrayEquals(PlayerCallVideoCodec.encode(argb), PlayerCallVideoCodec.encode(rgb));
+        assertArrayEquals(PlayerCallVideoCodec.encode(argb.getSubimage(5, 7, 37, 53)),
+                PlayerCallVideoCodec.encode(rgb.getSubimage(5, 7, 37, 53)));
+    }
+
     @Test public void roundTripsBothOrientationsWithinFrameLimit() throws Exception {
         for (int[] size : new int[][] {{320, 480}, {480, 320}}) {
             BufferedImage image = new BufferedImage(size[0], size[1], BufferedImage.TYPE_INT_ARGB);

@@ -51,6 +51,7 @@ public final class PhoneTextInput extends PhoneWidget implements PhoneTextEditab
     private boolean masked;
     private boolean focused;
     private int maxLength = DEFAULT_MAX_LENGTH;
+    private float fontScaleLimit = Float.MAX_VALUE;
     private Consumer<String> onCommit;
     /** 捕获屏"取消"时用来回滚 */
     private String valueBeforeEdit = "";
@@ -83,6 +84,12 @@ public final class PhoneTextInput extends PhoneWidget implements PhoneTextEditab
 
     public PhoneTextInput maxLength(int len) {
         this.maxLength = Math.max(1, len);
+        return this;
+    }
+
+    /** Limits the rendered font scale for compact instances. */
+    public PhoneTextInput fontScaleLimit(float limit) {
+        this.fontScaleLimit = Math.max(0.01f, limit);
         return this;
     }
 
@@ -193,7 +200,7 @@ public final class PhoneTextInput extends PhoneWidget implements PhoneTextEditab
             shown = shown + "|";
         }
         PhoneText.drawLeftIn(g, font, shown, x, y, w, h,
-                PhoneText.px(PAD_PX), color, PhoneText.scale(1.0f));
+                PhoneText.px(PAD_PX), color, Math.min(PhoneText.scale(1.0f), fontScaleLimit));
     }
 
     // ==================== 交互 ====================

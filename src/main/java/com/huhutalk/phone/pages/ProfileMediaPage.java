@@ -94,7 +94,11 @@ abstract class ProfileMediaPage extends SpacePhonePage {
 
     final boolean manageable() { return profile != null && profile.manageable(); }
     final ProfileAlbum.Photo cover() {
-        if (profile == null || profile.details().cover() == null) return null;
+        return selectedCover(profile, subject);
+    }
+
+    static ProfileAlbum.Photo selectedCover(ProfileAlbum.View profile, SpaceSubject subject) {
+        if (profile == null || !subject.equals(profile.subject()) || profile.details().cover() == null) return null;
         return profile.photos().stream().filter(photo -> photo.id().equals(profile.details().cover()))
                 .findFirst().orElse(null);
     }

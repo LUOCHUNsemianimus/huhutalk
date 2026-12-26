@@ -62,8 +62,21 @@ final class GalleryDeleteButton {
         return new int[]{x, y, w, h, padX, padY};
     }
 
+    static ModernTopAction.Rect rect(Font font, int barW, int barH, int backHitWidth) {
+        return ModernTopAction.textRect(font, label(), barW, barH, backHitWidth);
+    }
+
+    static void renderModern(GuiGraphics g, Font font, int x, int y, ModernTopAction.Rect rect) {
+        ModernTopAction.drawText(g, font, x, y, rect, label(), bg());
+    }
+
     /** 画在顶栏右侧。 */
-    static void render(GuiGraphics g, Font font, int baseX, int baseY, int barW, int barH) {
+    static void render(GuiGraphics g, Font font, int baseX, int baseY, int barW, int barH,
+                       boolean modern, int backHitWidth) {
+        if (modern) {
+            renderModern(g, font, baseX, baseY, rect(font, barW, barH, backHitWidth));
+            return;
+        }
         int[] r = rect(font, barW, barH);
         PhoneShapes.fillRoundedRect(g, baseX + r[0], baseY + r[1], r[2], r[3], r[3] / 2, bg());
         PhoneText.draw(g, font, label(),
@@ -75,10 +88,12 @@ final class GalleryDeleteButton {
      * <p>
      * 命中区比文字略大（含内边距），因为它是"小小的删除"——文字本身太细，不给点余量会很难戳中。
      */
-    static boolean hit(Font font, int barW, int barH, double relX, double relY, int button, int action) {
+    static boolean hit(Font font, int barW, int barH, double relX, double relY, int button, int action,
+                       boolean modern, int backHitWidth) {
         if (button != GLFW.GLFW_MOUSE_BUTTON_LEFT || action != GLFW.GLFW_PRESS) {
             return false;
         }
+        if (modern) return rect(font, barW, barH, backHitWidth).contains(relX, relY);
         int[] r = rect(font, barW, barH);
         return relX >= r[0] && relX <= r[0] + r[2] && relY >= r[1] && relY <= r[1] + r[3];
     }

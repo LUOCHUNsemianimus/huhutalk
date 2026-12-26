@@ -144,6 +144,7 @@ public final class GroupChatService {
             var root = server.getWorldPath(LevelResource.ROOT);
             var source = GroupPaymentAccess.payments(server).sponsoredTextState(group.id());
             boolean canEdit = applyOrdinaryChange(group, actor, root, request.change());
+            if (request.change() != null) GroupChatScheduler.settingsChanged(server, group.id());
             var snapshot = GroupChatScheduler.ordinaryParticipation(server, group, canEdit, source);
             return new GroupOrdinaryParticipationPayloads.Result(request.id(), request.group(), Status.OK, snapshot);
         } catch (SecurityException denied) {
@@ -183,6 +184,7 @@ public final class GroupChatService {
                 try {
                     GroupChatSchedulingSettings.updateIdleScope(root, group.id(), change.expectedVersion(),
                             change.mode(), change.selected());
+                    GroupChatScheduler.settingsChanged(server, group.id());
                 } catch (IllegalStateException conflict) {
                     status = Status.CONFLICT;
                 }
@@ -387,6 +389,9 @@ public final class GroupChatService {
         var result = highBudget(store(server), server.getWorldPath(LevelResource.ROOT), Actor.player(player.getUUID()),
                 request.group(), expected, request.next());
         var snapshot = result.snapshot();
+        if (expected != null && result.status() == Status.OK && !expected.equals(snapshot)) {
+            GroupChatScheduler.settingsChanged(server, request.group());
+        }
         return new GroupAutonomyPayloads.HighResult(request.id(), request.group(), result.status(),
                 snapshot == null ? null : new GroupAutonomyPayloads.HighSnapshot(snapshot.enabled(), snapshot.effective(), snapshot.disabled()),
                 result.canEdit());
@@ -411,6 +416,7 @@ public final class GroupChatService {
             var store = store(server);
             var root = server.getWorldPath(LevelResource.ROOT);
             var snapshot = waitPolicy(store, root, actor, group, request.expectedVersion(), request.policy());
+            if (request.expectedVersion() != null) GroupChatScheduler.settingsChanged(server, group);
             boolean canEdit = store.playerGroup(group, actor).members().get(0).actor().equals(actor)
                     && !GroupChatSchedulingSettings.load(root, false).disabledGroups().contains(group);
             return new GroupAutonomyPayloads.WaitPolicyResult(request.id(), group, Status.OK, snapshot, canEdit);
@@ -455,6 +461,10 @@ public final class GroupChatService {
         var server = player.getServer();
         var result = cadence(store(server), server.getWorldPath(LevelResource.ROOT), Actor.player(player.getUUID()),
                 request.group(), request.expected(), request.seconds());
+        if (request.expected() != null && result.status() == Status.OK
+                && !request.expected().equals(result.snapshot())) {
+            GroupChatScheduler.settingsChanged(server, request.group());
+        }
         return new GroupAutonomyPayloads.CadenceResult(request.id(), request.group(), result.status(),
                 result.snapshot(), result.canEdit());
     }
@@ -470,15 +480,15 @@ public final class GroupChatService {
             var group = groups.playerGroup(groupId, actor);
             if (!GroupChatStore.isOwner(group, actor)) return QuickSetup.DENIED;
             var payments = GroupPaymentAccess.payments(server);
-            GroupChatSchedulingSettings.configureQuietDirector(server.getWorldPath(LevelResource.ROOT),
-                    groupId, groups.createGreeting(groupId));
-            GroupChatScheduler.audienceChanged(server, groupId);
-            return switch (payments.prepareStarterSponsor(player, groupId)) {
-                case READY -> QuickSetup.READY;
-                case NEEDS_KEY -> QuickSetup.NEEDS_KEY;
-                case OTHER_SPONSOR -> QuickSetup.OTHER_SPONSOR;
-                case UNAVAILABLE -> QuickSetup.UNAVAILABLE;
-            };
+            if (GroupChatSchedulingSettings.configureQuietDirector(server.getWorldPath(LevelResource.ROOT),
+                    groupId, groups.createGreeting(groupId))) {
+                GroupChatScheduler.settingsChanged(server, groupId);
+            }
+            var status = payments.readSponsorStatus(player, groupId, true);
+            if (!status.own() || status.paused() || status.version() != 0 && !status.enabled()) {
+                return QuickSetup.OTHER_SPONSOR;
+            }
+            return status.enabled() ? QuickSetup.READY : QuickSetup.NEEDS_KEY;
         } catch (SecurityException denied) {
             return QuickSetup.DENIED;
         } catch (IOException | IllegalStateException failure) {
@@ -493,11 +503,17 @@ public final class GroupChatService {
             GroupTextSchedulingPayloads.Request request) {
         var server = player.getServer();
         return textScheduling(store(server), server.getWorldPath(LevelResource.ROOT),
-                Actor.player(player.getUUID()), request);
+                Actor.player(player.getUUID()), request,
+                () -> GroupChatScheduler.settingsChanged(server, request.group()));
     }
 
     static GroupTextSchedulingPayloads.Result textScheduling(GroupChatStore store, java.nio.file.Path root,
             Actor actor, GroupTextSchedulingPayloads.Request request) {
+        return textScheduling(store, root, actor, request, () -> {});
+    }
+
+    private static GroupTextSchedulingPayloads.Result textScheduling(GroupChatStore store, java.nio.file.Path root,
+            Actor actor, GroupTextSchedulingPayloads.Request request, Runnable changed) {
         Status status;
         try {
             var group = store.playerGroup(request.group(), actor);
@@ -507,7 +523,7 @@ public final class GroupChatService {
             }
             if (request.expected() != null) {
                 if (!canEdit) throw new SecurityException("Group text scheduling requires the creator");
-                GroupChatSchedulingSettings.updateTextOverride(root, request.group(), request.expected(), request.next());
+                if (GroupChatSchedulingSettings.updateTextOverride(root, request.group(), request.expected(), request.next())) changed.run();
             }
             var snapshot = GroupChatSchedulingSettings.load(root, false).textSnapshot(request.group());
             return new GroupTextSchedulingPayloads.Result(request.id(), request.group(), Status.OK, snapshot, canEdit);
@@ -528,11 +544,17 @@ public final class GroupChatService {
             GroupAutonomyPayloads.Request request) {
         var server = player.getServer();
         return autonomy(store(server), server.getWorldPath(LevelResource.ROOT),
-                Actor.player(player.getUUID()), request);
+                Actor.player(player.getUUID()), request,
+                () -> GroupChatScheduler.settingsChanged(server, request.group()));
     }
 
     static GroupAutonomyPayloads.Result autonomy(GroupChatStore store, java.nio.file.Path root,
             Actor actor, GroupAutonomyPayloads.Request request) {
+        return autonomy(store, root, actor, request, () -> {});
+    }
+
+    private static GroupAutonomyPayloads.Result autonomy(GroupChatStore store, java.nio.file.Path root,
+            Actor actor, GroupAutonomyPayloads.Request request, Runnable changed) {
         Status status;
         try {
             var group = store.playerGroup(request.group(), actor);
@@ -543,7 +565,7 @@ public final class GroupChatService {
             boolean createGreeting = store.createGreeting(request.group());
             if (request.expected() != null) {
                 if (!canEdit) throw new SecurityException("Group autonomy settings requires the creator");
-                GroupChatSchedulingSettings.updateAutonomyOverride(root, request.group(), request.expected(), request.next(), createGreeting);
+                if (GroupChatSchedulingSettings.updateAutonomyOverride(root, request.group(), request.expected(), request.next(), createGreeting)) changed.run();
             }
             var snapshot = GroupChatSchedulingSettings.load(root, false).autonomySnapshot(request.group(), createGreeting);
             return new GroupAutonomyPayloads.Result(request.id(), request.group(), Status.OK, snapshot,
@@ -565,11 +587,17 @@ public final class GroupChatService {
             GroupAutonomyPayloads.IdleRequest request) {
         var server = player.getServer();
         return idleQuota(store(server), server.getWorldPath(LevelResource.ROOT),
-                Actor.player(player.getUUID()), request);
+                Actor.player(player.getUUID()), request,
+                () -> GroupChatScheduler.settingsChanged(server, request.group()));
     }
 
     static GroupAutonomyPayloads.IdleResult idleQuota(GroupChatStore store, java.nio.file.Path root,
             Actor actor, GroupAutonomyPayloads.IdleRequest request) {
+        return idleQuota(store, root, actor, request, () -> {});
+    }
+
+    private static GroupAutonomyPayloads.IdleResult idleQuota(GroupChatStore store, java.nio.file.Path root,
+            Actor actor, GroupAutonomyPayloads.IdleRequest request, Runnable changed) {
         Status status;
         try {
             var group = store.playerGroup(request.group(), actor);
@@ -580,10 +608,10 @@ public final class GroupChatService {
             if (request.expected() != null) {
                 if (!canEdit) throw new SecurityException("Group idle quota settings requires the creator");
                 var expected = request.expected();
-                GroupChatSchedulingSettings.updateIdleTextOverride(root, request.group(),
+                if (GroupChatSchedulingSettings.updateIdleTextOverride(root, request.group(),
                         new GroupChatSchedulingSettings.IdleTextSnapshot(expected.profile(),
                                 GroupChatSchedulingSettings.IdleTextSource.valueOf(expected.source().name()),
-                                expected.enabled(), expected.disabled()), request.next());
+                                expected.enabled(), expected.disabled()), request.next())) changed.run();
             }
             var snapshot = GroupChatSchedulingSettings.load(root, false).idleTextSnapshot(request.group());
             return new GroupAutonomyPayloads.IdleResult(request.id(), request.group(), Status.OK,
@@ -755,6 +783,7 @@ public final class GroupChatService {
                         ? store.invite(player.getUUID(), groupId, p.selected(), resolver, p.id())
                         : store.addMaids(player.getUUID(), groupId, p.selected(), resolver, p.id());
                 if (updated.changed()) {
+                    GroupPaymentAccess.membershipChanged(server, groupId);
                     GroupVideoService.groupChanged(server, groupId, updated.group());
                     broadcast(server, updated.group(), List.of(), player.getUUID());
                 }
@@ -771,16 +800,19 @@ public final class GroupChatService {
                 var sent = store.send(groupId, actor, null, p.id(), p.text(),
                         p.mentions(), p.quoteId());
                 if (sent.appended()) {
+                    GroupChatScheduler.traceInput(server, player, sent);
                     GroupChatScheduler.interruptOpening(server, sent);
                     broadcastMessage(server, sent, player.getUUID());
                     var message = sent.message();
-                    boolean handled = MaidModPresence.isLoaded()
+                    boolean handled = GroupSpacePublication.handle(player, sent.group(), message, p.mentions(), sent.targets(), store)
+                            || MaidModPresence.isLoaded()
                             && (GroupTeamDelegation.handleRole(player, sent.group(), message, p.mentions(), sent.targets())
                             || GroupTeamDelegation.handle(player, sent.group(), message)
                             || handleMining(player, sent.group(), message)
                             || handlePicnic(player, sent.group(), message)
                             || GroupTeamDelegation.handleBindings(player, sent.group(), message, p.mentions(), sent.targets()));
-                    if (!handled) GroupChatScheduler.receive(server, player, sent);
+                    if (handled) GroupChatScheduler.handledInput(server, sent);
+                    else GroupChatScheduler.receive(server, player, sent);
                 }
                 return snapshot(p.id(), sent.group(), sent.message() == null ? List.of() : List.of(sent.message()), false);
             }
@@ -812,6 +844,7 @@ public final class GroupChatService {
                 }
                 Actor target = p.action() == Action.LEAVE ? actor : p.selected().get(0);
                 var group = store.remove(groupId, actor, target);
+                GroupPaymentAccess.membershipChanged(server, groupId);
                 GroupVideoService.groupChanged(server, groupId, group);
                 if (target.kind() == Kind.PLAYER) {
                     var removed = server.getPlayerList().getPlayer(target.id());
@@ -834,7 +867,9 @@ public final class GroupChatService {
                     if (p.expected() == null || p.scheduling() == null) {
                         throw new IllegalArgumentException("Missing group scheduling settings");
                     }
-                    GroupChatSchedulingSettings.update(root, groupId, p.expected(), p.scheduling());
+                    if (GroupChatSchedulingSettings.update(root, groupId, p.expected(), p.scheduling())) {
+                        GroupChatScheduler.settingsChanged(server, groupId);
+                    }
                     settings = p.scheduling();
                 } else {
                     settings = GroupChatSchedulingSettings.load(root, false).forGroup(groupId);

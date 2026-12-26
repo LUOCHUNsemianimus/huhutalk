@@ -169,7 +169,11 @@ public final class PhoneGoalControls {
 
     private boolean busy() { return pending != null && pending != Operation.READ; }
 
-    private static int rowHeight() { return PhoneText.px(13); }
+    private int rowHeightLimit = Integer.MAX_VALUE;
+
+    void rowHeightLimit(int limit) { rowHeightLimit = Math.max(1, limit); }
+
+    private int rowHeight() { return Math.min(PhoneText.px(13), rowHeightLimit); }
 
     int height() { return state != null && available() ? rowHeight() * 2 + PhoneText.px(4) : 0; }
 
@@ -184,7 +188,7 @@ public final class PhoneGoalControls {
             title = group == null ? tr(selected.paused() ? "private_task_paused" : "private", state.label())
                     : tr(selected.paused() ? "member_paused" : "member_active", selected.name());
         }
-        float scale = PhoneText.scale(0.85f);
+        float scale = Math.min(PhoneText.scale(0.85f), row / (float) font.lineHeight);
         int titleWidth = cycle ? inner - row : inner;
         PhoneText.drawCenteredIn(g, font, PhoneText.truncate(font, title, titleWidth, scale),
                 x + pad, y, titleWidth, row, 0xFF503C51, scale);
@@ -225,9 +229,9 @@ public final class PhoneGoalControls {
         return true;
     }
 
-    private static void drawButton(GuiGraphics g, Font font, String label, int x, int y, int width, boolean enabled) {
+    private void drawButton(GuiGraphics g, Font font, String label, int x, int y, int width, boolean enabled) {
         int height = rowHeight();
-        float scale = PhoneText.scale(0.85f);
+        float scale = Math.min(PhoneText.scale(0.85f), height / (float) font.lineHeight);
         PhoneShapes.fillRoundedRect(g, x, y, width, height, height / 2,
                 enabled ? 0xFF985473 : 0xFF766E79);
         PhoneText.drawCenteredIn(g, font, PhoneText.truncate(font, label, width - PhoneText.px(4), scale),

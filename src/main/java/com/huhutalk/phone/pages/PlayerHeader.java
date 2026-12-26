@@ -5,7 +5,6 @@ import com.huhutalk.api.phone.ui.PhoneText;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphics;
-import net.minecraft.resources.ResourceLocation;
 
 /**
  * 顶栏左侧的「玩家头颅正面 + 玩家 ID」——消息页与联系人页共用的那一块。
@@ -31,7 +30,18 @@ final class PlayerHeader {
      * @param color 文字颜色（通常是 {@code colors().topBarText()}）
      * @return ID 文本右侧的 x，调用方可以从这里接着画自己的标题
      */
+    static boolean hitAvatar(double x, double y, int barH) {
+        int size = Math.max(1, barH - PhoneText.px(4));
+        int left = PhoneText.px(6);
+        int top = (barH - size) / 2;
+        return x >= left && x < left + size && y >= top && y < top + size;
+    }
+
     static int render(GuiGraphics g, int baseX, int baseY, int barH, int textY, int color) {
+        return render(g, baseX, baseY, barH, textY, color, Integer.MAX_VALUE);
+    }
+
+    static int render(GuiGraphics g, int baseX, int baseY, int barH, int textY, int color, int right) {
         Minecraft mc = Minecraft.getInstance();
         Font font = mc.font;
         int headSize = Math.max(1, barH - PhoneText.px(4));
@@ -44,19 +54,15 @@ final class PlayerHeader {
             if (name != null && !name.isEmpty()) {
                 id = name;
             }
-            // 只渲染皮肤纹理里的「头颅正面」8×8 区域（不是立体模型）
-            if (mc.player != null) {
-                ResourceLocation skin = mc.player.getSkinTextureLocation();
-                PhoneImages.drawRegion(g, skin, headX, headY, headSize, headSize, 8, 8, 8, 8, 64, 64);
-            } else {
-                g.fill(headX, headY, headX + headSize, headY + headSize, 0xFFFFFFFF);
-            }
+            PhoneImages.drawSkinHead(g, mc.player.getSkinTextureLocation(), headX, headY, headSize);
         } else {
             g.fill(headX, headY, headX + headSize, headY + headSize, 0xFFFFFFFF);
         }
 
         float scale = PhoneText.scale(1.0f);
         int x = headX + headSize + PhoneText.px(6);
+        id = PhoneText.truncate(font, id, Math.max(0, right - x), scale);
+        if ("…".equals(id)) id = "";
         PhoneText.draw(g, font, id, x, textY, color, scale);
         return x + PhoneText.width(font, id, scale);
     }

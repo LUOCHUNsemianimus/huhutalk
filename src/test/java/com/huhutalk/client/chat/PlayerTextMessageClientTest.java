@@ -9,10 +9,42 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class PlayerTextMessageClientTest {
+    @Test public void sortedSnapshotChangesOnlyWhenValidatedMessagesArriveOrConnectionResets() {
+        PlayerTextMessageClient.onConnectionReset();
+        try {
+            UUID player = UUID.randomUUID();
+            UUID peer = UUID.randomUUID();
+            var latest = new PlayerTextMessage(UUID.randomUUID(), 5, peer, "latest", 5);
+            var earlier = new PlayerTextMessage(UUID.randomUUID(), 3, peer, "earlier", 3);
+            deliver(player, peer, latest);
+            var first = PlayerTextMessageClient.messages(peer);
+            deliver(player, peer, latest);
+            assertSame(first, PlayerTextMessageClient.messages(peer));
+            deliver(player, peer, new PlayerTextMessage(UUID.randomUUID(), 7, player, "invalid sender", 7));
+            assertSame(first, PlayerTextMessageClient.messages(peer));
+            deliver(player, peer, earlier);
+            var updated = PlayerTextMessageClient.messages(peer);
+            assertEquals(List.of(earlier, latest), updated);
+            assertSame(updated, PlayerTextMessageClient.messages(peer));
+            assertEquals(List.of(latest), first);
+            PlayerTextMessageClient.onConnectionReset();
+            assertTrue(PlayerTextMessageClient.messages(peer).isEmpty());
+            deliver(player, peer, latest);
+            assertEquals(List.of(latest), PlayerTextMessageClient.messages(peer));
+        } finally {
+            PlayerTextMessageClient.onConnectionReset();
+        }
+    }
+
+    private static void deliver(UUID player, UUID peer, PlayerTextMessage message) {
+        PlayerTextMessageClient.receiveForPlayer(new S2CPlayerTextPacket(S2CPlayerTextPacket.Kind.DELIVERY,
+                S2CPlayerTextPacket.Status.OK, UUID.randomUUID(), peer, List.of(message)), player);
+    }
+
     @SuppressWarnings("unchecked")
     private void pending(UUID id, UUID peer, long cursor, int limit) throws Exception {
         Class<?> type = Class.forName("com.huhutalk.client.chat.PlayerTextMessageClient$Pending");
-        var constructor = type.getDeclaredConstructors()[0];
+        var constructor = type.getDeclaredConstructor(S2CPlayerTextPacket.Kind.class, UUID.class, long.class, int.class);
         constructor.setAccessible(true);
         var field = PlayerTextMessageClient.class.getDeclaredField("pending");
         field.setAccessible(true);

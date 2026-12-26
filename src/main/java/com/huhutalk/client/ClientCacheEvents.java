@@ -1,5 +1,7 @@
 package com.huhutalk.client;
 
+import com.huhutalk.client.voice.PlayerVoiceClient;
+import com.huhutalk.phone.voice.VoiceInput;
 import com.huhutalk.client.assist.AskAiMaidDirectory;
 
 import com.huhutalk.client.contact.PlayerContactClient;
@@ -29,6 +31,7 @@ import com.huhutalk.client.theme.ThemeManager;
 import com.huhutalk.event.ClientModEvents;
 import com.huhutalk.network.transport.PacketTransport;
 import com.huhutalk.phone.PhoneOverlay;
+import com.huhutalk.phone.pages.AutonomyClient;
 import com.huhutalk.phone.pages.ChatPage;
 import com.huhutalk.phone.pages.GroupCallPage;
 import com.huhutalk.phone.pages.PlayerCallPage;
@@ -52,6 +55,8 @@ public class ClientCacheEvents {
         resetMaidClientState();
         PlayerContactClient.onConnectionReset();
         PlayerVoiceMessageClient.onConnectionReset();
+        if (MaidModPresence.isLoaded()) VoiceInput.connectionReset();
+        PlayerVoiceClient.onConnectionReset();
         VoiceMessageClient.onConnectionReset();
         VoiceSettingsClient.onConnectionReset();
         GroupDialoguePaymentClient.onConnectionReset();
@@ -76,10 +81,13 @@ public class ClientCacheEvents {
         ArchiveAssetClient.onConnectionReset();
         // 新连接不能复用旧连接的半包重组状态。
         PacketTransport.resetClient();
+        AutonomyClient.clear();
         SosBindCache.clear();
         SosTaskCache.clear();
         PhoneChatSourceCache.clear();
         PhoneOverlay.resetForNewWorld();
+        ChatDraftStore.reset();
+        NotificationManager.setPreferencesOwner(event.getPlayer().getUUID() + "/" + WorldKeyHelper.getCurrentSaveKey());
         // 重置路径点同步签名 + 同步 JourneyMap 路径点给服务端（可选软依赖，未装时自动跳过）
         WaypointSync.reset();
         WaypointSync.sendWaypoints();
@@ -140,6 +148,8 @@ public class ClientCacheEvents {
         GroupCallPage.tick();
         PlayerVoiceMessageClient.tick();
         VoiceMessageClient.tick();
+        PlayerVoiceClient.tick();
+        if (MaidModPresence.isLoaded()) VoiceInput.tick();
         VoiceSettingsClient.tick();
         GroupInboxClient.tick();
         PlayerImageMessageClient.tick();
@@ -164,6 +174,8 @@ public class ClientCacheEvents {
         resetMaidClientState();
         SpaceClient.onLogout();
         PlayerVoiceMessageClient.onConnectionReset();
+        if (MaidModPresence.isLoaded()) VoiceInput.connectionReset();
+        PlayerVoiceClient.onConnectionReset();
         VoiceMessageClient.onConnectionReset();
         VoiceSettingsClient.onConnectionReset();
         GroupDialoguePaymentClient.onConnectionReset();
@@ -176,13 +188,17 @@ public class ClientCacheEvents {
         GroupVideoClient.reset();
         PlayerCallPage.resetIncoming();
         PlayerTextMessageClient.onConnectionReset();
+        NotificationManager.clearPlayerUnreadAll();
         ChatHistoryStorage.saveCurrentWorld();
         // 登出后旧连接的档案响应不得再落到任何页面。
         ArchiveHistoryClient.onConnectionReset();
         ArchiveAssetClient.onConnectionReset();
         PacketTransport.resetClient();
+        AutonomyClient.clear();
         PhoneChatSourceCache.clear();
         PhoneOverlay.resetForNewWorld();
+        ChatDraftStore.reset();
+        NotificationManager.resetContactPreferences();
         // 页面实例随世界作废，断句登记表一并清空
         ChatPage.clearPendingSplits();
     }

@@ -1,6 +1,8 @@
 package com.huhutalk.client.chat;
 
+import com.huhutalk.client.network.ServerFeatureClient;
 import com.huhutalk.network.GroupDialoguePaymentPayloads.Action;
+import com.huhutalk.network.GroupDialoguePaymentPayloads.DeepSeekRequest;
 import com.huhutalk.network.GroupDialoguePaymentPayloads.BudgetRequest;
 import com.huhutalk.network.GroupDialoguePaymentPayloads.PersonalRequest;
 import com.huhutalk.network.GroupDialoguePaymentPayloads.Receipt;
@@ -45,6 +47,19 @@ public final class GroupDialoguePaymentClient {
         var connection = listener.getConnection();
         return connection.isConnected() && (connection.isMemoryConnection()
                 ? Minecraft.getInstance().getSingleplayerServer() != null : connection.isEncrypted());
+    }
+
+    public static boolean deepSeekAvailable(ClientPacketListener listener) {
+        return listener == Minecraft.getInstance().getConnection() && available(listener) && secure(listener)
+                && ServerFeatureClient.supportsGroupPaymentDeepSeek();
+    }
+
+    public static boolean sendDeepSeek(ClientPacketListener listener, Request request, Consumer<Receipt> handler) {
+        var packet = new DeepSeekRequest(request);
+        if (!packet.isPersonalLlmSave() || !deepSeekAvailable(listener)) return false;
+        pending = new Pending(listener, request.exchange(), false, handler);
+        PacketDistributor.sendToServer(packet);
+        return true;
     }
 
     public static boolean send(ClientPacketListener listener, Request request, long credentialVersion, Consumer<Receipt> handler) {

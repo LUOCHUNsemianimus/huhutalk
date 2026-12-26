@@ -7,6 +7,7 @@ import com.huhutalk.core.social.GroupDialogueScheduler.Request;
 import com.huhutalk.core.social.GroupDialogueScheduler.Trigger;
 
 import javax.crypto.Cipher;
+import javax.crypto.Mac;
 import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 import java.io.IOException;
@@ -45,8 +46,17 @@ public final class GroupPaymentService implements AutoCloseable {
         }
         /** Whether this identity is currently a group owner or server owner for this group. */
         boolean maySponsor(UUID group, UUID player);
+        default Optional<UUID> soleGroupPayer(UUID group) { return Optional.empty(); }
         /** Rechecks live scope, membership, target, source, permissions and the stage's execution hold. */
         boolean maySend(Request request, Stage stage, UUID maid);
+        /** Whether production group text requires the official DeepSeek provider over any stored legacy credential. */
+        default boolean requiresDeepSeekText() {
+            return false;
+        }
+        /** Server-side platform key an authorized identity may reuse for this slot, or null when unavailable. */
+        default String inheritedGroupKey(UUID identity, Slot slot) {
+            return null;
+        }
     }
 
     public static boolean trustedManagementTransport(boolean integrated, boolean dedicated, boolean owner,
@@ -59,6 +69,7 @@ public final class GroupPaymentService implements AutoCloseable {
     public enum Provider {
         DASHSCOPE_LLM(Slot.LLM, "dashscope-llm", "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
                 "qwen-plus"),
+        DEEPSEEK_LLM(Slot.LLM, "deepseek-llm", "https://api.deepseek.com/chat/completions", "deepseek-flash"),
         DASHSCOPE_TTS(Slot.TTS, "dashscope-tts", com.huhutalk.core.voice.QwenTtsClient.DEFAULT_ENDPOINT_TEXT,
                 com.huhutalk.common.voice.VoiceIds.COSYVOICE_MODEL);
 
@@ -84,7 +95,7 @@ public final class GroupPaymentService implements AutoCloseable {
     public record TextSource(TextState state, String provider, String model) {}
 
     private TextSource textSource(UUID group, UUID personal, Binding binding, String day) {
-        Sponsor sponsor = personal == null ? state.sponsors().get(group) : null;
+        Sponsor sponsor = personal == null ? effectiveSponsor(group) : null;
         if (personal == null && (sponsor == null || !sponsor.active()))
             return new TextSource(TextState.SPONSOR_DISABLED, null, null);
         if (sponsor != null && !authority.maySponsor(group, sponsor.owner()))
@@ -105,6 +116,8 @@ public final class GroupPaymentService implements AutoCloseable {
         return clock.instant().atOffset(ZoneOffset.UTC).toLocalDate().toString();
     }
 
+    public synchronized String quotaDay() { return utcDay(); }
+
     public synchronized TextSource personalTextSource(Object connection) throws IOException {
         checkAvailable();
         return textSource(null, authenticate(connection), null, utcDay());
@@ -113,11 +126,81 @@ public final class GroupPaymentService implements AutoCloseable {
     /** Server-side scheduling view for callers that have already verified group membership. */
     public synchronized TextState sponsoredTextState(UUID group) throws IOException {
         checkAvailable();
-        activateStarterSponsor(group);
+        activatePreparedSponsor(group);
         return textSource(group, null, bindingForSponsor(group), utcDay()).state();
     }
 
-    public record CredentialStatus(boolean present, String provider, long version) {}
+    public synchronized TextState ordinaryTextState(UUID group) throws IOException {
+        TextState state = sponsoredTextState(group);
+        Binding payer = bindingForSponsor(group);
+        return state == TextState.DAILY_LIMIT && implicitPersonal(payer) ? TextState.READY : state;
+    }
+
+    /** A smart player turn needs both a decision and an actor. Do not spend the last
+     * shared unit on the decision alone. Actual sends still recheck the live binding. */
+    public synchronized TextState playerDirectorState(UUID group) throws IOException {
+        TextState state = ordinaryTextState(group);
+        if (state != TextState.READY) return state;
+        Binding payer = bindingForSponsor(group);
+        if (payer == null) return TextState.SPONSOR_REVOKED;
+        if (implicitPersonal(payer) || payer.limit() < 0) return TextState.READY;
+        return used(group, utcDay()) + 2 <= payer.limit() ? TextState.READY : TextState.DAILY_LIMIT;
+    }
+
+    public synchronized long openingAllowance(UUID group) throws IOException {
+        checkAvailable();
+        Binding payer=bindingForSponsor(group);
+        if (payer==null) return 0;
+        return payer.limit()<0 ? Long.MAX_VALUE :
+                com.huhutalk.common.chat.PaceProfile.target(payer.limit())-used(group,utcDay());
+    }
+
+    public synchronized boolean canJudgeAutonomously(UUID group, boolean opening) throws IOException {
+        checkAvailable();
+        Binding payer = bindingForSponsor(group);
+        return payer != null && com.huhutalk.common.chat.PaceProfile.canJudge(
+                used(group, utcDay()), payer.limit(), opening);
+    }
+
+    private static boolean implicitPersonal(Binding payer) {
+        return payer != null && payer.type() == PayerType.SPONSOR
+                && payer.authorization() == 0 && payer.limit() != 0;
+    }
+
+    // Only the sole member's own text. Keep the binding for credential and membership rechecks.
+    private static boolean personalText(Request request, Binding payer, Stage stage) {
+        return implicitPersonal(payer) && request.trigger() == Trigger.CONTEXT
+                && payer.owner().equals(request.player()) && request.scope().call().isEmpty()
+                && request.event().source() == Source.GROUP_MESSAGE
+                && (stage == Stage.JUDGMENT || stage == Stage.REPLY);
+    }
+
+    /** Read-only, non-sensitive status for an already authorized group. */
+    public synchronized boolean autonomyPaymentEnabled(UUID group) throws IOException {
+        checkAvailable();
+        Binding payer = bindingForSponsor(group);
+        return payer != null && payer.limit() != 0;
+    }
+
+    public enum Funding { SOLE, SELF, SHARED, PAUSED, REQUIRED, UNAVAILABLE }
+    public record Diagnostic(Funding funding, TextState state) {}
+
+    /** No activation, identity disclosure, credential values, ledger writes or model calls. */
+    public synchronized Diagnostic diagnostic(UUID group, UUID viewer, boolean solo) throws IOException {
+        checkAvailable();
+        var sponsor = effectiveSponsor(group);
+        Funding funding = sponsor == null ? (solo ? Funding.UNAVAILABLE : Funding.REQUIRED)
+                : !sponsor.active() ? Funding.PAUSED
+                : sponsor.owner().equals(viewer) ? (sponsor.version() == 0 ? Funding.SOLE : Funding.SELF) : Funding.SHARED;
+        return new Diagnostic(funding, textSource(group, null, bindingForSponsor(group), utcDay()).state());
+    }
+
+    public record CredentialStatus(boolean present, String provider, long version) {
+        /** Whether this status advertises a reused server-side platform key instead of a stored one. */
+        public boolean inherited() {
+            return present && (version & INHERITED_VERSION_TAG) != 0;
+        }
+    }
     public record Usage(Long inputTokens, Long outputTokens, Long totalTokens,
                         Long billedVoiceCharacters, Long requestedCharacters, Long audioBytes, Long audioMillis) {
         public Usage(Long inputTokens, Long outputTokens, Long totalTokens, Long billedVoiceCharacters,
@@ -137,6 +220,11 @@ public final class GroupPaymentService implements AutoCloseable {
                         long llmVersion, long ttsVersion, String provider, Stage stage, String utcDay,
                         int dailyLimit, int units, Status status, Failure failure, long reservedAt,
                         Long submittedAt, Long settledAt, Usage usage) {
+        /** The platform voice library belongs to the owner of this inherited TTS credential. */
+        public boolean usesInheritedTtsOf(UUID owner) {
+            return payer.equals(owner) && (ttsVersion & INHERITED_VERSION_TAG) != 0;
+        }
+
         private Entry transition(Status next, Failure code, long now, Usage measured) {
             return transition(next, code, now, measured, utcDay);
         }
@@ -150,7 +238,15 @@ public final class GroupPaymentService implements AutoCloseable {
         }
     }
 
+    // In-flight grants do not survive an invite followed by a leave, even if the final payer is identical.
+    private final Map<UUID, Object> audiences = new HashMap<>();
+
+    public synchronized void membershipChanged(UUID group) {
+        audiences.remove(group);
+    }
+
     public static final class Reservation {
+        private final Object audience;
         private final GroupPaymentService service;
         private final Request request;
         private final UUID operation;
@@ -162,6 +258,7 @@ public final class GroupPaymentService implements AutoCloseable {
         private Reservation(GroupPaymentService service, Request request, UUID operation,
                             boolean textParent, Reservation retrievalParent, Object connection) {
             this.service = service;
+            this.audience = service.audiences.computeIfAbsent(request.scope().group(), ignored -> new Object());
             this.request = request;
             this.operation = operation;
             this.textParent = textParent;
@@ -191,12 +288,18 @@ public final class GroupPaymentService implements AutoCloseable {
     }
     private record Binding(PayerType type, UUID owner, long authorization, long llm, long tts, int limit) {}
     private record RecognitionConsent(String workspace, long llmVersion, long version) {}
+    // This is a ceiling only, never a grant. It only applies while the same player qualifies as sole payer.
+    private record SoloLimit(UUID owner, int limit) {}
+    private record Renewal(UUID owner, long grant, long llm, long tts, String day, long credit, Integer savedLimit) {}
     private record State(int format, Map<String, Credential> credentials, Map<UUID, Sponsor> sponsors,
-                         Map<UUID, Entry> entries, Map<UUID, RecognitionConsent> recognition) {}
+                          Map<UUID, Entry> entries, Map<UUID, RecognitionConsent> recognition, Map<UUID, SoloLimit> soloLimits,
+                          Map<UUID, Renewal> renewals) {}
     private static final Gson GSON = new Gson();
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final String KEY_FILE = "key.bin";
     private static final String STATE_FILE = "state.json";
+    /** Marks a computed inherited-key version. Stored records never carry this bit. */
+    private static final long INHERITED_VERSION_TAG = 1L << 62;
 
     private final Authority authority;
     private final Clock clock;
@@ -238,11 +341,11 @@ public final class GroupPaymentService implements AutoCloseable {
             }
             if (rawKey.length != 32) throw new IOException("Invalid payment key");
             key = rawKey;
-            state = rawState == null ? new State(1, new HashMap<>(), new HashMap<>(), new HashMap<>(), new HashMap<>())
+            state = rawState == null ? new State(1, new HashMap<>(), new HashMap<>(), new HashMap<>(), new HashMap<>(), new HashMap<>(), new HashMap<>())
                     : GSON.fromJson(new String(rawState, StandardCharsets.UTF_8), State.class);
             if (state.format() != 1 || state.credentials() == null || state.sponsors() == null
                     || state.entries() == null) throw new IOException("Invalid payment state");
-            if (state.recognition() == null) state = copy();
+            if (state.recognition() == null || state.soloLimits() == null || state.renewals() == null) state = copy();
             var recovered = copy();
             recovered.entries().replaceAll((id, entry) -> entry.status() == Status.RESERVED
                     ? entry.transition(Status.RELEASED, Failure.NOT_SENT, clock.millis(), null) : entry);
@@ -267,7 +370,7 @@ public final class GroupPaymentService implements AutoCloseable {
 
     private RecognitionStatus recognitionStatus(UUID owner) {
         var consent = state.recognition().get(owner);
-        var llm = credential(owner, Slot.LLM);
+        var llm = legacyCredential(owner);
         boolean mayEnable = recognitionWorkspace != null && llm != null && llm.provider() == Provider.DASHSCOPE_LLM;
         boolean enabled = mayEnable && consent != null && recognitionWorkspace.equals(consent.workspace())
                 && llm.version() == consent.llmVersion();
@@ -284,7 +387,7 @@ public final class GroupPaymentService implements AutoCloseable {
         if (enabled && !status.mayEnable()) throw new SecurityException("Recognition configuration unavailable");
         var next = copy();
         next.recognition().put(owner, new RecognitionConsent(enabled ? recognitionWorkspace : null,
-                enabled ? version(owner, Slot.LLM) : 0, Math.incrementExact(status.version())));
+                enabled ? legacyVersion(owner, Slot.LLM) : 0, Math.incrementExact(status.version())));
         persist(next);
         return true;
     }
@@ -310,7 +413,7 @@ public final class GroupPaymentService implements AutoCloseable {
             if (now - entry.reservedAt() < 1_000 || (call.equals(entry.call())
                     && sequence <= entry.event().sequence())) return false;
         }
-        var credential = credential(owner, Slot.LLM);
+        var credential = legacyCredential(owner);
         String secret = unseal(slotKey(owner, Slot.LLM), credential);
         var next = copy();
         var instant = clock.instant();
@@ -331,7 +434,7 @@ public final class GroupPaymentService implements AutoCloseable {
 
     public synchronized CredentialStatus status(Object connection, Slot slot) throws IOException {
         checkAvailable();
-        return statusOf(state.credentials().get(slotKey(authenticate(connection), slot)));
+        return effectiveStatus(authenticate(connection), slot);
     }
 
     public synchronized CredentialStatus set(Object connection, Slot slot, String providerId, String secret)
@@ -368,42 +471,47 @@ public final class GroupPaymentService implements AutoCloseable {
     public enum StarterSponsor { READY, NEEDS_KEY, OTHER_SPONSOR, UNAVAILABLE }
 
     public synchronized StarterSponsor prepareStarterSponsor(Object connection, UUID group) throws IOException {
+        return prepareStarterSponsor(connection, group, 50);
+    }
+
+    public synchronized StarterSponsor prepareStarterSponsor(Object connection, UUID group, int dailyLimit) throws IOException {
         checkAvailable();
         UUID owner = authenticate(connection);
         if (!authority.maySponsor(group, owner)) throw new SecurityException("Sponsor permission denied");
-
-        var existing = state.sponsors().get(group);
-        boolean configured = existing != null && existing.configured();
-        if (configured && !existing.owner().equals(owner)) return StarterSponsor.OTHER_SPONSOR;
-        if (configured && !existing.active()) return StarterSponsor.UNAVAILABLE;
-
-        int limit = configured ? existing.dailyLimit() : 50;
-        boolean unlimited = configured && existing.unlimited();
+        if (dailyLimit <= 0) throw new IllegalArgumentException("Positive daily limit required");
+        Sponsor previous = state.sponsors().get(group);
+        if (previous == null && authority.soleGroupPayer(group).filter(owner::equals).isPresent())
+            return credential(owner, Slot.LLM) == null ? StarterSponsor.NEEDS_KEY : StarterSponsor.READY;
+        if (previous != null && previous.configured() && !previous.owner().equals(owner)) {
+            return StarterSponsor.OTHER_SPONSOR;
+        }
+        if (previous != null && previous.configured() && !previous.active()) return StarterSponsor.UNAVAILABLE;
+        int limit = previous != null && previous.configured()
+                ? previous.dailyLimit() : dailyLimit;
+        boolean unlimited = previous != null && previous.unlimited();
         if (credential(owner, Slot.LLM) != null) {
             if (bindingForSponsor(group) == null) {
-                saveSponsor(group, existing, owner, limit, unlimited, true,
-                        version(owner, Slot.LLM), version(owner, Slot.TTS));
+                saveSponsor(group, previous, owner, limit, unlimited, true, version(owner, Slot.LLM), version(owner, Slot.TTS));
             }
             return StarterSponsor.READY;
         }
-
-        if (!configured || !existing.awaitingKey()) {
-            long revision = existing == null ? 1 : Math.incrementExact(existing.version());
+        if (previous == null || !previous.awaitingKey()) {
             var next = copy();
-            next.sponsors().put(group, new Sponsor(owner, revision, limit, version(owner, Slot.LLM),
+            long version = previous == null ? 1 : Math.incrementExact(previous.version());
+            next.sponsors().put(group, new Sponsor(owner, version, limit, version(owner, Slot.LLM),
                     version(owner, Slot.TTS), true, unlimited, true));
             persist(next);
         }
         return StarterSponsor.NEEDS_KEY;
     }
 
-    private void activateStarterSponsor(UUID group) throws IOException {
+    private void activatePreparedSponsor(UUID group) throws IOException {
         var sponsor = state.sponsors().get(group);
-        if (sponsor == null || !sponsor.awaitingKey() || !sponsor.active()) return;
-        var owner = sponsor.owner();
-        if (!authority.maySponsor(group, owner) || credential(owner, Slot.LLM) == null) return;
-        saveSponsor(group, sponsor, owner, sponsor.dailyLimit(), sponsor.unlimited(), true,
-                version(owner, Slot.LLM), version(owner, Slot.TTS));
+        if (sponsor != null && sponsor.awaitingKey() && sponsor.active()
+                && authority.maySponsor(group, sponsor.owner()) && credential(sponsor.owner(), Slot.LLM) != null) {
+            saveSponsor(group, sponsor, sponsor.owner(), sponsor.dailyLimit(), sponsor.unlimited(), true,
+                    version(sponsor.owner(), Slot.LLM), version(sponsor.owner(), Slot.TTS));
+        }
     }
 
     public synchronized long enableSponsor(Object connection, UUID group, int dailyLimit) throws IOException {
@@ -414,7 +522,7 @@ public final class GroupPaymentService implements AutoCloseable {
     public synchronized long disableSponsor(Object connection, UUID group) throws IOException {
         checkAvailable();
         UUID player = authenticate(connection);
-        Sponsor previous = state.sponsors().get(group);
+        Sponsor previous = effectiveSponsor(group);
         if (!authority.maySponsor(group, player) && (previous == null || !previous.owner().equals(player)))
             throw new IllegalStateException("Sponsor permission denied");
         if (previous == null) return 0;
@@ -445,6 +553,105 @@ public final class GroupPaymentService implements AutoCloseable {
         return version;
     }
 
+    /** Server-only compare token. Neither the payer nor credential versions are sent to clients. */
+    public record LimitKey(UUID owner, long grant, long llm, long tts, int limit, boolean paused) {}
+    public record LimitView(LimitKey key, Funding funding, TextState source, long used, boolean editable) {}
+
+    public synchronized boolean hasPending(UUID group) throws IOException {
+        checkAvailable();
+        return state.entries().values().stream().anyMatch(e -> e.group().equals(group) && e.status() == Status.RESERVED);
+    }
+
+    public synchronized LimitView inspectLimit(Object connection, UUID group, boolean member) throws IOException {
+        checkAvailable();
+        UUID viewer = authenticate(connection);
+        if (!member) throw new SecurityException("Membership required");
+        Sponsor sponsor = effectiveSponsor(group);
+        var source = textSource(group, null, bindingForSponsor(group), utcDay()).state();
+        long total = used(group, utcDay());
+        if (sponsor == null || !sponsor.configured())
+            return new LimitView(null, Funding.REQUIRED, source, total, false);
+        boolean own = viewer.equals(sponsor.owner());
+        boolean solo = sponsor.version() == 0;
+        Funding funding = solo ? Funding.SOLE : own ? Funding.SELF : Funding.SHARED;
+        var key = new LimitKey(sponsor.owner(), sponsor.version(), sponsor.llmVersion(), sponsor.ttsVersion(),
+                sponsor.unlimited() ? -1 : sponsor.dailyLimit(), !sponsor.active());
+        // A paused grant must stay paused and a revoked credential must not be rebound.
+        boolean editable = own && authority.maySponsor(group, viewer) && !sponsor.awaitingKey()
+                && (solo || source == TextState.READY || source == TextState.DAILY_LIMIT || !sponsor.active());
+        return new LimitView(key, funding, source, total, editable);
+    }
+
+    public synchronized boolean updateLimit(Object connection, UUID group, boolean member, LimitKey expected,
+                                            int limit) throws IOException {
+        if (expected == null || limit < -1) throw new IllegalArgumentException("Invalid budget change");
+        var view = inspectLimit(connection, group, member);
+        if (!view.editable()) throw new SecurityException("Only the authorized payer may edit the limit");
+        if (!expected.equals(view.key())) return false;
+        if (expected.limit() == limit) return true;
+        if (view.funding() == Funding.SOLE) {
+            var next = copy();
+            next.soloLimits().put(group, new SoloLimit(expected.owner(), limit));
+            persist(next);
+        } else {
+            Sponsor previous = state.sponsors().get(group);
+            saveSponsor(group, previous, previous.owner(), Math.max(0, limit), limit == -1,
+                    previous.active(), previous.llmVersion(), previous.ttsVersion());
+        }
+        return true;
+    }
+
+    public synchronized boolean renewLimit(Object connection, UUID group, boolean member, LimitKey expected,
+                                           long expectedUsed, String expectedDay, boolean unlimited) throws IOException {
+        return changeRenewal(connection, group, member, expected, expectedUsed, expectedDay, unlimited, false);
+    }
+
+    public synchronized boolean restoreLimit(Object connection, UUID group, boolean member, LimitKey expected,
+                                             long expectedUsed, String expectedDay) throws IOException {
+        return changeRenewal(connection, group, member, expected, expectedUsed, expectedDay, false, true);
+    }
+
+    private boolean changeRenewal(Object connection, UUID group, boolean member, LimitKey expected,
+                                  long expectedUsed, String expectedDay, boolean unlimited, boolean restore) throws IOException {
+        if (expected == null || expectedDay == null) throw new IllegalArgumentException("Invalid budget change");
+        var view = inspectLimit(connection, group, member);
+        if (!view.editable()) throw new SecurityException("Only the authorized payer may edit the limit");
+        String day = utcDay();
+        if (!expected.equals(view.key()) || !day.equals(expectedDay) || view.used() != expectedUsed) return false;
+        if (bindingForSponsor(group) == null || expected.paused()
+                || state.entries().values().stream().anyMatch(e -> e.group().equals(group) && e.status() == Status.RESERVED)) return false;
+        if (!restore && !unlimited && (expected.limit() <= 0 || expectedUsed <= 0)) return false;
+        if (restore && expected.limit() != -1) return false;
+        Renewal old = state.renewals().get(group);
+        boolean matches = matchesRenewal(old, expected);
+        long credit = matches && day.equals(old.day()) ? old.credit() : 0;
+        Integer saved = matches ? old.savedLimit() : null;
+        int limit = expected.limit();
+        if (unlimited && limit >= 0) { saved = limit; limit = -1; }
+        if (restore) limit = saved == null ? 50 : saved;
+        if (!restore && !unlimited) credit = Math.addExact(credit, expectedUsed);
+        var next = copy();
+        long grant = expected.grant();
+        if (limit != expected.limit()) {
+            if (view.funding() == Funding.SOLE) next.soloLimits().put(group, new SoloLimit(expected.owner(), limit));
+            else {
+                Sponsor previous = state.sponsors().get(group);
+                grant = Math.incrementExact(previous.version());
+                next.sponsors().put(group, new Sponsor(previous.owner(), grant,
+                        limit == -1 ? previous.dailyLimit() : limit, previous.llmVersion(), previous.ttsVersion(),
+                        previous.enabled(), limit == -1, false));
+            }
+        }
+        next.renewals().put(group, new Renewal(expected.owner(), grant, expected.llm(), expected.tts(), day, credit, saved));
+        persist(next);
+        return true;
+    }
+
+    private boolean matchesRenewal(Renewal renewal, LimitKey key) {
+        return renewal != null && renewal.owner().equals(key.owner()) && renewal.grant() == key.grant()
+                && renewal.llm() == key.llm() && renewal.tts() == key.tts();
+    }
+
     public record SponsorStatus(boolean enabled, int dailyLimit, long used, long version,
                                 boolean mayEnable, boolean mayDisable, boolean own, TextSource textSource,
                                 boolean paused, boolean unlimited, boolean mayResume,
@@ -457,13 +664,23 @@ public final class GroupPaymentService implements AutoCloseable {
     }
 
     public synchronized SponsorStatus sponsorStatus(Object connection, UUID group, boolean member) throws IOException {
+        return sponsorStatus(connection, group, member, true);
+    }
+
+    public synchronized SponsorStatus readSponsorStatus(Object connection, UUID group, boolean member) throws IOException {
+        return sponsorStatus(connection, group, member, false);
+    }
+
+    private SponsorStatus sponsorStatus(Object connection, UUID group, boolean member, boolean activate) throws IOException {
         checkAvailable();
         UUID player = authenticate(connection);
-        Sponsor sponsor = state.sponsors().get(group);
+        Sponsor sponsor = effectiveSponsor(group);
         boolean own = sponsor != null && sponsor.owner().equals(player);
         if (!member && !own) throw new SecurityException("Group membership required");
-        activateStarterSponsor(group);
-        sponsor = state.sponsors().get(group);
+        if (activate) {
+            activatePreparedSponsor(group);
+            sponsor = effectiveSponsor(group);
+        }
         boolean manager = authority.maySponsor(group, player);
         boolean canConfigure = manager && credential(player, Slot.LLM) != null;
         boolean active = sponsor != null && sponsor.active();
@@ -483,7 +700,7 @@ public final class GroupPaymentService implements AutoCloseable {
             }
         }
         return new SponsorStatus(binding != null, sponsor == null ? 0 : sponsor.dailyLimit(),
-                confirmed + unknown + reserved, sponsor == null ? 0 : sponsor.version(), canConfigure,
+                used(group, day), sponsor == null ? 0 : sponsor.version(), canConfigure,
                 active && (manager || own), own, textSource(group, null, binding, day), paused,
                 sponsor != null && sponsor.unlimited(), paused && own && canConfigure, confirmed, unknown, reserved);
     }
@@ -523,7 +740,7 @@ public final class GroupPaymentService implements AutoCloseable {
         if (limit > 0) return changeSponsor(connection, group, member, expectedVersion, limit);
         if (limit != 0) throw new IllegalArgumentException("Invalid daily limit");
         if (!status.mayDisable()) throw new SecurityException("Sponsor permission denied");
-        var previous = state.sponsors().get(group);
+        var previous = effectiveSponsor(group);
         saveSponsor(group, previous, previous.owner(), 0, false, null,
                 previous.llmVersion(), previous.ttsVersion());
         return true;
@@ -560,7 +777,6 @@ public final class GroupPaymentService implements AutoCloseable {
 
     public synchronized boolean hasSpeechPath(Request request) throws IOException {
         checkAvailable();
-        if (request.trigger() != Trigger.EXPLICIT) activateStarterSponsor(request.scope().group());
         Binding binding = binding(request);
         return binding != null && credential(binding.owner(), Slot.LLM) != null
                 && credential(binding.owner(), Slot.TTS) != null;
@@ -579,15 +795,6 @@ public final class GroupPaymentService implements AutoCloseable {
         return reserve(request, Stage.JUDGMENT, null, null, operation);
     }
 
-    public synchronized boolean currentVideoIdleSponsor(Request request, UUID judgmentOperation) throws IOException {
-        checkAvailable();
-        Entry judgment = state.entries().get(judgmentOperation);
-        Binding current = bindingForSponsor(request.scope().group());
-        return request.scope().call().isPresent() && request.trigger() == Trigger.IDLE
-                && judgment != null && judgment.stage() == Stage.JUDGMENT && judgment.status() == Status.SUCCEEDED
-                && sameRequest(judgment, request) && current != null && sameBinding(judgment, current);
-    }
-
     public synchronized Optional<Reservation> reserveVideoReply(Request request, UUID maid, UUID operation)
             throws IOException {
         Objects.requireNonNull(operation);
@@ -603,6 +810,24 @@ public final class GroupPaymentService implements AutoCloseable {
     public synchronized Optional<Reservation> reserveText(Request request, Stage stage, UUID maid,
             Object connection, java.util.function.Consumer<TextState> unavailable, UUID operation) throws IOException {
         return reserveTextWithOperation(request, stage, maid, connection, unavailable, Objects.requireNonNull(operation));
+    }
+
+    private Optional<Reservation> reserveTextWithOperation(Request request, Stage stage, UUID maid,
+            Object connection, java.util.function.Consumer<TextState> unavailable, UUID operation) throws IOException {
+        if (request.scope().call().isPresent() || (stage != Stage.JUDGMENT
+                && stage != Stage.REPLY && stage != Stage.SUMMARY))
+            throw new IllegalArgumentException("Group text stage required");
+        if (!matchesTextConnection(request, connection)) return Optional.empty();
+        return reserve(request, stage, maid, Objects.requireNonNull(unavailable), operation, null, null);
+    }
+
+    public synchronized boolean currentVideoIdleSponsor(Request request, UUID judgmentOperation) throws IOException {
+        checkAvailable();
+        Entry judgment = state.entries().get(judgmentOperation);
+        Binding current = bindingForSponsor(request.scope().group());
+        return request.scope().call().isPresent() && request.trigger() == Trigger.IDLE
+                && judgment != null && judgment.stage() == Stage.JUDGMENT && judgment.status() == Status.SUCCEEDED
+                && sameRequest(judgment, request) && current != null && sameBinding(judgment, current);
     }
 
     public synchronized Optional<Reservation> reserveTextFollowup(Request request, UUID maid,
@@ -649,14 +874,6 @@ public final class GroupPaymentService implements AutoCloseable {
         return Optional.empty();
     }
 
-    private Optional<Reservation> reserveTextWithOperation(Request request, Stage stage, UUID maid,
-            Object connection, java.util.function.Consumer<TextState> unavailable, UUID operation) throws IOException {
-        if (request.scope().call().isPresent() || (stage != Stage.JUDGMENT
-                && stage != Stage.REPLY && stage != Stage.SUMMARY))
-            throw new IllegalArgumentException("Group text stage required");
-        if (!matchesTextConnection(request, connection)) return Optional.empty();
-        return reserve(request, stage, maid, Objects.requireNonNull(unavailable), operation, null, null);
-    }
 
     private boolean matchesTextConnection(Request request, Object connection) {
         return request.trigger() != Trigger.EXPLICIT
@@ -674,6 +891,7 @@ public final class GroupPaymentService implements AutoCloseable {
         Binding current = binding(parent.request);
         return matchesRetrievalBinding(entry, current, credential(entry.payer(), Slot.LLM))
                 && (current.type() != PayerType.SPONSOR || current.limit() < 0
+                    || personalText(parent.request, current, Stage.REPLY)
                     || used(entry.group(), day) + pending < current.limit())
                 && !hasRetrievalReply(parent);
     }
@@ -748,7 +966,7 @@ public final class GroupPaymentService implements AutoCloseable {
         Objects.requireNonNull(request);
         Objects.requireNonNull(stage);
         if (stage == Stage.RECOGNITION || !validTarget(request, stage, maid) || !authority.maySend(request, stage, maid)) return Optional.empty();
-        if (request.trigger() != Trigger.EXPLICIT) activateStarterSponsor(request.scope().group());
+        if (request.trigger() != Trigger.EXPLICIT) activatePreparedSponsor(request.scope().group());
         Binding binding = binding(request);
         if (!prerequisites(request, stage, maid)) return Optional.empty();
         for (Entry entry : state.entries().values()) {
@@ -759,15 +977,18 @@ public final class GroupPaymentService implements AutoCloseable {
         var instant = clock.instant();
         String day = instant.atOffset(ZoneOffset.UTC).toLocalDate().toString();
         UUID group = request.scope().group();
+        boolean personalMessage = personalText(request, binding, stage);
         if (unavailable != null) {
             UUID personal = request.trigger() == Trigger.EXPLICIT ? request.player() : null;
             var source = textSource(group, personal, binding, day);
-            if (source.state() != TextState.READY) {
+            if (source.state() != TextState.READY && !(personalMessage && source.state() == TextState.DAILY_LIMIT)) {
                 unavailable.accept(source.state());
                 return Optional.empty();
             }
         }
-        if (binding == null || quotaReached(group, binding, day)) return Optional.empty();
+        if (binding == null || !personalMessage && quotaReached(group, binding, day)) return Optional.empty();
+        if (binding.type() == PayerType.SPONSOR && binding.authorization() == 0 && slot(stage) != Slot.LLM)
+            return Optional.empty();
         Credential credential = credential(binding.owner(), slot(stage));
         if (credential == null || (retrievalParent != null && !matchesRetrievalBinding(
                 retrievalParentEntry(retrievalParent, connection), binding, credential))) return Optional.empty();
@@ -777,7 +998,7 @@ public final class GroupPaymentService implements AutoCloseable {
         next.entries().put(operation, new Entry(request.id(), operation, group, request.scope().call().orElse(null),
                 request.trigger(), request.player(), request.event(), maid, binding.type(), binding.owner(), binding.authorization(),
                 binding.llm(), binding.tts(), credential.provider().id(), stage, day, binding.limit(),
-                binding.type() == PayerType.SPONSOR ? 1 : 0, Status.RESERVED, Failure.NONE,
+                binding.type() == PayerType.SPONSOR && !personalMessage ? 1 : 0, Status.RESERVED, Failure.NONE,
                 instant.toEpochMilli(), null, null, null));
         persist(next);
         return Optional.of(new Reservation(this, request, operation,
@@ -809,7 +1030,7 @@ public final class GroupPaymentService implements AutoCloseable {
         Entry entry = reserved(reservation);
         if (entry == null || (expectedStage != null && expectedStage != entry.stage())) return false;
         Binding current = binding(reservation.request);
-        if (current == null || !sameBinding(entry, current)
+        if (reservation.audience != audiences.get(entry.group()) || current == null || !sameBinding(entry, current)
                 || !prerequisites(reservation.request, entry.stage(), entry.maid())
                 || !authority.maySend(reservation.request, entry.stage(), entry.maid())
                 || !authorized.test(entry)
@@ -820,11 +1041,13 @@ public final class GroupPaymentService implements AutoCloseable {
             return false;
         }
         Credential credential = credential(current.owner(), slot(entry.stage()));
-        String secret = unseal(slotKey(current.owner(), slot(entry.stage())), credential);
+        String secret = unseal(current.owner(), slot(entry.stage()), credential);
         var instant = clock.instant();
         String day = instant.atOffset(ZoneOffset.UTC).toLocalDate().toString();
         long ownUnits = day.equals(entry.utcDay()) ? entry.units() : 0;
-        boolean full = current.type() == PayerType.SPONSOR && current.limit() >= 0 && used(entry.group(), day) - ownUnits >= current.limit();
+        boolean full = current.type() == PayerType.SPONSOR && current.limit() >= 0
+                && !(entry.units() == 0 && personalText(reservation.request, current, entry.stage()))
+                && used(entry.group(), day) - ownUnits >= current.limit();
         var submission = full ? null : prepare.apply(credential.provider(), secret);
         if (!full && submission == null) {
             update(entry, Status.RELEASED, Failure.NOT_SENT, null);
@@ -910,9 +1133,14 @@ public final class GroupPaymentService implements AutoCloseable {
     }
 
     private long used(UUID group, String day) {
-        return state.entries().values().stream()
+        long raw = state.entries().values().stream()
                 .filter(entry -> entry.group().equals(group) && entry.utcDay().equals(day))
                 .mapToLong(Entry::units).sum();
+        Binding binding = bindingForSponsor(group);
+        if (binding == null) return raw;
+        var key = new LimitKey(binding.owner(), binding.authorization(), binding.llm(), binding.tts(), binding.limit(), false);
+        Renewal renewal = state.renewals().get(group);
+        return matchesRenewal(renewal, key) && day.equals(renewal.day()) ? Math.max(0, raw - renewal.credit()) : raw;
     }
 
     private Binding binding(Request request) {
@@ -921,12 +1149,29 @@ public final class GroupPaymentService implements AutoCloseable {
             if (credential(owner, Slot.LLM) == null) return null;
             return new Binding(PayerType.PERSONAL, owner, 0, version(owner, Slot.LLM), version(owner, Slot.TTS), 0);
         }
-        return bindingForSponsor(request.scope().group());
+        Binding payer = bindingForSponsor(request.scope().group());
+        if (payer != null && payer.authorization()==0 && request.trigger()==Trigger.CONTEXT
+                && request.event().source()==Source.GROUP_MESSAGE && !payer.owner().equals(request.player())) return null;
+        return payer;
+    }
+
+    // Version zero is transient. Persisted decisions (including pauses) always take precedence.
+    private Sponsor effectiveSponsor(UUID group) {
+        Sponsor existing = state.sponsors().get(group);
+        if (existing != null) return existing;
+        UUID owner = authority.soleGroupPayer(group).orElse(null);
+        if (owner == null) return null;
+        SoloLimit saved = state.soloLimits().get(group);
+        int limit = saved != null && owner.equals(saved.owner()) ? saved.limit() : 50;
+        if (limit < -1) return null;
+        return new Sponsor(owner, 0, Math.max(0, limit), version(owner, Slot.LLM), version(owner, Slot.TTS),
+                true, limit == -1, false);
     }
 
     private Binding bindingForSponsor(UUID group) {
-        Sponsor sponsor = state.sponsors().get(group);
+        Sponsor sponsor = effectiveSponsor(group);
         if (sponsor == null || sponsor.awaitingKey() || !sponsor.active() || !authority.maySponsor(group, sponsor.owner())
+                || credential(sponsor.owner(), Slot.LLM) == null
                 || sponsor.llmVersion() != version(sponsor.owner(), Slot.LLM)
                 || sponsor.ttsVersion() != version(sponsor.owner(), Slot.TTS)) return null;
         return new Binding(PayerType.SPONSOR, sponsor.owner(), sponsor.version(), sponsor.llmVersion(),
@@ -979,13 +1224,75 @@ public final class GroupPaymentService implements AutoCloseable {
         return user + "/" + Objects.requireNonNull(slot).name();
     }
 
+    /** Effective credential: a valid manual override first, then a currently authorized inherited platform key. */
     private Credential credential(UUID user, Slot slot) {
-        Credential credential = state.credentials().get(slotKey(user, slot));
-        return credential != null && credential.provider() != null ? credential : null;
+        Credential manual = manual(user, slot);
+        if (manual != null && !(slot == Slot.LLM && authority.requiresDeepSeekText()
+                && manual.provider() == Provider.DASHSCOPE_LLM)) return manual;
+        return inheritedCredential(user, slot);
     }
 
+    /** Effective version for sponsors and status, falling back to the stored tombstone when no key is usable. */
     private long version(UUID user, Slot slot) {
-        return statusOf(state.credentials().get(slotKey(user, slot))).version();
+        Credential credential = credential(user, slot);
+        return credential != null ? credential.version() : legacyVersion(user, slot);
+    }
+
+    private long legacyVersion(UUID user, Slot slot) {
+        return statusOf(stored(user, slot)).version();
+    }
+
+    private CredentialStatus effectiveStatus(UUID user, Slot slot) {
+        Credential credential = credential(user, slot);
+        return credential != null ? statusOf(credential)
+                : new CredentialStatus(false, null, legacyVersion(user, slot));
+    }
+
+    private Credential stored(UUID user, Slot slot) {
+        return state.credentials().get(slotKey(user, slot));
+    }
+
+    private Credential manual(UUID user, Slot slot) {
+        Credential credential = stored(user, slot);
+        return credential != null && credential.provider() != null && credential.encrypted() != null
+                ? credential : null;
+    }
+
+    /** Recognition keeps using an explicitly stored DashScope key and its raw stored version. */
+    private Credential legacyCredential(UUID user) {
+        Credential credential = manual(user, Slot.LLM);
+        return credential != null && credential.provider() == Provider.DASHSCOPE_LLM ? credential : null;
+    }
+
+    private Credential inheritedCredential(UUID user, Slot slot) {
+        String secret = inheritedSecret(user, slot);
+        if (secret == null) return null;
+        Provider provider = slot == Slot.LLM ? Provider.DEEPSEEK_LLM : Provider.DASHSCOPE_TTS;
+        long version = inheritedVersion(user, slot, provider, secret);
+        return version == 0 ? null : new Credential(provider, version, null);
+    }
+
+    private String inheritedSecret(UUID user, Slot slot) {
+        try {
+            String secret = authority.inheritedGroupKey(user, slot);
+            return secret == null || secret.isBlank() ? null : secret;
+        } catch (RuntimeException unavailable) {
+            return null;
+        }
+    }
+
+    /** Keyed tag over the current platform key so removal or rotation invalidates prior bindings. */
+    private long inheritedVersion(UUID user, Slot slot, Provider provider, String secret) {
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(key, "HmacSHA256"));
+            String domain = "huhutalk-group-inherited/" + user + "/" + slot.name() + "/" + provider.id();
+            byte[] digest = mac.doFinal((domain + "/" + secret).getBytes(StandardCharsets.UTF_8));
+            long tag = ByteBuffer.wrap(digest).getLong() & (INHERITED_VERSION_TAG - 1);
+            return tag | INHERITED_VERSION_TAG;
+        } catch (GeneralSecurityException | RuntimeException failure) {
+            return 0;
+        }
     }
 
     private static CredentialStatus statusOf(Credential credential) {
@@ -997,7 +1304,9 @@ public final class GroupPaymentService implements AutoCloseable {
     private State copy() {
         return new State(state.format(), new HashMap<>(state.credentials()), new HashMap<>(state.sponsors()),
                 new HashMap<>(state.entries()),
-                state.recognition() == null ? new HashMap<>() : new HashMap<>(state.recognition()));
+                state.recognition() == null ? new HashMap<>() : new HashMap<>(state.recognition()),
+                state.soloLimits() == null ? new HashMap<>() : new HashMap<>(state.soloLimits()),
+                state.renewals() == null ? new HashMap<>() : new HashMap<>(state.renewals()));
     }
 
     private void persist(State next) throws IOException {
@@ -1023,6 +1332,17 @@ public final class GroupPaymentService implements AutoCloseable {
         } finally {
             Arrays.fill(plaintext, (byte) 0);
         }
+    }
+
+    private String unseal(UUID user, Slot slot, Credential credential) throws IOException {
+        if ((credential.version() & INHERITED_VERSION_TAG) != 0) {
+            String secret = inheritedSecret(user, slot);
+            if (secret == null || inheritedVersion(user, slot, credential.provider(), secret) != credential.version()) {
+                throw new IOException("Group payment credential unavailable");
+            }
+            return secret;
+        }
+        return unseal(slotKey(user, slot), credential);
     }
 
     private String unseal(String id, Credential credential) throws IOException {

@@ -4,6 +4,7 @@ import com.huhutalk.HuhuTalk;
 import com.huhutalk.api.phone.ui.PhoneImages;
 import com.huhutalk.client.MaidAvatarManager;
 import com.huhutalk.client.MaidListCache;
+import com.huhutalk.client.chat.PlayerTextMessageClient;
 import com.huhutalk.common.StableIdProvider;
 import com.huhutalk.common.space.SpaceSubject;
 import com.mojang.blaze3d.platform.NativeImage;
@@ -43,7 +44,7 @@ final class SpaceDisplay {
             if (info != null) return info.getProfile().getName();
             var player = mc.player;
             if (player != null && player.getUUID().equals(id)) return player.getGameProfile().getName();
-            return "";
+            return PlayerTextMessageClient.knownPlayerName(id);
         }
         for (var maid : MaidListCache.getList()) {
             if (maid.stableId().equals(subject.id()) && !maid.name().isBlank()) return maid.name();
@@ -71,7 +72,7 @@ final class SpaceDisplay {
         var texture = MaidAvatarManager.getOrLoadTexture(subject.id());
         if (texture != null) {
             int[] dim = MaidAvatarManager.getTextureSize(subject.id());
-            PhoneImages.drawCover(g, texture, x, y, size, size, dim[0], dim[1]);
+            PhoneImages.withAvatarState(g, () -> PhoneImages.drawCover(g, texture, x, y, size, size, dim[0], dim[1]));
         } else {
             g.fill(x, y, x + size, y + size, fallback);
         }
@@ -85,6 +86,21 @@ final class SpaceDisplay {
     }
 
     /** Space attachments never enter the shared gallery or disk cache. */
+    static void maskCorners(GuiGraphics g, int x, int y, int w, int h, int radius, int color) {
+        int r = Math.min(radius, Math.min(w, h) / 2);
+        for (int row = 0; row < r; row++) {
+            double dy = r - row - 0.5;
+            int inset = (int) Math.round(r - Math.sqrt(r * r - dy * dy));
+            if (inset == 0) break;
+            int top = y + row;
+            int bottom = y + h - 1 - row;
+            g.fill(x, top, x + inset, top + 1, color);
+            g.fill(x + w - inset, top, x + w, top + 1, color);
+            g.fill(x, bottom, x + inset, bottom + 1, color);
+            g.fill(x + w - inset, bottom, x + w, bottom + 1, color);
+        }
+    }
+
     record Texture(ResourceLocation id, int width, int height) {
         static Texture load(byte[] png) throws IOException {
             NativeImage image = NativeImage.read(new ByteArrayInputStream(png));

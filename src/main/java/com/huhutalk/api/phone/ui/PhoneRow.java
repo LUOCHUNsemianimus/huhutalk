@@ -5,6 +5,10 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphics;
 
+import net.minecraft.network.chat.Component;
+import net.minecraft.util.FormattedCharSequence;
+
+import java.util.List;
 import java.util.function.Supplier;
 
 /**
@@ -56,6 +60,22 @@ public final class PhoneRow {
     private int radius = 6;
     private int labelColor = 0;
     private float labelScale = 1.0f;
+    private Supplier<String> shortLabel;
+    private boolean adaptive;
+    private boolean compactOnly;
+
+    /** Use adaptive wrapping only when the normal label and control no longer fit a compact card. */
+    public PhoneRow compactOnly() {
+        compactOnly = true;
+        return this;
+    }
+
+    private boolean useAdaptiveLayout() {
+        return adaptive && (!compactOnly || w <= 101);
+    }
+    private List<FormattedCharSequence> labelLines = List.of();
+    private float actualLabelScale;
+    private int actualLabelPad, actualLineHeight;
     private int padPx = DEFAULT_PAD_PX;
     /** 强制行高（基准像素）；0 = 按内容自动算。见 {@link #rowHeight(int)} */
     private int fixedHeightPx = 0;
@@ -87,6 +107,63 @@ public final class PhoneRow {
         return new PhoneRow(label, widget);
     }
 
+    /** Wraps the label within its column, with the optional compact text on narrow rows. */
+    public PhoneRow adaptiveLabel(Supplier<String> shortLabel) {
+        this.adaptive = true;
+        this.shortLabel = shortLabel;
+        return this;
+    }
+
+    private void layoutAdaptive(Font font) {
+        boolean compact = w <= 101;
+        int pad = compact ? Math.min(3, PhoneText.px(padPx)) : PhoneText.px(padPx);
+        int vpad = compact ? Math.min(3, PhoneText.px(V_PAD_PX)) : PhoneText.px(V_PAD_PX);
+        int gap = compact ? 3 : PhoneText.px(GAP_PX);
+        int controlWidth = widget == null ? 0 : widget.preferredWidth(font);
+        if (widget instanceof PhoneSlider) {
+            controlWidth = Math.max(24, w / 3);
+        }
+        int controlHeight = widget == null ? 0 : widgetHeight(font);
+        if (compact && widget instanceof PhoneSwitch) {
+            controlHeight = Math.min(11, controlHeight);
+            controlWidth = controlHeight * 2;
+        }
+        if (widget instanceof PhoneDropdown) {
+            controlWidth = w / 2;
+        } else if (widget != null) {
+            controlWidth = Math.min(controlWidth, w / 3);
+        }
+        if (compact && widget != null && !(widget instanceof PhoneStepper)) {
+            controlHeight = Math.min(16, controlHeight);
+        }
+        int labelWidth = Math.max(1, w - 2 * pad - (widget == null ? 0 : controlWidth + gap));
+        float scale = PhoneText.scale(labelScale);
+        if (compact) {
+            scale = Math.min(scale, widget == null ? 1.15f : 1.1f);
+        }
+        String text = label.get();
+        if (shortLabel != null && compact && font.width(text) * scale > labelWidth) {
+            text = shortLabel.get();
+            scale = Math.min(scale, (float) labelWidth / Math.max(1, font.width(text)));
+        }
+        int textWidth = Math.max(1, (int) Math.floor(labelWidth / (double) scale + 0.0001));
+        labelLines = font.split(Component.literal(text), textWidth);
+        while (compact && labelLines.size() > 3 && scale > 0.5f) {
+            scale = Math.max(0.5f, scale * 0.85f);
+            labelLines = font.split(Component.literal(text),
+                    Math.max(1, (int) (labelWidth / scale)));
+        }
+        actualLabelPad = pad;
+        actualLabelScale = scale;
+        actualLineHeight = Math.max(1, (int) Math.ceil(font.lineHeight * scale));
+        int bodyHeight = Math.max(labelLines.size() * actualLineHeight, controlHeight);
+        h = bodyHeight + 2 * vpad + extraHeight();
+        if (widget != null) {
+            widget.bounds(x + w - pad - controlWidth, y + vpad + (bodyHeight - controlHeight) / 2,
+                    controlWidth, controlHeight);
+        }
+    }
+
     /** 展开类控件（下拉）占用的额外高度；其余为 0。 */
     public int extraHeight() {
         return widget instanceof PhoneDropdown d ? d.expandedHeight() : 0;
@@ -95,7 +172,7 @@ public final class PhoneRow {
     /** 行高（不含展开额外高度）。 */
     public int baseHeight(Font font) {
         int vpad = PhoneText.px(V_PAD_PX);
-        int labelH = PhoneText.height(font, labelScale);
+        int labelH = PhoneText.height(font, PhoneText.scale(labelScale));
         if (widget == null) {
             return labelH + vpad * 2;
         }
@@ -117,12 +194,16 @@ public final class PhoneRow {
         this.x = x;
         this.y = y;
         this.w = Math.max(0, w);
+        if (useAdaptiveLayout()) {
+            layoutAdaptive(font);
+            return this;
+        }
         int base = baseHeight(font);
         if (fixedHeightPx > 0) {
             // 固定行高不能矮到把内容挤在一起：按「标签 + 控件 + 留白」算一个下界再取较大者。
             // 否则字体倍率调小时固定像素的行高会先撑不住（滑块的高度是固定像素、不随倍率缩放）。
             int vpad = PhoneText.px(V_PAD_PX);
-            int labelH = PhoneText.height(font, labelScale);
+            int labelH = PhoneText.height(font, PhoneText.scale(labelScale));
             int min = labelH + vpad * 2;
             if (widget != null) {
                 int wh = widgetHeight(font);
@@ -134,7 +215,7 @@ public final class PhoneRow {
         }
         this.h = base + extraHeight();
         if (widget != null) {
-            layoutWidget(font, PhoneText.height(font, labelScale));
+            layoutWidget(font, PhoneText.height(font, PhoneText.scale(labelScale)));
         }
         return this;
     }
@@ -227,7 +308,19 @@ public final class PhoneRow {
 
         int color = labelColor != 0 ? labelColor : ThemeManager.getActive().textPrimary();
         int vpad = PhoneText.px(V_PAD_PX);
-        int labelH = PhoneText.height(font, labelScale);
+        int labelH = PhoneText.height(font, PhoneText.scale(labelScale));
+        if (useAdaptiveLayout()) {
+            int lineHeight = actualLineHeight;
+            int lineY = sy + (baseH - lineHeight * labelLines.size()) / 2;
+            for (FormattedCharSequence line : labelLines) {
+                PhoneText.draw(g, font, line, sx + actualLabelPad, lineY, color, actualLabelScale);
+                lineY += lineHeight;
+            }
+            if (widget != null) {
+                widget.render(g, originX, originY);
+            }
+            return;
+        }
         // 固定行高 + 右侧控件：标签与控件一起在行内居中；
         // 固定行高 + 贴底控件（滑块/下拉）：标签留在顶部，控件在下方
         int labelY = (fixedHeightPx > 0 && widget != null

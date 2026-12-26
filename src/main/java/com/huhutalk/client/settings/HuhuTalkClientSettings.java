@@ -2,6 +2,8 @@ package com.huhutalk.client.settings;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonPrimitive;
 import com.google.gson.JsonParseException;
 import com.huhutalk.api.phone.ui.PhoneText;
 import com.huhutalk.common.vision.VisionAppearance;
@@ -34,6 +36,10 @@ public final class HuhuTalkClientSettings {
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
 
     // ==================== 内存态（默认值） ====================
+    private static boolean modernChat;
+    private static String modernPaletteId = "pearl_pink";
+    private static int modernCustomRgb = 0xDE7E7E;
+    private static String cursorTheme = "dot";
     private static String themeId = "pearl_pink";
     /** 手机壳方块 id（如 "minecraft:iron_block"），空串表示默认无自定义壳 */
     private static String phoneCaseBlock = "";
@@ -82,7 +88,7 @@ public final class HuhuTalkClientSettings {
         }
     }
 
-    private static GroupMicrophone groupMicrophone = new GroupMicrophone(true, -38, 600);
+    private static volatile GroupMicrophone groupMicrophone = new GroupMicrophone(true, -38, 600);
 
     public static GroupMicrophone groupMicrophone() { return groupMicrophone; }
 
@@ -207,7 +213,34 @@ public final class HuhuTalkClientSettings {
 
     // ==================== 读 ====================
 
+    public static String getCursorTheme() { return cursorTheme; }
+
+    public static boolean isFoxCursor() { return "fox".equals(cursorTheme); }
+
+    public static void setFoxCursor(boolean value) {
+        setCursorTheme(value ? "fox" : "dot");
+    }
+
+    public static void setCursorTheme(String id) {
+        cursorTheme = id == null || id.isBlank() ? "dot" : id;
+        save();
+    }
+
+    public static boolean isModernChat() { return modernChat; }
+
+    public static void setModernChat(boolean value) {
+        modernChat = value;
+        save();
+    }
+
     public static String getThemeId() { return themeId; }
+    public static String getModernPaletteId() { return modernPaletteId; }
+    public static int getModernCustomRgb() { return modernCustomRgb; }
+    public static void setModernPalette(String id, int rgb) {
+        modernPaletteId = com.huhutalk.client.theme.ModernPalette.validId(id) ? id : "pearl_pink";
+        modernCustomRgb = rgb & 0xFFFFFF;
+        save();
+    }
     public static String getPhoneCaseBlock() { return phoneCaseBlock; }
     public static String getPhoneAspect() { return phoneAspect; }
     public static float getPhoneSize() { return phoneSize; }
@@ -759,6 +792,40 @@ public final class HuhuTalkClientSettings {
     // ==================== 持久化 ====================
 
     /** 设置文件：.minecraft/huhutalk/settings.json */
+    private static final Map<String, ContactPreferences> contactPreferences = new HashMap<>();
+
+    public record ContactPreferences(boolean muted, boolean pinned) {
+        private static final ContactPreferences DEFAULT = new ContactPreferences(false, false);
+    }
+
+    public static ContactPreferences getContactPreferences(String owner, String type, String contact) {
+        return contactPreferences.getOrDefault(contactKey(owner, type, contact), ContactPreferences.DEFAULT);
+    }
+
+    public static void setContactPreferences(String owner, String type, String contact, ContactPreferences preferences) {
+        String key = contactKey(owner, type, contact);
+        if (preferences.equals(ContactPreferences.DEFAULT)) contactPreferences.remove(key);
+        else contactPreferences.put(key, preferences);
+        save();
+    }
+
+    private static final Map<String, String> playerNicknames = new HashMap<>();
+
+    public static String getPlayerNickname(String owner, String contact) {
+        return playerNicknames.getOrDefault(contactKey(owner, "PLAYER", contact), "");
+    }
+
+    public static void setPlayerNickname(String owner, String contact, String nickname) {
+        String key = contactKey(owner, "PLAYER", contact);
+        if (nickname.isBlank()) playerNicknames.remove(key);
+        else playerNicknames.put(key, nickname);
+        save();
+    }
+
+    private static String contactKey(String owner, String type, String contact) {
+        return owner + "/" + type + "/" + contact;
+    }
+
     private static Path settingsFile() {
         return Minecraft.getInstance().gameDirectory.toPath()
                 .resolve("huhutalk").resolve("settings.json");
@@ -775,6 +842,13 @@ public final class HuhuTalkClientSettings {
             if (data == null) {
                 return;
             }
+            modernChat = data.modernChat != null && data.modernChat.isJsonPrimitive() && data.modernChat.getAsJsonPrimitive().isBoolean() && data.modernChat.getAsBoolean();
+            String paletteId = data.modernPaletteId != null && data.modernPaletteId.isJsonPrimitive() && data.modernPaletteId.getAsJsonPrimitive().isString() ? data.modernPaletteId.getAsString() : null;
+            modernPaletteId = com.huhutalk.client.theme.ModernPalette.validId(paletteId) ? paletteId : "pearl_pink";
+            int customRgb = readInt(data.modernCustomRgb, 0xDE7E7E);
+            modernCustomRgb = customRgb >= 0 && customRgb <= 0xFFFFFF ? customRgb : 0xDE7E7E;
+            cursorTheme = data.cursorTheme == null || data.cursorTheme.isBlank()
+                    ? (data.foxCursor ? "fox" : "dot") : data.cursorTheme;
             themeId = data.themeId != null ? data.themeId : "pearl_pink";
             phoneCaseBlock = data.phoneCaseBlock != null ? data.phoneCaseBlock : "";
             if (data.phoneAspect != null && !data.phoneAspect.isBlank()) phoneAspect = data.phoneAspect;
@@ -864,6 +938,10 @@ public final class HuhuTalkClientSettings {
             // 外貌描述：老配置没有这两个字段 → 保持空（= 未填写），识图行为与改造前一致。
             // 这里同样走一遍 clean：设置文件是玩家可以手改的，超长/带换行的文本不该流进提示词。
             playerAppearance = VisionAppearance.clean(data.playerAppearance);
+            playerNicknames.clear();
+            if (data.playerNicknames != null) playerNicknames.putAll(data.playerNicknames);
+            contactPreferences.clear();
+            if (data.contactPreferences != null) contactPreferences.putAll(data.contactPreferences);
             maidAppearance.clear();
             if (data.maidAppearance != null) {
                 data.maidAppearance.forEach((k, v) -> {
@@ -911,11 +989,35 @@ public final class HuhuTalkClientSettings {
         }
     }
 
+    private static int readInt(JsonElement element, int fallback) {
+        if (element == null || !element.isJsonPrimitive()) {
+            return fallback;
+        }
+        JsonPrimitive primitive = element.getAsJsonPrimitive();
+        try {
+            if (primitive.isNumber()) {
+                // 先按精确十进制确认是整数且落在 int 范围：60.9、0.1、4294967356 都不得被截断或回绕。
+                return primitive.getAsBigDecimal().intValueExact();
+            }
+            if (primitive.isString()) {
+                return Integer.parseInt(primitive.getAsString().trim());
+            }
+        } catch (RuntimeException ignored) {
+            // 非整数 / 小数 / 超出 int 范围：按非法值回退。
+        }
+        return fallback;
+    }
+
     /** 落盘当前设置 */
     public static void save() {
         try {
             SettingsData data = new SettingsData();
+            data.modernChat = new JsonPrimitive(modernChat);
+            data.modernPaletteId = new JsonPrimitive(modernPaletteId);
+            data.modernCustomRgb = new JsonPrimitive(modernCustomRgb);
             data.themeId = themeId;
+            data.cursorTheme = cursorTheme;
+            data.foxCursor = isFoxCursor();
             data.phoneCaseBlock = phoneCaseBlock;
             data.phoneAspect = phoneAspect;
             data.phoneSize = phoneSize;
@@ -956,6 +1058,8 @@ public final class HuhuTalkClientSettings {
             data.visionCustomModelSites = visionCustomModelSites;
             data.playerAppearance = playerAppearance;
             data.maidAppearance = maidAppearance;
+            data.contactPreferences = contactPreferences;
+            data.playerNicknames = playerNicknames;
             data.desktopSlots = desktopSlots;
             data.desktopHidden = desktopHidden;
             Path file = settingsFile();
@@ -975,7 +1079,12 @@ public final class HuhuTalkClientSettings {
 
     /** JSON 结构 */
     private static class SettingsData {
+        JsonElement modernChat;
+        JsonElement modernPaletteId;
+        JsonElement modernCustomRgb;
         String themeId;
+        String cursorTheme;
+        boolean foxCursor;
         String phoneCaseBlock;
         String phoneAspect;
         float phoneSize;
@@ -1028,6 +1137,8 @@ public final class HuhuTalkClientSettings {
         String playerAppearance;
         /** 「女仆的样貌」：stableId -> 描述（可空：缺失 = 全部未填写） */
         Map<String, String> maidAppearance;
+        Map<String, ContactPreferences> contactPreferences;
+        Map<String, String> playerNicknames;
         /**
          * 桌面图标布局覆盖：appKey -> 槽位（可空：缺失 = 出厂布局，老配置天然兼容）。
          * <p>稀疏覆盖：只记玩家在「桌面图标管理」里动过的图标。

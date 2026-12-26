@@ -92,8 +92,9 @@ public class ChatHistoryStorage {
     }
 
     public static void appendMaidText(String stableId, String text, UUID requestId, PhoneMessageQuote quote) {
-        currentHistory().computeIfAbsent(stableId, key -> new ArrayList<>())
-                .add(new ChatMessageEntry(text, true, false, false, currentGameTime(),
+        var entries = currentHistory().computeIfAbsent(stableId, key -> new ArrayList<>());
+        if (requestId != null && entries.stream().anyMatch(entry -> requestId.equals(entry.requestId()))) return;
+        entries.add(new ChatMessageEntry(text, true, false, false, currentGameTime(),
                         null, null, null, quote, null, false, requestId, null));
         saveToDisk(currentWorldKey);
     }
@@ -113,7 +114,7 @@ public class ChatHistoryStorage {
             var entry = entries.get(i);
             if (!requestId.equals(entry.requestId()) || !entry.text().equals(text)) continue;
             if (entry.archiveMessageId() == null) {
-                entries.set(i, new ChatMessageEntry(text, true, false, false, entry.gameTime(),
+                entries.set(i, new ChatMessageEntry(text, true, false, entry.pending(), entry.gameTime(),
                         null, null, null, entry.quote(), null, false, requestId, messageId));
                 saveToDisk(currentWorldKey);
             }
@@ -296,6 +297,7 @@ public class ChatHistoryStorage {
     /** 删除某女仆的整段会话记录（消息列表"删除会话"用）。返回是否删除成功 */
     public static boolean deleteConversation(String stableId) {
         List<ChatMessageEntry> removed = currentHistory().remove(stableId);
+        ChatDraftStore.editMaid(stableId, "");
         currentDrafts().remove(stableId); // 一并清除草稿
         if (removed != null && !removed.isEmpty()) {
             saveToDisk(currentWorldKey);
@@ -381,8 +383,7 @@ public class ChatHistoryStorage {
         for (int i = list.size() - 1; i >= 0; i--) {
             ChatMessageEntry e = list.get(i);
             if (e.isPlayer()) {
-                list.set(i, new ChatMessageEntry(e.text(), true, e.isError(), true, e.gameTime(), e.emote(),
-                        e.image(), null, e.quote()));
+                list.set(i, e.withPending(true));
                 saveToDisk(currentWorldKey);
                 return true;
             }
@@ -400,8 +401,7 @@ public class ChatHistoryStorage {
         for (int i = 0; i < list.size(); i++) {
             ChatMessageEntry e = list.get(i);
             if (e.pending()) {
-                list.set(i, new ChatMessageEntry(e.text(), e.isPlayer(), e.isError(), false, e.gameTime(),
-                        e.emote(), e.image(), null, e.quote()));
+                list.set(i, e.withPending(false));
                 changed = true;
             }
         }
@@ -551,6 +551,11 @@ public class ChatHistoryStorage {
                                    VoiceMessageRef voice, boolean replyUnit,
                                    UUID requestId, String archiveMessageId, UUID outingId,
                                    UUID taskSelfieEventId, UUID forwardedPostId) {
+        ChatMessageEntry withPending(boolean value) {
+            return new ChatMessageEntry(text, isPlayer, isError, value, gameTime, emote, image, item,
+                    quote, voice, replyUnit, requestId, archiveMessageId, outingId, taskSelfieEventId, forwardedPostId);
+        }
+
         public ChatMessageEntry(String text, boolean isPlayer, boolean isError, boolean pending, long gameTime,
                                 String emote, String image, com.huhutalk.phone.ItemTransfer.Payload item,
                                 PhoneMessageQuote quote, VoiceMessageRef voice, boolean replyUnit,

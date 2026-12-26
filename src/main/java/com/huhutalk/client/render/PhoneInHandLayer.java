@@ -69,21 +69,6 @@ public class PhoneInHandLayer<T extends Mob, R extends IGeoEntityRenderer<T>> ex
     /** 手机整体缩放（1.0 = 与手持物品同比例；真正的尺寸旋钮是模型自带的 display.scale） */
     private static final float SCALE = 1.0F;
 
-    private static final org.slf4j.Logger LOGGER = com.mojang.logging.LogUtils.getLogger();
-    private static String lastDiag = "";
-    private static long lastDiagAt = 0L;
-
-    /** 诊断日志：同一条消息最多每 5 秒打一次，避免刷屏 */
-    private static void diag(String msg) {
-        long now = System.currentTimeMillis();
-        if (msg.equals(lastDiag) && now - lastDiagAt < 5000L) {
-            return;
-        }
-        lastDiag = msg;
-        lastDiagAt = now;
-        LOGGER.info("[HuhuTalk/Hand] {}", msg);
-    }
-
     private final ItemInHandRenderer itemInHandRenderer;
 
     public PhoneInHandLayer(R entityRendererIn, ItemInHandRenderer itemInHandRenderer) {
@@ -101,14 +86,12 @@ public class PhoneInHandLayer<T extends Mob, R extends IGeoEntityRenderer<T>> ex
                        T entity, float limbSwing, float limbSwingAmount, float partialTicks, float ageInTicks,
                        float netHeadYaw, float headPitch) {
         if (!(entity instanceof EntityMaid maid)) {
-            diag("skip: entity is not EntityMaid");
             return;
         }
         // 只在「手机来源窗口」内渲染 —— 与 huhutalk_phone_* 动画用的是同一个客户端窗口缓存，
         // 因此手机的出现/消失天然与 raise/hold/lower 同步，不需要额外同步协议。
         String stableId = (maid instanceof StableIdProvider provider) ? provider.getStableId() : null;
         if (!PhoneChatSourceCache.isUsingPhone(stableId)) {
-            diag("skip: chat window inactive, stableId=" + stableId);
             return;
         }
         // 主手物品此时已被 {@code GeckoLayerMaidHeldMixin} 隐藏掉了（她正拿着手机，
@@ -118,18 +101,13 @@ public class PhoneInHandLayer<T extends Mob, R extends IGeoEntityRenderer<T>> ex
         // 完全取决于手机窗口是否开着（见 isUsingPhone）。
         ItemStack phone = phoneOf(maid);
         if (phone.isEmpty()) {
-            // 客户端看不到手机 = 服务端没把配饰同步下来。dump 出客户端这份配饰栏的内容，
-            // 一眼就能区分「客户端配饰栏是空的」和「同步了但物品不对」。
-            diag("skip: maid has no phone tier (PhoneHelper.getPhoneTier), clientBaubles=" + baubleDump(maid));
             return;
         }
         ILocationModel geoModel = getLocationModel(entity);
         if (geoModel == null) {
-            diag("skip: getLocationModel returned null");
             return;
         }
         if (geoModel.rightHandBones().isEmpty()) {
-            diag("skip: rightHandBones() empty (model has no RightHandLocator)");
             return;
         }
 
@@ -145,9 +123,6 @@ public class PhoneInHandLayer<T extends Mob, R extends IGeoEntityRenderer<T>> ex
             }
             this.itemInHandRenderer.renderItem(maid, phone, ItemDisplayContext.THIRD_PERSON_RIGHT_HAND,
                     false, poseStack, bufferSource, packedLight);
-            diag("RENDERED " + phone.getItem() + " bones=" + geoModel.rightHandBones().size() + " SCALE=" + SCALE);
-        } else {
-            diag("skip: locator scale is zero");
         }
         poseStack.popPose();
     }
@@ -195,24 +170,5 @@ public class PhoneInHandLayer<T extends Mob, R extends IGeoEntityRenderer<T>> ex
             return new ItemStack(HuhuTalkItems.PHONE_WATCH.get());
         }
         return ItemStack.EMPTY;
-    }
-
-    /** 诊断用：把客户端这份配饰栏里非空的格子列出来 */
-    private static String baubleDump(EntityMaid maid) {
-        var handler = maid.getMaidBauble();
-        if (handler == null) {
-            return "handler=null";
-        }
-        StringBuilder sb = new StringBuilder("[");
-        for (int i = 0; i < handler.getSlots(); i++) {
-            ItemStack stack = handler.getStackInSlot(i);
-            if (!stack.isEmpty()) {
-                if (sb.length() > 1) {
-                    sb.append(", ");
-                }
-                sb.append(i).append('=').append(stack.getItem());
-            }
-        }
-        return sb.append(']').toString();
     }
 }

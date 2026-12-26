@@ -24,6 +24,7 @@ public final class PlayerVoiceMessageClient {
     public record NewVoice(UUID peer, PlayerVoiceMessage message) {}
     private static final long TIMEOUT = 55_000_000_000L;
     private static final Map<UUID, LinkedHashMap<UUID, PlayerVoiceMessage>> messages = new HashMap<>();
+    private static final Map<UUID, List<PlayerVoiceMessage>> sortedMessages = new HashMap<>();
     private static final List<UploadResult> results = new ArrayList<>();
     private static final List<NewVoice> events = new ArrayList<>();
     private static Upload active;
@@ -152,7 +153,7 @@ public final class PlayerVoiceMessageClient {
         histories.clear();
         for (var h : pendingHistories) h.future.completeExceptionally(new IllegalStateException("Disconnected"));
         var d = download; if (d != null) failDownload(d, new IllegalStateException("Disconnected"));
-        messages.clear(); events.clear(); results.clear();
+        messages.clear(); sortedMessages.clear(); events.clear(); results.clear();
         if (u != null) finish(u, Status.DISCONNECTED, null, null);
     }
     private static void finish(Upload u, Status status, ErrorCode error, PlayerVoiceMessage message) {
@@ -165,7 +166,10 @@ public final class PlayerVoiceMessageClient {
         UUID owner = source.getUUID();
         if (packet.peer().equals(owner)) return;
         if (packet.result() instanceof S2CPlayerVoiceMessagePacket.Delivery delivery) {
-            if (delivery.message().sender().equals(packet.peer()) && add(packet.peer(), delivery.message())) events.add(new NewVoice(packet.peer(), delivery.message()));
+            if (delivery.message().sender().equals(packet.peer()) && add(packet.peer(), delivery.message())) {
+                events.add(new NewVoice(packet.peer(), delivery.message()));
+                com.huhutalk.client.chat.PlayerConversationClient.incoming(packet.peer(), 1);
+            }
             return;
         }
         var h = histories.get(packet.peer());
@@ -235,11 +239,19 @@ public final class PlayerVoiceMessageClient {
         }
     }
     private static boolean add(UUID peer, PlayerVoiceMessage message) {
-        return messages.computeIfAbsent(peer, ignored -> new LinkedHashMap<>()).putIfAbsent(message.messageId(), message) == null;
+        var conversation = messages.computeIfAbsent(peer, ignored -> new LinkedHashMap<>());
+        if (conversation.putIfAbsent(message.messageId(), message) != null) return false;
+        sortedMessages.remove(peer);
+        return true;
     }
+    public static java.util.Set<UUID> knownPeers() { return java.util.Set.copyOf(messages.keySet()); }
+
     public static List<PlayerVoiceMessage> messages(UUID peer) {
-        var list = messages.get(peer);
-        return list == null ? List.of() : list.values().stream().sorted(Comparator.comparingLong(PlayerVoiceMessage::sequence)).toList();
+        var conversation = messages.get(peer);
+        if (conversation == null) return List.of();
+        return sortedMessages.computeIfAbsent(peer, ignored -> conversation.values().stream()
+                .sorted(Comparator.comparingLong(PlayerVoiceMessage::sequence))
+                .toList());
     }
     public static List<UploadResult> drainResults() { var copy = List.copyOf(results); results.clear(); return copy; }
     public static List<NewVoice> drainEvents() { var copy = List.copyOf(events); events.clear(); return copy; }

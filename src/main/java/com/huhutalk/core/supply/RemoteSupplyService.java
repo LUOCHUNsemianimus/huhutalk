@@ -234,7 +234,7 @@ public final class RemoteSupplyService {
                 continue;
             }
             EntityMaid maid = resolveReadyMaid(player.getServer(), player, session.maidStableId());
-            if (maid == null) {
+            if (maid == null || maid.getTask() != TaskRemoteSupply.INSTANCE) {
                 continue;
             }
             ItemStack best = forHealth

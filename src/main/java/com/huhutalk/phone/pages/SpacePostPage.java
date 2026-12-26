@@ -1,5 +1,6 @@
 package com.huhutalk.phone.pages;
 
+import com.huhutalk.api.phone.ui.PhoneShapes;
 import com.huhutalk.api.phone.ui.PhoneText;
 import com.huhutalk.api.phone.ui.PhoneTextArea;
 import com.huhutalk.client.space.SpaceClient;
@@ -27,6 +28,7 @@ import java.util.UUID;
 final class SpacePostPage extends SpacePhonePage {
     private static final int PAGE_SIZE = 16;
     private final UUID postId;
+    private long cardsRevision = -1;
     private final SpacePostCards cards = new SpacePostCards(this);
     private final PhoneTextArea input = new PhoneTextArea().maxLength(SpaceModels.MAX_TEXT_LENGTH)
             .visibleLines(2).placeholder(tr("comment_body")).onCommit(this::edited);
@@ -51,7 +53,16 @@ final class SpacePostPage extends SpacePhonePage {
     private SpacePostCards.Card card;
     private List<CommentRow> commentRows = List.of();
     private int layoutWidth;
+    private boolean modernLayout;
     private float layoutScale;
+    private int rowsTop;
+
+    SpacePostPage(UUID postId) { this(null, postId); }
+
+    SpacePostPage(DemoSpacePages demo, UUID postId) {
+        super(demo);
+        this.postId = postId;
+    }
 
     SpacePostPage(UUID postId, Comment target) {
         this(null, postId);
@@ -59,12 +70,12 @@ final class SpacePostPage extends SpacePhonePage {
         focusComposer = true;
     }
 
-    SpacePostPage(DemoSpacePages demo, UUID postId) {
-        super(demo);
-        this.postId = postId;
-    }
+    @Override protected String title() { return tr("post"); }
+
+    @Override protected int pageBackground() { return spaceContentColor(); }
 
     @Override void refreshDemo() {
+        likers.clear();
         post = demo.source.detail(postId);
         card = null;
         comments.clear();
@@ -72,10 +83,6 @@ final class SpacePostPage extends SpacePhonePage {
         commentRows = List.of();
         readComments = false;
     }
-
-    @Override protected String title() { return tr("post"); }
-
-    @Override protected int pageBackground() { return spaceContentColor(); }
 
     @Override void update(long now) {
         if (!loadingDetail && readDetail && now >= detailAt) {
@@ -151,11 +158,13 @@ final class SpacePostPage extends SpacePhonePage {
     }
 
     @Override void changed() {
+        likers.collapse();
         readDetail = true;
         if (nextCursor == 0) readComments = true;
     }
 
     @Override void clear() {
+        likers.clear();
         closeEditor();
         cards.clear();
         post = null;
@@ -176,22 +185,35 @@ final class SpacePostPage extends SpacePhonePage {
     private void layout() {
         int w = width() - 2 * pad();
         float scale = topBarTextScale();
-        if (layoutWidth != w || layoutScale != scale) {
+        long revision = cards.revision();
+        if (cardsRevision != revision || layoutWidth != w || layoutScale != scale || modernLayout != ChatPage.modern()) {
             card = null;
             commentRows = List.of();
             layoutWidth = w;
+            cardsRevision = revision;
+            modernLayout = ChatPage.modern();
             layoutScale = scale;
         }
         if (card == null && post != null) {
             card = cards.layout(post, w, false);
             commentRows = List.of();
         }
-        if (commentRows.size() != comments.size()) {
-            commentRows = cards.commentRows(comments, w - 2 * pad(), discussionTop() + controlHeight());
+        int top = card == null ? 0 : discussionTop() + controlHeight();
+        if (card != null && (rowsTop != top || commentRows.size() != comments.size())) {
+            rowsTop = top;
+            commentRows = cards.commentRows(comments, w - 2 * pad(), top);
         }
     }
 
-    private int fixedHeight() { return input.preferredHeight(font()) + 2 * pad() + topBarLineHeight(); }
+    private int composerHeaderHeight() {
+        if (!ChatPage.modern()) return topBarLineHeight() + pad();
+        return (replyTo == null ? 0 : controlHeight())
+                + (status.isEmpty() && readError.isEmpty() ? 0 : topBarLineHeight());
+    }
+
+    private int fixedHeight() {
+        return input.preferredHeight(font()) + composerHeaderHeight() + pad();
+    }
 
     @Override protected int bottomInset() { return demo != null || post == null ? 0 : fixedHeight(); }
 
@@ -200,14 +222,13 @@ final class SpacePostPage extends SpacePhonePage {
                 && post.post().playerVisibility() != PlayerVisibility.PRIVATE;
     }
 
-    private int shareTop() { return card.height() + 2 * pad(); }
+    private int maidCommentTop() { return card.height() + 2 * pad(); }
 
-    private int maidCommentTop() { return shareTop() + (demo == null ? controlHeight() + pad() : 0); }
-
-    private boolean showParticipationResults() {
+    private boolean showParticipationOutcomes() {
         var player = Minecraft.getInstance().player;
-        return demo == null && player != null && post != null && post.post().author().equals(
-                com.huhutalk.common.space.SpaceSubject.player(player.getUUID()));
+        return demo == null && post != null && player != null
+                && post.post().author().equals(com.huhutalk.common.space.SpaceSubject.player(player.getUUID()))
+                && SpaceClient.participationOutcomesAvailable();
     }
 
     private int participationTop() {
@@ -215,7 +236,7 @@ final class SpacePostPage extends SpacePhonePage {
     }
 
     private int discussionTop() {
-        return participationTop() + (showParticipationResults() ? controlHeight() + pad() : 0);
+        return participationTop() + (showParticipationOutcomes() ? controlHeight() + pad() : 0);
     }
 
     private int listEnd() {
@@ -248,22 +269,28 @@ final class SpacePostPage extends SpacePhonePage {
         try {
             int top = y + scrollY(pad);
             if (top + card.height() > y) cards.draw(g, card, x + pad, top, w - pad * 2, y, bottom);
-            if (demo == null) {
-                boolean canShare = com.huhutalk.client.space.GroupSpaceForwardClient.available();
-                pill(g, tr("forward_group"), x + pad, y + scrollY(shareTop()),
-                        w - 2 * pad, controlHeight(), canShare);
-            }
             if (showMaidCommentRequest()) {
                 pill(g, tr("maid_comment_request"), x + pad, y + scrollY(maidCommentTop()),
                         w - 2 * pad, controlHeight(), true);
             }
-            if (showParticipationResults()) {
-                pill(g, tr("reminder_results"), x + pad, y + scrollY(participationTop()),
+            if (showParticipationOutcomes()) {
+                pill(g, tr("participation_results.title"), x + pad(), y + scrollY(participationTop()),
                         w - 2 * pad, controlHeight(), true);
             }
             top = y + scrollY(discussionTop());
-            message(g, tr(comments.isEmpty() && !loadingComments && !readComments ? "empty_comments" : "discussion"),
-                    x, top, w, controlHeight());
+            boolean empty = comments.isEmpty() && !loadingComments && !readComments;
+            if (modernLayout) {
+                int left = x + 2 * pad;
+                float scale = topBarTextScale();
+                String heading = tr("discussion");
+                int available = w - 4 * pad;
+                ModernInk.draw(g, font(), PhoneText.truncate(font(), empty ? tr("empty_comments") : heading,
+                        available, scale), left, top + pad, uiColors().textPrimary(), scale);
+                int divider = top + controlHeight() - Math.max(1, pad / 2);
+                g.fill(left, divider, x + w - 2 * pad, divider + 1, spaceDividerColor());
+            } else {
+                message(g, tr(empty ? "empty_comments" : "discussion"), x, top, w, controlHeight());
+            }
             for (var row : commentRows) {
                 if (y + scrollY(row.top()) >= bottom) break;
                 cards.drawComment(g, postId, row, x + 2 * pad, y + scrollY(0), y, bottom);
@@ -278,24 +305,62 @@ final class SpacePostPage extends SpacePhonePage {
 
         if (demo != null) return;
         String feedback = status.isEmpty() ? readError : status;
+        if (modernLayout) {
+            renderModernComposer(g, x, y, w, h, feedback);
+            return;
+        }
         int clearWidth = replyTo == null ? 0 : controlHeight();
         if (feedback.isEmpty() && replyTo != null) feedback = tr("replying_to", SpaceDisplay.name(replyTo.author()));
         if (!feedback.isEmpty()) message(g, feedback, x, bottom, w - clearWidth, topBarLineHeight() + pad);
         if (replyTo != null) message(g, "×", x + w - clearWidth, bottom, clearWidth, topBarLineHeight() + pad);
         int inputTop = layoutComposer();
         int avatar = avatarSize();
-        input.render(g, x, y);
+        input.render(g, x, y, spaceComposerColor(), avatar + pad);
         cards.drawViewerAvatar(g, x + 2 * pad, y + inputTop + (input.height() - avatar) / 2, avatar);
         pill(g, tr("send"), x + w - sendWidth() - pad, y + inputTop, sendWidth(),
                 input.preferredHeight(font()), !sending && !input.value().isBlank());
     }
 
+    private int cancelWidth() {
+        return Math.min(width() / 3, PhoneText.width(font(), tr("cancel"), PhoneText.scale(0.9f)) + 2 * pad());
+    }
+
+    private void renderModernComposer(GuiGraphics g, int x, int y, int w, int h, String feedback) {
+        int top = contentViewHeight();
+        int inset = pad();
+        g.enableScissor(x, y + top, x + w, y + h);
+        try {
+            PhoneShapes.fillRoundedRect(g, x + inset / 2, y + top, w - inset, h - top, inset, spaceCardColor());
+            if (replyTo != null) {
+                String target = tr("replying_to", SpaceDisplay.name(replyTo.author()));
+                message(g, target, x + inset, y + top, w - cancelWidth() - 3 * inset, controlHeight());
+                pill(g, tr("cancel"), x + w - inset - cancelWidth(), y + top,
+                        cancelWidth(), controlHeight(), !sending);
+            }
+            if (!feedback.isEmpty()) {
+                message(g, feedback, x + inset, y + top + (replyTo == null ? 0 : controlHeight()), w - 2 * inset, topBarLineHeight());
+            }
+            int inputTop = layoutComposer();
+            input.render(g, x, y, spacePreviewColor(), 0);
+            pill(g, sendLabel(), x + w - sendWidth() - inset, y + inputTop, sendWidth(),
+                    input.height(), !sending && !input.value().isBlank());
+        } finally {
+            g.disableScissor();
+        }
+    }
+
+    @Override
+    public boolean mouseScrolled(double x, double y, double delta) {
+        if (ChatPage.modern() && bottomInset() > 0 && y >= contentTop() + contentViewHeight()) return true;
+        return super.mouseScrolled(x, y, delta);
+    }
+
     private int avatarSize() { return lineHeight() + pad(); }
 
     private int layoutComposer() {
-        int top = contentViewHeight() + topBarLineHeight() + pad();
+        int top = contentViewHeight() + composerHeaderHeight();
         input.setEnabled(!sending);
-        input.bounds(3 * pad() + avatarSize(), top, width() - sendWidth() - 5 * pad() - avatarSize(), input.preferredHeight(font()));
+        input.bounds(pad(), top, width() - sendWidth() - 3 * pad(), input.preferredHeight(font()));
         return top;
     }
 
@@ -313,8 +378,10 @@ final class SpacePostPage extends SpacePhonePage {
         input.placeholder(replyTo == null ? tr("comment_body") : tr("replying_to", SpaceDisplay.name(replyTo.author())));
     }
 
+    private String sendLabel() { return tr("send"); }
+
     private int sendWidth() {
-        return Math.min(width() / 3, PhoneText.width(font(), tr("send"), PhoneText.scale(0.9f)) + 2 * pad());
+        return Math.min(width() / 3, PhoneText.width(font(), sendLabel(), PhoneText.scale(0.9f)) + 2 * pad());
     }
 
     @Override protected boolean onContentClick(double x, double y, int button, int action) {
@@ -330,8 +397,10 @@ final class SpacePostPage extends SpacePhonePage {
         if (y >= contentViewHeight()) {
             if (demo != null) return false;
             if (sending) return true;
-            if (replyTo != null && x >= width() - controlHeight()
-                    && y < contentViewHeight() + topBarLineHeight() + pad) {
+            boolean cancel = ChatPage.modern()
+                    ? hit(width() - pad - cancelWidth(), contentViewHeight(), cancelWidth(), controlHeight(), x, y)
+                    : x >= width() - controlHeight() && y < contentViewHeight() + topBarLineHeight() + pad;
+            if (replyTo != null && cancel) {
                 selectReply(null);
                 status = "";
                 dirty();
@@ -345,42 +414,39 @@ final class SpacePostPage extends SpacePhonePage {
                 comment();
                 return true;
             }
-            return false;
+            return ChatPage.modern();
         }
         layout();
         int logical = logicalY(y);
-        if (showParticipationResults() && hit(pad, participationTop(), w, controlHeight(), x, logical)) {
-            PhoneOverlay.pushPage(new SpaceParticipationOutcomePage(postId));
-            return true;
-        }
-        if (hit(2 * pad, 2 * pad, w - 2 * pad, cards.headerHeight(), x, logical)) {
+        if (cards.headerAt(ChatPage.modern() ? pad : 2 * pad, pad, ChatPage.modern() ? w : w - 2 * pad, x, logical)) {
             closeEditor(true);
             PhoneOverlay.pushPage(new AuthorSpacePage(post.post().author(), demo));
             return true;
         }
+        if (cards.clickLikers(card, 2 * pad, pad, w - 2 * pad, x, logical)) return true;
         if (cards.clickImage(card, 2 * pad, pad, x, logical)) return true;
         if (cards.clickVoice(card, 2 * pad, pad, w - 2 * pad, x, logical)) return true;
         var selected = cards.actionAt(card, pad, pad, x, logical);
         if (selected != null) {
             switch (selected) {
                 case LIKE -> {
-                    if (demo != null) PhoneOverlay.openDemoPage(new DemoLikePage(demo, postId));
+                    if (demo != null) PhoneOverlay.pushPage(new DemoLikePage(demo, postId));
                     else if (!liking) like();
                 }
                 case COMMENTS -> setScrollOffset(discussionTop() - pad);
+                case FORWARD -> cards.openForward(card);
             }
-            return true;
-        }
-        if (demo == null && hit(pad, shareTop(), w, controlHeight(), x, logical)
-                && com.huhutalk.client.space.GroupSpaceForwardClient.available()) {
-            closeEditor(true);
-            PhoneOverlay.pushPage(new SpaceForwardPage(postId));
             return true;
         }
         if (showMaidCommentRequest() && hit(pad, maidCommentTop(), w, controlHeight(), x, logical)) {
             Minecraft.getInstance().keyboardHandler.setClipboard(tr("maid_comment_prompt", postId));
             status = tr("maid_comment_copied");
             dirty();
+            return true;
+        }
+        if (showParticipationOutcomes() && hit(pad, participationTop(), w, controlHeight(), x, logical)) {
+            closeEditor(true);
+            PhoneOverlay.pushPage(new SpaceParticipationOutcomePage(postId));
             return true;
         }
         if (nextCursor != 0 && hit(pad, listEnd(), w, controlHeight(), x, logical)) {

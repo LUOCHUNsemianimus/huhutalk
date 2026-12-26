@@ -31,12 +31,17 @@ public final class PlayerCallVideoCodec {
         Iterator<ImageWriter> writers = ImageIO.getImageWritersByFormatName("JPEG");
         if (!writers.hasNext()) throw new IOException("JPEG writer unavailable");
         ImageWriter writer = writers.next();
-        BufferedImage rgb = new BufferedImage(image.getWidth(), image.getHeight(), BufferedImage.TYPE_INT_RGB);
+        // Both capture workers own their RGB image until encode returns.
+        BufferedImage rgb = image;
         try {
-            int[] row = new int[image.getWidth()];
-            for (int y = 0; y < image.getHeight(); y++) {
-                image.getRGB(0, y, row.length, 1, row, 0, row.length);
-                rgb.setRGB(0, y, row.length, 1, row, 0, row.length);
+            if (image.getType() != BufferedImage.TYPE_INT_RGB || image.getClass() != BufferedImage.class
+                    || image.getRaster().getParent() != null) {
+                rgb = new BufferedImage(image.getWidth(), image.getHeight(), BufferedImage.TYPE_INT_RGB);
+                int[] row = new int[image.getWidth()];
+                for (int y = 0; y < image.getHeight(); y++) {
+                    image.getRGB(0, y, row.length, 1, row, 0, row.length);
+                    rgb.setRGB(0, y, row.length, 1, row, 0, row.length);
+                }
             }
             for (int quality = 90; quality >= 0; quality -= 10) {
                 ByteArrayOutputStream bytes = new ByteArrayOutputStream();
@@ -54,7 +59,7 @@ public final class PlayerCallVideoCodec {
             throw new IOException("JPEG frame exceeds byte limit");
         } finally {
             writer.dispose();
-            rgb.flush();
+            if (rgb != image) rgb.flush();
         }
     }
 

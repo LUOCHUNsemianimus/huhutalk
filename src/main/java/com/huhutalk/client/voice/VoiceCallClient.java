@@ -71,6 +71,14 @@ public final class VoiceCallClient {
     /** 拨号取消/超时的 nonce 短时缓存；只用于清理服务端晚到的 accepted。 */
     private static final VoiceCallCanceledDials CANCELED_DIALS = new VoiceCallCanceledDials();
     private static final CallSpeechInput SPEECH = new CallSpeechInput();
+    private static boolean manualPressUsed;
+    private static boolean microphoneManual;
+
+    public static int microphoneLevel() { return SPEECH.microphoneLevel(); }
+
+    private static boolean speechKeyHeld() {
+        return Minecraft.getInstance().screen == null && com.huhutalk.event.ClientModEvents.QUICK_VOICE.isDown();
+    }
     private static final List<String> TRANSCRIPTS = new ArrayList<>();
     private static final CallAudioPlayer AUDIO = new CallAudioPlayer(new CallAudioPlayer.Listener() {
         @Override
@@ -250,6 +258,8 @@ public final class VoiceCallClient {
         // 新通话不复用上一次通话已消费的动作 cue 身份。
         VoiceAudioFocus.release();
         clearVideoCamera();
+        if (com.huhutalk.integration.maid.MaidModPresence.isLoaded())
+            com.huhutalk.client.render.MaidCallExpression.resetGestureState();
         STATE.reset();
         dialSentAtNanos = 0L;
         TRANSCRIPTS.clear();
@@ -544,6 +554,18 @@ public final class VoiceCallClient {
             SPEECH.failRecognitionTimeout();
         }
         AUDIO.tick(now);
+        boolean manual = !com.huhutalk.client.settings.HuhuTalkClientSettings.groupMicrophone().automatic();
+        if (manual != microphoneManual) {
+            SPEECH.cancel();
+            microphoneManual = manual;
+            manualPressUsed = false;
+        }
+        if (!speechKeyHeld()) {
+            SPEECH.releasePushToTalk();
+            manualPressUsed = false;
+        } else if (manual && !manualPressUsed && !muted && !waitingForState && phase() == VoiceCallState.Phase.SPEAKING) {
+            interrupt();
+        }
         if (!waitingForState && phase() == VoiceCallState.Phase.LISTENING
                 && !muted && !SPEECH.isBusy() && now >= retryAtNanos) {
             startListening();
@@ -618,6 +640,8 @@ public final class VoiceCallClient {
         AUDIO.setPlaybackMuted(false);
         VoiceAudioFocus.release();
         clearVideoCamera();
+        if (com.huhutalk.integration.maid.MaidModPresence.isLoaded())
+            com.huhutalk.client.render.MaidCallExpression.resetGestureState();
         STATE.reset();
         dialSentAtNanos = 0L;
         TRANSCRIPTS.clear();
@@ -799,7 +823,11 @@ public final class VoiceCallClient {
                 || paused || waitingForState || SPEECH.isBusy()) {
             return;
         }
-        if (SPEECH.start(STATE.epoch(), STATE.turn(), SPEECH_LISTENER)) {
+        boolean manual = !com.huhutalk.client.settings.HuhuTalkClientSettings.groupMicrophone().automatic();
+        if (manual && (!speechKeyHeld() || manualPressUsed)) return;
+        microphoneManual = manual;
+        if (SPEECH.start(STATE.epoch(), STATE.turn(), SPEECH_LISTENER, manual)) {
+            manualPressUsed = manual;
             substatus = Substatus.LISTENING;
         } else {
             onSpeechFailure("message.huhutalk.voice_call.recognition_failed",
@@ -844,6 +872,10 @@ public final class VoiceCallClient {
             return;
         }
         if (STATE.markPlayed(turn, part)) {
+            if (expression == VoiceExpression.Visual.YAWN && com.huhutalk.integration.maid.MaidModPresence.isLoaded()) {
+                com.huhutalk.client.render.MaidCallExpression.onYawnPlayed(STATE.maidId(),
+                        STATE.callId() + "#" + turn + "#" + part);
+            }
             send(VoiceCallProtocol.Request.played(STATE.nonce(), STATE.callId(),
                     STATE.maidId(), turn, part));
         }
@@ -883,6 +915,8 @@ public final class VoiceCallClient {
         VoiceAudioFocus.release();
         endedAtNanos = terminalNanos;
         clearVideoCamera();
+        if (com.huhutalk.integration.maid.MaidModPresence.isLoaded())
+            com.huhutalk.client.render.MaidCallExpression.resetGestureState();
         STATE.reset();
         dialSentAtNanos = 0L;
         substatus = Substatus.ENDED;

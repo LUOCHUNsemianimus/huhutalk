@@ -13,6 +13,15 @@ import net.minecraft.world.level.Level;
  */
 public class WorldKeyHelper {
 
+    /** Identifies the save or server independently of the current dimension. */
+    public static String getCurrentSaveKey() {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.getCurrentServer() != null) return "server/" + mc.getCurrentServer().ip;
+        IntegratedServer integrated = mc.getSingleplayerServer();
+        if (integrated != null) return "single/" + integrated.getWorldData().getLevelName();
+        return "single/unknown";
+    }
+
     public static String getCurrentWorldKey(AbstractClientPlayer player) {
         Level level = player.level();
         String dimension = level.dimension().location().toString();

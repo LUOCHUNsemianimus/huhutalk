@@ -73,7 +73,12 @@ public final class AskAiClient {
 
     public static CompletableFuture<Reply> askWithHistory(String question, List<Turn> history, List<Source> sources,
                                                            String version, String language, boolean maidInstalled) {
-        return send(personalKey, question, history, sources, version, language, maidInstalled);
+        return askWithHistory(question, history, sources, version, language, maidInstalled, null);
+    }
+
+    public static CompletableFuture<Reply> askWithHistory(String question, List<Turn> history, List<Source> sources,
+                                                           String version, String language, boolean maidInstalled, AskAiTools.Lookup lookup) {
+        return send(personalKey, question, history, sources, version, language, maidInstalled, lookup);
     }
 
     public static CompletableFuture<Reply> askUsingLocalSite(String question, Turn prior, List<Source> sources,
@@ -84,6 +89,12 @@ public final class AskAiClient {
     public static CompletableFuture<Reply> askUsingLocalSiteWithHistory(String question, List<Turn> history,
                                                                          List<Source> sources, String version,
                                                                          String language) {
+        return askUsingLocalSiteWithHistory(question, history, sources, version, language, null);
+    }
+
+    public static CompletableFuture<Reply> askUsingLocalSiteWithHistory(String question, List<Turn> history,
+                                                                         List<Source> sources, String version,
+                                                                         String language, AskAiTools.Lookup lookup) {
         var server = Minecraft.getInstance().getSingleplayerServer();
         if (server == null || !canUseLocalSite()) return CompletableFuture.completedFuture(failure(Status.NO_KEY));
         var reply = new CompletableFuture<Reply>();
@@ -94,13 +105,13 @@ public final class AskAiClient {
                 reply.complete(failure(Status.NO_KEY));
                 return;
             }
-            var request = send(secret, question, history, sources, version, language, true);
+            var request = send(secret, question, history, sources, version, language, true, lookup);
             reply.whenComplete((result, error) -> {
                 if (reply.isCancelled() || error != null) request.cancel(true);
             });
             request.whenComplete((result, error) -> reply.complete(error == null ? result : failure(Status.NETWORK)));
         });
-        return reply.orTimeout(32, TimeUnit.SECONDS);
+        return reply.orTimeout(lookup == null ? 32 : 60, TimeUnit.SECONDS);
     }
 
     private static String localSiteKey() {
@@ -118,27 +129,28 @@ public final class AskAiClient {
 
     private static CompletableFuture<Reply> send(String key, String question, List<Turn> history,
                                                   List<Source> sources, String version, String language,
-                                                  boolean maidInstalled) {
+                                                  boolean maidInstalled, AskAiTools.Lookup lookup) {
         if (key.isBlank()) return CompletableFuture.completedFuture(failure(Status.NO_KEY));
         JsonObject body = requestBodyWithHistory(question, history, sources, version, language, maidInstalled, key);
         JsonArray messages = body.getAsJsonArray("messages");
         String sent = messages.get(messages.size() - 1).getAsJsonObject().get("content").getAsString();
-        HttpRequest request = HttpRequest.newBuilder(ENDPOINT)
-                .timeout(Duration.ofSeconds(28))
-                .header("Content-Type", "application/json")
-                .header("Authorization", "Bearer " + key)
-                .POST(HttpRequest.BodyPublishers.ofString(body.toString(), StandardCharsets.UTF_8)).build();
-        var exchange = Connection.HTTP.sendAsync(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-        var reply = exchange.handle((response, error) -> {
-            if (error != null) return failure(Status.NETWORK);
-            Reply decoded = parseReply(response.statusCode(), response.body());
+        return AskAiTools.run(body, lookup, Minecraft.getInstance(), payload -> {
+            HttpRequest request = HttpRequest.newBuilder(ENDPOINT)
+                    .timeout(Duration.ofSeconds(28))
+                    .header("Content-Type", "application/json")
+                    .header("Authorization", "Bearer " + key)
+                    .POST(HttpRequest.BodyPublishers.ofString(payload.toString(), StandardCharsets.UTF_8)).build();
+            var exchange = Connection.HTTP.sendAsync(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            var response = exchange.thenApply(r -> new AskAiTools.Result(r.statusCode(), r.body()));
+            response.whenComplete((result, failure) -> {
+                if (response.isCancelled()) exchange.cancel(true);
+            });
+            return response;
+        }, result -> {
+            Reply decoded = parseReply(result.code(), result.body());
             return decoded.status() == Status.OK
                     ? new Reply(Status.OK, redact(redact(decoded.answer(), key)), sent) : decoded;
         });
-        reply.whenComplete((result, error) -> {
-            if (reply.isCancelled()) exchange.cancel(true);
-        });
-        return reply;
     }
 
     private static final class Connection {

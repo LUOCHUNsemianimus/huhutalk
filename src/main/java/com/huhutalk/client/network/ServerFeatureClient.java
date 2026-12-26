@@ -53,6 +53,14 @@ public final class ServerFeatureClient {
         supports(ServerFeaturePayloads.MAID_VIDEO_CAMERA);
     }
 
+    public static boolean supportsGroupPaymentDeepSeek() {
+        return supports(ServerFeaturePayloads.GROUP_PAYMENT_DEEPSEEK);
+    }
+
+    public static boolean supportsMaidVoiceUpload() {
+        return supports(ServerFeaturePayloads.MAID_VOICE_UPLOAD);
+    }
+
     private static boolean supports(int feature) {
         var active = activeConnection();
         STATE.useConnection(active);
@@ -72,6 +80,7 @@ public final class ServerFeatureClient {
         boolean wasForwardReady = STATE.supports(ServerFeaturePayloads.GROUP_SPACE_FORWARD);
         boolean wasMaidForwardReady = STATE.supports(ServerFeaturePayloads.MAID_SPACE_FORWARD);
         boolean wasCameraReady = STATE.supports(ServerFeaturePayloads.MAID_VIDEO_CAMERA);
+        boolean deepSeekBefore = STATE.supports(ServerFeaturePayloads.GROUP_PAYMENT_DEEPSEEK);
         boolean imageVision = STATE.receive(active, reply.nonce(), reply.features());
         if (!wasCameraReady && STATE.supports(ServerFeaturePayloads.MAID_VIDEO_CAMERA)
                 && MaidModPresence.isLoaded()) {
@@ -91,7 +100,8 @@ public final class ServerFeatureClient {
             PacketTransport.sendToServer(new com.huhutalk.network.MaidSpaceForwardPayloads.Ready());
             PhoneOverlay.requestRedraw();
         }
-        if (imageVision || quickSetupBefore != STATE.supports(ServerFeaturePayloads.GROUP_QUICK_SETUP)) {
+        if (imageVision || deepSeekBefore != STATE.supports(ServerFeaturePayloads.GROUP_PAYMENT_DEEPSEEK)
+                || quickSetupBefore != STATE.supports(ServerFeaturePayloads.GROUP_QUICK_SETUP)) {
             PhoneOverlay.requestRedraw();
         }
     }

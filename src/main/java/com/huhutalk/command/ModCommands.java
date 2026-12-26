@@ -32,15 +32,18 @@ public final class ModCommands {
     public static void register(RegisterCommandsEvent event) {
         event.getDispatcher().register(
                 Commands.literal("huhutalk")
-                        .requires(src -> src.hasPermission(2))
                         .then(moveCommand())
                         .then(comeCommand())
                         .then(stayCommand())
         );
     }
 
+    public static void registerSocial(RegisterCommandsEvent event) {
+        event.getDispatcher().register(Commands.literal("huhutalk").then(SocialCommands.create()));
+    }
+
     private static LiteralArgumentBuilder<CommandSourceStack> moveCommand() {
-        return Commands.literal("move")
+        return Commands.literal("move").requires(source -> source.hasPermission(2))
                 .then(Commands.argument("targets", EntityArgument.entities())
                         .then(Commands.argument("x", IntegerArgumentType.integer())
                                 .then(Commands.argument("y", IntegerArgumentType.integer())
@@ -58,7 +61,7 @@ public final class ModCommands {
     }
 
     private static LiteralArgumentBuilder<CommandSourceStack> comeCommand() {
-        return Commands.literal("come")
+        return Commands.literal("come").requires(source -> source.hasPermission(2))
                 .then(Commands.argument("targets", EntityArgument.entities())
                         .executes(ctx -> {
                             Collection<? extends Entity> entities = EntityArgument.getEntities(ctx, "targets");
@@ -70,7 +73,7 @@ public final class ModCommands {
     }
 
     private static LiteralArgumentBuilder<CommandSourceStack> stayCommand() {
-        return Commands.literal("stay")
+        return Commands.literal("stay").requires(source -> source.hasPermission(2))
                 .then(Commands.argument("targets", EntityArgument.entities())
                         .then(Commands.argument("x", IntegerArgumentType.integer())
                                 .then(Commands.argument("y", IntegerArgumentType.integer())

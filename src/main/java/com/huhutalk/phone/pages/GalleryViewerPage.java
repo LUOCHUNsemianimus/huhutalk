@@ -30,8 +30,15 @@ public class GalleryViewerPage extends PhonePage {
     /** 要看的照片文件名（来自 {@link PhotoLibrary#listGallery()}） */
     private final String fileName;
 
+    private final boolean deletable;
+
     public GalleryViewerPage(String fileName) {
+        this(fileName, true);
+    }
+
+    GalleryViewerPage(String fileName, boolean deletable) {
         this.fileName = fileName;
+        this.deletable = deletable;
     }
 
     @Override
@@ -65,17 +72,37 @@ public class GalleryViewerPage extends PhonePage {
         int pad = PhoneText.px(PAD);
         // drawFit（contain）：整张图完整可见、四周留白，不裁也不拉伸 ——
         // 阅览就是要"看全"，这与网格里用 cover 的取舍正好相反。
-        PhoneImages.drawFit(g, tex, ox + pad, oy + pad, w - pad * 2, h - pad * 2, d[0], d[1]);
+        int footer = usesModernTopBar() ? PhoneText.px(18) : 0;
+        g.flush();
+        PhoneImages.drawFit(g, tex, ox + pad, oy + pad, w - pad * 2, h - pad * 2 - footer, d[0], d[1]);
+        if (footer > 0) {
+            String dimensions = d[0] + " × " + d[1];
+            float scale = PhoneText.scale(.8f);
+            ModernInk.draw(g, font(), dimensions, ox + (w - PhoneText.width(font(), dimensions, scale)) / 2f,
+                    oy + h - footer, 0xFF999999, scale);
+        }
+    }
+
+    @Override
+    protected void renderTopBar(GuiGraphics g, int x, int y, int w) {
+        if (!usesModernTopBar()) {
+            super.renderTopBar(g, x, y, w);
+            return;
+        }
+        ModernGalleryUi.nav(g, font(), x, y, w, topBarHeight(), title(),
+                pageBackground(), deletable, BACK_HIT_WIDTH);
     }
 
     @Override
     protected void renderTopBarExtras(GuiGraphics graphics, int baseX, int baseY, int w, int barH, int textY) {
-        GalleryDeleteButton.render(graphics, font(), baseX, baseY, w, barH);
+        if (deletable) {
+            GalleryDeleteButton.render(graphics, font(), baseX, baseY, w, barH, usesModernTopBar(), BACK_HIT_WIDTH);
+        }
     }
 
     @Override
     protected boolean onTopBarClick(double relX, double relY, int button, int action) {
-        if (GalleryDeleteButton.hit(font(), width(), topBarHeight(), relX, relY, button, action)) {
+        if (deletable && GalleryDeleteButton.hit(font(), width(), topBarHeight(), relX, relY, button, action, usesModernTopBar(), BACK_HIT_WIDTH)) {
             PhotoLibrary.deleteGallery(fileName);
             PhoneOverlay.showBubble(PhoneText.tr("gui.huhutalk.gallery.deleted_one"));
             PhoneOverlay.popPage();   // 删的就是当前这张，没有东西可看了

@@ -1,6 +1,11 @@
 package com.huhutalk.mixin;
 
 import com.huhutalk.client.render.SelfieCameraTarget;
+import com.huhutalk.client.render.PhonePlayerPose;
+import net.minecraft.client.model.geom.ModelPart;
+import net.minecraft.util.Mth;
+import net.minecraft.world.entity.HumanoidArm;
+import org.spongepowered.asm.mixin.Unique;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.model.HumanoidModel;
 import net.minecraft.world.entity.LivingEntity;
@@ -10,12 +15,13 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
+ * 普通世界在袖子同步前应用持机姿态。
  * 自拍 pass 里给玩家（且只给本地玩家）摆一个「举手机」的姿态：右臂前抬、略向身体中线，
  * 并在该偏置上叠加头部角度，使手臂跟随镜头指向转动（同原版持弓跟随视线）。
  *
  * <h2>为什么注入 {@code HumanoidModel.setupAnim} 的 TAIL</h2>
  * {@code PlayerModel.setupAnim} 先 {@code super.setupAnim(...)}，<b>之后</b>才
- * {@code leftSleeve/rightSleeve.copyFrom(leftArm/rightArm)}（1.21.1 PlayerModel L142-146）。
+ * {@code leftSleeve/rightSleeve.copyFrom(leftArm/rightArm)}（Forge 1.20.1 PlayerModel）。
  * 注入 HumanoidModel 的 TAIL 正好落在袖子复制之前，于是袖子/护甲层会跟着这条手臂一起动，
  * 不会出现「光手臂抬了、袖子还在原地」。
  *
@@ -36,6 +42,16 @@ public abstract class HumanoidModelSelfieMixin {
     @Inject(method = "setupAnim(Lnet/minecraft/world/entity/LivingEntity;FFFFF)V", at = @At("TAIL"))
     private void huhutalk$selfieArmPose(LivingEntity entity, float limbSwing, float limbSwingAmount,
                                         float ageInTicks, float netHeadYaw, float headPitch, CallbackInfo ci) {
+        var grip = PhonePlayerPose.worldGrip(entity);
+        if (grip != null) {
+            HumanoidModel<?> model = (HumanoidModel<?>) (Object) this;
+            float pitch = (grip.front() ? -1.3F : -1.6F) + Mth.clamp(model.head.xRot, -0.5F, 0.5F);
+            float yaw = Mth.clamp(model.head.yRot, -0.6F, 0.6F);
+            float offset = grip.front() ? 0.16F : -Mth.lerp(grip.progress(), 0.26F, 0.12F);
+            if (grip.poses(HumanoidArm.RIGHT)) huhutalk$rotateArm(model.rightArm, pitch, yaw + offset);
+            if (grip.poses(HumanoidArm.LEFT)) huhutalk$rotateArm(model.leftArm, pitch, yaw - offset);
+            return;
+        }
         if (!SelfieCameraTarget.isRendering()) {
             return;
         }
@@ -50,5 +66,12 @@ public abstract class HumanoidModelSelfieMixin {
         self.rightArm.xRot = SELFIE_ARM_FORWARD + self.head.xRot;
         self.rightArm.yRot = SELFIE_ARM_INWARD + self.head.yRot;
         self.rightArm.zRot = 0.0F;
+    }
+
+    @Unique
+    private static void huhutalk$rotateArm(ModelPart arm, float pitch, float yaw) {
+        arm.xRot = pitch;
+        arm.yRot = yaw;
+        arm.zRot = 0.0F;
     }
 }

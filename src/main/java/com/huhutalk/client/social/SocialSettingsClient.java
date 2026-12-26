@@ -17,6 +17,18 @@ import java.util.function.Consumer;
 
 @Mod.EventBusSubscriber(modid = "huhutalk", bus = Mod.EventBusSubscriber.Bus.MOD, value = Dist.CLIENT)
 public final class SocialSettingsClient {
+    public record Session(net.minecraft.client.multiplayer.ClientPacketListener connection,
+                          net.minecraft.client.multiplayer.ClientLevel level,
+                          net.minecraft.client.player.LocalPlayer player) {
+        public static Session current() {
+            var client = net.minecraft.client.Minecraft.getInstance();
+            var listener = client.getConnection();
+            if (listener == null || !listener.getConnection().isConnected()
+                    || client.level == null || client.player == null) return null;
+            return new Session(listener, client.level, client.player);
+        }
+    }
+
     private static Pending<Receipt> settings;
     private static Pending<EventBudgetReceipt> budget;
     private static Pending<SourceReceipt> source;

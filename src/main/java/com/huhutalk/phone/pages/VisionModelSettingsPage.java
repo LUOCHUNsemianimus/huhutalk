@@ -150,9 +150,10 @@ public class VisionModelSettingsPage extends PhonePage {
         return PhoneText.tr("gui.huhutalk.settings.vision_model");
     }
 
+
     @Override
     protected int pageBackground() {
-        return colors().pageBgList();
+        return ChatPage.modern() ? ModernProfile.background() : colors().pageBgList();
     }
 
     @Override
@@ -529,7 +530,8 @@ public class VisionModelSettingsPage extends PhonePage {
         for (Card c : cards) {
             int top = originY + scrollY(c.top);
             boolean active = c.entry.siteId().equals(HuhuTalkClientSettings.getVisionSiteId());
-            PhoneShapes.fillRoundedRect(g, cardX, top, cardW, c.height, scaled(CARD_R),
+            if (ChatPage.modern()) ModernProfile.card(g, cardX, top, cardW, c.height);
+            else PhoneShapes.fillRoundedRect(g, cardX, top, cardW, c.height, scaled(CARD_R),
                     active ? col.accentSoft() : col.cardBg());
 
             // ---- 头部 ----
@@ -538,6 +540,8 @@ public class VisionModelSettingsPage extends PhonePage {
                     ? PhoneText.tr("gui.huhutalk.vision.badge.in_use")
                     : PhoneText.tr(c.entry.hasKey()
                             ? "gui.huhutalk.vision.badge.has_key" : "gui.huhutalk.vision.badge.no_key");
+            if (ChatPage.modern()) badge = PhoneText.truncate(font, badge,
+                    Math.max(0, (cardW - scaled(INNER_PAD) * 2 - scaled(20)) / 2), ts);
             int bw = PhoneText.width(font, badge, ts);
             // 名称截断要预留右侧角标的位置，否则英文长平台名会压到角标上
             int nameMax = cardW - scaled(INNER_PAD) * 2 - bw - scaled(16);
@@ -579,6 +583,8 @@ public class VisionModelSettingsPage extends PhonePage {
                     col.textSecondary(), PhoneText.scale(0.8f));
 
             String apiKeyLabel = PhoneText.tr("gui.huhutalk.vision.label.api_key");
+            if (ChatPage.modern()) apiKeyLabel = PhoneText.truncate(font, apiKeyLabel,
+                    Math.max(0, (innerW - scaled(6)) / 2), PhoneText.scale(0.8f));
             int apiKeyLabelW = PhoneText.width(font, apiKeyLabel, PhoneText.scale(0.8f));
             String keyState = PhoneText.truncate(font,
                     PhoneText.tr(c.entry.hasKey()
@@ -632,7 +638,8 @@ public class VisionModelSettingsPage extends PhonePage {
         int cardX = originX + scaled(CARD_PAD);
         int cardW = w - scaled(CARD_PAD) * 2;
         int top = originY + scrollY(summaryTop);
-        PhoneShapes.fillRoundedRect(g, cardX, top, cardW, summaryHeight, scaled(CARD_R), col.cardBg());
+        if (ChatPage.modern()) ModernProfile.card(g, cardX, top, cardW, summaryHeight);
+        else PhoneShapes.fillRoundedRect(g, cardX, top, cardW, summaryHeight, scaled(CARD_R), col.cardBg());
 
         float ts = PhoneText.scale(1.0f);
         int lineH = PhoneText.height(font, ts) + scaled(2);
@@ -674,7 +681,8 @@ public class VisionModelSettingsPage extends PhonePage {
         int cardX = originX + scaled(CARD_PAD);
         int cardW = w - scaled(CARD_PAD) * 2;
         int top = originY + scrollY(appearanceTop);
-        PhoneShapes.fillRoundedRect(g, cardX, top, cardW, appearanceHeight, scaled(CARD_R), col.cardBg());
+        if (ChatPage.modern()) ModernProfile.card(g, cardX, top, cardW, appearanceHeight);
+        else PhoneShapes.fillRoundedRect(g, cardX, top, cardW, appearanceHeight, scaled(CARD_R), col.cardBg());
 
         // 标题与右侧提示共享一行：给提示封顶 55% 宽，标题拿剩下的，两者都按实际译文截断，
         // 避免英文提示比中文长得多时压到标题上

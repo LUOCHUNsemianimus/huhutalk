@@ -49,6 +49,16 @@ public class PhoneTextCaptureScreen extends Screen {
         return new EditBox(font, 0, 0, 1, 1, Component.empty());
     }
 
+    protected int initialCursor() {
+        return box.getValue().length();
+    }
+
+    protected final void moveCursor(int position) {
+        box.moveCursorTo(position);
+        box.setHighlightPos(box.getCursorPosition());
+        target.updateEditingText(box.getValue(), box.getCursorPosition());
+    }
+
     @Override
     protected void init() {
         // 用 addWidget（而不是 addRenderableWidget）：只进 children 收事件，不进 renderables，
@@ -59,6 +69,8 @@ public class PhoneTextCaptureScreen extends Screen {
         this.box.setValue(target.value() == null ? "" : target.value());
         this.box.setFocused(true);
         this.addWidget(this.box);
+        this.box.moveCursorTo(initialCursor());
+        this.box.setHighlightPos(this.box.getCursorPosition());
         target.beginEdit();
     }
 
@@ -107,7 +119,7 @@ public class PhoneTextCaptureScreen extends Screen {
     }
 
     /** 提交或取消，然后关掉本屏（走 {@link #onClose()} 的统一收尾）。 */
-    private void finish(boolean commit) {
+    protected final void finish(boolean commit) {
         target.endEdit(commit);
         if (this.minecraft != null) {
             this.minecraft.setScreen(null);

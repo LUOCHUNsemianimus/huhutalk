@@ -20,6 +20,33 @@ import static org.junit.Assert.assertTrue;
 
 public class GroupChatSchedulerTest {
     @Test
+    public void restoringSettingsCannotRestoreTheCancelledDialogue() throws Exception {
+        var root = Files.createTempDirectory("group-settings-cancel");
+        var store = new GroupChatStore(root);
+        var player = new GroupChat.Member(GroupChat.Actor.player(UUID.randomUUID()), "Owner", null);
+        var maid = new GroupChat.Member(GroupChat.Actor.maid(UUID.randomUUID()), "Alice", player.actor().id());
+        var bindings = new java.util.ArrayList<GroupDialogueCycle.Snapshot>();
+        for (var name : List.of("Changed", "Unaffected")) {
+            var group = store.create(player, UUID.randomUUID(), name, List.of(maid.actor()), actor -> maid).group().id();
+            var source = store.send(group, player.actor(), null, UUID.randomUUID(), "Hello");
+            bindings.add(store.startLiveDialogue(store.dialogueSnapshot(group), UUID.randomUUID(), source.message(),
+                    maid.actor(), UUID.randomUUID()));
+        }
+        var first = bindings.get(0);
+        var group = first.group();
+        var before = GroupChatSchedulingSettings.load(root, false).forGroup(group);
+        var changed = new GroupChat.Scheduling(!before.opening(), before.playerRounds(), before.autonomousRounds());
+        GroupChatSchedulingSettings.update(root, group, before, changed);
+        store.cancelDialogueForSettingsChange(group);
+        GroupChatSchedulingSettings.update(root, group, changed, before);
+        store.cancelDialogueForSettingsChange(group);
+
+        assertEquals(before, GroupChatSchedulingSettings.load(root, false).forGroup(group));
+        assertEquals(GroupDialogueCycle.State.CANCELLED, store.dialogueSnapshot(group).cycle().state());
+        assertEquals(bindings.get(1), store.dialogueSnapshot(bindings.get(1).group()));
+    }
+
+    @Test
     public void idleRosterPersistsIndependentlyAndRejectsStaleRestore() throws Exception {
         var root = Files.createTempDirectory("group-idle-roster");
         var group = UUID.randomUUID();

@@ -50,6 +50,11 @@ public final class MaidCallPage extends PhonePage {
         this.name = name;
     }
 
+    void dialFromChat(boolean video) {
+        if (controls().contains(video ? Control.VIDEO : Control.VOICE)
+                && VoiceCallClient.dial(maid, name)) videoSession = video;
+    }
+
     public String callMaidId() { return maid; }
     public boolean isVoiceCall() { return !videoSession; }
 
@@ -131,51 +136,75 @@ public final class MaidCallPage extends PhonePage {
 
     @Override protected void renderContent(GuiGraphics graphics, int x, int y, int w, int h, float partialTick) {
         var controls = controls();
-        int top = h - ((controls.size() + 1) / 2) * row();
-        int pictureHeight = Math.max(0, top - 2 * row());
+        var layout = CallControlLayout.of(w, h, controls.size(), row(), ChatPage.modern());
+        int top = layout.top();
+        int header = layout.identityRow(row());
+        int pictureHeight = top - 2 * header;
+        boolean modern = ChatPage.modern();
+        if (modern) VideoCallControls.backdrop(graphics, x, y, w, h);
         int pictureWidth = Math.min(w, pictureHeight * 2 / 3);
         boolean video = !isVoiceCall() && ownsCall() && MaidCallVideoView.drawMaid(this, graphics,
-                x + (w - pictureWidth) / 2, y + row(), pictureWidth, pictureHeight);
+                x + (w - pictureWidth) / 2, y + header, pictureWidth, pictureHeight);
         var texture = video ? null : MaidAvatarManager.getOrLoadTexture(maid);
         if (texture != null && pictureHeight > 0) {
-            int side = Math.min(top - 2 * row(), w / 2);
+            int side = Math.min(pictureHeight, w / 2);
             int[] dim = MaidAvatarManager.getTextureSize(maid);
-            PhoneImages.drawCover(graphics, texture, x + (w - side) / 2, y + row(), side, side, dim[0], dim[1]);
+            int left = x + (w - side) / 2;
+            if (modern) {
+                VideoCallControls.portrait(graphics, left, y + header, side,
+                        () -> PhoneImages.drawCover(graphics, texture, left, y + header, side, side, dim[0], dim[1]));
+            } else {
+                PhoneImages.withAvatarState(graphics, () -> PhoneImages.drawCover(graphics, texture, left, y + header, side, side, dim[0], dim[1]));
+            }
         }
         if (!isVoiceCall() && ownsCall() && pictureHeight > 0) {
             int previewH = Math.min(pictureHeight / 2, w / 2);
             int previewW = previewH * 2 / 3;
-            MaidCallVideoView.drawLocal(this, graphics, x + w - previewW - 3, y + row() + 3, previewW, previewH);
+            MaidCallVideoView.drawLocal(this, graphics, x + w - previewW - 3, y + header + 3, previewW, previewH);
         }
         float scale = PhoneText.scale(0.85f);
-        String status = PhoneText.truncate(font(), status(), w - 4, scale);
-        PhoneText.drawCenteredIn(graphics, font(), status, x, y + top - row(), w, row(), colors().textPrimary(), scale);
+        float headerScale = Math.min(scale, header / (float) font().lineHeight);
+        String status = PhoneText.truncate(font(), status(), w - 4, headerScale);
+        PhoneText.drawCenteredIn(graphics, font(), status, x, y + top - header, w, header,
+                modern ? VideoCallControls.INK : colors().textPrimary(), headerScale);
         if (ownsCall() && VoiceCallClient.connectedCallId() != null) {
             long seconds = VoiceCallClient.elapsedMillis() / 1000;
             PhoneText.drawCenteredIn(graphics, font(), String.format(Locale.ROOT, "%d:%02d", seconds / 60, seconds % 60),
-                    x, y, w, row(), colors().textSecondary(), scale);
+                    x, y, w, header, modern ? 0xFFFFD6E4 : colors().textSecondary(), headerScale);
         }
         for (int i = 0; i < controls.size(); i++) {
             var control = controls.get(i);
-            int left = x + i % 2 * (w / 2);
-            int buttonTop = y + top + i / 2 * row();
+            var bounds = layout.button(i);
+            int left = x + bounds.x();
+            int buttonTop = y + bounds.y();
             int color = switch (control) {
                 case ACCEPT -> CallIcon.ANSWER_BACKGROUND;
                 case END, REJECT -> CallIcon.HANGUP_BACKGROUND;
                 default -> 0xFF464655;
             };
-            CallIcon.drawBackground(graphics, left + 2, buttonTop + 2, w / 2 - 4, row() - 4, color);
-            icon(control).drawWithLabel(graphics, font(), label(control.key), left + 2, buttonTop + 2,
-                    w / 2 - 4, row() - 4, 0xFFFFFFFF, scale);
+            if (modern) {
+                int modernColor = switch (control) {
+                    case ACCEPT, VOICE, VIDEO -> VideoCallControls.ANSWER;
+                    case END, REJECT -> VideoCallControls.HANGUP;
+                    case UNMUTE, SPEAKER_ON -> VideoCallControls.MUTED;
+                    default -> VideoCallControls.NEUTRAL;
+                };
+                VideoCallControls.circle(graphics, font(), label(control.key), icon(control),
+                        x, y, bounds, modernColor, scale, i == hovered);
+                continue;
+            }
+            CallIcon.drawBackground(graphics, left, buttonTop, bounds.width(), bounds.height(), color);
+            icon(control).drawWithLabel(graphics, font(), label(control.key), left, buttonTop,
+                    bounds.width(), bounds.height(), 0xFFFFFFFF, scale);
         }
         if (hovered >= 0 && hovered < controls.size()) {
             String text = label(controls.get(hovered).key);
             int pane = Math.min(w - 4, PhoneText.width(font(), text, scale) + 8);
-            int tooltipY = y + top + hovered / 2 * row() - row();
-            int left = hovered % 2 == 0 ? x + 2 : x + w - pane - 2;
-            PhoneShapes.fillRoundedRect(graphics, left, tooltipY, pane, row() - 2, 4, 0xF0242228);
+            int tooltipY = y + Math.max(0, top - header);
+            int left = x + (w - pane) / 2;
+            PhoneShapes.fillRoundedRect(graphics, left, tooltipY, pane, Math.max(0, header - 2), 4, 0xF0242228);
             PhoneText.drawCenteredIn(graphics, font(), PhoneText.truncate(font(), text, pane - 4, scale),
-                    left, tooltipY, pane, row() - 2, 0xFFFFFFFF, scale);
+                    left, tooltipY, pane, Math.max(0, header - 2), 0xFFFFFFFF, scale);
         }
     }
 
@@ -203,10 +232,7 @@ public final class MaidCallPage extends PhonePage {
     }
 
     private int controlAt(double x, double y, List<Control> controls) {
-        int top = contentViewHeight() - ((controls.size() + 1) / 2) * row();
-        if (x < 0 || x >= width() || y < top || y >= contentViewHeight()) return -1;
-        int index = (int) ((y - top) / row()) * 2 + (x >= width() / 2 ? 1 : 0);
-        return index < controls.size() ? index : -1;
+        return CallControlLayout.of(width(), contentViewHeight(), controls.size(), row(), ChatPage.modern()).hit(x, y);
     }
 
     @Override protected boolean onContentClick(double x, double y, int button, int action) {

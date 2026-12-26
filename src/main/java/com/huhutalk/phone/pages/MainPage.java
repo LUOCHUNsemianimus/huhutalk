@@ -349,6 +349,12 @@ public class MainPage implements IPhonePage {
     private int stickerW = 24, stickerH = 24;
     private boolean stickerChosen = false;
 
+    private static final List<ResourceLocation> BUILTIN_STICKERS = List.of("sing", "diamond", "heart", "question")
+            .stream().map(name -> new ResourceLocation(
+                    HuhuTalk.MOD_ID, "textures/desktop_stickers/" + name + ".png")).toList();
+    private static final int BUILTIN_STICKER_SIZE = 1254;
+    private static int nextBuiltinSticker;
+
     public MainPage() {
         // apps 由 buildApps() 静态构建一次，构造函数不再往里 add，避免反复 new 造成重复图标
     }
@@ -398,6 +404,13 @@ public class MainPage implements IPhonePage {
     /** 选择桌面中央表情：优先按玩家状态，否则随机。仅进入桌面时调用一次。 */
     private void chooseSticker() {
         stickerChosen = true;
+        if (!com.huhutalk.integration.maid.MaidModPresence.isLoaded()) {
+            stickerTex = BUILTIN_STICKERS.get(nextBuiltinSticker);
+            nextBuiltinSticker = (nextBuiltinSticker + 1) % BUILTIN_STICKERS.size();
+            stickerW = BUILTIN_STICKER_SIZE;
+            stickerH = BUILTIN_STICKER_SIZE;
+            return;
+        }
         Minecraft mc = Minecraft.getInstance();
         boolean lowHp = false, lowFood = false;
         if (mc.player != null) {
@@ -524,7 +537,15 @@ public class MainPage implements IPhonePage {
         if (!stickerChosen) {
             chooseSticker();
         }
-        if (stickerTex != null) {
+        var resources = Minecraft.getInstance().getResourceManager();
+        boolean hasSticker = stickerTex != null && resources.getResource(stickerTex).isPresent();
+        if (!hasSticker && stickerTex != ICON_SYMBOL) {
+            stickerTex = ICON_SYMBOL;
+            stickerW = ICON_SYMBOL_SIZE;
+            stickerH = ICON_SYMBOL_SIZE;
+            hasSticker = resources.getResource(stickerTex).isPresent();
+        }
+        if (hasSticker) {
             int s = (int) (w * STICKER_WIDTH_RATIO);
             int sx = baseX + (w - s) / 2;
             int sy = baseY + (h - s) / 2;
@@ -589,6 +610,11 @@ public class MainPage implements IPhonePage {
             PhoneText.drawShaded(graphics, font, appLabel, lx, ly, LABEL_COLOR, ls);
 
             // HuhuTalk 未读红点
+            if ("ask_ai".equals(app.key) && AskAiUpdates.unread()) {
+                int size = PhoneText.px(6);
+                int right = x + iconW + size / 2;
+                graphics.fill(right - size, y - size / 2, right, y - size / 2 + size, 0xFFF14351);
+            }
             if (app.unreadBadge) {
                 int unread = NotificationManager.getTotalUnread();
                 if (unread > 0) {

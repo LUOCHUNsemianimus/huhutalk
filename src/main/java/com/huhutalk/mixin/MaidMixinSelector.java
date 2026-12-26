@@ -9,9 +9,9 @@ import org.spongepowered.asm.mixin.extensibility.IMixinInfo;
 
 public final class MaidMixinSelector implements IMixinConfigPlugin {
     private static final Set<String> MAID_MIXINS = Set.of(
-            "EntityMaidMixin", "ChatBubbleManagerMixin", "PlayerListRescueMixin",
+            "EntityMaidMixin", "MaidTrackingMixin", "ChatBubbleManagerMixin", "PlayerListRescueMixin",
             "GeckoMaidEntityMixin", "GeckoModelLoaderMixin", "GeckoLayerMaidHeldMixin", "MicrophoneManagerMixin",
-            "MaidMouthBedrockModelMixin", "MaidMouthGeckoRendererMixin",
+            "MaidMouthBedrockModelMixin", "MaidMouthGeckoRendererMixin", "ChatBubbleRendererMixin",
             "EntityMaidVideoRendererAccessor", "MaidWirelessStorageMixin", "MaidFarmHarvestMixin", "MaidAgreementWirelessMixin");
 
     @Override

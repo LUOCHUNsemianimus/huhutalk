@@ -10,6 +10,7 @@ import com.huhutalk.client.chat.GroupMediaClient;
 import com.huhutalk.client.space.SpaceImagePicker;
 import com.huhutalk.common.chat.GroupChat.Actor;
 import com.huhutalk.common.chat.GroupChat.Group;
+import com.huhutalk.common.space.SpaceSubject;
 import com.huhutalk.phone.PhoneOverlay;
 import com.mojang.blaze3d.platform.NativeImage;
 import java.io.IOException;
@@ -91,11 +92,16 @@ public final class GroupAvatar {
         }
         graphics.fill(x, y, x + size, y + size, background);
         if (entry.texture != null) {
-            PhoneImages.drawFit(graphics, entry.texture, x, y, size, size, entry.width, entry.height);
+            PhoneImages.withAvatarState(graphics, () -> PhoneImages.drawFit(graphics, entry.texture, x, y, size, size, entry.width, entry.height));
         } else {
             var font = Minecraft.getInstance().font;
             String initial = group.name().isEmpty() ? "?" : group.name().substring(0, group.name().offsetByCodePoints(0, 1));
-            PhoneText.drawCenteredIn(graphics, font, initial, x, y, size, size, 0xffffffff, PhoneText.scale(0.85f));
+            int center = background & 0xffffff;
+            int red = center >> 16;
+            int green = center >> 8 & 255;
+            int blue = center & 255;
+            int ink = 299 * red + 587 * green + 114 * blue >= 128000 ? 0xff231820 : 0xffffffff;
+            PhoneText.drawCenteredIn(graphics, font, initial, x, y, size, size, ink, PhoneText.scale(0.85f));
         }
     }
 
@@ -213,5 +219,34 @@ public final class GroupAvatar {
         @Override public boolean mouseScrolled(double x, double y, double delta) {
             return y >= contentTop() && list.mouseScrolled(delta);
         }
+    }
+    static void drawMemberPortrait(GuiGraphics graphics, SpaceSubject subject,
+                                   int x, int y, int size, int fallback) {
+        if (subject.kind() == SpaceSubject.Kind.PLAYER) {
+            PhoneImages.drawPlayerHead(graphics, UUID.fromString(subject.id()), x, y, size);
+        } else {
+            SpaceDisplay.avatar(graphics, subject, x, y, size, fallback);
+        }
+    }
+
+    static void drawRound(GuiGraphics g, int x, int y, int size, Runnable draw) {
+        double radius = size * 0.5;
+        for (int row = 0; row < size; ) {
+            int inset = circleInset(row, radius);
+            int end = row + 1;
+            while (end < size && circleInset(end, radius) == inset) end++;
+            g.enableScissor(x + inset, y + row, x + size - inset, y + end);
+            try {
+                draw.run();
+            } finally {
+                g.disableScissor();
+            }
+            row = end;
+        }
+    }
+
+    private static int circleInset(int row, double radius) {
+        double dy = row + 0.5 - radius;
+        return (int) Math.round(radius - Math.sqrt(radius * radius - dy * dy));
     }
 }

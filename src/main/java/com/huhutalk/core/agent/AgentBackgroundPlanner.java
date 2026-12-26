@@ -374,7 +374,9 @@ public final class AgentBackgroundPlanner {
             return;
         }
         boolean realTeamDefault = realTeamDefault(team, server.getClass(), transport);
-        if (realTeamDefault && !observedProvider(site)) {
+        // Even a compatible provider cannot account for team calls on this port.
+        // Keep a second barrier here for direct callers outside AgentDecisionLoop.
+        if (realTeamDefault) {
             AgentDecisionLoop.onPlanFailure(server, snapshot.maidId(), snapshot.goalId(), requestId,
                     "team_plan_provider_unobservable");
             return;

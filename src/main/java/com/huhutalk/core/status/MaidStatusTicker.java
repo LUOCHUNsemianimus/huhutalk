@@ -1,14 +1,13 @@
 package com.huhutalk.core.status;
 
+import com.huhutalk.core.load.LoadedMaidIndex;
 import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
 import com.huhutalk.common.MaidStableIdHelper;
 import com.huhutalk.common.PhoneHelper;
 import com.huhutalk.core.move.MaidMoveData;
 import com.huhutalk.network.S2CMaidStatusPacket;
 import net.minecraft.server.MinecraftServer;
-import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
-import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
@@ -46,31 +45,31 @@ public class MaidStatusTicker {
         scan(server);
     }
 
+    @SubscribeEvent
+    public void onStopped(net.minecraftforge.event.server.ServerStoppedEvent event) {
+        lastSent.clear();
+    }
+
     private void scan(MinecraftServer server) {
         Set<String> seen = new HashSet<>();
-        for (ServerLevel level : server.getAllLevels()) {
-            for (Entity entity : level.getAllEntities()) {
-                if (entity instanceof EntityMaid maid) {
-                    String stableId = MaidStableIdHelper.getOrCreateStableId(maid);
-                    seen.add(stableId);
+        for (var maid : LoadedMaidIndex.inLevelOrder(server)) {
+            String stableId = MaidStableIdHelper.getOrCreateStableId(maid);
+            seen.add(stableId);
 
-                    // 没手机 / 正在被调度移动守家 → 不检索状态
-                    if (!PhoneHelper.hasPhone(maid) || MaidMoveData.hasTarget(maid)) {
-                        continue;
-                    }
+            // 没手机 / 正在被调度移动守家 → 不检索状态
+            if (!PhoneHelper.hasPhone(maid) || MaidMoveData.hasTarget(maid)) {
+                continue;
+            }
 
-                    String status = MaidStatusText.compute(maid);
-                    String prev = lastSent.get(stableId);
-                    if (status.equals(prev)) {
-                        continue;
-                    }
-                    lastSent.put(stableId, status);
-
-                    LivingEntity owner = maid.getOwner();
-                    if (owner instanceof ServerPlayer sp && sp.isAlive()) {
-                        PacketDistributor.sendToPlayer(sp, new S2CMaidStatusPacket(stableId, status));
-                    }
-                }
+            String status = MaidStatusText.compute(maid);
+            String prev = lastSent.get(stableId);
+            if (status.equals(prev)) {
+                continue;
+            }
+            LivingEntity owner = maid.getOwner();
+            if (owner instanceof ServerPlayer sp && sp.isAlive() && sp.connection != null) {
+                PacketDistributor.sendToPlayer(sp, new S2CMaidStatusPacket(stableId, status));
+                lastSent.put(stableId, status);
             }
         }
         // 清理已不在场（卸载/死亡）的女仆，避免缓存膨胀

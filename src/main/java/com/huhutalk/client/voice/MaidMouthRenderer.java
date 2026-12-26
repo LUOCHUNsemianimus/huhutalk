@@ -6,6 +6,7 @@ import com.github.tartaricacid.touhoulittlemaid.entity.passive.EntityMaid;
 import com.github.tartaricacid.touhoulittlemaid.geckolib3.geo.animated.AnimatedGeoBone;
 import com.github.tartaricacid.touhoulittlemaid.geckolib3.geo.animated.AnimatedGeoModel;
 import com.github.tartaricacid.touhoulittlemaid.geckolib3.core.snapshot.BoneSnapshot;
+import com.huhutalk.client.render.MaidVideoCamera;
 import com.huhutalk.client.render.SelfieCameraTarget;
 import com.huhutalk.common.StableIdProvider;
 import com.huhutalk.common.voice.LipSyncController.MouthPose;
@@ -21,6 +22,7 @@ import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.WeakHashMap;
 
 /**
  * 把当前真实播放口型应用到女仆 Bedrock/Gecko 模型。
@@ -34,6 +36,10 @@ public final class MaidMouthRenderer {
 
     private static final ThreadLocal<Deque<Scope>> FRAMES =
             ThreadLocal.withInitial(ArrayDeque::new);
+
+    // The base Gecko model has a fixed bone table. Reloaded model instances get fresh indices.
+    private static final ThreadLocal<Map<AnimatedGeoModel, Map<String, MouthIndex>>> MOUTH_INDICES =
+            ThreadLocal.withInitial(WeakHashMap::new);
 
     /** 视频 pass 中按模型调整嘴叶本地 Z，避免部分几何仍埋在脸部。 */
     private static final String WINE_FOX = "geckolib:winefox";
@@ -87,23 +93,22 @@ public final class MaidMouthRenderer {
         if (pose.isEmpty()) {
             return;
         }
-        String modelId = SelfieCameraTarget.usesCallSubject(maid) ? maid.getModelId() : null;
-        if (pose.get() == MouthPose.OPEN_SMILE1_INVERTED && WINE_FOX.equals(modelId)) {
-            for (Map.Entry<String, AnimatedGeoBone> entry : model.bones().entrySet()) {
-                if ("xiao".equalsIgnoreCase(entry.getKey())) {
-                    AnimatedGeoBone bone = entry.getValue();
-                    float rotation = bone.getRotationZ();
-                    float y = bone.getPositionY();
-                    if (restoreAfterRender(() -> { bone.setRotationZ(rotation); bone.setPositionY(y); })) {
-                        bone.setRotationZ(rotation + (float) Math.PI);
-                        // Geometry Y is opposite the Gecko position Y axis.
-                        bone.setPositionY(y - 0.075F);
-                    }
-                    break;
-                }
+        boolean camera = SelfieCameraTarget.usesCallSubject(maid);
+        String modelId = camera ? maid.getModelId() : null;
+        if (MaidVideoCamera.isProbing(maid) && mouthIndex(maid.getModelId(), model).independentProbe()) return;
+        MouthIndex index = mouthIndex(modelId, model);
+        if (camera && pose.get() == MouthPose.OPEN_SMILE1_INVERTED && WINE_FOX.equals(modelId)
+                && index.smile() != null) {
+            AnimatedGeoBone bone = index.smile();
+            float rotation = bone.getRotationZ();
+            float y = bone.getPositionY();
+            if (restoreAfterRender(() -> { bone.setRotationZ(rotation); bone.setPositionY(y); })) {
+                bone.setRotationZ(rotation + (float) Math.PI);
+                // Geometry Y is opposite the Gecko position Y axis.
+                bone.setPositionY(y - 0.075F);
             }
         }
-        var bones = mouthBones(modelId, model, SelfieCameraTarget.usesCallSubject(maid));
+        var bones = index.prepare(camera ? modelId : null);
         var selection = MouthPoseSelector.selectForModel(bones, pose.get(), modelId);
         if (pose.get() != MouthPose.REST_CHILL || selection != null && selection.pose() == MouthPose.REST_CHILL) {
             frame.applyCubesForModel(bones, pose.get(), modelId);
@@ -122,7 +127,7 @@ public final class MaidMouthRenderer {
             return false;
         }
         String modelId = maid.getModelId();
-        Map<String, MouthPoseSelector.BoneVisibility> bones = mouthBones(modelId, model, SelfieCameraTarget.usesCallSubject(maid));
+        var bones = mouthIndex(modelId, model).prepare(SelfieCameraTarget.usesCallSubject(maid) ? modelId : null);
         if (MouthPoseSelector.selectForModel(bones, desired, modelId) == null) {
             return false;
         }
@@ -130,17 +135,39 @@ public final class MaidMouthRenderer {
         return true;
     }
 
-    private static Map<String, MouthPoseSelector.BoneVisibility> mouthBones(
-            String modelId, AnimatedGeoModel model, boolean video) {
-        Map<String, MouthPoseSelector.BoneVisibility> bones = new HashMap<>();
-        for (Map.Entry<String, AnimatedGeoBone> entry : model.bones().entrySet()) {
-            if (MouthPoseSelector.isMouthBone(entry.getKey())
-                    || MouthPoseSelector.isModelMouthBone(modelId, entry.getKey())) {
-                applyMouthDepth(video ? modelId : null, entry.getKey(), entry.getValue());
-                bones.put(entry.getKey(), new GeckoBone(entry.getValue()));
+    private record MouthIndex(Map<String, GeckoBone> bones, AnimatedGeoBone smile, boolean independentProbe) {
+        Map<String, GeckoBone> prepare(String videoModel) {
+            if (videoModel != null) {
+                bones.forEach((name, bone) -> applyMouthDepth(videoModel, name, bone.bone()));
+            }
+            return bones;
+        }
+    }
+
+    private static MouthIndex mouthIndex(String modelId, AnimatedGeoModel model) {
+        if (model.getClass() != AnimatedGeoModel.class) return buildMouthIndex(modelId, model);
+        return MOUTH_INDICES.get().computeIfAbsent(model, ignored -> new HashMap<>())
+                .computeIfAbsent(modelId, id -> buildMouthIndex(id, model));
+    }
+
+    private static MouthIndex buildMouthIndex(String modelId, AnimatedGeoModel model) {
+        Map<String, GeckoBone> bones = new HashMap<>();
+        AnimatedGeoBone smile = null;
+        boolean independent = WINE_FOX.equals(modelId) && model.getClass() == AnimatedGeoModel.class
+                && !model.headBones().isEmpty() && !model.rightHandBones().isEmpty();
+        for (var entry : model.bones().entrySet()) {
+            String name = entry.getKey();
+            AnimatedGeoBone bone = entry.getValue();
+            boolean isSmile = "xiao".equalsIgnoreCase(name);
+            if (isSmile && smile == null) smile = bone;
+            boolean isMouth = MouthPoseSelector.isMouthBone(name) || MouthPoseSelector.isModelMouthBone(modelId, name);
+            if (isMouth) bones.put(name, new GeckoBone(bone));
+            if (independent && (isMouth || isSmile)
+                    && (model.headBones().contains(bone) || model.rightHandBones().contains(bone))) {
+                independent = false;
             }
         }
-        return bones;
+        return new MouthIndex(bones, smile, independent);
     }
 
     /**

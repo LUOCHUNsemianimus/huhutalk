@@ -18,6 +18,7 @@ import net.minecraft.world.entity.Entity;
 import net.minecraftforge.eventbus.api.EventPriority;
 import net.minecraftforge.eventbus.api.IEventBus;
 import net.minecraftforge.event.entity.EntityLeaveLevelEvent;
+import net.minecraftforge.event.entity.EntityJoinLevelEvent;
 import net.minecraftforge.event.entity.living.LivingDamageEvent;
 import net.minecraftforge.event.entity.living.LivingDeathEvent;
 import net.minecraftforge.event.entity.player.AdvancementEvent;
@@ -31,7 +32,6 @@ import java.util.UUID;
 /** Normal gameplay sources for facts about the owner of a maid. */
 public final class MaidWorldFactEvents {
     private static final int WITNESS_RADIUS = 24;
-    private static final int HOME_SAMPLE_INTERVAL = 200;
     private static final int CLEANUP_INTERVAL = 1200;
 
     private MaidWorldFactEvents() {}
@@ -41,6 +41,11 @@ public final class MaidWorldFactEvents {
         bus.addListener(EventPriority.NORMAL, false, AdvancementEvent.AdvancementEarnEvent.class, MaidWorldFactEvents::advancement);
         bus.addListener(EventPriority.LOWEST, false, LivingDeathEvent.class, MaidWorldFactEvents::death);
         bus.addListener(EventPriority.LOWEST, false, LivingDamageEvent.class, MaidWorldFactEvents::damage);
+        bus.addListener(EventPriority.NORMAL, false, EntityJoinLevelEvent.class, event -> {
+            if (event.getLevel() instanceof ServerLevel level && event.getEntity() instanceof EntityMaid maid) {
+                SpaceService.trackMaidLife(level.getServer(), maid);
+            }
+        });
         bus.addListener(EventPriority.NORMAL, false, EntityLeaveLevelEvent.class, MaidWorldFactEvents::maidLeft);
         bus.addListener(EventPriority.NORMAL, false, EntityLeaveLevelEvent.class,
                 com.huhutalk.core.social.GroupTeamDelegation::workerLeftLevel);
@@ -106,7 +111,7 @@ public final class MaidWorldFactEvents {
                     || (maid.canBrainMoving() && !AgentGoalService.hasActiveGoal(maid)));
     }
 
-    private static void sampleHome(MinecraftServer server, Entity maid, UUID ownerId, ServerPlayer owner,
+    public static void sampleHome(MinecraftServer server, Entity maid, UUID ownerId, ServerPlayer owner,
                                   String observedHome, long now, long sampleInterval) {
         boolean canObserve = observedHome != null && owner != null && owner.isAlive() && !owner.isSpectator()
                 && !owner.isInvisible() && owner.level() == maid.level();
@@ -116,9 +121,10 @@ public final class MaidWorldFactEvents {
     }
 
     private static void maidLeft(EntityLeaveLevelEvent event) {
-        if (event.getLevel() instanceof ServerLevel level && event.getEntity() instanceof EntityMaid maid
-                && maid.getOwnerUUID() != null) {
-            WorldFactData.get(level.getServer()).forgetHomeObservation(maid.getOwnerUUID(), maid.getUUID());
+        if (event.getLevel() instanceof ServerLevel level && event.getEntity() instanceof EntityMaid maid) {
+            if (maid.getOwnerUUID() != null) {
+                WorldFactData.get(level.getServer()).forgetHomeObservation(maid.getOwnerUUID(), maid.getUUID());
+            }
             SpaceService.forgetMaidLife(level.getServer(), maid);
         }
     }
@@ -137,19 +143,6 @@ public final class MaidWorldFactEvents {
         if (event.phase != TickEvent.Phase.END) return;
         var server = event.getServer();
         long now = server.overworld().getGameTime();
-        if (now % HOME_SAMPLE_INTERVAL == 0) {
-            for (ServerLevel level : server.getAllLevels()) {
-                for (Entity entity : level.getAllEntities()) {
-                    if (entity instanceof EntityMaid maid && MaidGroupChatMembers.isEligibleWorldMaid(maid)) {
-                        UUID ownerId = maid.getOwnerUUID();
-                        ServerPlayer owner = server.getPlayerList().getPlayer(ownerId);
-                        sampleHome(server, maid, ownerId, owner, MaidActivityObservation.observedHome(maid),
-                                now, HOME_SAMPLE_INTERVAL);
-                        SpaceService.observeMaidLife(server, maid);
-                    }
-                }
-            }
-        }
         if (now % CLEANUP_INTERVAL == 0) WorldFactData.get(server).prune(now);
     }
 }

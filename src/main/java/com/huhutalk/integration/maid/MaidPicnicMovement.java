@@ -46,6 +46,8 @@ public final class MaidPicnicMovement {
     private static final int MIN_DISTANCE_SQUARED = 25;
     private static final int MAX_DISTANCE_SQUARED = 24 * 24;
     private static final int EXPEDITION_RADIUS = 512;
+    private record Route(UUID activity, BlockPos target, int renewedAt) {}
+    private static final Map<EntityMaid, Route> ROUTES = new WeakHashMap<>();
     private static final Map<EntityMaid, Walk> WALKS = new WeakHashMap<>();
     private static final Map<EntityMaid, MiningTicket> MINING_TICKETS = new WeakHashMap<>();
     private static final TicketType<UUID> MINING_WALK = TicketType.create("huhutalk_mining_walk", UUID::compareTo, 40);
@@ -171,10 +173,34 @@ public final class MaidPicnicMovement {
     }
 
     public static boolean travel(Entity entity, UUID id, Original original, Place destination) {
-        if (!(entity instanceof EntityMaid maid) || !local(maid, destination) || !sameMode(maid, original)) return false;
-        if (!hold(entity, id, original)) return false;
-        walk(maid, destination);
-        return true;
+        if (!(entity instanceof EntityMaid maid) || !(maid.level() instanceof ServerLevel level)
+                || !level.dimension().location().toString().equals(destination.dimension())
+                || !hold(maid, id, original)) return false;
+        boolean loaded = local(maid, destination);
+        if (loaded) walk(maid, destination);
+        renewRoute(maid, id, destination);
+        return loaded;
+    }
+
+    private static void renewRoute(EntityMaid maid, UUID id, Place destination) {
+        BlockPos target = pos(destination.position());
+        if (isMining(maid) || maid.blockPosition().distSqr(target) <= 2) {
+            ROUTES.remove(maid);
+            return;
+        }
+        ROUTES.put(maid, new Route(id, target, maid.getServer().getTickCount()));
+    }
+
+    public static BlockPos walkDestination(EntityMaid maid, int now) {
+        Route route = ROUTES.get(maid);
+        if (route == null || !routeCurrent(now, route.renewedAt()) || !marked(maid, route.activity())
+                || !ownsMovement(maid) || isMining(maid) || maid.blockPosition().distSqr(route.target()) <= 2) return null;
+        return route.target();
+    }
+
+    static boolean routeCurrent(int now, int renewedAt) {
+        int age = now - renewedAt;
+        return age >= 0 && age <= 20;
     }
 
     public static boolean hold(Entity entity, UUID id, Original original) {
@@ -193,6 +219,7 @@ public final class MaidPicnicMovement {
 
     public static boolean holdMining(Entity entity, UUID id, Original original) {
         if (!(entity instanceof EntityMaid maid) || !hold(maid, id, original)) return false;
+        ROUTES.remove(maid);
         maid.getPersistentData().putBoolean(MINING, true);
         keepMiningChunk(maid);
         return true;
@@ -338,6 +365,8 @@ public final class MaidPicnicMovement {
     public static GroupActivity.Participation release(Entity entity, UUID id, Original original, boolean mayReturn) {
         if (!(entity instanceof EntityMaid maid)) return GroupActivity.Participation.RELEASED;
         if (!marked(maid, id)) {
+            Route route = ROUTES.get(maid);
+            if (route != null && id.equals(route.activity())) ROUTES.remove(maid);
             return mayReturn && arrived(maid, original.position()) && sameMode(maid, original)
                     && maid.getTask().getUid().toString().equals(original.taskId())
                     ? GroupActivity.Participation.RESTORED : GroupActivity.Participation.RELEASED;
@@ -353,8 +382,9 @@ public final class MaidPicnicMovement {
                 if (maid.onGround() && !followingMiningLeg(maid, id) && canWalkTo(maid, original.position())) {
                     walk(maid, original.position());
                 }
-            } else if (local(maid, original.position())) {
-                walk(maid, original.position());
+            } else {
+                if (local(maid, original.position())) walk(maid, original.position());
+                renewRoute(maid, id, original.position());
             }
             return GroupActivity.Participation.RETURNING;
         }
@@ -405,6 +435,7 @@ public final class MaidPicnicMovement {
     }
 
     private static void clearWalk(EntityMaid maid) {
+        ROUTES.remove(maid);
         Walk walk = WALKS.remove(maid);
         if (walk == null) return;
         if (walk.target() == null) {

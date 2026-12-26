@@ -122,6 +122,12 @@ public final class GroupDialogueScheduler {
         return !closed && !room.busy() && pendingCount == 0;
     }
 
+    long remainingOpeningSeconds(long through, long interval) {
+        if (openingThrough != through) return -1;
+        long remaining = Math.max(0, interval - (clock.getAsLong() - openingSince));
+        return (remaining + 999_999_999L) / 1_000_000_000L;
+    }
+
     boolean openingDue(long through, long interval, RoomState room) {
         long now = clock.getAsLong();
         if (openingThrough != through) {

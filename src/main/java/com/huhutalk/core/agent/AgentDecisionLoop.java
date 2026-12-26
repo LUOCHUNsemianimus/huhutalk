@@ -267,6 +267,10 @@ public final class AgentDecisionLoop {
             return;
         }
         String prior = run.statusReason();
+        // Forge lacks the provider hook for TeamExchange. Stop before reserving a
+        // planning attempt, without disabling local orders or offline GameTests.
+        if (run.blockUnmeteredPlan(AgentBackgroundPlanner.realTeamDefault(team, server.getClass(), transport),
+                AgentSingleBlockOrder.parse(context.goal().requestText()) != null)) return;
         if (AgentBackgroundPlanner.worldBudgetPaused(server, context, transport)) {
             run.retryAtTick = now + 20;
             return;
@@ -1222,6 +1226,13 @@ public final class AgentDecisionLoop {
                 statusReason = "budget_exhausted";
                 return false;
             }
+            return true;
+        }
+
+        boolean blockUnmeteredPlan(boolean liveTeamTransport, boolean localOrder) {
+            if (!liveTeamTransport || localOrder) return false;
+            phase = Phase.BLOCKED;
+            statusReason = "team_plan_provider_unobservable";
             return true;
         }
 

@@ -380,6 +380,23 @@ final class GroupChatStore {
         return new Page(document.group, newestFirst(messages), false);
     }
 
+    // Resolve all trace rows against the same membership and visibility snapshot.
+    Map<Long, String> traceTexts(UUID id, Actor player,
+            List<com.huhutalk.network.GroupTracePayloads.Row> rows) throws IOException {
+        var doc = require(id,player,null);
+        long floor = visibilityFloor(doc,player,null);
+        var found = new HashMap<Long, String>();
+        for (var row : rows) {
+            long seq = row.sequence();
+            if (seq <= floor || seq <= 0 || seq > doc.entries.size()) continue;
+            var entry = doc.entries.get(Math.toIntExact(seq-1));
+            var msg = entry.message;
+            if (msg.type() == MessageType.TEXT && msg.sender().equals(player) && msg.sequence() == seq
+                    && msg.timestampMillis() == row.time() && visible(doc,player,entry)) found.put(seq,msg.text());
+        }
+        return found;
+    }
+
     boolean canSeeMessage(UUID group, Actor actor, UUID owner, long sequence) throws IOException {
         var document = require(group, actor, owner);
         return sequence > visibilityFloor(document, actor, owner) && sequence <= document.entries.size()
@@ -404,7 +421,12 @@ final class GroupChatStore {
     }
 
     record HistoryLine(Actor sender, String author, long sequence, long timestampMillis, MessageType type,
-                       String text, ConversationArchive.Quote quote, Actor quoteSender) {
+                       String text, ConversationArchive.Quote quote, Actor quoteSender, String attachmentFact) {
+        HistoryLine(Actor sender, String author, long sequence, long timestampMillis, MessageType type,
+                    String text, ConversationArchive.Quote quote, Actor quoteSender) {
+            this(sender, author, sequence, timestampMillis, type, text, quote, quoteSender, null);
+        }
+
         HistoryLine(Actor sender, String author, long sequence, long timestampMillis, MessageType type,
                     String text, ConversationArchive.Quote quote) {
             this(sender, author, sequence, timestampMillis, type, text, quote, null);
@@ -428,7 +450,7 @@ final class GroupChatStore {
                 quoteSender = source.sender();
             }
             rows.add(new HistoryLine(message.sender(), author(document, message), message.sequence(),
-                    message.timestampMillis(), message.type(), message.text(), resolvedQuote, quoteSender));
+                    message.timestampMillis(), message.type(), message.text(), resolvedQuote, quoteSender, attachmentFact(document, message)));
         }
         return List.copyOf(rows);
     }
@@ -440,8 +462,13 @@ final class GroupChatStore {
     }
 
     List<HistoryLine> directorHistory(UUID group, Actor requester, List<HistoryLine> common) throws IOException {
-        var document = require(group, requester, null);
-        long floor = visibilityFloor(document, requester, null);
+        return directorHistory(group, requester, null, common);
+    }
+
+    List<HistoryLine> directorHistory(UUID group, Actor requester, UUID owner, List<HistoryLine> common)
+            throws IOException {
+        var document = require(group, requester, owner);
+        long floor = visibilityFloor(document, requester, owner);
         var rows = new ArrayList<HistoryLine>();
         for (var row : common) {
             if (row.sequence() <= floor || row.sequence() > document.entries.size()) continue;
@@ -456,7 +483,7 @@ final class GroupChatStore {
             var source = quote == null ? null : bySequence.get(quote.sequence());
             boolean resolved = source != null && archiveId(group, source.sequence()).equals(quote.id());
             return new HistoryLine(row.sender(), row.author(), row.sequence(), row.timestampMillis(),
-                    row.type(), row.text(), resolved ? quote : null, resolved ? source.sender() : null);
+                    row.type(), row.text(), resolved ? quote : null, resolved ? source.sender() : null, row.attachmentFact());
         }).toList();
     }
 
@@ -523,7 +550,7 @@ final class GroupChatStore {
     }
 
     private HistorySearch searchHistory(HistoryView view, String text, Actor sender,
-                                        long afterExclusive, long throughInclusive) {
+                                        long afterExclusive, long throughInclusive) throws IOException {
         if (afterExclusive < 0 || throughInclusive < afterExclusive) {
             throw new IllegalArgumentException("Invalid group history range");
         }
@@ -578,7 +605,7 @@ final class GroupChatStore {
                 .sorted(Comparator.comparing(Recipient::maid)).toList(), null));
     }
 
-    private AuthorizedHistory historyRange(HistoryView history, long afterExclusive, long throughInclusive) {
+    private AuthorizedHistory historyRange(HistoryView history, long afterExclusive, long throughInclusive) throws IOException {
         var document = history.document();
         int floor = Math.toIntExact(history.view().floor());
         int committedThrough = document.entries.size();
@@ -591,13 +618,15 @@ final class GroupChatStore {
                     || !history.visibleAuthor(entry.message.sender())) continue;
             var message = entry.message;
             var quote = message.quote();
+            Actor quoteSender = null;
             if (quote != null) {
                 var source = publicQuoteSource(document, floor, quote.id(), quote.sequence());
                 quote = source == null || !history.visibleAuthor(source.sender())
                         ? null : ConversationArchive.Quote.from(archiveRow(document, source));
+                if (quote != null) quoteSender = source.sender();
             }
             messages.add(new HistoryLine(message.sender(), author(document, message), message.sequence(),
-                    message.timestampMillis(), message.type(), message.text(), quote));
+                    message.timestampMillis(), message.type(), message.text(), quote, quoteSender, attachmentFact(document, message)));
         }
         return new AuthorizedHistory(committedThrough, messages);
     }
@@ -699,7 +728,7 @@ final class GroupChatStore {
         return summary;
     }
 
-    private boolean summaryMatches(HistoryView history, GroupHistorySummaryStore.Summary summary) {
+    private boolean summaryMatches(HistoryView history, GroupHistorySummaryStore.Summary summary) throws IOException {
         return summary != null && summary.through() <= history.document().entries.size()
                 && summaries.historyDigest(historyRange(history, history.view().floor(), summary.through()).messages())
                         .equals(summary.historyDigest());
@@ -883,6 +912,24 @@ final class GroupChatStore {
         return new Media(message, mediaBytes(mediaPath(group, attachment)));
     }
 
+    Map<UUID, String> directorStickers(UUID group, Actor maid, UUID owner) throws IOException {
+        var document = require(group, maid, owner);
+        return directorStickers(document, maid, owner, document.entries.size());
+    }
+
+    private static Map<UUID, String> directorStickers(Document document, Actor maid, UUID owner, int through) {
+        int floor = Math.max(publicPlayerFloor(document), visibilityFloor(document, maid, owner));
+        var stickers = new java.util.LinkedHashMap<UUID, String>();
+        for (int index = through - 1; index >= floor && stickers.size() < 8; index--) {
+            var entry = document.entries.get(index);
+            var message = entry.message;
+            if (entry.privatePermission == null && message.type() == MessageType.STICKER) {
+                stickers.putIfAbsent(message.attachment(), message.text());
+            }
+        }
+        return stickers;
+    }
+
     Message maidImageSource(UUID group, Actor maid, UUID owner, String messageId) throws IOException {
         var document = require(group, maid, owner);
         var source = quoteSource(document, visibilityFloor(document, maid, owner), messageId);
@@ -945,6 +992,24 @@ final class GroupChatStore {
                 "status", share.stage().name())).toList());
     }
 
+    private String attachmentFact(Document document, Message message) throws IOException {
+        if (message.type() == MessageType.ITEM) {
+            var item = document.items.get(message.attachment());
+            if (item == null) return null;
+            var shares = item.split() ? itemShares(document, item) : List.of(item);
+            return shares.stream().map(share -> share.stacks().stream()
+                    .map(stack -> stack.count() + " × " + stack.itemId())
+                    .collect(java.util.stream.Collectors.joining(", ")) + " (" + share.stage().name() + ")")
+                    .collect(java.util.stream.Collectors.joining("; "));
+        }
+        if (!describedImage(document, message)) return null;
+        try (var input = Files.newInputStream(imageDescriptionPath(document.group.id(), message.attachment()))) {
+            return "Visual description: " + new String(input.readNBytes(2400), java.nio.charset.StandardCharsets.UTF_8);
+        } catch (java.nio.file.NoSuchFileException missing) {
+            return null;
+        }
+    }
+
     private boolean describedImage(Document document, Message source) {
         return source.type() == MessageType.IMAGE && source.sender().kind() == Kind.PLAYER
                 && Files.isRegularFile(imageDescriptionPath(document.group.id(), source.attachment()));
@@ -984,19 +1049,33 @@ final class GroupChatStore {
         } else ArchiveAssetStore.validatePngBytes(bytes);
         var entries = new ArrayList<>(document.entries);
         entries.add(new Entry(request, message, List.of()));
-        writeMedia(asset, bytes);
+        writeWithMedia(document.history(entries, document.readThrough, document.reminders), asset, bytes);
+        return new Sent(document.group, message, true, false, Set.of(), document.muted,
+                document.cleared, source == null ? null : source.sender());
+    }
+
+    private void writeWithMedia(Document updated, Path asset, byte[] bytes) throws IOException {
+        writeWithMedia(updated, Map.of(asset, bytes));
+    }
+
+    private void writeWithMedia(Document updated, Map<Path, byte[]> assets) throws IOException {
+        var written = new ArrayList<Path>();
         try {
-            write(document.history(entries, document.readThrough, document.reminders));
-        } catch (IOException failure) {
-            try {
-                Files.deleteIfExists(asset);
-            } catch (IOException cleanup) {
-                failure.addSuppressed(cleanup);
+            for (var asset : assets.entrySet()) {
+                writeMedia(asset.getKey(), asset.getValue());
+                written.add(asset.getKey());
+            }
+            write(updated);
+        } catch (IOException | RuntimeException failure) {
+            for (var asset : written) {
+                try {
+                    Files.deleteIfExists(asset);
+                } catch (IOException cleanup) {
+                    failure.addSuppressed(cleanup);
+                }
             }
             throw failure;
         }
-        return new Sent(document.group, message, true, false, Set.of(), document.muted,
-                document.cleared, source == null ? null : source.sender());
     }
 
     Group requireAvatarManager(UUID id, Actor player) throws IOException {
@@ -1339,6 +1418,54 @@ final class GroupChatStore {
                 archiveId(group, binding.cycle().triggerSequence()), null, binding, waitForPlayer, !continueDialogue && !waitForPlayer);
     }
 
+    List<Sent> sendReplyUnits(Snapshot binding, Actor actor, UUID owner, UUID request, UUID operation,
+                              List<ChatReplyUnits.Unit> units, List<String> fallback, String quote,
+                              boolean waitForPlayer, boolean endAfterReply) throws IOException {
+        if (operation == null || !operation.equals(binding.cycle().paymentOperation())) {
+            throw new SecurityException("Group reply payment binding mismatch");
+        }
+        if (units.size() > ChatReplyUnits.MAX_UNITS || units.stream().filter(ChatReplyUnits.Unit::isText)
+                .mapToLong(unit -> unit.value().length()).sum() > GroupChat.MAX_TEXT) {
+            throw new IllegalArgumentException("Invalid group reply batch");
+        }
+        var document = require(binding.group(), actor, owner);
+        var allowed = directorStickers(document, actor, owner,
+                Math.toIntExact(Math.min(binding.ledgerThrough(), document.entries.size())));
+        var rows = new ArrayList<String>();
+        var stickers = new HashMap<Integer, byte[]>();
+        for (var unit : units) {
+            switch (unit.kind()) {
+                case TEXT -> rows.add(unit.value());
+                case STICKER -> {
+                    var reference = allowed.keySet().stream()
+                            .filter(id -> id.toString().equals(unit.value())).findFirst().orElse(null);
+                    if (reference == null) continue;
+                    try {
+                        var bytes = mediaBytes(mediaPath(binding.group(), reference));
+                        ArchiveAssetStore.validatePngBytes(bytes);
+                        stickers.put(rows.size(), bytes);
+                        rows.add("");
+                    } catch (java.nio.file.NoSuchFileException | IllegalArgumentException
+                             | com.huhutalk.core.archive.ArchiveException unavailable) {
+                        // The source can disappear between prompt construction and publication.
+                    }
+                }
+            }
+        }
+        if (rows.isEmpty()) {
+            if (fallback.isEmpty()) return List.of();
+            rows.addAll(fallback);
+        }
+        if (rows.size() > ChatReplyUnits.MAX_UNITS || rows.stream().mapToLong(String::length).sum() > GroupChat.MAX_TEXT) {
+            throw new IllegalArgumentException("Invalid group reply batch");
+        }
+        for (int index = 0; index < rows.size(); index++) {
+            if (!stickers.containsKey(index)) GroupChat.requireText(rows.get(index), GroupChat.MAX_TEXT);
+        }
+        return sendReplyBatch(binding.group(), actor, owner, request, rows, List.of(), quote, null,
+                binding, waitForPlayer, endAfterReply, null, stickers, true);
+    }
+
     private Sent send(UUID id, Actor actor, UUID owner, UUID request, String text, List<Mention> mentions,
                       String quoteId, GroupPrivateSharing.Permission privatePermission, Snapshot replyCycle,
                       boolean waitForPlayer, boolean endAfterReply) throws IOException {
@@ -1346,19 +1473,70 @@ final class GroupChatStore {
                 privatePermission, replyCycle, waitForPlayer, endAfterReply).get(0);
     }
 
+    Sent send(UUID id, Actor actor, UUID owner, UUID request, String text, List<Mention> mentions, String quoteId,
+              GroupPrivateSharing.Permission privatePermission, Snapshot replyCycle, boolean waitForPlayer,
+              Message directorQuote, UUID stickerId) throws IOException {
+        if (directorQuote != null) {
+            var document = require(id, actor, owner);
+            String selectedQuote = archiveId(id, directorQuote.sequence());
+            if (!directorQuote.equals(publicQuoteSource(document, visibilityFloor(document, actor, owner),
+                    selectedQuote, directorQuote.sequence()))) {
+                throw new SecurityException("Director quote unavailable");
+            }
+            quoteId = selectedQuote;
+        }
+        return sendReplyBatch(id, actor, owner, request, java.util.Collections.singletonList(text),
+                mentions, quoteId, privatePermission, replyCycle, waitForPlayer, false, stickerId).get(0);
+    }
+
     private List<Sent> sendTextBatch(UUID id, Actor actor, UUID owner, UUID request, List<String> bubbles,
                                      List<Mention> mentions, String quoteId,
                                      GroupPrivateSharing.Permission privatePermission, Snapshot replyCycle,
                                      boolean waitForPlayer, boolean endAfterReply) throws IOException {
+        return sendReplyBatch(id, actor, owner, request, bubbles, mentions, quoteId,
+                privatePermission, replyCycle, waitForPlayer, endAfterReply, null);
+    }
+
+    private List<Sent> sendReplyBatch(UUID id, Actor actor, UUID owner, UUID request, List<String> bubbles,
+                                     List<Mention> mentions, String quoteId,
+                                     GroupPrivateSharing.Permission privatePermission, Snapshot replyCycle,
+                                     boolean waitForPlayer, boolean endAfterReply, UUID stickerId) throws IOException {
+        return sendReplyBatch(id, actor, owner, request, bubbles, mentions, quoteId, privatePermission,
+                replyCycle, waitForPlayer, endAfterReply, stickerId, Map.of(), endAfterReply || bubbles.size() > 1);
+    }
+
+    private List<Sent> sendReplyBatch(UUID id, Actor actor, UUID owner, UUID request, List<String> bubbles,
+                                     List<Mention> mentions, String quoteId,
+                                     GroupPrivateSharing.Permission privatePermission, Snapshot replyCycle,
+                                     boolean waitForPlayer, boolean endAfterReply, UUID stickerId,
+                                     Map<Integer, byte[]> orderedStickers, boolean checkBatch) throws IOException {
         var text = bubbles.get(0);
         Document document = require(id, actor, owner);
+        byte[] sticker = orderedStickers.get(0);
+        if (stickerId != null && actor.kind() == Kind.MAID && replyCycle != null && replyCycle.cycle() != null
+                && replyCycle.cycle().quota() != null && replyCycle.cycle().quota().unbounded()
+                && !waitForPlayer && privatePermission == null && mentions.isEmpty()
+                && directorStickers(document, actor, owner,
+                        Math.toIntExact(Math.min(replyCycle.ledgerThrough(), document.entries.size()))).containsKey(stickerId)) {
+            try {
+                var bytes = mediaBytes(mediaPath(id, stickerId));
+                ArchiveAssetStore.validatePngBytes(bytes);
+                sticker = bytes;
+            } catch (java.nio.file.NoSuchFileException | IllegalArgumentException
+                     | com.huhutalk.core.archive.ArchiveException unavailable) {
+                // The reply can use the text supplied alongside its sticker selection.
+            }
+        }
+        var type = sticker == null ? MessageType.TEXT : MessageType.STICKER;
+        var attachment = sticker == null ? null : GroupItemEscrow.id(id, actor, request);
+        if (sticker != null) text = "";
         if (privatePermission != null && (server == null || !actor.equals(Actor.maid(privatePermission.maid()))
                 || !privatePermission.owner().equals(owner) || quoteId != null
                 || !GroupPrivateSharing.allows(server, document.group, document.group.members(), privatePermission))) {
             throw new SecurityException("Private group share permission changed");
         }
         Objects.requireNonNull(request);
-        GroupChat.requireText(text, GroupChat.MAX_TEXT);
+        if (sticker == null) GroupChat.requireText(text, GroupChat.MAX_TEXT);
         mentions = List.copyOf(mentions);
         var source = quoteId == null ? null : quoteSource(document, visibilityFloor(document, actor, owner), quoteId);
         if (replyCycle != null && replyCycle.cycle() != null && replyCycle.cycle().quota() != null
@@ -1368,13 +1546,14 @@ final class GroupChatStore {
         }
         for (Entry entry : document.entries) {
             if (entry.request.equals(request) && entry.message.sender().equals(actor)) {
-                if (entry.message.type() != MessageType.TEXT || !entry.message.text().equals(text)
+                if (entry.message.type() != type || !entry.message.text().equals(text)
+                        || sticker != null && !Arrays.equals(sticker, mediaBytes(mediaPath(id, attachment)))
                         || !entry.mentions.equals(mentions)
                         || !Objects.equals(privatePermission, entry.privatePermission)
                         || !Objects.equals(quoteId, entry.message.quote() == null ? null : entry.message.quote().id())) {
                     throw new IllegalStateException("Conflicting group message request");
                 }
-                if (endAfterReply) requireSameReplyBatch(document.entries, entry, bubbles);
+                if (checkBatch) requireSameReplyBatch(id, document.entries, entry, bubbles, orderedStickers);
                 boolean cleared = actor.kind() == Kind.PLAYER
                         && entry.message.sequence() <= document.cleared.getOrDefault(actor.id(), 0L);
                 return List.of(new Sent(document.group, cleared ? null : entry.message, false, false,
@@ -1406,6 +1585,7 @@ final class GroupChatStore {
         var entries = new ArrayList<>(document.entries);
         var pending = new ArrayList<>(document.reminders);
         var sent = new ArrayList<Sent>(bubbles.size());
+        var assets = new java.util.LinkedHashMap<Path, byte[]>();
         long timestamp = System.currentTimeMillis();
         for (int index = 0; index < bubbles.size(); index++) {
             boolean first = index == 0;
@@ -1416,8 +1596,12 @@ final class GroupChatStore {
                 throw new IllegalStateException("Conflicting group bubble request");
             }
             var rowTargets = first ? targets : Set.<Actor>of();
-            var message = new Message(entries.size() + 1L, actor, bubbles.get(index), timestamp,
-                    MessageType.TEXT, null, first ? quote : null);
+            var image = first ? sticker : orderedStickers.get(index);
+            var rowAttachment = image == null ? null : GroupItemEscrow.id(id, actor, rowRequest);
+            if (image != null) assets.put(mediaPath(id, rowAttachment), image);
+            var message = new Message(entries.size() + 1L, actor, first ? text : bubbles.get(index), timestamp,
+                    image == null ? MessageType.TEXT : MessageType.STICKER, rowAttachment,
+                    first ? quote : null, bubbles.size() > 1 ? request : null);
             pending.removeIf(reminder -> reminder.expired(timestamp)
                     || privatePermission == null && reminder.resolvedBy(message,
                             entries.get((int) reminder.sequence() - 1).message));
@@ -1437,7 +1621,7 @@ final class GroupChatStore {
             }
             updated = updated.dialogue(completed, document.cycleEvents);
         }
-        write(updated);
+        writeWithMedia(updated, assets);
         return List.copyOf(sent);
     }
 
@@ -1446,7 +1630,8 @@ final class GroupChatStore {
                 ("forge-group-bubble:" + request + ":" + index).getBytes(java.nio.charset.StandardCharsets.UTF_8));
     }
 
-    private static void requireSameReplyBatch(List<Entry> entries, Entry first, List<String> bubbles) {
+    private void requireSameReplyBatch(UUID group, List<Entry> entries, Entry first, List<String> bubbles,
+                                       Map<Integer, byte[]> stickers) throws IOException {
         int offset = Math.toIntExact(first.message.sequence() - 1);
         for (int index = 1; index <= bubbles.size(); index++) {
             int position = offset + index;
@@ -1455,7 +1640,10 @@ final class GroupChatStore {
                     && stored.request.equals(groupBubbleRequest(first.request, index));
             if (index == bubbles.size()) {
                 if (sameBatch) throw new IllegalStateException("Conflicting group reply batch length");
-            } else if (!sameBatch || !stored.message.text().equals(bubbles.get(index))) {
+            } else if (!sameBatch || !stored.message.text().equals(bubbles.get(index))
+                    || stored.message.type() != (stickers.containsKey(index) ? MessageType.STICKER : MessageType.TEXT)
+                    || stickers.containsKey(index) && !Arrays.equals(stickers.get(index),
+                            mediaBytes(mediaPath(group, stored.message.attachment())))) {
                 throw new IllegalStateException("Conflicting group reply batch");
             }
         }
@@ -1832,6 +2020,34 @@ final class GroupChatStore {
         return dialogueSnapshot(dialogueDocument(group));
     }
 
+    private boolean currentSmartSource(Document document, Message source) throws IOException {
+        if (source.sender().kind() != Kind.PLAYER || !allowed(document.group, source.sender(), null)
+                || !source.equals(publicQuoteSource(document, publicPlayerFloor(document),
+                        archiveId(document.group.id(), source.sequence()), source.sequence()))) return false;
+        if (source.type() == MessageType.TEXT) return source.sequence() == document.entries.size();
+        if (attachmentFact(document, source) == null) return false;
+        return document.entries.subList(Math.toIntExact(source.sequence()), document.entries.size()).stream()
+                .noneMatch(entry -> entry.privatePermission == null && entry.message.sender().kind() == Kind.PLAYER);
+    }
+
+    boolean currentSmartAttachment(UUID group, Message source) throws IOException {
+        return source.type() != MessageType.TEXT && currentSmartSource(dialogueDocument(group), source);
+    }
+
+    Snapshot admitSmartInput(Snapshot expected, Message source) throws IOException {
+        var document = compareDialogue(expected.group(), expected);
+        var event = GroupDialogueCycle.publicMentionEvent(expected.group(), source.sequence());
+        if (document.cycleEvents.contains(event.id()) || !currentSmartSource(document, source)) return null;
+        var previous = document.cycle;
+        var cycle = new GroupDialogueCycle(previous != null && previous.state().active() ? previous.id() : event.id(),
+                event, GroupDialogueCycle.SMART_INPUT, previous == null ? 1 : previous.version() + 1,
+                expected.ledgerThrough(), source.text(), List.of(), 0, State.ENDED, null, source.sequence(), null);
+        var events = new HashSet<>(document.cycleEvents);
+        events.add(event.id());
+        write(document.dialogue(cycle, Set.copyOf(events)));
+        return new Snapshot(expected.group(), cycle, expected.ledgerThrough());
+    }
+
     boolean mayStartLiveDialogue(Snapshot expected, UUID request, Message trigger, Actor candidate)
             throws IOException {
         var document = compareDialogue(expected.group(), expected);
@@ -1917,8 +2133,11 @@ final class GroupChatStore {
         }
         var document = compareDialogue(expected.group(), expected);
         requireDialogueCandidates(document, List.of(candidate));
-        var cycle = new GroupDialogueCycle(UUID.randomUUID(), new Event(expected.group(), request),
-                GroupDialogueCycle.EXPLICIT_TEXT, 1, expected.ledgerThrough(), trigger.text(), List.of(candidate), 0,
+        var input = document.cycle;
+        boolean smart = input != null && input.smartInput(trigger.sequence());
+        var cycle = new GroupDialogueCycle(smart ? input.id() : UUID.randomUUID(), new Event(expected.group(), request),
+                GroupDialogueCycle.EXPLICIT_TEXT, smart ? input.version() + 1 : 1,
+                expected.ledgerThrough(), trigger.text(), List.of(candidate), 0,
                 State.CONTINUING, Objects.requireNonNull(operation), trigger.sequence(), null);
         var events = new HashSet<>(document.cycleEvents);
         events.add(request);
@@ -2035,15 +2254,19 @@ final class GroupChatStore {
         var quote = answer.quote();
         if (cycle == null || !cycle.highProfile() || cycle.state() != State.WAITING_FOR_PLAYER
                 || cycle.successfulTurns() == 0
-                || (quote == null ? !allowAdjacent || answer.sequence() != cycle.committedThrough() + 1
-                        : quote.sequence() != cycle.committedThrough())
+                || quote == null && (!allowAdjacent || answer.sequence() != cycle.committedThrough() + 1)
                 || answer.sequence() != expected.ledgerThrough() || answer.sequence() <= cycle.committedThrough()
                 || answer.sender().kind() != Kind.PLAYER || answer.type() != MessageType.TEXT
                 || !allowed(document.group, answer.sender(), null)) return null;
         int floor = visibilityFloor(document, answer.sender(), null);
         long questionSequence = cycle.committedThrough();
-        var question = publicQuoteSource(document, floor,
-                quote == null ? archiveId(expected.group(), questionSequence) : quote.id(), questionSequence);
+        var last = document.entries.get(Math.toIntExact(questionSequence - 1)).message;
+        UUID turn = last.replyTurn();
+        while (turn != null && questionSequence > 1 && turn.equals(document.entries.get(
+                Math.toIntExact(questionSequence - 2)).message.replyTurn())) questionSequence--;
+        if (quote != null && (quote.sequence() < questionSequence || quote.sequence() > last.sequence()
+                || publicQuoteSource(document, floor, quote.id(), quote.sequence()) == null)) return null;
+        var question = publicQuoteSource(document, floor, archiveId(expected.group(), questionSequence), questionSequence);
         if (question == null || question.type() != MessageType.TEXT || question.sender().kind() != Kind.MAID
                 || !cycle.candidates().contains(question.sender()) || question.quote() == null
                 || question.quote().sequence() != cycle.triggerSequence()
@@ -2169,8 +2392,10 @@ final class GroupChatStore {
 
     GroupDialogueCycle startOrdinaryContext(Snapshot expected, Message source, List<Actor> candidates,
             int limit, int ordinaryN, int turnsPerActor) throws IOException {
-        return startPublicDialogue(expected, source, candidates, GroupDialogueCycle.ORDINARY_CONTEXT,
-                new GroupDialogueCycle.Quota(limit, turnsPerActor, Map.of(), false, ordinaryN), 0);
+        var quota = expected.cycle() != null && expected.cycle().smartInput(source.sequence())
+                ? GroupDialogueCycle.Quota.withoutLimits()
+                : new GroupDialogueCycle.Quota(limit, turnsPerActor, Map.of(), false, ordinaryN);
+        return startPublicDialogue(expected, source, candidates, GroupDialogueCycle.ORDINARY_CONTEXT, quota, 0);
     }
 
     GroupDialogueCycle startHighProfile(Snapshot expected, Message source, List<Actor> candidates) throws IOException {
@@ -2184,6 +2409,19 @@ final class GroupChatStore {
         var group = expected.group();
         var event = GroupDialogueCycle.publicMentionEvent(group, source.sequence());
         var document = compareDialogue(group, expected);
+        var input = document.cycle;
+        if (input != null && input.smartInput(source.sequence()) && input.trigger().equals(event)) {
+            if (!currentSmartSource(document, source) || candidates.isEmpty()
+                    || new HashSet<>(candidates).size() != candidates.size()) {
+                throw new SecurityException("Smart public dialogue trigger unavailable");
+            }
+            requireDialogueCandidates(document, candidates);
+            var cycle = new GroupDialogueCycle(input.id(), event, profile, input.version() + 1,
+                    expected.ledgerThrough(), source.text(), candidates, 0, State.CONTINUING, null,
+                    sourceSequence, null, quota, null);
+            write(document.dialogue(cycle, document.cycleEvents));
+            return cycle;
+        }
         requirePublicDialogueSource(document, group, event, source, GroupDialogueCycle.ORDINARY_CONTEXT.equals(profile));
         return startDialogue(group, expected, event, profile, source.text(), candidates, quota, sourceSequence);
     }
@@ -2289,6 +2527,13 @@ final class GroupChatStore {
         var bound = cycle.bind(actor, operation, wave.step(actor), 0);
         write(document.dialogue(bound, Set.copyOf(events)));
         return new Snapshot(expected.group(), bound, expected.ledgerThrough());
+    }
+
+    void cancelDialogueForSettingsChange(UUID group) throws IOException {
+        var current = dialogueSnapshot(group);
+        if (current.cycle() != null && current.cycle().state().active()) {
+            transitionDialogue(group, current, State.CANCELLED);
+        }
     }
 
     void cancelLiveDialogue(Snapshot sent) throws IOException {

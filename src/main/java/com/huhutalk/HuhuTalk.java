@@ -12,6 +12,8 @@ import com.huhutalk.network.C2SPlayerContactPacket;
 import com.huhutalk.network.C2SPlayerConversationListPacket;
 import com.huhutalk.core.voice.PlayerCallMediaRelay;
 import com.huhutalk.core.voice.PlayerVoiceMessageService;
+import com.huhutalk.core.voice.PlayerVoiceService;
+import com.huhutalk.network.C2SVoiceUploadPacket;
 import com.huhutalk.core.chat.PlayerImageMessageService;
 import com.huhutalk.core.social.GroupChatService;
 import com.huhutalk.core.social.GroupChatScheduler;
@@ -25,7 +27,11 @@ import com.huhutalk.core.space.SpaceService;
 import com.huhutalk.network.C2SSpacePacket;
 import com.huhutalk.network.SpaceLikeSettingsPayloads;
 import com.huhutalk.network.SpaceInteractionTimingPayloads;
+import com.huhutalk.network.GroupBudgetPayloads;
+import com.huhutalk.core.social.GroupBudgetService;
 import com.huhutalk.network.SpaceParticipationPayloads;
+import com.huhutalk.network.SpaceLikersPayloads;
+import com.huhutalk.network.SpaceRestorePayloads;
 import com.huhutalk.network.S2CSpacePacket;
 import com.huhutalk.network.SpaceParticipationOutcomePayloads;
 import com.huhutalk.network.S2CVoiceCallPacket;
@@ -108,6 +114,7 @@ public class HuhuTalk {
         HuhuTalkCreativeTabs.TABS.register(modEventBus);
         HuhuTalkSounds.SOUND_EVENTS.register(modEventBus);
 
+        MinecraftForge.EVENT_BUS.addListener(com.huhutalk.command.ModCommands::registerSocial);
         if (MaidModPresence.isLoaded()) MaidCommonRuntime.registerLifecycle();
 
         // 开局礼包：每个存档、每个玩家一次，发 Pro 版手机、电话手表、WiFi 方块各一个
@@ -125,6 +132,7 @@ public class HuhuTalk {
                 PlayerCallSignalService.logout(player);
                 PlayerCallMediaRelay.disconnect(player);
                 PlayerVoiceMessageService.onPlayerGone(player);
+                PlayerVoiceService.onPlayerGone(player.getUUID());
                 PlayerImageMessageService.onPlayerGone(player);
             }
         });
@@ -137,6 +145,7 @@ public class HuhuTalk {
             PlayerCallSignalService.stop(e.getServer());
             PlayerCallMediaRelay.stop(e.getServer());
             PlayerVoiceMessageService.onServerStopping(e.getServer());
+            PlayerVoiceService.onServerStopping(e.getServer());
             PlayerImageMessageService.onServerStopping(e.getServer());
             PacketTransport.clearAll();
         });
@@ -146,10 +155,13 @@ public class HuhuTalk {
         MinecraftForge.EVENT_BUS.addListener(EventPriority.NORMAL, false, TickEvent.ServerTickEvent.class, HuhuTalk::onServerTick);
         // ========== 网络：底层只注册一个 Forge SimpleChannel WirePacket ==========
         PayloadRegistrar registrar = PacketTransport.initCommon();
+        com.huhutalk.network.PhonePosePayloads.register();
         // C2S 描述和 handler 由共同端登记；专用服也会登记，但不会加载任何客户端类。
         registerServerboundPayloads(registrar);
         // S2C 描述在双方同顺序登记；专用服只登记 descriptor，不注册客户端 handler。
         registerClientboundDescriptors(registrar);
+        registrar.playToServer(C2SVoiceUploadPacket.TYPE, C2SVoiceUploadPacket.STREAM_CODEC,
+                C2SVoiceUploadPacket::handle);
         // S2C 的真实 handler 绑定属于物理客户端：由 ClientPayloadSetup 上的
         // @Mod.EventBusSubscriber(Dist.CLIENT, bus = MOD) 在 FMLClientSetupEvent 中完成。
         // common 构造不引用任何客户端类，专用服不会加载 ClientPayloadSetup/LocalPlayer。
@@ -169,6 +181,7 @@ public class HuhuTalk {
         GroupItemService.tick(event.getServer());
         SpaceService.tick(event.getServer());
         PlayerVoiceMessageService.tick(event.getServer());
+        PlayerVoiceService.tick(event.getServer());
         PlayerImageMessageService.tick(event.getServer());
         if (MaidModPresence.isLoaded()) MaidCommonRuntime.tick(event.getServer());
     }
@@ -222,7 +235,58 @@ public class HuhuTalk {
                         SpaceService.handleSettings(player, packet);
                     }
                 }));
+        com.huhutalk.network.GroupDiagnosticPayloads.registerServer(registrar);
+        com.huhutalk.network.GroupRepairPayloads.registerServer(registrar);
+        com.huhutalk.network.GroupTracePayloads.registerServer(registrar);
+        com.huhutalk.network.AutonomyPayloads.registerServer(registrar);
+        com.huhutalk.network.GroupPlanPayloads.registerServer(registrar);
+        registrar.playToServer(GroupBudgetPayloads.Request.TYPE, GroupBudgetPayloads.Request.CODEC,
+                (packet, context) -> context.enqueueWork(() -> {
+                    if (context.player() instanceof net.minecraft.server.level.ServerPlayer player
+                            && com.huhutalk.network.transport.PacketTransport.supports(player.connection.connection)) {
+                        com.huhutalk.network.transport.PacketDistributor.sendToPlayer(player,
+                                GroupBudgetService.handle(player, packet));
+                    }
+                }));
+        registrar.playToServer(GroupBudgetPayloads.WorldRequest.TYPE, GroupBudgetPayloads.WorldRequest.CODEC,
+                (packet, context) -> context.enqueueWork(() -> {
+                    if (context.player() instanceof net.minecraft.server.level.ServerPlayer player
+                            && com.huhutalk.network.transport.PacketTransport.supports(player.connection.connection)) {
+                        com.huhutalk.network.transport.PacketDistributor.sendToPlayer(player,
+                                GroupBudgetService.handleWorld(player, packet));
+                    }
+                }));
+        registrar.playToServer(GroupBudgetPayloads.Pair.TYPE, GroupBudgetPayloads.Pair.CODEC,
+                (packet, context) -> context.enqueueWork(() -> {
+                    if (context.player() instanceof net.minecraft.server.level.ServerPlayer player
+                            && com.huhutalk.network.transport.PacketTransport.supports(player.connection.connection)) {
+                        com.huhutalk.network.transport.PacketDistributor.sendToPlayer(player,
+                                GroupBudgetService.handlePair(player, packet));
+                    }
+                }));
+        registrar.playToServer(GroupBudgetPayloads.PacePair.TYPE, GroupBudgetPayloads.PacePair.CODEC,
+                (packet, context) -> context.enqueueWork(() -> {
+                    if (context.player() instanceof net.minecraft.server.level.ServerPlayer player
+                            && com.huhutalk.network.transport.PacketTransport.supports(player.connection.connection)) {
+                        com.huhutalk.network.transport.PacketDistributor.sendToPlayer(player,
+                                GroupBudgetService.handlePacePair(player, packet.pair()));
+                    }
+                }));
+        registrar.playToServer(GroupBudgetPayloads.RecommendedPair.TYPE, GroupBudgetPayloads.RecommendedPair.CODEC,
+                (packet, context) -> context.enqueueWork(() -> {
+                    if (context.player() instanceof net.minecraft.server.level.ServerPlayer player
+                            && com.huhutalk.network.transport.PacketTransport.supports(player.connection.connection)) {
+                        com.huhutalk.network.transport.PacketDistributor.sendToPlayer(player,
+                                GroupBudgetService.handleRecommendedPair(player, packet.pair()));
+                    }
+                }));
         registrar.playToServer(SpaceParticipationPayloads.Request.TYPE, SpaceParticipationPayloads.Request.CODEC,
+                (packet, context) -> context.enqueueWork(() -> {
+                    if (context.player() instanceof net.minecraft.server.level.ServerPlayer player) {
+                        SpaceService.handleSettings(player, packet);
+                    }
+                }));
+        registrar.playToServer(SpaceRestorePayloads.Request.TYPE, SpaceRestorePayloads.Request.CODEC,
                 (packet, context) -> context.enqueueWork(() -> {
                     if (context.player() instanceof net.minecraft.server.level.ServerPlayer player) {
                         SpaceService.handleSettings(player, packet);
@@ -233,6 +297,12 @@ public class HuhuTalk {
                 (packet, context) -> context.enqueueWork(() -> {
                     if (context.player() instanceof net.minecraft.server.level.ServerPlayer player) {
                         SpaceService.handleParticipationOutcomes(player, packet);
+                    }
+                }));
+        registrar.playToServer(SpaceLikersPayloads.Request.TYPE, SpaceLikersPayloads.Request.CODEC,
+                (packet, context) -> context.enqueueWork(() -> {
+                    if (context.player() instanceof net.minecraft.server.level.ServerPlayer player) {
+                        com.huhutalk.network.transport.PacketDistributor.sendToPlayer(player, SpaceService.likers(player, packet));
                     }
                 }));
         registrar.playToServer(C2SSpacePacket.TYPE, C2SSpacePacket.STREAM_CODEC,
@@ -272,7 +342,8 @@ public class HuhuTalk {
                                     | ServerFeaturePayloads.MAID_SPACE_FORWARD | ServerFeaturePayloads.MAID_FRAMED_SELFIE
                                     | ServerFeaturePayloads.MAID_VIDEO_CAMERA | ServerFeaturePayloads.GROUP_OUTING
                                     | ServerFeaturePayloads.GROUP_IDLE_ROSTER | ServerFeaturePayloads.CONVERSATION_WINDOWS_V1
-                                    | ServerFeaturePayloads.MAID_TIMELINE_REPLY));
+                                    | ServerFeaturePayloads.MAID_TIMELINE_REPLY | ServerFeaturePayloads.GROUP_PAYMENT_DEEPSEEK
+                                    | (MaidModPresence.isLoaded() ? ServerFeaturePayloads.MAID_VOICE_UPLOAD : 0)));
                 });
         registrar.playToClient(com.huhutalk.network.S2CMaidFramedSelfiePacket.TYPE,
                 com.huhutalk.network.S2CMaidFramedSelfiePacket.CODEC);
@@ -414,6 +485,10 @@ public class HuhuTalk {
      * 这里的代码不引用任何 {@code net.minecraft.client.*} 类。
      */
     private static void registerClientboundDescriptors(PayloadRegistrar registrar) {
+        registrar.playToClient(com.huhutalk.network.AutonomyPayloads.Result.TYPE,
+                com.huhutalk.network.AutonomyPayloads.Result.CODEC);
+        registrar.playToClient(com.huhutalk.network.AutonomyPayloads.ResultV3.TYPE,
+                com.huhutalk.network.AutonomyPayloads.ResultV3.CODEC);
         registrar.playToClient(com.huhutalk.network.S2CMaidOutingPacket.TYPE,
                 com.huhutalk.network.S2CMaidOutingPacket.STREAM_CODEC);
         registrar.playToClient(com.huhutalk.network.GoalControlPayloads.Response.TYPE,
@@ -429,7 +504,17 @@ public class HuhuTalk {
         registrar.playToClient(GroupVideoPayloads.MaidFrameResult.TYPE, GroupVideoPayloads.MaidFrameResult.CODEC);
         registrar.playToClient(SpaceLikeSettingsPayloads.Result.TYPE, SpaceLikeSettingsPayloads.Result.CODEC);
         registrar.playToClient(SpaceInteractionTimingPayloads.Result.TYPE, SpaceInteractionTimingPayloads.Result.CODEC);
+        registrar.playToClient(com.huhutalk.network.GroupPlanPayloads.RhythmResult.TYPE,
+                com.huhutalk.network.GroupPlanPayloads.RhythmResult.CODEC);
+        registrar.playToClient(com.huhutalk.network.GroupPlanPayloads.PaceResult.TYPE,
+                com.huhutalk.network.GroupPlanPayloads.PaceResult.CODEC);
+        registrar.playToClient(com.huhutalk.network.GroupDiagnosticPayloads.Result.TYPE, com.huhutalk.network.GroupDiagnosticPayloads.Result.CODEC);
+        registrar.playToClient(com.huhutalk.network.GroupRepairPayloads.Result.TYPE, com.huhutalk.network.GroupRepairPayloads.Result.CODEC);
+        registrar.playToClient(com.huhutalk.network.GroupTracePayloads.Result.TYPE, com.huhutalk.network.GroupTracePayloads.Result.CODEC);
+        registrar.playToClient(com.huhutalk.network.GroupTracePayloads.Candidates.TYPE, com.huhutalk.network.GroupTracePayloads.Candidates.CODEC);
+        registrar.playToClient(GroupBudgetPayloads.Result.TYPE, GroupBudgetPayloads.Result.CODEC);
         registrar.playToClient(SpaceParticipationPayloads.Result.TYPE, SpaceParticipationPayloads.Result.CODEC);
+        registrar.playToClient(SpaceLikersPayloads.Result.TYPE, SpaceLikersPayloads.Result.CODEC);
         registrar.playToClient(SpaceParticipationOutcomePayloads.Result.TYPE,
                 SpaceParticipationOutcomePayloads.Result.CODEC);
         registrar.playToClient(S2CSpacePacket.TYPE, S2CSpacePacket.STREAM_CODEC);

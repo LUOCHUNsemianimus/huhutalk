@@ -617,6 +617,14 @@
       "creator": "罗春",
       "license": "CC-BY-NC-SA-4.0",
       "source": "Reuses src/main/resources/assets/huhutalk/textures/icon/settings.png without pixel changes"
+    },
+    {
+      "path": "src/main/resources/assets/huhutalk/textures/gui/fox_cursor.png",
+      "sha256": "4f1123d5676bfcfadaaa104f81e97908d3788e46d3d0152735212e924a4e5049",
+      "category": "original-visual-art",
+      "creator": "罗春",
+      "license": "CC-BY-NC-SA-4.0",
+      "source": "original cursor provided by the creator"
     }
   ]
 }

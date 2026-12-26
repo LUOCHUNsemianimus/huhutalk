@@ -1,4 +1,4 @@
-# HuhuTalk 1.2.2 · Forge 1.20.1
+# HuhuTalk 1.2.4 · Forge 1.20.1
 
 [简体中文](README.md) · [Changelog](CHANGELOG.md) · [All releases](https://github.com/LUOCHUNsemianimus/huhutalk/releases)
 
@@ -8,10 +8,14 @@ HuhuTalk adds private and group messaging, voice and video calls, and a phone ca
 
 Choose one JAR for your Minecraft version and loader. This branch builds the **Forge 1.20.1** edition.
 
+This port brings over the classic and modern UI options, camera, gallery and Space feed changes, the Ask AI update assistant, automatic quotas for group chat and interactions, and changes to video rendering and chunk loading from HuhuTalk 1.2.4. The group plan shows the target and effective proactive intervals in minutes. The delay after a player speaks is measured in seconds in advanced settings. Both timers run concurrently, and starting a topic still depends on eligibility and funding.
+
+The table lists published downloads.
+
 | Minecraft | Loader | Java | Download JAR | Details |
 | --- | --- | --- | --- | --- |
-| 1.20.1 | Forge 47.4.16+ (47.x) | 17 | [huhutalk-1.2.2-forge1.20.1.jar](https://github.com/LUOCHUNsemianimus/huhutalk/releases/download/v1.2.2-forge1.20.1/huhutalk-1.2.2-forge1.20.1.jar) | [Release notes](https://github.com/LUOCHUNsemianimus/huhutalk/releases/tag/v1.2.2-forge1.20.1) |
-| 1.21.1 | NeoForge 21.1.243+ (21.1.x) | 21 | [huhutalk-1.2.3.jar](https://github.com/LUOCHUNsemianimus/huhutalk/releases/download/v1.2.3/huhutalk-1.2.3.jar) | [Release notes](https://github.com/LUOCHUNsemianimus/huhutalk/releases/tag/v1.2.3) |
+| 1.20.1 | Forge 47.4.16+ (47.x) | 17 | [huhutalk-1.2.4-forge1.20.1.jar](https://github.com/LUOCHUNsemianimus/huhutalk/releases/download/v1.2.4-forge1.20.1/huhutalk-1.2.4-forge1.20.1.jar) | [Release notes](https://github.com/LUOCHUNsemianimus/huhutalk/releases/tag/v1.2.4-forge1.20.1) |
+| 1.21.1 | NeoForge 21.1.243+ (21.1.x) | 21 | [huhutalk-1.2.4.1.jar](https://github.com/LUOCHUNsemianimus/huhutalk/releases/download/v1.2.4.1/huhutalk-1.2.4.1.jar) | [Release notes](https://github.com/LUOCHUNsemianimus/huhutalk/releases/tag/v1.2.4.1) |
 
 1. Back up your world and configuration before upgrading.
 2. Place the matching HuhuTalk JAR in the instance’s `mods` folder. Remove older copies of HuhuTalk. For multiplayer, use the same build on the server and all clients.

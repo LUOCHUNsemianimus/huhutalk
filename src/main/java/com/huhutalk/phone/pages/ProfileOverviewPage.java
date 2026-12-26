@@ -15,6 +15,11 @@ import java.util.List;
 import java.util.UUID;
 
 abstract class ProfileOverviewPage extends ProfileMediaPage {
+    @Override
+    public final boolean slidesFromLeft() {
+        return true;
+    }
+
     private record PostPhoto(UUID postId, Image image) {}
 
     private static final int PREVIEW_LIMIT = 4;
@@ -39,7 +44,7 @@ abstract class ProfileOverviewPage extends ProfileMediaPage {
 
     final boolean clickPreviews(double x, double y) {
         if (hit(pad(), scrollY(spaceTop()), width() - 2 * pad(), mediaHeight(spacePhotos.size()), x, y)) {
-            PhoneOverlay.pushPage(new AuthorSpacePage(subject));
+            PhoneOverlay.pushPage(new AuthorSpacePage(subject, null, true));
             return true;
         }
         if (SpaceClient.profileAlbumAvailable()
@@ -113,11 +118,19 @@ abstract class ProfileOverviewPage extends ProfileMediaPage {
         if (top >= h || top + height <= 0) return;
         int width = width() - 2 * pad();
         int left = x + pad();
-        PhoneShapes.fillRoundedRect(g, left, y + top, width, height, pad(), colors().cardBg());
+        if (ChatPage.modern()) ModernProfile.card(g, left, y + top, width, height);
+        else PhoneShapes.fillRoundedRect(g, left, y + top, width, height, pad(), colors().cardBg());
         String label = tr(album ? "profile.featured" : "profile.space");
         int lineY = y + top + (controlHeight() - lineHeight()) / 2;
-        PhoneText.draw(g, font(), label, left + pad(), lineY, colors().textPrimary(), topBarTextScale());
-        PhoneText.draw(g, font(), "›", left + width - 2 * pad(), lineY, colors().textSecondary(), topBarTextScale());
+        if (ChatPage.modern()) {
+            int cy = y + top + controlHeight()/2;
+            ModernInbox.icon(g, album ? 2 : 12, left+2*pad(), cy, PhoneText.px(12), ModernInbox.rose(), "•");
+            ModernInbox.line(g, label, left+4*pad(), cy, width-7*pad(), .95f, ModernInbox.ink());
+            ModernInbox.icon(g, 15, left+width-2*pad(), cy, PhoneText.px(10), ModernInbox.rose(), "›");
+        } else {
+            PhoneText.draw(g, font(), label, left + pad(), lineY, colors().textPrimary(), topBarTextScale());
+            PhoneText.draw(g, font(), "›", left + width - 2 * pad(), lineY, colors().textSecondary(), topBarTextScale());
+        }
         if (top + controlHeight() >= h || top + controlHeight() + tile() <= 0) return;
         var featured = album ? featuredPhotos() : List.<ProfileAlbum.Photo>of();
         for (int i = 0; i < count; i++) {

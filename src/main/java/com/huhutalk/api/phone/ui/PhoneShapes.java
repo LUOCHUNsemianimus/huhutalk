@@ -34,11 +34,12 @@ public final class PhoneShapes {
             g.fill(x, y, x + w, y + h, color);
             return;
         }
-        float rf = r;
-        for (int py = y; py < y + h; py++) {
-            int[] cut = cornerCut(r, rf, py, y, h);
-            g.fill(x + cut[0], py, x + w - cut[1], py + 1, color);
+        if (com.huhutalk.client.settings.HuhuTalkClientSettings.isModernChat()) {
+            SmoothRect.draw(g, x, y, w, h, r, color);
+            return;
         }
+        RoundedRectRows.draw(x, y, w, h, r, r, false, 0, 0, 0, 0,
+                (x1, y1, x2, y2) -> g.fill(x1, y1, x2, y2, color));
     }
 
     /**
@@ -51,22 +52,8 @@ public final class PhoneShapes {
                                             int r, int color) {
         if (w <= 0 || h <= 0) return;
         r = Math.max(0, Math.min(r, Math.min(w, h) / 2));
-        float rf = r;
-        int holeRight = holeX + holeW;
-        int holeBottom = holeY + holeH;
-        for (int py = y; py < y + h; py++) {
-            int[] cut = cornerCut(r, rf, py, y, h);
-            int rowStart = x + cut[0];
-            int rowEnd = x + w - cut[1];
-            if (py < holeY || py >= holeBottom) {
-                // 整行（未与镂空重叠）
-                g.fill(rowStart, py, rowEnd, py + 1, color);
-            } else {
-                // 左右两段，跳过镂空
-                if (holeX > rowStart) g.fill(rowStart, py, Math.min(holeX, rowEnd), py + 1, color);
-                if (holeRight < rowEnd) g.fill(Math.max(holeRight, rowStart), py, rowEnd, py + 1, color);
-            }
-        }
+        RoundedRectRows.draw(x, y, w, h, r, r, true, holeX, holeY, holeW, holeH,
+                (x1, y1, x2, y2) -> g.fill(x1, y1, x2, y2, color));
     }
 
     /**
@@ -126,5 +113,22 @@ public final class PhoneShapes {
             g.blit(px, y, 0, w, 1, sprite);
             px += w;
         }
+    }
+    /** White corner marks shared by the camera and video call viewfinders. */
+    public static void drawViewfinderCorners(GuiGraphics graphics, int x, int y, int width, int height) {
+        int right = x + width;
+        int bottom = y + height;
+        int corner = Math.min(PhoneText.px(16), Math.min(width, height) / 2);
+        if (corner <= 0) return;
+        int stroke = Math.min(PhoneText.px(2), corner);
+        int color = 0xCCFFFFFF;
+        graphics.fill(x, y, x + corner, y + stroke, color);
+        graphics.fill(right - corner, y, right, y + stroke, color);
+        graphics.fill(x, bottom - stroke, x + corner, bottom, color);
+        graphics.fill(right - corner, bottom - stroke, right, bottom, color);
+        graphics.fill(x, y, x + stroke, y + corner, color);
+        graphics.fill(right - stroke, y, right, y + corner, color);
+        graphics.fill(x, bottom - corner, x + stroke, bottom, color);
+        graphics.fill(right - stroke, bottom - corner, right, bottom, color);
     }
 }

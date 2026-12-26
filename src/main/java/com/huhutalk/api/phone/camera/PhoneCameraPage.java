@@ -1,5 +1,7 @@
 package com.huhutalk.api.phone.camera;
 
+import com.huhutalk.phone.pages.ModernCameraControls;
+import com.huhutalk.client.settings.HuhuTalkClientSettings;
 import com.huhutalk.client.render.LandscapePhoneViewfinder;
 
 import com.huhutalk.api.phone.ui.PhoneImages;
@@ -52,9 +54,9 @@ import net.minecraft.resources.ResourceLocation;
  *
  * <h2>⚠ 不要继承 {@code PhonePage}</h2>
  * 它的 {@code render} 是 {@code final} 且必定用 {@code pageBackground()} 铺满整个内容区，
- * 会把取景框整个盖死。相机页只能像本类这样直接 {@code implements PhoneCameraHost} 自绘。
+ * 会把取景框整个盖死。相机页只能像本类这样直接 {@code implements CameraGrip} 自绘。
  */
-public class PhoneCameraPage implements PhoneCameraHost {
+public class PhoneCameraPage implements CameraGrip {
 
     /**
      * 装饰缩略图用的临时照片 key。
@@ -83,6 +85,10 @@ public class PhoneCameraPage implements PhoneCameraHost {
 
     /** 当前是否使用前摄（自拍）。默认 false = 后摄。 */
     private boolean frontCamera = false;
+    private long shutterFeedbackUntil;
+    private final CameraGrip.Motion grip = new CameraGrip.Motion();
+    @Override public float gripProgress() { return grip.progress(orientation); }
+    @Override public float gripShutterPress() { return grip.press(); }
     private PhotoOrientation orientation = PhotoOrientation.PORTRAIT;
     /** 前摄抓图请求是否在途（防重复按快门）。 */
     private boolean selfieShotPending = false;
@@ -126,6 +132,7 @@ public class PhoneCameraPage implements PhoneCameraHost {
 
     @Override
     public void cameraToggleOrientation() {
+        grip.turn(orientation);
         orientation = orientation.toggle();
         selfieRequestSeq++;
         selfieShotPending = false;
@@ -168,6 +175,12 @@ public class PhoneCameraPage implements PhoneCameraHost {
      */
     @Override
     public void cameraPrimaryAction() {
+        if (selfieShotPending) return;
+        grip.shutter();
+        if (HuhuTalkClientSettings.isModernChat()) {
+            shutterFeedbackUntil = System.currentTimeMillis() + 140;
+            PhoneOverlay.requestRedraw();
+        }
         if (frontCamera || isRearLandscapeMode()) {
             takeSelfiePhoto();
         } else {
@@ -199,6 +212,8 @@ public class PhoneCameraPage implements PhoneCameraHost {
      */
     @Override
     public void onClose() {
+        grip.reset();
+        shutterFeedbackUntil = 0L;
         selfieRequestSeq++;
         selfieShotPending = false;
         PhoneOverlay.requestRedraw();
@@ -228,7 +243,9 @@ public class PhoneCameraPage implements PhoneCameraHost {
      * 若实机上连按会掉帧，再考虑加节流或异步化。
      */
     private void takePhoto() {
+        long request = ++selfieRequestSeq;
         PhoneOverlay.requestWorldCapture(png -> {
+            if (request != selfieRequestSeq) return;
             if (png == null) {
                 PhoneOverlay.showBubble(PhoneText.tr("gui.huhutalk.camera.fail_photo"));
                 return;
@@ -291,11 +308,30 @@ public class PhoneCameraPage implements PhoneCameraHost {
         Font font = Minecraft.getInstance().font;
         int w = PhoneOverlay.getPhoneWidth();
         int h = PhoneOverlay.getPhoneHeight();
+        boolean modern = HuhuTalkClientSettings.isModernChat();
+        boolean pressed = modern && System.currentTimeMillis() < shutterFeedbackUntil;
+        // Keep the cached model screen refreshing through the first unpressed frame.
+        if (pressed) PhoneOverlay.requestRedraw();
         if (PhoneOverlay.isModelScreen() && PhoneOverlay.isLandscapeCameraPreview()) {
-            LandscapePhoneViewfinder.render(graphics, font, baseX, baseY, w, h, frontCamera, lastShotKey);
+            if (modern) {
+                LandscapePhoneViewfinder.renderModern(graphics, font, baseX, baseY, w, h,
+                        frontCamera, lastShotKey, pressed);
+            } else {
+                LandscapePhoneViewfinder.render(graphics, font, baseX, baseY, w, h, frontCamera, lastShotKey);
+            }
             return;
         }
         int navH = navH();
+        if (modern) {
+            int viewTop = baseY + navH + PhoneText.px(8);
+            int bottom = baseY + viewBottom();
+            int left = baseX + PhoneText.px(8);
+            int right = baseX + w - PhoneText.px(8);
+            drawSelfiePreviewIfFront(graphics, font, left, viewTop, right - left, bottom - viewTop);
+            ModernCameraControls.portrait(graphics, font, baseX, baseY, w, h, navH, bottom,
+                    left, viewTop, right, frontCamera, lastShotKey, pressed);
+            return;
+        }
 
         // ---- 顶栏：与聊天内相机同款，左「< 返回 <返回键名>」、右「拍照」----
         // 两段共用同一个缩放：键名是玩家绑定的、可能很长，宁可一起缩也不让它们撞在一起。
@@ -323,22 +359,13 @@ public class PhoneCameraPage implements PhoneCameraHost {
         int cx = baseX + w / 2;
         int cy = (viewTop + viewBottom) / 2;
 
-        int fr = PhoneText.px(2);       // 框线宽
-        int corner = PhoneText.px(16);  // 四角边长
         int l = baseX + PhoneText.px(8);
         int r = baseX + w - PhoneText.px(8);
 
         // 前摄：先用核心镜像画面覆盖取景框（不透明、左右镜像的实时自拍预览），再叠四角框与准星。
         drawSelfiePreviewIfFront(graphics, font, l, viewTop, r - l, viewBottom - viewTop);
 
-        graphics.fill(l, viewTop, l + corner, viewTop + fr, 0xCCFFFFFF);
-        graphics.fill(r - corner, viewTop, r, viewTop + fr, 0xCCFFFFFF);
-        graphics.fill(l, viewBottom - fr, l + corner, viewBottom, 0xCCFFFFFF);
-        graphics.fill(r - corner, viewBottom - fr, r, viewBottom, 0xCCFFFFFF);
-        graphics.fill(l, viewTop, l + fr, viewTop + corner, 0xCCFFFFFF);
-        graphics.fill(r - fr, viewTop, r, viewTop + corner, 0xCCFFFFFF);
-        graphics.fill(l, viewBottom - corner, l + fr, viewBottom, 0xCCFFFFFF);
-        graphics.fill(r - fr, viewBottom - corner, r, viewBottom, 0xCCFFFFFF);
+        PhoneShapes.drawViewfinderCorners(graphics, l, viewTop, r - l, viewBottom - viewTop);
         graphics.fill(cx - 10, cy - 1, cx + 10, cy + 1, 0xAAFFFFFF);
         graphics.fill(cx - 1, cy - 10, cx + 1, cy + 10, 0xAAFFFFFF);
 
@@ -402,6 +429,7 @@ public class PhoneCameraPage implements PhoneCameraHost {
             return;
         }
         g.fill(x, y, x + w, y + h, 0xFF000000);
+        g.flush();
         if (SelfieCameraTarget.isReady()) {
             SelfieCameraTarget.renderPreviewFit(g, x, y, w, h);
             return;

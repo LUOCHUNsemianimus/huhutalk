@@ -45,6 +45,19 @@ public final class VoiceSettingsService {
         return stateFor(server).credentials();
     }
 
+    /**
+     * Resolves the current platform key for authorized server-side group voice slots.
+     * Returns null when credentials are unavailable.
+     */
+    public static String inheritedPlatformKey(MinecraftServer server) {
+        try {
+            BailianVoiceCredentials snapshot = credentials(server);
+            return snapshot.configured() ? snapshot.secretKey() : null;
+        } catch (RuntimeException unavailable) {
+            return null;
+        }
+    }
+
     /** Reads the current world's selection for use by independently authorized synthesis. */
     public static String worldVoiceSelection(MinecraftServer server, UUID ownerUuid, String maidStableId) {
         Path path = server.getWorldPath(LevelResource.ROOT).resolve("data").resolve(SELECTIONS_FILE_NAME);

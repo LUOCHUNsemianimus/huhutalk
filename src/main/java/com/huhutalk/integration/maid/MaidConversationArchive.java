@@ -144,7 +144,8 @@ public final class MaidConversationArchive {
         } else {
             var quote = PhoneMessageQuote.fromRecord(record);
             text = switch (quote.kind()) {
-                case TEXT -> text;
+                case TEXT -> record.role() == ArchiveRole.MAID && !own(record)
+                        ? com.huhutalk.common.chat.PrivateReply.history(text) : text;
                 case IMAGE -> ConversationArchive.Media.IMAGE.summary(text);
                 case ITEMS -> ConversationArchive.Media.ITEMS.summary(quote.preview());
             };

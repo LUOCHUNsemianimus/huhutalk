@@ -58,25 +58,14 @@ public class DisplayRenderSettingsPage extends PhonePage {
 
     /** 控件持有状态，必须每页只建一次（字段级），不能每帧新建 */
     private final PhoneSwitch inkScreenSwitch = new PhoneSwitch();
-    private final PhoneSwitch groupBestPerformanceSwitch = new PhoneSwitch();
-    private final PhoneSwitch groupDefaultRearSwitch = new PhoneSwitch();
     private final PhoneStepper fontScaleStepper = new PhoneStepper();
     private final PhoneSlider phoneSizeSlider = new PhoneSlider();
     private final PhoneSlider brightnessSlider = new PhoneSlider();
 
     /** 屏幕比例切换按钮（无内部状态，但仍只建一次） */
     private final PhoneWidget aspectButton;
-    private final PhoneWidget videoFpsButton = new SettingsPage.CapsuleButton(
-            "gui.huhutalk.phone_settings.button.switch", DisplayRenderSettingsPage::cycleVideoFps);
 
-    private final PhoneWidget groupVideoFpsButton = new SettingsPage.CapsuleButton(
-            "gui.huhutalk.phone_settings.button.switch",
-            () -> HuhuTalkClientSettings.setGroupVideoCallFps(nextVideoFps(HuhuTalkClientSettings.getGroupVideoCallFps())));
-
-    private final PhoneWidget videoQualityButton = new SettingsPage.CapsuleButton(
-            "gui.huhutalk.phone_settings.button.switch", DisplayRenderSettingsPage::cycleVideoQuality);
-
-    /** 构造时建好，之后每帧只重新 layout */
+    /** 单组五行；构造时建好，之后每帧只重新 layout */
     private final List<PhoneRow> rows;
 
     public DisplayRenderSettingsPage() {
@@ -95,7 +84,7 @@ public class DisplayRenderSettingsPage extends PhonePage {
 
     @Override
     protected int pageBackground() {
-        return colors().pageBgList();
+        return ChatPage.modern() ? ModernProfile.background() : colors().pageBgList();
     }
 
     /** 与旧设置页/设置 App 主页同品牌色顶栏 */
@@ -109,12 +98,6 @@ public class DisplayRenderSettingsPage extends PhonePage {
     private void buildWidgets() {
         inkScreenSwitch.on(HuhuTalkClientSettings.isInkScreenEnabled())
                 .onChange(HuhuTalkClientSettings::setInkScreenEnabled);
-
-        groupBestPerformanceSwitch.on(HuhuTalkClientSettings.isGroupVideoBestPerformance())
-                .onChange(HuhuTalkClientSettings::setGroupVideoBestPerformance);
-
-        groupDefaultRearSwitch.on(HuhuTalkClientSettings.isGroupVideoDefaultRear())
-                .onChange(HuhuTalkClientSettings::setGroupVideoDefaultRear);
 
         fontScaleStepper.steps(FONT_SCALE_STEPS)
                 .setValue(HuhuTalkClientSettings.getUiFontScale())
@@ -147,55 +130,7 @@ public class DisplayRenderSettingsPage extends PhonePage {
                 row(() -> PhoneText.tr("gui.huhutalk.phone_settings.row.font_scale",
                         fontScaleStepper.display()), fontScaleStepper),
                 row(() -> PhoneText.tr("gui.huhutalk.phone_settings.row.brightness",
-                        Math.round(HuhuTalkClientSettings.getScreenBrightness() * 100) + "%"), brightnessSlider),
-                row(() -> videoFpsLabel("gui.huhutalk.player_call.fps",
-                        HuhuTalkClientSettings.getVideoCallFps()), videoFpsButton),
-                row(() -> videoFpsLabel("gui.huhutalk.call.video.fps.group",
-                        HuhuTalkClientSettings.getGroupVideoCallFps()), groupVideoFpsButton),
-                row(() -> PhoneText.tr("gui.huhutalk.call.video.setting", PhoneText.tr(
-                        "gui.huhutalk.call.video.quality." + HuhuTalkClientSettings.getVideoCallQuality().id())),
-                        videoQualityButton),
-                shaderRow("private_player", false, false),
-                shaderRow("private_maid", false, true),
-                shaderRow("group_player", true, false),
-                shaderRow("group_maid", true, true),
-                row("gui.huhutalk.call.video.group_best_performance", groupBestPerformanceSwitch),
-                PhoneRow.of(() -> PhoneText.tr("gui.huhutalk.call.video.group_best_performance_note"))
-                        .pad(ROW_PAD).labelScale(0.8f),
-                row("gui.huhutalk.phone_settings.row.group_default_rear", groupDefaultRearSwitch));
-    }
-
-    private PhoneRow shaderRow(String route, boolean group, boolean maid) {
-        return row("gui.huhutalk.call.video.shaders." + route,
-                new PhoneSwitch().on(HuhuTalkClientSettings.isVideoShadersEnabled(group, maid))
-                        .onChange(enabled -> HuhuTalkClientSettings.setVideoShadersEnabled(group, maid, enabled)));
-    }
-
-    private static void cycleVideoQuality() {
-        var current = HuhuTalkClientSettings.getVideoCallQuality();
-        HuhuTalkClientSettings.setVideoCallQuality(switch (current) {
-            case PERFORMANCE -> HuhuTalkClientSettings.VideoCallQuality.REALISTIC;
-            case REALISTIC -> HuhuTalkClientSettings.VideoCallQuality.ULTRA_PERFORMANCE;
-            case ULTRA_PERFORMANCE -> HuhuTalkClientSettings.VideoCallQuality.PERFORMANCE;
-        });
-    }
-
-    private static String videoFpsLabel(String key, int fps) {
-        String value = fps == 0 ? PhoneText.tr("gui.huhutalk.player_call.fps.unlimited") : fps + " FPS";
-        return PhoneText.tr(key, value);
-    }
-
-    private static void cycleVideoFps() {
-        HuhuTalkClientSettings.setVideoCallFps(nextVideoFps(HuhuTalkClientSettings.getVideoCallFps()));
-    }
-
-    private static int nextVideoFps(int fps) {
-        return switch (fps) {
-            case 15 -> 30;
-            case 30 -> 60;
-            case 60 -> 0;
-            default -> 15;
-        };
+                        Math.round(HuhuTalkClientSettings.getScreenBrightness() * 100) + "%"), brightnessSlider));
     }
 
     /** 静态标签行：语言键在渲染时解析。 */
@@ -236,6 +171,23 @@ public class DisplayRenderSettingsPage extends PhonePage {
         int totalH;
     }
 
+    private static String label(String name) {
+        return PhoneText.tr("gui.huhutalk.display." + name);
+    }
+
+    private SpaceSettingsLayout.Layout modernLayout() {
+        var screen = SpaceSettingsLayout.group(label("layout"), List.of(
+                SpaceSettingsLayout.nav(label("aspect"), HuhuTalkClientSettings::getPhoneAspect, this::cycleAspect),
+                SpaceSettingsLayout.control(label("size"),
+                        Math.round(HuhuTalkClientSettings.getPhoneSize() * 100) + "%", phoneSizeSlider)), List.of());
+        var reading = SpaceSettingsLayout.group(label("reading"), List.of(
+                SpaceSettingsLayout.control(label("font"), "×" + fontScaleStepper.display(), fontScaleStepper),
+                SpaceSettingsLayout.control(label("brightness"),
+                        Math.round(HuhuTalkClientSettings.getScreenBrightness() * 100) + "%", brightnessSlider),
+                SpaceSettingsLayout.control(PhoneText.tr("gui.huhutalk.phone_settings.row.ink_screen"), inkScreenSwitch)), List.of());
+        return SpaceSettingsLayout.groupLayout(font(), width(), scrollOffset(), List.of(screen, reading));
+    }
+
     private Layout layout() {
         Font font = font();
         int cardX = PhoneText.px(CARD_PAD);
@@ -255,7 +207,7 @@ public class DisplayRenderSettingsPage extends PhonePage {
 
     @Override
     protected int contentHeight() {
-        return layout().totalH;
+        return ChatPage.modern() ? modernLayout().totalHeight() : layout().totalH;
     }
 
     // ==================== 渲染 ====================
@@ -263,6 +215,10 @@ public class DisplayRenderSettingsPage extends PhonePage {
     @Override
     protected void renderContent(GuiGraphics g, int originX, int originY, int w, int h, float partialTick) {
         syncFromSettings();
+        if (ChatPage.modern()) {
+            SpaceSettingsLayout.render(g, font(), modernLayout(), originX, originY, colors());
+            return;
+        }
         Layout L = layout();
         ColorScheme c = colors();
         int[] card = L.card;
@@ -302,6 +258,23 @@ public class DisplayRenderSettingsPage extends PhonePage {
 
     @Override
     protected boolean onContentClick(double localX, double localY, int button, int action) {
+        if (ChatPage.modern()) {
+            for (var row : modernLayout().rows()) {
+                var widget = row.widget();
+                if (action == GLFW.GLFW_PRESS && button == GLFW.GLFW_MOUSE_BUTTON_LEFT && row.hit(localX,localY)) {
+                    if (row.action() != null) {
+                        row.action().run();
+                        return true;
+                    }
+                    if (widget != null && widget.mousePressed(localX, localY, button)) return true;
+                }
+                if (action == GLFW.GLFW_RELEASE && widget instanceof PhoneSlider slider && slider.dragging()) {
+                    slider.mouseReleased(localX, localY, button);
+                    return true;
+                }
+            }
+            return false;
+        }
         layout(); // 命中前重新摆一遍，保证与刚才那次渲染用的是同一份布局
         for (PhoneRow row : rows) {
             if (action == GLFW.GLFW_PRESS && row.mousePressed(localX, localY, button)) {
@@ -316,6 +289,12 @@ public class DisplayRenderSettingsPage extends PhonePage {
 
     @Override
     protected void onContentMoved(double localX, double localY) {
+        if (ChatPage.modern()) {
+            modernLayout();
+            phoneSizeSlider.mouseDragged(localX, localY);
+            brightnessSlider.mouseDragged(localX, localY);
+            return;
+        }
         layout();
         for (PhoneRow row : rows) {
             row.mouseDragged(localX, localY); // 只有被按下的那个控件会收到

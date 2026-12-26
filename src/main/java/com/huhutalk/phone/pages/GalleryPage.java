@@ -1,5 +1,6 @@
 package com.huhutalk.phone.pages;
 
+import java.util.function.Consumer;
 import com.huhutalk.api.phone.ui.PhoneImages;
 import com.huhutalk.api.phone.ui.PhonePage;
 import com.huhutalk.api.phone.ui.PhoneText;
@@ -60,6 +61,17 @@ public class GalleryPage extends PhonePage {
     /** 已选中的照片文件名；用 LinkedHashSet 保证"删除 N 张"的计数确定 */
     private final Set<String> selected = new LinkedHashSet<>();
 
+    private final Consumer<String> pick;
+    private boolean pickDelivered;
+
+    public GalleryPage() {
+        this(null);
+    }
+
+    GalleryPage(Consumer<String> pick) {
+        this.pick = pick;
+    }
+
     @Override
     protected String title() {
         return PhoneText.tr("gui.huhutalk.gallery.title");
@@ -68,7 +80,7 @@ public class GalleryPage extends PhonePage {
     /** 列表页底色用略深一档，与设置类页面一致 */
     @Override
     protected int pageBackground() {
-        return colors().pageBgList();
+        return usesModernTopBar() ? ModernGalleryUi.BG : colors().pageBgList();
     }
 
     /** 顶栏用 HuhuTalk 品牌粉（与聊天页/消息页/设置页一致），不跟主题走 */
@@ -100,11 +112,11 @@ public class GalleryPage extends PhonePage {
     // ==================== 布局（渲染与命中共用） ====================
 
     private int margin() {
-        return PhoneText.px(8);
+        return PhoneText.px(usesModernTopBar() ? 4 : 8);
     }
 
     private int gap() {
-        return PhoneText.px(6);
+        return PhoneText.px(usesModernTopBar() ? 3 : 6);
     }
 
     /** 单格边长：把手机宽度按 3 列等分（含外边距与列间距） */
@@ -127,7 +139,7 @@ public class GalleryPage extends PhonePage {
 
     /** 第 index 格上缘（<b>逻辑</b>坐标，渲染时经 {@link #scrollY} 换到内容坐标） */
     private int cellY(int index) {
-        return PhoneText.px(8) + (index / COLS) * step();
+        return margin() + (index / COLS) * step();
     }
 
     @Override
@@ -135,13 +147,20 @@ public class GalleryPage extends PhonePage {
         if (rowCount() == 0) {
             return 0;
         }
-        return PhoneText.px(8) * 2 + rowCount() * step() - gap();
+        return margin() * 2 + rowCount() * step() - gap();
     }
 
     // ==================== 渲染 ====================
 
     @Override
     protected void renderContent(GuiGraphics g, int ox, int oy, int w, int h, float partialTick) {
+        if (items.isEmpty() && usesModernTopBar()) {
+            String empty = PhoneText.tr("gui.huhutalk.gallery.empty");
+            float scale = PhoneText.scale(1f);
+            ModernInk.draw(g, font(), empty, ox + (w - PhoneText.width(font(), empty, scale)) / 2f,
+                    oy + PhoneText.px(20), 0xFFAAAAAA, scale);
+            return;
+        }
         if (items.isEmpty()) {
             PhoneText.drawLeftIn(g, font(), PhoneText.tr("gui.huhutalk.gallery.empty"),
                     ox, oy + PhoneText.px(10), w, PhoneText.px(16), PhoneText.px(10),
@@ -164,6 +183,10 @@ public class GalleryPage extends PhonePage {
     private void drawCell(GuiGraphics g, int index, int x, int y, int cell) {
         String key = items.get(index);
         boolean on = selected.contains(key);
+        if (usesModernTopBar()) {
+            ModernGalleryUi.cell(g, font(), key, x, y, cell, selecting, on);
+            return;
+        }
 
         // 选中 → 整格缩到 0.8 倍并居中。
         // "变小"比"加一圈描边"更能一眼看出选中：周围会多出一圈空隙，即使在缩略图墙里也跳出来。
@@ -179,6 +202,7 @@ public class GalleryPage extends PhonePage {
             // getTextureSize 永不返回 null（取不到时兜底 24×24）
             int[] d = PhotoLibrary.getTextureSize(key);
             // cover：任意屏幕比例的截图贴进方格里都不变形
+            g.flush();
             PhoneImages.drawCover(g, tex, bx + inset, by + inset, box - inset * 2, box - inset * 2, d[0], d[1]);
         } else {
             g.fill(bx + inset, by + inset, bx + box - inset, by + box - inset, PLACEHOLDER);
@@ -194,10 +218,23 @@ public class GalleryPage extends PhonePage {
     }
 
     @Override
+    protected void renderTopBar(GuiGraphics g, int x, int y, int w) {
+        if (!usesModernTopBar()) {
+            super.renderTopBar(g, x, y, w);
+            return;
+        }
+        String caption = selecting ? PhoneText.tr("gui.huhutalk.gallery.selected_count", selected.size())
+                : PhoneText.tr(pick == null ? "gui.huhutalk.gallery.title_count" : "gui.huhutalk.gallery.pick_count",
+                        items.size());
+        ModernGalleryUi.nav(g, font(), x, y, w, topBarHeight(), caption,
+                ModernGalleryUi.BG, selecting, BACK_HIT_WIDTH);
+    }
+
+    @Override
     protected void renderTopBarExtras(GuiGraphics graphics, int baseX, int baseY, int w, int barH, int textY) {
         // 只有选中态才出现「删除」——它在普通态没有意义（那时点图片是进阅览）
         if (selecting) {
-            GalleryDeleteButton.render(graphics, font(), baseX, baseY, w, barH);
+            GalleryDeleteButton.render(graphics, font(), baseX, baseY, w, barH, usesModernTopBar(), BACK_HIT_WIDTH);
         }
     }
 
@@ -213,6 +250,14 @@ public class GalleryPage extends PhonePage {
             return false;
         }
         String key = items.get(index);
+        if (pick != null) {
+            if (!pickDelivered) {
+                pickDelivered = true;
+                PhoneOverlay.popPage();
+                pick.accept(key);
+            }
+            return true;
+        }
         if (selecting) {
             // 选中态：点击 = 多选（再点一次取消）
             if (!selected.remove(key)) {
@@ -236,6 +281,9 @@ public class GalleryPage extends PhonePage {
      */
     @Override
     public boolean onLongPress(double relX, double relY) {
+        if (pick != null) {
+            return false;
+        }
         // ⚠ 坐标换算：onLongPress 是 IPhonePage 级的方法，收到的是**手机内容区**坐标
         //   （原点在手机内容区左上角，顶栏也在里面）；而 indexAt 与 onContentClick 一样
         //   吃的是 PhonePage 的**内容坐标**（原点在顶栏下方）。少减这一次 contentTop()，
@@ -248,6 +296,13 @@ public class GalleryPage extends PhonePage {
         selected.clear();
         selected.add(items.get(index));
         return true;
+    }
+
+    @Override
+    protected void onBack() {
+        if (!onBackPressed()) {
+            super.onBack();
+        }
     }
 
     /** 右键：选中态先退出选中，再按一次才返回桌面 */
@@ -263,7 +318,7 @@ public class GalleryPage extends PhonePage {
 
     @Override
     protected boolean onTopBarClick(double relX, double relY, int button, int action) {
-        if (selecting && GalleryDeleteButton.hit(font(), width(), topBarHeight(), relX, relY, button, action)) {
+        if (selecting && GalleryDeleteButton.hit(font(), width(), topBarHeight(), relX, relY, button, action, usesModernTopBar(), BACK_HIT_WIDTH)) {
             deleteSelected();
             return true;
         }
@@ -289,15 +344,27 @@ public class GalleryPage extends PhonePage {
 
     /** 内容坐标 → 第几格（视口外返回 -1） */
     private int indexAt(double localX, double localY) {
-        int logical = logicalY(localY);   // 逆运算：内容坐标 → 逻辑坐标（已含滚动）
-        int cell = cellSize();
-        for (int i = 0; i < items.size(); i++) {
-            int x = cellX(i);
-            int y = cellY(i);
-            if (localX >= x && localX < x + cell && logical >= y && logical < y + cell) {
-                return i;
-            }
+        return indexAt(localX, localY, width(), contentViewHeight(), scrollOffset(),
+                margin(), gap(), cellSize(), items.size());
+    }
+
+    static int indexAt(double x, double y, int width, int height, int scroll,
+                       int margin, int gap, int cell, int count) {
+        if (!(x >= 0 && x < width && y >= 0 && y < height)) {
+            return -1;
         }
-        return -1;
+        double gridX = x - margin;
+        double gridY = y + scroll - margin;
+        if (gridX < 0 || gridY < 0) {
+            return -1;
+        }
+        int step = cell + gap;
+        int column = (int) (gridX / step);
+        int row = (int) (gridY / step);
+        if (column >= COLS || gridX % step >= cell || gridY % step >= cell) {
+            return -1;
+        }
+        long index = (long) row * COLS + column;
+        return index < count ? (int) index : -1;
     }
 }

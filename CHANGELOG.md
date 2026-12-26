@@ -1,5 +1,49 @@
 # 更新日志 / Changelog
 
+## 1.2.4-forge1.20.1
+
+### English
+
+**Minecraft 1.20.1 · Forge 47.4.16+ (47.x) · Java 17**
+
+- Choose between the default classic pixel UI and the modern UI with customizable colors. Explore redesigned chat, settings, camera, gallery and Space pages.
+- Ask AI now highlights What's New and links directly to settings. You can approve, cancel or undo supported local changes in chat.
+- Group activity presets coordinate proactive conversations. The group plan shows both target and effective intervals in minutes. The wait after a player speaks is shown separately in seconds.
+- Fixed malformed maid replies in private chat, inconsistent contact fonts and navigation, and occasional language mismatches in proactive messages and reports. Explicit language preferences take priority.
+- Improved rounded UI rendering, video rendering and persistent loading. Reduced repetitive logging.
+- The Smartphone Pro altar recipe now costs 1.5 P and uses one Phone Watch, one copper ingot, one redstone dust, one glass block and two eyes of ender. The watch recipe is unchanged.
+- Ask AI understands more everyday descriptions and follow-up questions. It can explain prerequisites, check supported local settings again after a change and keep related switches separate when you ask to adjust just one.
+- Optional Deep Lookup is off by default. Open Ask AI → Chat & memory → Enable lookup for this session. It can share relevant local setting values with the model. Clear questions can be answered in one request. A tool lookup can add one paid request per question. Changes still require your approval.
+- Fixed the UI style shortcut in Ask AI. It now opens the appearance options inside HuhuTalk.
+- Eligible group owners can confirm a higher world interaction frequency and higher daily limits together when raising a group preset. Custom world quotas and personal sponsorship caps are preserved.
+- Resetting the daily world allowance restores both group events and automatic requests. It does not refund previous charges or change personal sponsorship limits.
+- Fixed the landscape transition and handset alignment when opening the camera from chat.
+
+The Forge port does not include the full experimental Agent feature set.
+
+For multiplayer, install the same build on the server and all clients. Back up your world and configuration before updating.
+
+### 中文
+
+**Minecraft 1.20.1 · Forge 47.4.16+ (47.x) · Java 17**
+
+- 保留经典像素风作为默认界面，新增可自定义配色的现代风格，更新聊天、设置、相机、图库和空间动态页面。
+- 问问 AI 新增版本更新红点和设置直达入口。支持在对话内授权、取消或撤销部分本机设置修改。
+- 群聊活跃档位联动主动互动节奏，页面以分钟显示目标间隔和实际间隔，玩家发言后的避让时间单独以秒显示。
+- 修复女仆私聊回复格式紊乱、联系人字体和页面跳转不一致，以及主动消息和任务汇报偶尔语言不符的问题。玩家明确设置的语言优先。
+- 优化圆角绘制、视频渲染和常加载，减少重复日志。
+- 智能手机 Pro 祭坛配方降低至 1.5 P 点，需要电话手表、铜锭、红石粉、玻璃各 1 个和末影之眼 2 颗。电话手表配方不变。
+- 问问 AI 改进了口语提问和连续追问，能解释功能前置条件，调整设置后可重新读取支持的本机值。只想改一个开关时，会区分需要保留的关联设置。
+- 深度查询默认关闭，可在「问问 AI → 对话与记忆」中为本次会话开启。开启后，相关本机设置值可能发送给模型。明确的问题可一次回答，需要调用工具时每题最多增加一次付费请求。修改设置仍需玩家授权。
+- 修复问问 AI 的界面风格跳转，现在会直达 HuhuTalk 内的外观设置。
+- 群聊升档时，符合权限要求的群主可一次确认同步提高全服互动频率和每日额度。保留自定义全服额度及个人赞助上限。
+- 重置今日全服额度会同时恢复群事件和自动请求次数，个人赞助额度不变，已产生的费用不退。
+- 修复从聊天内打开相机后切换横屏时缺少握持过渡动画和手机错位的问题。
+
+Forge 版暂未完整移植实验性 Agent 功能。
+
+联机请在服务端和所有客户端使用同一版本。更新前建议备份存档与配置。
+
 ## 1.2.2-forge1.20.1
 
 ### English

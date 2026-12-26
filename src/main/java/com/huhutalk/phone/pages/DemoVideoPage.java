@@ -2,6 +2,7 @@ package com.huhutalk.phone.pages;
 
 import com.huhutalk.api.phone.ui.PhonePage;
 import com.huhutalk.api.phone.ui.PhoneText;
+import com.huhutalk.client.render.CallIcon;
 import com.huhutalk.phone.PhoneOverlay;
 import java.util.List;
 import net.minecraft.client.gui.GuiGraphics;
@@ -30,13 +31,20 @@ public final class DemoVideoPage extends PhonePage {
         int tileHeight = Math.max(1, (height - bar) / rows);
         int tileWidth = Math.max(1, width / columns);
         float scale = PhoneText.scale(0.9F);
-        g.fill(x, y, x + width, y + height, 0xFF1B1920);
+        boolean modern = ChatPage.modern();
+        if (modern) VideoCallControls.backdrop(g, x, y, width, height);
+        else g.fill(x, y, x + width, y + height, 0xFF1B1920);
         for (int index = 0; index < members.size(); index++) {
             int left = x + tileWidth * (index % columns);
             int top = y + tileHeight * (index / columns);
             g.fill(left + 1, top + 1, left + tileWidth - 1, top + tileHeight - 1, 0xFF392D40);
             String label = PhoneText.truncate(font(), members.get(index), tileWidth - 4, scale);
             PhoneText.drawCenteredIn(g, font(), label, left, top, tileWidth, tileHeight, 0xFFFFFFFF, scale);
+        }
+        if (modern) {
+            VideoCallControls.button(g, font(), PhoneText.tr("gui.huhutalk.group_video.end_call"),
+                    CallIcon.HANGUP, x, y + height - bar, width, bar, VideoCallControls.HANGUP, scale);
+            return;
         }
         g.fill(x + 1, y + height - bar, x + width - 1, y + height - 1, 0xFF953A49);
         PhoneText.drawCenteredIn(g, font(), PhoneText.tr("gui.huhutalk.group_video.end_call"),
